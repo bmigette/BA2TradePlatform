@@ -1157,6 +1157,13 @@ class DailyBacktestEngine:
                     self._note_screener_selection(allowed, as_of_dt)
                 allowed_set = set(allowed)
                 entry_universe = [s for s in universe if s in allowed_set]
+        by_date = self.config.get("entry_symbols_by_date")
+        if by_date is not None:
+            # LIVE COMPARISON (tools/live_vs_backtest.py): entries on a session only for the symbols the
+            # live instance analysed that session; a session live never analysed enters nothing. Open
+            # positions are managed regardless (management never reads entry_universe).
+            allowed_today = set(by_date.get(as_of_dt.date().isoformat(), ()))
+            entry_universe = [s for s in entry_universe if s in allowed_today]
         return universe, entry_universe
 
     def _note_screener_selection(self, allowed: List[str], as_of_dt: datetime) -> None:

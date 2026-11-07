@@ -24,7 +24,7 @@ Trigger/action JSON shapes verified against ba2_common:
 """
 from __future__ import annotations
 
-from typing import List
+from typing import Any, Dict, List
 
 from sqlmodel import Session
 
@@ -91,6 +91,44 @@ def _link(ruleset_id: int, event_action_ids: List[int]) -> None:
                 )
             )
         session.commit()
+
+
+def seed_ruleset_verbatim(spec: Dict[str, Any], subtype: "AnalysisUseCase") -> int:
+    """Seed a ruleset VERBATIM from rows read out of a live trade DB; return its id.
+
+    ``spec`` = ``{"name", "description", "event_actions": [{"name", "triggers", "actions",
+    "extra_parameters", "continue_processing"}, ...]}`` in the live LINK ORDER (order_index is
+    first-match-wins precedence). Nothing is converted: the triggers/actions dicts are the live rows,
+    so the backtest evaluates exactly the rules the live instance runs (tools/live_vs_backtest.py).
+    The live rows' own ``subtype`` is not trusted: the slot they are seeded into decides it."""
+    import json as _json
+
+    def _as_dict(v):
+        if isinstance(v, str):
+            return _json.loads(v) if v.strip() else {}
+        return dict(v or {})
+
+    ruleset_id = add_instance(Ruleset(
+        name=str(spec.get("name") or "live-verbatim"),
+        description=str(spec.get("description") or "Seeded verbatim from a live ruleset."),
+        type=ExpertEventRuleType.TRADING_RECOMMENDATION_RULE,
+        subtype=subtype,
+    ))
+    ea_ids = []
+    for idx, ea in enumerate(spec.get("event_actions") or []):
+        ea_id = add_instance(EventAction(
+            name=str(ea.get("name") or f"live-rule-{idx}"),
+            type=ExpertEventRuleType.TRADING_RECOMMENDATION_RULE,
+            subtype=subtype,
+            triggers=_as_dict(ea.get("triggers")),
+            actions=_as_dict(ea.get("actions")),
+            extra_parameters=_as_dict(ea.get("extra_parameters")),
+            continue_processing=bool(ea.get("continue_processing")),
+        ))
+        ea_ids.append(ea_id)
+    if ea_ids:
+        _link(ruleset_id, ea_ids)
+    return ruleset_id
 
 
 def seed_ruleset_from_rules(rules, subtype: "AnalysisUseCase",

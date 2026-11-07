@@ -1588,8 +1588,18 @@ def _build_experts(
                 instance_id=idx,
             )
         else:
-            ruleset_id = _seed_enter(f"backtest-enter-{class_name}-{idx}")
-            open_ruleset_id = _seed_exit(f"backtest-open-positions-{class_name}-{idx}")
+            # LIVE RULESETS VERBATIM (tools/live_vs_backtest.py): the live instance's own Ruleset +
+            # EventAction rows, copied as they are, instead of rules built from a strategy's trees.
+            verbatim = (config.get("verbatim_rulesets") or {}).get(str(idx))
+            if verbatim is not None:
+                from app.services.backtest.default_rulesets import seed_ruleset_verbatim
+                from ba2_common.core.types import AnalysisUseCase
+                ruleset_id = seed_ruleset_verbatim(verbatim["enter"], AnalysisUseCase.ENTER_MARKET)
+                open_ruleset_id = (seed_ruleset_verbatim(verbatim["open"], AnalysisUseCase.OPEN_POSITIONS)
+                                   if verbatim.get("open") else None)
+            else:
+                ruleset_id = _seed_enter(f"backtest-enter-{class_name}-{idx}")
+                open_ruleset_id = _seed_exit(f"backtest-open-positions-{class_name}-{idx}")
             expert_id = seed_expert_instance(
                 account_id=account_id,
                 expert_class_name=class_name,
