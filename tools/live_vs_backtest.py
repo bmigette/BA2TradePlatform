@@ -100,21 +100,24 @@ class LiveInstance:
             jv = _json(j)
             self.raw_settings[key] = jv if jv not in (None, {}, "") else (f if f is not None else s)
         self.rulesets = {"enter": self._ruleset(con, enter_rs), "open": self._ruleset(con, open_rs)}
-        self.analyses = [dict(zip(("id", "symbol", "subtype", "status", "created_at"), r)) for r in con.execute(
-            "select id, symbol, subtype, status, created_at from marketanalysis where expert_instance_id=? "
+        self.analyses = [dict(zip(("id", "symbol", "subtype", "status", "created_at", "state"), r)) for r in con.execute(
+            "select id, symbol, subtype, status, created_at, state from marketanalysis where expert_instance_id=? "
             "order by created_at", (instance_id,))]
         cols = ("id", "market_analysis_id", "symbol", "recommended_action", "confidence",
                 "expected_profit_percent", "price_at_date", "target_price", "subtype", "created_at")
+        # The recommendation row's own subtype is not filled live: the pass is its analysis's subtype.
         self.recommendations = [dict(zip(cols, r)) for r in con.execute(
-            f"select {', '.join(cols)} from expertrecommendation where instance_id=? order by created_at",
-            (instance_id,))]
+            "select r.id, r.market_analysis_id, r.symbol, r.recommended_action, r.confidence, "
+            "r.expected_profit_percent, r.price_at_date, r.target_price, coalesce(r.subtype, m.subtype), r.created_at "
+            "from expertrecommendation r left join marketanalysis m on m.id = r.market_analysis_id "
+            "where r.instance_id=? order by r.created_at", (instance_id,))]
         tcols = ("id", "symbol", "quantity", "side", "open_price", "close_price", "open_date", "close_date",
                  "status", "close_reason", "take_profit", "stop_loss", "asset_class")
         self.transactions = [dict(zip(tcols, r)) for r in con.execute(
             f"select {', '.join(tcols)} from 'transaction' where expert_id=? order by open_date, id",
             (instance_id,))]
-        self.rm_runs = [dict(zip(("run_date", "context"), r)) for r in con.execute(
-            "select run_date, context from risk_manager_run where expert_instance_id=? order by run_date",
+        self.rm_runs = [dict(zip(("run_date", "context", "decisions"), r)) for r in con.execute(
+            "select run_date, context, decisions from risk_manager_run where expert_instance_id=? order by run_date",
             (instance_id,))]
         self.margin_enabled, self.margin_factor = False, None
         for key, s_, j_, f_ in con.execute("select key, value_str, value_json, value_float from accountsetting "
@@ -216,6 +219,18 @@ def _needed_symbols(live, start, end):
     return sorted(syms), by
 
 
+def needed_until(live, by_session, end):
+    """{symbol: last session its data must reach}: its last live entry analysis, or the window end when live
+    traded it (a position must be priced until it closes, and the backtest's own may close later)."""
+    out = {}
+    for d, syms in by_session.items():
+        for sym in syms:
+            out[sym] = max(out.get(sym, d), d)
+    for sym in live.traded_symbols():
+        out[sym] = end
+    return out
+
+
 def _cache_folder():
     from ba2_common.config import CACHE_FOLDER
     return CACHE_FOLDER
@@ -230,26 +245,42 @@ def _ohlcv_last(path):
     return str(idx.max())[:10] if len(df) else None
 
 
-def data_gaps(symbols, end, interval_needed=("1d", "5min")):
-    """{symbol: [problems]} for the FMP OHLCV cache (and the per-symbol history files' age)."""
+def history_namespaces(live):
+    """The fmp_history namespaces this expert reads with these settings (the replay requirement adapters,
+    ``ba2_experts.replay_dependencies``); None when the expert has no adapter (then the age check is skipped)."""
+    from ba2_common.core.replay.dependencies import KIND_HISTORY, Window
+    from ba2_experts import replay_dependencies as rd
+    adapter = getattr(rd, "_ADAPTERS", {}).get(live.expert)
+    if adapter is None:
+        return None
+    now = datetime.now(timezone.utc)
+    reqs = adapter(live.settings(), ["AAPL"], Window(start=None, end=now))
+    return sorted({r.namespace for r in reqs if r.kind == KIND_HISTORY})
+
+
+def data_gaps(symbols, end, namespaces=None, interval_needed=("1d", "5min"), until=None):
+    """{symbol: [problems]}: FMP OHLCV files that do not reach ``end``, and (``namespaces``) the expert's
+    history files written before ``end`` (a hermetic backtest ignores file age, so an old file would silently
+    serve old data)."""
     base = os.path.join(_cache_folder(), "FMPOHLCVProvider")
     hist = os.path.join(_cache_folder(), "fmp_history")
     gaps = {}
     for sym in symbols:
         probs = []
+        end_sym = (until or {}).get(sym, end)
         for iv in interval_needed:
             last = _ohlcv_last(os.path.join(base, f"{sym}_{iv}.parquet"))
             if last is None:
                 probs.append(f"no {iv} file")
-            elif last < end:
-                probs.append(f"{iv} ends {last}")
+            elif last < end_sym:
+                probs.append(f"{iv} ends {last} (needed through {end_sym})")
         stale = []
-        if os.path.isdir(hist):
-            for f in os.listdir(hist):
-                if f.endswith(f"__{sym}.json"):
-                    mt = datetime.fromtimestamp(os.path.getmtime(os.path.join(hist, f))).date().isoformat()
-                    if mt < end:
-                        stale.append(f.split("__")[0])
+        for ns in namespaces or ():
+            path = os.path.join(hist, f"{ns}__{sym}.json")
+            if not os.path.exists(path):
+                stale.append(f"{ns} (missing)")
+            elif datetime.fromtimestamp(os.path.getmtime(path)).date().isoformat() < end_sym:
+                stale.append(ns)
         if stale:
             probs.append(f"history files written before {end}: {','.join(sorted(stale))}")
         if probs:
@@ -264,7 +295,9 @@ def build_config(live: LiveInstance, start, end, symbols, by_session, capital, s
     payload = {
         "backtest_id": backtest_id, "name": f"LIVECMP-inst{live.id}",
         "experts": [{"class": live.expert, "settings": settings}],
-        "start_date": start, "end_date": end,
+        # The intraday clock's end bound is the exact timestamp (midnight of end_date): end + 1 day keeps the last
+        # session in the window.
+        "start_date": start, "end_date": (date.fromisoformat(end) + timedelta(days=1)).isoformat(),
         "enabled_instruments": symbols,
         "initial_capital": capital, "commission": 0.0, "slippage": 0.0, "fill_model": "next_bar_open",
         "spread_bps": spread_bps, "seed": 42,
@@ -286,9 +319,39 @@ def build_config(live: LiveInstance, start, end, symbols, by_session, capital, s
     return cfg
 
 
+def basis_refused(cfg):
+    """Symbols the engine's intraday/daily basis preflight would refuse for ``cfg`` (mismatched, stale or too thin
+    intraday coverage), judged exactly as ``run_daily_backtest`` judges them."""
+    from app.services.backtest import intraday_basis_preflight as pf
+    from ba2_providers.ohlcv import cross_interval_basis as cib
+    interval = pf.interval_to_check(cfg)
+    if interval is None:
+        return []
+    lo, hi = cib.judged_window(cfg["start_date"], cfg["end_date"], int(cfg["warmup_days"]))
+    rep = pf.scan(cfg["enabled_instruments"], interval, lo, hi, workers=4, job_kind=pf.job_kind_of(cfg))
+    return sorted({r.symbol for r in rep.mismatched} | {x for x, _ in rep.stale} | {r.symbol for r in rep.coverage_refused})
+
+
 def _bt_db_path(backtest_id):
     import tempfile
     return os.path.join(tempfile.gettempdir(), "ba2_backtest_dbs", f"run_{backtest_id}.sqlite")
+
+
+def rm_decisions(runs, session_of):
+    """{(session, symbol): "OUTCOME: reason"} from risk_manager_run rows (live or backtest)."""
+    out = {}
+    for run in runs:
+        for d in (_json(run["decisions"]) or []):
+            if isinstance(d, dict) and d.get("symbol"):
+                out.setdefault((session_of(run["run_date"]), d["symbol"].upper()),
+                               f"{d.get('outcome')}: {d.get('reason')}")
+    return out
+
+
+def bt_rm_runs(db_path):
+    con = _ro(db_path)
+    return [dict(zip(("run_date", "context", "decisions"), r)) for r in con.execute(
+        "select run_date, context, decisions from risk_manager_run order by run_date")]
 
 
 def bt_recommendations(db_path):
@@ -303,7 +366,23 @@ def _action(v):
     return str(v or "").split(".")[-1].upper()
 
 
-def compare(live: LiveInstance, start, end, results, bt_recs):
+def close_on(symbol, session):
+    """The FMP daily close of ``symbol`` on the last bar at or before ``session`` (None if none)."""
+    import pandas as pd
+    path = os.path.join(_cache_folder(), "FMPOHLCVProvider", f"{symbol}_1d.parquet")
+    if not os.path.exists(path):
+        return None
+    df = pd.read_parquet(path)
+    if "Date" in df.columns:
+        df = df.set_index("Date")
+    df = df[df.index <= pd.Timestamp(session) + pd.Timedelta(hours=23)]
+    col = "Close" if "Close" in df.columns else "close"
+    return float(df[col].iloc[-1]) if len(df) else None
+
+
+def compare(live: LiveInstance, start, end, results, bt_recs, mark=None, bt_rm=None):
+    """``mark(symbol, session)`` prices a live position still open at ``end`` (the backtest marks its own open
+    positions at the last price, so both sides' P&L then include open trades)."""
     # recommendations: (session, symbol) -> first ENTER rec of the session
     def keyed(recs, ts_field, live_side):
         out = {}
@@ -316,9 +395,19 @@ def compare(live: LiveInstance, start, end, results, bt_recs):
         return out
 
     lr, br = keyed(live.recommendations, "created_at", True), keyed(bt_recs, "created_at", False)
+    # The backtest stores an entry pass's recommendation only when it is actionable (a HOLD is not written
+    # unless the expert evaluates HOLD entries): an analysed symbol with no backtest row was "no BUY".
     rec_rows = []
     for k in sorted(set(lr) | set(br)):
         a, b = lr.get(k), br.get(k)
+        if b is None and a is not None and _action(a["recommended_action"]) == "HOLD":
+            rec_rows.append({"session": k[0], "symbol": k[1],
+                             "live": {f: a[f] for f in ("recommended_action", "confidence",
+                                                        "expected_profit_percent", "price_at_date")},
+                             "bt": {"recommended_action": "HOLD (not stored)", "confidence": None,
+                                    "expected_profit_percent": None, "price_at_date": None},
+                             "same_action": True})
+            continue
         row = {"session": k[0], "symbol": k[1],
                "live": None if a is None else {f: a[f] for f in ("recommended_action", "confidence",
                                                                   "expected_profit_percent", "price_at_date")},
@@ -344,14 +433,17 @@ def compare(live: LiveInstance, start, end, results, bt_recs):
             if abs((bd - d0).days) <= 1:
                 match = j
                 break
-        live_pnl = None
-        if t["close_price"] is not None and t["open_price"] is not None and t["quantity"]:
+        live_pnl, close_price, close_reason = None, t["close_price"], t["close_reason"]
+        still_open = not t["close_date"] or _session(t["close_date"]) > end
+        if still_open and mark is not None and t["open_price"] is not None:
+            close_price, close_reason = mark(t["symbol"], end), "open_at_end"
+        if close_price is not None and t["open_price"] is not None and t["quantity"]:
             sign = -1 if str(t["side"] or "").upper().endswith("SELL") else 1
-            live_pnl = round(sign * (t["close_price"] - t["open_price"]) * float(t["quantity"]), 2)
+            live_pnl = round(sign * (close_price - t["open_price"]) * float(t["quantity"]), 2)
         row = {"symbol": t["symbol"], "live": {"open": _session(t["open_date"]), "open_price": t["open_price"],
                                                "qty": t["quantity"],
-                                               "close": _session(t["close_date"]) if t["close_date"] else None,
-                                               "close_price": t["close_price"], "close_reason": t["close_reason"],
+                                               "close": None if still_open else _session(t["close_date"]),
+                                               "close_price": close_price, "close_reason": close_reason,
                                                "status": t["status"], "pnl": live_pnl}}
         if match is not None:
             used.add(match)
@@ -369,11 +461,41 @@ def compare(live: LiveInstance, start, end, results, bt_recs):
                                       else None, "close_price": b.get("exit_price"),
                                       "close_reason": b.get("exit_reason"), "pnl": round(b.get("pnl") or 0.0, 2)}})
 
+    live_rm = rm_decisions(live.rm_runs, _session)
+    # A live analysis that was SKIPPED (e.g. "Insufficient available balance": the shared account had no room for
+    # this expert) explains a backtest-only trade better than the absence of a risk-manager decision.
+    for a in live.analyses:
+        if str(a["status"]).upper().endswith("SKIPPED"):
+            st = _json(a.get("state")) or {}
+            reason = st.get("skip_reason") if isinstance(st, dict) else None
+            live_rm.setdefault((_session(a["created_at"]), a["symbol"].upper()),
+                               f"analysis SKIPPED: {reason or 'no reason recorded'}")
+    bt_rm = bt_rm or {}
+    for r in trade_rows:
+        if r.get("live") and not r.get("bt"):
+            sess, sym = r["live"]["open"], r["symbol"].upper()
+            held = next((b for b in bt_trades if b["symbol"].upper() == sym
+                         and str(b["entry_time"])[:10] < sess <= str(b.get("exit_time") or "9999")[:10]), None)
+            brec = br.get((sess, sym))
+            if held is not None:
+                why = f"already held in the backtest since {str(held['entry_time'])[:10]}"
+            elif (sess, sym) in bt_rm:
+                why = bt_rm[(sess, sym)]
+            elif brec is None:
+                why = "no BUY from the backtest's analysis on that session"
+            else:
+                why = "BUY in the backtest but no risk-manager decision (rules did not fire)"
+            r["why"] = "backtest: " + why
+        elif r.get("bt") and not r.get("live"):
+            r["why"] = "live: " + live_rm.get((r["bt"]["open"], r["symbol"].upper()),
+                                              "no risk-manager decision on that session (no BUY, or not analysed)")
+
     def total(side):
         return round(sum((r[side] or {}).get("pnl") or 0.0 for r in trade_rows if r.get(side)), 2)
 
     summary = {
-        "recommendations": {"live": len(lr), "bt": len(br), "both": sum(1 for r in rec_rows if r["live"] and r["bt"]),
+        "recommendations": {"live": len(lr), "bt_stored": len(br),
+                            "both": sum(1 for r in rec_rows if r["live"] and r["bt"]),
                             "same_action": sum(1 for r in rec_rows if r.get("same_action")),
                             "live_only": sum(1 for r in rec_rows if r["live"] and not r["bt"]),
                             "bt_only": sum(1 for r in rec_rows if r["bt"] and not r["live"])},
@@ -394,7 +516,7 @@ def render_md(live, start, end, capital, cfg_note, cmp):
              f"Window {start} .. {end}; starting capital ${capital:,.2f}; {cfg_note}", "",
              "## Summary", "",
              f"- Recommendations (entry passes): live {s['recommendations']['live']}, backtest "
-             f"{s['recommendations']['bt']}, both {s['recommendations']['both']} "
+             f"{s['recommendations']['bt_stored']} stored (BUY/SELL only), both {s['recommendations']['both']} "
              f"(same action {s['recommendations']['same_action']}), live only {s['recommendations']['live_only']}, "
              f"backtest only {s['recommendations']['bt_only']}",
              f"- Trades: live {s['trades']['live']}, backtest {s['trades']['bt']}, matched {s['trades']['matched']}, "
@@ -403,14 +525,14 @@ def render_md(live, start, end, capital, cfg_note, cmp):
              f"(backtest total return {s['bt']['total_return']}%, max DD {s['bt']['max_drawdown']}%)", "",
              "## Trades", "",
              "| Symbol | Live open | Live price | Live qty | Live close | Live reason | Live P&L | BT open | BT price | "
-             "BT qty | BT close | BT reason | BT P&L |",
-             "|---|---|---|---|---|---|---|---|---|---|---|---|---|"]
+             "BT qty | BT close | BT reason | BT P&L | Why unmatched |",
+             "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|"]
     for r in cmp["trades"]:
         a, b = r.get("live") or {}, r.get("bt") or {}
         lines.append("| " + " | ".join(str(x) if x is not None else "" for x in (
             r["symbol"], a.get("open"), a.get("open_price"), a.get("qty"), a.get("close"), a.get("close_reason"),
             a.get("pnl"), b.get("open"), b.get("open_price"), b.get("qty"), b.get("close"), b.get("close_reason"),
-            b.get("pnl"))) + " |")
+            b.get("pnl"), r.get("why"))) + " |")
     diff = [r for r in cmp["recommendations"] if not (r["live"] and r["bt"] and r.get("same_action"))]
     lines += ["", f"## Recommendations that differ ({len(diff)})", "",
               "| Session | Symbol | Live action | Live conf | Live price | BT action | BT conf | BT price |",
@@ -442,6 +564,10 @@ def main(argv=None):
                          "2 from $2k, 4 from $25k day-trading equity); default 2")
     ap.add_argument("--spread-bps", type=float, default=0.0)
     ap.add_argument("--out", default=None, help="run: output directory")
+    ap.add_argument("--exclude-gaps", action="store_true",
+                    help="run: drop the symbols `check` still lists (data the vendor no longer serves, e.g. a "
+                         "delisting) from the backtest, instead of refusing; they are listed in the report and "
+                         "their live rows stay live-only")
     args = ap.parse_args(argv)
 
     sys.path.insert(0, str(ROOT / "testplatform"))
@@ -454,8 +580,11 @@ def main(argv=None):
     print(f"instance {live.id} {live.alias} ({live.expert}): {start} .. {end}, {len(by_session)} entry sessions, "
           f"{len(symbols)} symbols, {len(live.transactions)} live transactions", flush=True)
 
+    namespaces = history_namespaces(live)
+    until = needed_until(live, by_session, end)
     if args.cmd == "check":
-        gaps = data_gaps(symbols, end)
+        print(f"history namespaces {live.expert} reads: {namespaces}")
+        gaps = data_gaps(symbols, end, namespaces, until=until)
         for sym, probs in sorted(gaps.items()):
             print(f"  {sym}: {'; '.join(probs)}")
         print(f"{len(gaps)} of {len(symbols)} symbols lack data through {end}"
@@ -467,11 +596,12 @@ def main(argv=None):
         lst.write_text("\n".join(symbols), encoding="utf-8")
         launcher = [sys.executable, str(ROOT / "testplatform" / "ba2test_launcher.py")]
         warm_start = (date.fromisoformat(start) - timedelta(days=400)).isoformat()
+        fetch_end = (date.fromisoformat(end) + timedelta(days=1)).isoformat()   # the fetch end is exclusive
         steps = [
             launcher + ["fetch-cache", "--provider", "fmp", "--timeframes", "1d", "--symbols", f"@{lst}",
-                        "--start", warm_start, "--end", end],
+                        "--start", warm_start, "--end", fetch_end],
             launcher + ["fetch-cache", "--provider", "fmp", "--timeframes", "5min", "--symbols", f"@{lst}",
-                        "--start", (date.fromisoformat(start) - timedelta(days=10)).isoformat(), "--end", end],
+                        "--start", (date.fromisoformat(start) - timedelta(days=10)).isoformat(), "--end", fetch_end],
             launcher + ["prewarm", "--symbols", f"@{lst}", "--experts", live.expert, "--start", warm_start,
                         "--end", end, "--estimates-source", live.estimates_source],
         ]
@@ -491,13 +621,35 @@ def main(argv=None):
         sys.exit("state the expert's starting capital: --account-equity <live account equity at --start> "
                  "(computed like live's virtual balance) or --capital <amount>")
     print(f"starting capital: {cap_session}", flush=True)
-    gaps = data_gaps(symbols, end)
-    if gaps:
-        sys.exit(f"{len(gaps)} symbols lack data through {end} (first: {next(iter(gaps.items()))}); run `check`/`fetch`")
+    gaps = data_gaps(symbols, end, namespaces, until=until)
+    traded_gaps = sorted(set(gaps) & set(live.traded_symbols()))
+    if gaps and (not args.exclude_gaps or traded_gaps):
+        sys.exit(f"{len(gaps)} symbols lack data (first: {next(iter(gaps.items()))}); run `check`/`fetch`"
+                 + (f"; live TRADED {traded_gaps}, which cannot be excluded" if traded_gaps else
+                    "; or pass --exclude-gaps"))
+    excluded = sorted(gaps)
+    if excluded:
+        print(f"excluding {len(excluded)} symbols without data: {', '.join(excluded)}", flush=True)
+        symbols = [x for x in symbols if x not in gaps]
+        by_session = {d: [x for x in syms if x not in gaps] for d, syms in by_session.items()}
     out = Path(args.out or f"live_vs_backtest_inst{live.id}")
     out.mkdir(parents=True, exist_ok=True)
     backtest_id = 970_000_000 + live.id
     cfg = build_config(live, start, end, symbols, by_session, capital, args.spread_bps, backtest_id)
+    refused = basis_refused(cfg)
+    if refused:
+        traded_refused = sorted(set(refused) & set(live.traded_symbols()))
+        if traded_refused or not args.exclude_gaps:
+            sys.exit(f"the engine's intraday basis check refuses {refused}"
+                     + (f"; live TRADED {traded_refused}, which cannot be excluded (repair their 5-minute cache)"
+                        if traded_refused else "; pass --exclude-gaps to run without them"))
+        print(f"excluding {len(refused)} symbols the intraday basis check refuses: {', '.join(refused)}", flush=True)
+        for x in refused:
+            gaps[x] = ["refused by the intraday/daily basis check"]
+        excluded = sorted(gaps)
+        symbols = [x for x in symbols if x not in gaps]
+        by_session = {d: [x for x in syms if x not in gaps] for d, syms in by_session.items()}
+        cfg = build_config(live, start, end, symbols, by_session, capital, args.spread_bps, backtest_id)
     import logging
     from app.services.backtest.daily_backtest_handler import run_daily_backtest
     prior = logging.root.manager.disable
@@ -508,8 +660,32 @@ def main(argv=None):
         logging.disable(prior)
     db_path = _bt_db_path(backtest_id)
     bt_recs = bt_recommendations(db_path) if os.path.exists(db_path) else []
-    cmp = compare(live, start, end, results, bt_recs)
+    # The backtest's risk_manager_run rows are stamped with the wall clock, not the simulated session: match them
+    # by order to the backtest's own entry sessions is not possible, so read the session from each decision's
+    # recommendation instead (the run happens on the session its recommendations were made).
+    bt_rm = {}
+    if os.path.exists(db_path):
+        # The backtest's risk_manager_run.run_date is the wall clock, not the simulated session. Each decision
+        # carries the symbol and the price it was sized at, which is the recommendation's price_at_date: the
+        # session is the one of that symbol's entry recommendation with the closest price.
+        recs_by_symbol = defaultdict(list)
+        for r in bt_recs:
+            if str(r.get("subtype") or "").upper().endswith("ENTER_MARKET") and r.get("price_at_date"):
+                recs_by_symbol[r["symbol"].upper()].append((str(r["created_at"])[:10], float(r["price_at_date"])))
+        for run in bt_rm_runs(db_path):
+            for d in (_json(run["decisions"]) or []):
+                if not (isinstance(d, dict) and d.get("symbol")):
+                    continue
+                cands = recs_by_symbol.get(d["symbol"].upper(), [])
+                if not cands:
+                    continue
+                price = float(d.get("price") or 0.0)
+                sess = min(cands, key=lambda c: abs(c[1] - price))[0]
+                bt_rm.setdefault((sess, d["symbol"].upper()), f"{d.get('outcome')}: {d.get('reason')}")
+    cmp = compare(live, start, end, results, bt_recs, mark=close_on, bt_rm=bt_rm)
+    cmp["summary"]["excluded_symbols_without_data"] = {k: gaps[k] for k in excluded}
     note = (f"capital from {cap_session}; estimates {live.estimates_source}; FMP history; 5-minute clock; "
+            f"{len(excluded)} symbols excluded for missing data ({', '.join(excluded) or 'none'}); "
             f"spread {args.spread_bps} bps; live rulesets {live.rulesets['enter']['live_ruleset_id']}/"
             f"{(live.rulesets['open'] or {}).get('live_ruleset_id')} verbatim")
     (out / "compare.json").write_text(json.dumps(cmp, indent=1, default=str), encoding="utf-8")

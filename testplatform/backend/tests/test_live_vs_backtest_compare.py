@@ -11,6 +11,10 @@ _SPEC.loader.exec_module(lvb)
 class _Live:
     """The LiveInstance fields compare() reads."""
     id, alias, expert = 9, "ed", "FMPEarningsDrift"
+    rm_runs = [{"run_date": "2026-09-09 13:31:47", "context": "{}",
+                "decisions": '[{"symbol": "NX", "outcome": "REFUSED_UNFUNDED", "reason": "no budget"}]'}]
+    analyses = [{"symbol": "ZZZ", "status": "MarketAnalysisStatus.SKIPPED", "created_at": "2026-09-11 13:50:00",
+                 "state": '{"skipped": true, "skip_reason": "Insufficient available balance: below threshold"}'}]
     recommendations = [
         # 2026-09-09 13:31 UTC = 09:31 New York
         {"symbol": "ANAB", "recommended_action": "OrderRecommendation.BUY", "confidence": 80.0,
@@ -48,7 +52,13 @@ def test_trades_pair_by_symbol_and_entry_session_and_keep_the_unmatched():
     anab = next(r for r in out["trades"] if r["symbol"] == "ANAB")
     assert anab["live"]["open"] == "2026-09-09" and anab["bt"]["open"] == "2026-09-10"   # +-1 session
     # recommendations: entry passes only; ANAB on both sides with the same action, NX live-only
-    assert s["recommendations"] == {"live": 2, "bt": 1, "both": 1, "same_action": 1, "live_only": 1, "bt_only": 0}
+    assert s["recommendations"] == {"live": 2, "bt_stored": 1, "both": 1, "same_action": 1, "live_only": 1,
+                                    "bt_only": 0}
+    # each unmatched trade says why: live skipped ZZZ for want of balance; the backtest refused NX
+    zzz = next(r for r in out["trades"] if r["symbol"] == "ZZZ")
+    assert zzz["why"] == "live: analysis SKIPPED: Insufficient available balance: below threshold"
+    nx = next(r for r in out["trades"] if r["symbol"] == "NX")
+    assert nx["why"].startswith("backtest: ") and "no BUY" in nx["why"]
     row = next(r for r in out["recommendations"] if r["symbol"] == "ANAB")
     assert row["price_diff_pct"] == round((56.5 / 56.40 - 1) * 100, 3)
 
