@@ -1611,31 +1611,21 @@ def test_modify_order_is_reported_as_unsupported():
     assert _bare_account().modify_order("987654") is None
 
 
-def test_tp_sl_adjustment_raises_not_implemented():
-    """RETURNING False IS A LIE and it opened naked positions.
+def test_tp_sl_adjustment_is_the_shared_protective_legs_mixin():
+    """TastyTrade expert TP/SL (2026-11-11): the adjust_* trio is ProtectiveLegsMixin's, the
+    same exit-order maintenance IBKR uses. The old NotImplementedError stubs are gone; the
+    behaviour is pinned in tests/test_tastytrade_expert_protective_legs.py."""
+    import inspect
+    from ba2_common.core.protective_legs import ProtectiveLegsMixin
 
-    AccountInterface.submit_order detects "this broker cannot attach a protective
-    leg" with `except NotImplementedError` (AccountInterface.py:355-381). These
-    stubs returned False, so that guard branch was dead code: submit_order swallowed
-    the False, returned the successful ENTRY order, and the caller that asked for a
-    stop got a live, unprotected position reported as success.
-    """
-    from tests.factories import create_transaction
-
-    acct = _bare_account()
-    transaction = create_transaction(symbol="AAPL")
-
-    with pytest.raises(NotImplementedError):
-        acct.adjust_tp(transaction, 160.0)
-    with pytest.raises(NotImplementedError):
-        acct.adjust_sl(transaction, 130.0)
-    with pytest.raises(NotImplementedError):
-        acct.adjust_tp_sl(transaction, 160.0, 130.0)
+    assert inspect.unwrap(TastyTradeAccount.adjust_tp) is ProtectiveLegsMixin.adjust_tp
+    assert inspect.unwrap(TastyTradeAccount.adjust_sl) is ProtectiveLegsMixin.adjust_sl
+    assert inspect.unwrap(TastyTradeAccount.adjust_tp_sl) is ProtectiveLegsMixin.adjust_tp_sl
 
 
-def test_tastytrade_declares_that_it_cannot_place_protective_legs():
+def test_tastytrade_declares_that_it_can_place_protective_legs():
     """The capability flag submit_order checks BEFORE opening anything."""
-    assert TastyTradeAccount.supports_protective_legs is False
+    assert TastyTradeAccount.supports_protective_legs is True
 
 
 def test_submit_order_impl_raises_when_asked_for_a_native_complex_order():
@@ -1654,18 +1644,25 @@ def test_submit_order_impl_raises_when_asked_for_a_native_complex_order():
     acct._account.place_order.assert_not_called()
 
 
-def test_submit_order_impl_raises_when_handed_a_protective_price():
-    """Reaching here with a tp/sl means submit_order's capability guard was bypassed.
-    Warning and sending the bare entry anyway is exactly the naked-position bug."""
+def test_submit_order_impl_sends_only_the_entry_when_handed_a_protective_price():
+    """submit_order always forwards tp/sl to the impl. As on IBKR the impl sends the ENTRY
+    alone; the protective exit is built by adjust_tp_sl (ProtectiveLegsMixin) right after,
+    as a DB-only row that waits for the fill. Nothing protective is sent with the entry."""
     account_def, order = _tt_trading_order()
     acct = _bare_account()
     acct.id = account_def.id
-    acct._account.place_order = AsyncMock()
+    acct._account.place_order = AsyncMock(
+        return_value=_placed_order_response(_placed_order()))
 
-    with pytest.raises(NotImplementedError):
-        acct._submit_order_impl(order, sl_price=140.0)
+    with patch("tastytrade.instruments.Equity.get",
+               new=AsyncMock(return_value=_FakeEquity("AAPL"))):
+        result = acct._submit_order_impl(order, tp_price=160.0, sl_price=140.0)
 
-    acct._account.place_order.assert_not_called()
+    assert result is not None and result.broker_order_id
+    assert acct._account.place_order.call_count == 1
+    sent = acct._account.place_order.call_args.args[1]
+    assert sent.order_type == TTOrderType.MARKET
+    assert sent.legs[0].action == OrderAction.BUY_TO_OPEN
 
 
 # ---------------------------------------------------------------------------
@@ -4623,11 +4620,12 @@ def test_every_place_order_call_site_passes_dry_run_explicitly():
     assert sum("dry_run=True" in line for line in call_sites) == 3, call_sites
 
     # ...and the same discipline for the complex-order endpoint the protective OCOs use: its
-    # SDK default is ALSO dry_run=True.
+    # SDK default is ALSO dry_run=True. Four: the allocator OCO's dry run + live placement, the
+    # protective dry-run check, and the EXPERT OCO exit (_submit_oco, live only).
     complex_sites = [line.strip() for line in source.splitlines() if ".place_complex_order(" in line]
-    assert len(complex_sites) == 3, complex_sites
+    assert len(complex_sites) == 4, complex_sites
     assert all("dry_run=" in line for line in complex_sites), complex_sites
-    assert sum("dry_run=False" in line for line in complex_sites) == 1, complex_sites
+    assert sum("dry_run=False" in line for line in complex_sites) == 2, complex_sites
     assert sum("dry_run=True" in line for line in complex_sites) == 2, complex_sites
 
 

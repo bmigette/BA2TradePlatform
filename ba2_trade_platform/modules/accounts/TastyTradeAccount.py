@@ -2,7 +2,7 @@ import json
 import asyncio
 import threading
 from typing import Any, Dict, List, Optional
-from datetime import datetime, date, timedelta
+from datetime import datetime, date, timedelta, timezone
 from decimal import Decimal, ROUND_DOWN
 from concurrent.futures import TimeoutError as FutureTimeoutError
 from dataclasses import replace
@@ -14,6 +14,8 @@ from tastytrade.order import OrderType as TTOrderType
 from tastytrade.utils import TastytradeError
 
 from sqlmodel import select
+
+from ba2_common.core.protective_legs import ProtectiveLegsMixin
 
 from ...logger import logger
 from ...core.db import add_instance, get_db, get_instance, update_instance, InstanceNotFound
@@ -67,7 +69,7 @@ class _ZeroQuantityAfterRounding(Exception):
     """
 
 
-class TastyTradeAccount(AccountInterface):
+class TastyTradeAccount(ProtectiveLegsMixin, AccountInterface):
     """
     Trading account interface for TastyTrade brokerage.
 
@@ -82,10 +84,16 @@ class TastyTradeAccount(AccountInterface):
 
     Supported: equity market/limit/stop/stop-limit submission, cancellation, order and
     position refresh, order preview (dry run), account snapshot, cash transfers and
-    per-symbol margin metadata.
+    per-symbol margin metadata. EXPERT protective legs (TP/SL) through the shared
+    ``ProtectiveLegsMixin``: an ``OCO`` exit row goes out as ONE TastyTrade OCO complex
+    order (``_submit_oco``), a TP-only / SL-only row as a plain GTC limit / stop. An
+    expert's opening market entry decided out of hours waits for the open
+    (``waits_for_market_open_before_opening_market_orders``). Design:
+    docs/plans/2026-11-11-tastytrade-expert-trading-design.md.
 
     Out of scope (explicitly unsupported below, never silently half-working):
-    ``modify_order``, TP/SL adjustment, complex orders and OptionsAccountInterface.
+    ``modify_order`` (a TP/SL change is cancel-then-replace), native bracket/OTO ENTRIES
+    (``use_complex_order``) and OptionsAccountInterface.
 
     TWO SDK TRAPS:
       * ``Account.place_order``'s ``dry_run`` DEFAULTS TO True (account.py:877) --
@@ -94,13 +102,16 @@ class TastyTradeAccount(AccountInterface):
         ``price`` (order.py:264-276) -- never set it by hand.
     """
 
-    #: TastyTrade protective-leg management is out of scope here, so the adjust_*
-    #: methods raise NotImplementedError. Declaring it makes
-    #: ``AccountInterface.submit_order`` refuse a ``tp_price``/``sl_price`` request
-    #: BEFORE it opens anything, instead of filling the entry and then logging that
-    #: the stop could not be placed -- which handed the caller a live, unprotected
-    #: position as the success value.
-    supports_protective_legs = False
+    #: ``supports_protective_legs`` is inherited as True: ``adjust_tp`` / ``adjust_sl`` /
+    #: ``adjust_tp_sl`` are ``ProtectiveLegsMixin``'s (the same exit-order maintenance IBKR
+    #: uses), and this adapter submits the rows they create (OCO, limit, stop).
+
+    #: TastyTrade refuses an OPENING market order outside the regular session
+    #: (``tif_no_after_hours_opening_market_orders``, see ``_CLOSED_MARKET_PREVIEW_CODE``).
+    #: ``AccountInterface.submit_order`` therefore parks an expert's opening market entry
+    #: decided out of hours as WAITING_MARKET_OPEN, and TradeManager submits it at the open --
+    #: where Alpaca's queued order and the backtest's next-bar fill would execute it.
+    waits_for_market_open_before_opening_market_orders = True
 
     def __init__(self, id: int):
         super().__init__(id)
@@ -359,6 +370,13 @@ class TastyTradeAccount(AccountInterface):
             return BrokerOrderErrorReason.UNAUTHORIZED
         if any(marker in message for marker in self._AUTH_ERROR_MARKERS):
             return BrokerOrderErrorReason.UNAUTHORIZED
+        # TastyTrade margin-checks a STOP as if it filled AT ITS TRIGGER, so a deep protective
+        # stop reserves buying power and is refused with this code when there is not enough
+        # (verified by dry runs on the live account, 2026-10-05). Not retried: no retry can
+        # create buying power; the comment carries the broker's words.
+        from ...core.allocator_protection import MARGIN_FAILED_MARK
+        if MARGIN_FAILED_MARK in message:
+            return BrokerOrderErrorReason.INSUFFICIENT_FUNDS
         return BrokerOrderErrorReason.UNKNOWN
 
     @staticmethod
@@ -1251,25 +1269,24 @@ class TastyTradeAccount(AccountInterface):
         validation, transaction creation, the wash-trade gate and protective legs.
         Overriding it is exactly what disabled IBKRAccount (IBKRAccount.py:27-40).
 
-        ``tp_price`` / ``sl_price`` / ``use_complex_order`` are accepted for interface
-        compatibility but CANNOT be honoured: TastyTrade complex orders are out of scope
-        here, and protective-leg management is unimplemented
-        (``supports_protective_legs = False``). They used to be swallowed with a
-        ``logger.warning``, which sent a bare entry to the broker and left the caller
-        holding an unprotected position it believed was covered:
+        ``tp_price`` / ``sl_price`` are accepted for the interface and deliberately not acted
+        on here (as on IBKR): ``AccountInterface.submit_order`` calls ``adjust_tp_sl`` after
+        this returns, and ``ProtectiveLegsMixin`` builds the protective exit row, which comes
+        back through this method once the entry has filled. An ``OCO`` row is sent as ONE
+        TastyTrade OCO complex order (``_submit_oco``).
 
-          * ``use_complex_order=True`` is set by ``submit_order``'s wash-trade gate when
-            it has a TP/SL to attach. Ignoring it produced NEITHER complex legs (this
-            method sent a plain order) NOR separate legs (``submit_order`` skips the
-            adjust block entirely for a complex submission).
-          * a bare ``tp_price``/``sl_price`` reaching here means the capability gate in
-            ``submit_order`` was bypassed.
+        ``use_complex_order=True`` (a native bracket/OTO ENTRY, set by ``submit_order``'s
+        wash-trade gate) is still NOT supported and raises: ignoring it used to send a bare
+        entry while ``submit_order`` skipped the adjust block, leaving the position with no
+        legs at all.
 
-        Both are broken invariants, so both raise. ``submit_order`` refuses such
-        requests up front, so neither should ever be reachable through it.
+        OPEN/CLOSE: TastyTrade encodes it in the leg ACTION. An order whose transaction points
+        the OTHER way reduces that position and is always sent ``*_TO_CLOSE``, whatever
+        ``is_closing_order`` says -- the mixin submits its exit rows without the flag, and a
+        ``SELL_TO_OPEN`` would open a short beside the long it was meant to protect.
 
         Raises:
-            NotImplementedError: when a protective price or a complex order is requested.
+            NotImplementedError: when a native complex entry is requested.
 
         Returns:
             Optional[TradingOrder]: the refreshed database row on success, ``None`` on
@@ -1283,13 +1300,8 @@ class TastyTradeAccount(AccountInterface):
                 f"{trading_order.symbol} (tp={tp_price}, sl={sl_price}). Silently sending "
                 f"a plain order would leave the position with no protective legs at all."
             )
-        if tp_price is not None or sl_price is not None:
-            raise NotImplementedError(
-                f"[Account {self.id}] TastyTrade cannot attach TP/SL legs "
-                f"(tp={tp_price}, sl={sl_price}) for {trading_order.symbol}, and cannot "
-                f"place them separately either (supports_protective_legs=False). "
-                f"Submitting the bare entry would open an UNPROTECTED position."
-            )
+        if not is_closing_order and self._reduces_its_transaction(trading_order):
+            is_closing_order = True
 
         if not self._check_authentication():
             return None
@@ -1321,6 +1333,9 @@ class TastyTradeAccount(AccountInterface):
                 blocked = _protect.before_sale(self, trading_order.symbol, trading_order.quantity)
                 if blocked is not None:
                     raise RuntimeError(f"sale of {trading_order.symbol} refused: {blocked}")
+
+            if trading_order.order_type == CoreOrderType.OCO:
+                return self._submit_oco(trading_order)
 
             try:
                 new_order = self._build_new_order(
@@ -1406,6 +1421,10 @@ class TastyTradeAccount(AccountInterface):
                 f"[Account {self.id}] Order {db_order.id} has no broker_order_id "
                 f"-- it was never sent to TastyTrade")
             return False
+
+        complex_order_id, oco_rows = self._oco_rows(db_order)
+        if complex_order_id is not None:
+            return self._cancel_oco(db_order, complex_order_id, oco_rows)
 
         try:
             self._run_async(
@@ -1534,35 +1553,229 @@ class TastyTradeAccount(AccountInterface):
             f"(order {order_id}); cancel and resubmit instead")
         return None
 
-    # NotImplementedError, NOT `return False`. `False` means "I tried and the broker
-    # refused"; NotImplementedError means "this broker cannot do this at all", and it is
-    # the signal AccountInterface.submit_order documents and catches
-    # (AccountInterface.py, the adjust_* bracket block). Returning False made that guard
-    # DEAD CODE: submit_order swallowed the False, returned the successful entry order,
-    # and the caller that asked for a protective stop got a live NAKED position reported
-    # as success. Callers that want a boolean must catch it explicitly.
+    # adjust_tp / adjust_sl / adjust_tp_sl are ProtectiveLegsMixin's (see the class bases).
+    # The helpers below are what this adapter adds to it: the OCO complex order, its stop-leg
+    # child row, and the open/close rule.
 
-    def adjust_tp(self, transaction: Transaction, new_tp_price: float, source: str = "") -> bool:
-        """NOT SUPPORTED: TastyTrade protective-leg management is out of scope."""
-        raise NotImplementedError(
-            f"[Account {self.id}] adjust_tp is not supported for TastyTrade "
-            f"(transaction {transaction.id}, requested {new_tp_price}): this broker "
-            f"cannot place a protective take-profit leg.")
+    def _reduces_its_transaction(self, trading_order: TradingOrder) -> bool:
+        """True when the order points against its transaction, i.e. it REDUCES that position.
 
-    def adjust_sl(self, transaction: Transaction, new_sl_price: float, source: str = "") -> bool:
-        """NOT SUPPORTED: TastyTrade protective-leg management is out of scope."""
-        raise NotImplementedError(
-            f"[Account {self.id}] adjust_sl is not supported for TastyTrade "
-            f"(transaction {transaction.id}, requested {new_sl_price}): this broker "
-            f"cannot place a protective stop leg.")
+        ``Transaction.side`` is the direction of the POSITION, the same rule
+        ``TradeManager._is_closing_order`` applies first. No transaction: False (the caller's
+        flag stands).
+        """
+        transaction_id = getattr(trading_order, "transaction_id", None)
+        if not transaction_id:
+            return False
+        from ba2_common.core.trade_store import get_or_none
+        transaction = get_or_none(Transaction, transaction_id)
+        return transaction is not None and transaction.side != trading_order.side
 
-    def adjust_tp_sl(self, transaction: Transaction, new_tp_price: Optional[float] = None,
-                     new_sl_price: Optional[float] = None, source: str = "") -> bool:
-        """NOT SUPPORTED: TastyTrade protective-leg management is out of scope."""
-        raise NotImplementedError(
-            f"[Account {self.id}] adjust_tp_sl is not supported for TastyTrade "
-            f"(transaction {transaction.id}, tp={new_tp_price}, sl={new_sl_price}): this "
-            f"broker cannot place protective legs.")
+    def _ensure_oco_child(self, parent: TradingOrder, stop_price: float) -> TradingOrder:
+        """The stop-leg child row of an OCO parent, created PENDING before the broker call.
+
+        It must exist first: the stop leg's ``external_identifier`` is its row id, which is how
+        ``refresh_orders`` maps the leg back. A retry of a parent that never reached the broker
+        reuses its child; a child that already carries a broker id means a stop leg may be
+        LIVE, so placing a second pair is refused.
+        """
+        with get_db() as session:
+            existing = session.exec(select(TradingOrder).where(
+                TradingOrder.parent_order_id == parent.id,
+                TradingOrder.account_id == self.id)).first()
+            existing_id = existing.id if existing is not None else None
+        stop_type = (CoreOrderType.SELL_STOP if parent.side == OrderDirection.SELL
+                     else CoreOrderType.BUY_STOP)
+        if existing_id is not None:
+            child = get_instance(TradingOrder, existing_id)
+            if child.broker_order_id:
+                raise ValueError(
+                    f"OCO {parent.id}: its stop leg row {child.id} already carries broker order "
+                    f"{child.broker_order_id}; refusing to place a second OCO beside a possibly "
+                    f"live stop")
+            child.status = OrderStatus.PENDING
+            child.quantity = parent.quantity
+            child.stop_price = float(stop_price)
+            child.order_type = stop_type
+            update_instance(child)
+            return child
+        child = TradingOrder(
+            account_id=self.id, symbol=parent.symbol, quantity=parent.quantity, side=parent.side,
+            order_type=stop_type, stop_price=float(stop_price), status=OrderStatus.PENDING,
+            good_for=parent.good_for, transaction_id=parent.transaction_id,
+            parent_order_id=parent.id, open_type=parent.open_type,
+            comment=f"{int(datetime.now().timestamp())}-OCO-SL-[PARENT:{parent.id}]",
+            created_at=datetime.now(timezone.utc))
+        child.id = add_instance(child, expunge_after_flush=True)
+        return child
+
+    def _fail_oco_child(self, child_id: int, parent_id: int, exc: Exception) -> None:
+        """The OCO was not placed: the stop-leg row goes ERROR with the same reason as its
+        parent (never left PENDING, where it would read as an unsent order to submit)."""
+        child = get_instance(TradingOrder, child_id)
+        if child is None or child.broker_order_id:
+            return
+        note = f"[OCO {parent_id} not placed] {self._describe_broker_error(exc, 'OCO placement')}"
+        child.status = OrderStatus.ERROR
+        child.comment = (f"{child.comment} | {note}" if child.comment else note)[:500]
+        update_instance(child)
+
+    def _submit_oco(self, parent: TradingOrder) -> TradingOrder:
+        """Send an ``OCO`` exit row as ONE TastyTrade OCO complex order.
+
+        The take-profit is a LIMIT, the stop a PLAIN STOP (market once triggered: the same leg
+        the allocator layer places, the backtest's gap-fill model and the owner's 2026-11-03
+        Alpaca decision), both ``*_TO_CLOSE`` for the row's whole quantity, TIF from
+        ``good_for`` (GTC when unset, which is what the mixin's rows carry). DB shape as on
+        Alpaca/IBKR: the parent row is the TP leg (its ``broker_order_id``), a child row with
+        ``parent_order_id`` is the stop leg; each leg carries its own row id as
+        ``external_identifier`` so ``refresh_orders`` keeps each row in step with its leg. The
+        complex order id is kept in ``parent.data["tastytrade"]["complex_order_id"]`` for
+        ``cancel_order``.
+
+        Refused BEFORE any broker call: a missing or inverted price pair, and a quantity that is
+        not a positive whole number (TastyTrade accepts fractional quantities on market orders
+        only). An OCO counts its quantity once at TastyTrade; its stop is margin-checked as if
+        filled at the trigger, so a deep stop can be refused ``margin_check_failed``
+        (classified INSUFFICIENT_FUNDS by ``_classify_order_error``).
+
+        Raises:
+            ValueError / the SDK's error: handled by ``_submit_order_impl``'s caller path
+            (``_handle_order_submit_error``: the parent goes ERROR with the reason); the child
+            row is marked ERROR here first.
+        """
+        from tastytrade.instruments import Equity
+        from tastytrade.order import ComplexOrderType, NewComplexOrder
+
+        tp_price, sl_price = parent.limit_price, parent.stop_price
+        if tp_price is None or sl_price is None or tp_price <= 0 or sl_price <= 0:
+            raise ValueError(
+                f"OCO {parent.id} for {parent.symbol} needs a take-profit limit AND a stop "
+                f"(tp={tp_price}, sl={sl_price})")
+        closes_long = parent.side == OrderDirection.SELL
+        if (closes_long and not sl_price < tp_price) or (not closes_long and not tp_price < sl_price):
+            raise ValueError(
+                f"OCO {parent.id} for {parent.symbol}: a {parent.side.value} exit needs the stop "
+                f"{'below' if closes_long else 'above'} the take-profit (tp={tp_price}, "
+                f"sl={sl_price})")
+        quantity = Decimal(str(parent.quantity or 0))
+        if quantity <= 0 or quantity % 1 != 0:
+            raise ValueError(
+                f"OCO {parent.id} for {parent.symbol}: quantity {parent.quantity} must be a "
+                f"positive WHOLE number of shares -- TastyTrade refuses fractional quantities on "
+                f"priced orders (fractional_market_orders_only)")
+        quantity = quantity.quantize(Decimal(1))
+
+        child = self._ensure_oco_child(parent, sl_price)
+        try:
+            equity = self._run_async(Equity.get(self._session, parent.symbol))
+            action = self._tt_action(parent.side, is_closing_order=True)
+            tif = self._tt_time_in_force(parent.good_for)
+            tp_order = NewOrder(
+                time_in_force=tif, order_type=TTOrderType.LIMIT,
+                legs=[equity.build_leg(quantity, action)],
+                price=self._signed_price(tp_price, parent.side),
+                external_identifier=str(parent.id))
+            sl_order = NewOrder(
+                time_in_force=tif, order_type=TTOrderType.STOP,
+                legs=[equity.build_leg(quantity, action)],
+                stop_trigger=Decimal(str(sl_price)),
+                external_identifier=str(child.id))
+            oco = NewComplexOrder(orders=[tp_order, sl_order], type=ComplexOrderType.OCO)
+            # dry_run DEFAULTS TO True in the SDK: passed explicitly (a live order).
+            response = self._run_async(
+                self._account.place_complex_order(self._session, oco, dry_run=False))
+        except Exception as e:
+            self._fail_oco_child(child.id, parent.id, e)
+            raise
+
+        placed = getattr(response, "complex_order", None)
+        complex_id = getattr(placed, "id", None)
+        members = list(getattr(placed, "orders", None) or [])
+        tp_member = next((m for m in members if m.order_type == TTOrderType.LIMIT), None)
+        sl_member = next((m for m in members if m.order_type == TTOrderType.STOP), None)
+        errors = [getattr(e, "message", str(e)) for e in (getattr(response, "errors", None) or [])]
+
+        fresh = get_instance(TradingOrder, parent.id)
+        if complex_id not in (None, -1):
+            fresh.data = {**(fresh.data or {}), "tastytrade": {"complex_order_id": int(complex_id)}}
+        if errors:
+            note = f"broker reported: {'; '.join(errors)}"
+            fresh.comment = (f"{fresh.comment} | {note}" if fresh.comment else note)[:500]
+            logger.error(f"[Account {self.id}] OCO {parent.id} for {parent.symbol}: {note}")
+        if complex_id in (None, -1) or tp_member is None or sl_member is None:
+            update_instance(fresh)
+            problem = RuntimeError(
+                f"TastyTrade answered the OCO for {parent.symbol} (complex id {complex_id}) without "
+                f"both legs; it may be resting -- refresh_orders adopts its legs by their "
+                f"external identifiers")
+            self._fail_oco_child(child.id, parent.id, problem)
+            raise problem
+
+        fresh.broker_order_id = str(tp_member.id)
+        fresh.status = self._map_order_status(tp_member.status)
+        fresh.legs_broker_ids = [str(tp_member.id), str(sl_member.id)]
+        update_instance(fresh)
+        child = get_instance(TradingOrder, child.id)
+        child.broker_order_id = str(sl_member.id)
+        child.status = self._map_order_status(sl_member.status)
+        update_instance(child)
+        logger.info(
+            f"[Account {self.id}] Submitted TastyTrade OCO {complex_id} for {parent.symbol}: "
+            f"{action.value} {quantity} @ {tp_price} limit (leg {tp_member.id}, row {fresh.id}) "
+            f"OR stop {sl_price} (leg {sl_member.id}, row {child.id})")
+        return fresh
+
+    def _oco_rows(self, row: TradingOrder):
+        """``(complex_order_id, [parent, *children])`` when ``row`` is a member of an OCO this
+        adapter placed, else ``(None, [])``."""
+        parent = row
+        if row.order_type != CoreOrderType.OCO:
+            if not row.parent_order_id:
+                return None, []
+            try:
+                parent = get_instance(TradingOrder, row.parent_order_id)
+            except InstanceNotFound:
+                return None, []
+            if parent is None or parent.order_type != CoreOrderType.OCO:
+                return None, []
+        complex_id = ((parent.data or {}).get("tastytrade") or {}).get("complex_order_id")
+        if complex_id is None:
+            return None, []
+        with get_db() as session:
+            child_ids = [c.id for c in session.exec(select(TradingOrder).where(
+                TradingOrder.parent_order_id == parent.id,
+                TradingOrder.account_id == self.id)).all()]
+        return int(complex_id), [parent] + [get_instance(TradingOrder, i) for i in child_ids]
+
+    def _cancel_oco(self, db_order: TradingOrder, complex_order_id: int, rows) -> bool:
+        """Cancel an OCO through its COMPLEX order (never one leg alone) and mark every working
+        member PENDING_CANCEL; ``refresh_orders`` promotes each once the broker confirms, which is
+        what a chained replacement (trigger CANCELED) waits for. A second call for the other
+        member, while the pair is already being cancelled, sends nothing and returns True."""
+        finished = OrderStatus.get_terminal_statuses() | {OrderStatus.FILLED}
+        working = [r for r in rows if r.status not in finished]
+        if working and all(r.status == OrderStatus.PENDING_CANCEL for r in working):
+            logger.info(
+                f"[Account {self.id}] OCO {complex_order_id} (row {db_order.id}) is already being "
+                f"cancelled")
+            return True
+        try:
+            self._run_async(self._account.delete_complex_order(self._session, int(complex_order_id)))
+        except Exception as e:
+            logger.error(
+                f"[Account {self.id}] Error cancelling TastyTrade OCO {complex_order_id} "
+                f"(row {db_order.id}): {self._describe_broker_error(e, 'OCO cancellation')}",
+                exc_info=True)
+            return False
+        for row in working:
+            fresh = get_instance(TradingOrder, row.id)
+            mark_pending_cancel(fresh)
+            update_instance(fresh)
+        logger.info(
+            f"[Account {self.id}] Requested cancel of TastyTrade OCO {complex_order_id} "
+            f"(rows {[r.id for r in working]})")
+        return True
 
     # ------------------------------------------------------------------
     # ALLOCATOR PROTECTION LAYER (per-symbol TP/SL as OCO complex orders)

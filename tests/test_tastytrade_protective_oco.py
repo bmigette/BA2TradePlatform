@@ -34,12 +34,13 @@ def _place(acct, **over):
 
 # ----------------------------------------------------------------- placement
 
-def test_the_expert_paths_are_still_refused(acct):
-    assert TastyTradeAccount.supports_protective_legs is False
-    with pytest.raises(NotImplementedError):
-        acct.adjust_tp_sl(SimpleNamespace(id=1), 1.0, 1.0)
-    with pytest.raises(NotImplementedError):
-        acct.adjust_sl(SimpleNamespace(id=1), 1.0)
+def test_the_expert_paths_are_the_shared_mixin_and_modify_stays_refused(acct):
+    """Expert TP/SL is ProtectiveLegsMixin's (tests/test_tastytrade_expert_protective_legs.py);
+    this allocator layer is separate and unchanged. Modify-in-place is still unsupported."""
+    import inspect
+    from ba2_common.core.protective_legs import ProtectiveLegsMixin
+    assert TastyTradeAccount.supports_protective_legs is True
+    assert inspect.unwrap(TastyTradeAccount.adjust_tp_sl) is ProtectiveLegsMixin.adjust_tp_sl
     assert acct.modify_order("1") is None
 
 

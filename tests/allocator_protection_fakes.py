@@ -304,6 +304,8 @@ class FakeTastyBroker:
         ascending = self.history_ignores_sort or (self.history_ascending and kw.get("sort") != "Desc")
         if not ascending:
             rows = rows[::-1]
+        if page_offset is None:          # the SDK's "every page" (TastyTradeAccount.refresh_orders)
+            return rows
         return rows[page_offset * per_page:(page_offset + 1) * per_page]
 
     async def get_complex_order_history(self, session, per_page=50, page_offset=0):
