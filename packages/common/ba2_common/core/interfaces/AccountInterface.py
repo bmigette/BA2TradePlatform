@@ -64,6 +64,15 @@ class AccountInterface(ReadOnlyAccountInterface):
     #: so the only safe place to fail is BEFORE the broker call.
     supports_protective_legs = True
 
+    #: True on a broker that REFUSES an opening market order outside the regular session
+    #: (TastyTrade: ``tif_no_after_hours_opening_market_orders``). ``submit_order`` then parks an
+    #: expert's opening market entry decided while the market is closed as
+    #: ``OrderStatus.WAITING_MARKET_OPEN`` instead of sending it, and
+    #: ``TradeManager._check_all_market_open_waits`` submits it at the open. False (the default)
+    #: on brokers that queue such an order themselves (Alpaca, IBKR) and in the backtest: the
+    #: gate then never even reads the market status. See ``ba2_common.core.market_open_wait``.
+    waits_for_market_open_before_opening_market_orders = False
+
     #: True on a broker whose spendable-room figure (``get_account_snapshot().buying_power``) MUST exist
     #: for an expert to size an order. The shared expert clamp
     #: (``MarketExpertInterface._get_actual_available_balance``) normally falls back, when that figure is
@@ -472,6 +481,25 @@ class AccountInterface(ReadOnlyAccountInterface):
             # Log successful validation (using captured values to avoid any potential issues)
             logger.info(f"Order validation passed for {symbol} - {side.value} {quantity} @ {order_type.value}")
 
+            # MARKET-OPEN WAIT (broker-agnostic, opt-in per broker). A broker that refuses an
+            # OPENING market order out of hours (TastyTrade) gets an expert's opening entry
+            # parked as WAITING_MARKET_OPEN: kept in our DB, NOT sent, released at the open by
+            # TradeManager._check_all_market_open_waits. Alpaca queues the same order at the
+            # broker and the backtest fills it at the next bar's open, so this is the same
+            # trade. Unlike WASHTRADE_LOCKED this does NOT return early: the TP/SL block below
+            # still runs and stages the exit legs behind the waiting entry (DB-only
+            # WAITING_TRIGGER on its fill). See ba2_common.core.market_open_wait.
+            parked_until_open = self._must_wait_for_market_open(trading_order, is_closing_order)
+            if parked_until_open:
+                trading_order.status = OrderStatus.WAITING_MARKET_OPEN
+                update_instance(trading_order)
+                logger.info(
+                    f"Order {trading_order.id} ({symbol} {side.value} {quantity} @ "
+                    f"{order_type.value}) parked WAITING_MARKET_OPEN: the market is closed and "
+                    f"{self.__class__.__name__} refuses opening market orders out of hours; it is "
+                    f"submitted at the next regular open")
+                result = trading_order
+
             # Wash-trade gate (broker-agnostic): an opposite-side order already working at the
             # broker for this symbol makes most brokers (e.g. Alpaca, code 40310000) reject a
             # plain market/stop/limit order as a wash trade.
@@ -487,7 +515,7 @@ class AccountInterface(ReadOnlyAccountInterface):
             # protective stop guarding an open position never does. TradeManager expires locks
             # that outlive their signal.
             use_complex_order = False
-            if self._is_washtrade_lock_candidate(trading_order):
+            if not parked_until_open and self._is_washtrade_lock_candidate(trading_order):
                 # A dependent leg's own parent is a genuine bracket pair the broker accepts, so it
                 # must not lock its own leg; any OTHER opposing order still does.
                 blocker = self._find_opposing_working_order(
@@ -527,9 +555,10 @@ class AccountInterface(ReadOnlyAccountInterface):
             # Call the child class implementation (this will update the order with broker_order_id)
             # Pass tp_price and sl_price for brokers that support bracket orders
             # The trading_order object is now detached but all attributes are accessible
-            result = self._submit_order_impl(trading_order, tp_price=tp_price, sl_price=sl_price,
-                                             is_closing_order=is_closing_order,
-                                             use_complex_order=use_complex_order)
+            if not parked_until_open:
+                result = self._submit_order_impl(trading_order, tp_price=tp_price, sl_price=sl_price,
+                                                 is_closing_order=is_closing_order,
+                                                 use_complex_order=use_complex_order)
         
         # Set TP and/or SL if provided and order was successfully submitted
         # Use adjust methods which create OCO/OTO orders (avoids code duplication)
@@ -577,6 +606,27 @@ class AccountInterface(ReadOnlyAccountInterface):
         
         return result
     
+    def _must_wait_for_market_open(self, trading_order: TradingOrder, is_closing_order: bool) -> bool:
+        """Whether ``submit_order`` parks this order as WAITING_MARKET_OPEN instead of sending it.
+
+        Only on a broker that opts in, only for an expert's OPENING market entry
+        (``market_open_wait.is_market_open_wait_candidate``) and only while
+        ``is_market_open()`` is False. That call FAILS CLOSED: an unreadable market status
+        parks the entry (it is retried every refresh) rather than sending an order the broker
+        may refuse. The capability flag is read FIRST, so a broker that does not opt in (the
+        backtest included) never reads the market status here.
+        """
+        if not self.waits_for_market_open_before_opening_market_orders:
+            return False
+        from ba2_common.core.market_open_wait import is_market_open_wait_candidate
+        from ba2_common.core.trade_store import get_or_none
+        transaction_id = getattr(trading_order, 'transaction_id', None)
+        transaction = get_or_none(Transaction, transaction_id) if transaction_id else None
+        if not is_market_open_wait_candidate(trading_order, transaction,
+                                             is_closing_order=is_closing_order):
+            return False
+        return not self.is_market_open()
+
     # Order types that open or close a primary position (vs dependent TP/SL legs).
     _PRIMARY_ORDER_TYPES = {
         OrderType.MARKET, OrderType.BUY_LIMIT, OrderType.SELL_LIMIT,

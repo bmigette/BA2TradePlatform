@@ -71,6 +71,11 @@ class OrderStatus(str, Enum):
     PENDING = "pending"
     WAITING_TRIGGER = "waiting_trigger"
     WASHTRADE_LOCKED = "washtrade_locked"
+    # An expert's opening MARKET entry decided while the market is closed, on a broker that
+    # refuses such orders out of hours (TastyTrade: tif_no_after_hours_opening_market_orders).
+    # Held in our DB, never sent, released at the open by TradeManager. Unsent + active, like
+    # WASHTRADE_LOCKED. See ba2_common.core.market_open_wait.
+    WAITING_MARKET_OPEN = "waiting_market_open"
     ACCEPTED = "accepted"
     REJECTED = "rejected"
     PENDING_NEW = "pending_new"
@@ -202,6 +207,8 @@ class OrderStatus(str, Enum):
         - WASHTRADE_LOCKED: Order is held back because an opposite-side order is
           working at the broker (would be rejected as a wash trade); exists only
           in the DB until the symbol clears.
+        - WAITING_MARKET_OPEN: an opening market entry held until the regular session
+          opens, on a broker that refuses it out of hours; exists only in the DB.
 
         Returns:
             set: Set of OrderStatus values representing unsent states
@@ -210,6 +217,7 @@ class OrderStatus(str, Enum):
             cls.PENDING,
             cls.WAITING_TRIGGER,
             cls.WASHTRADE_LOCKED,
+            cls.WAITING_MARKET_OPEN,
         }
 
     @classmethod
@@ -230,6 +238,7 @@ class OrderStatus(str, Enum):
         return cls.get_unfilled_statuses() | {
             cls.WAITING_TRIGGER,
             cls.WASHTRADE_LOCKED,
+            cls.WAITING_MARKET_OPEN,
             cls.PARTIALLY_FILLED,
         }
 

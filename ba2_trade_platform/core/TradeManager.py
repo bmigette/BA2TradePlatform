@@ -770,6 +770,11 @@ class TradeManager:
             # broker order state).
             self._check_all_washtrade_locked_orders()
 
+            # Step 3b: Submit WAITING_MARKET_OPEN entries now that the market is open (an
+            # expert's opening market order decided out of hours on a broker that refuses it
+            # then, e.g. TastyTrade), and give up loudly on any that missed their session.
+            self._check_all_market_open_waits()
+
             # Step 4: Give up on WAITING transactions whose entry died at the broker
             # without filling. Runs LAST so it reads the order state Steps 1-3 have just
             # reconciled — in particular an entry the broker cancelled and a protective
@@ -1521,6 +1526,149 @@ class TradeManager:
                 account.submit_order(order, sl_price=sl_price, is_closing_order=is_closing)
             except Exception as e:
                 self.logger.error(f"Error processing WASHTRADE_LOCKED order {order_id}: {e}", exc_info=True)
+
+    def _check_all_market_open_waits(self, now: Optional[datetime] = None):
+        """Release WAITING_MARKET_OPEN entries at the open; give up on stale ones.
+
+        ``AccountInterface.submit_order`` parks an expert's opening market entry as
+        WAITING_MARKET_OPEN when its broker refuses opening market orders out of hours
+        (``waits_for_market_open_before_opening_market_orders``). Alpaca would hold the same
+        order at the broker and the backtest fills it at the next bar's open; this step is
+        what makes TastyTrade do the same. Oldest first, so earlier decisions get the
+        exposure room first. For each row:
+
+          * STALE (the regular session it was meant for has closed, see
+            ``market_open_wait.is_market_open_wait_stale``): given up, never sent late --
+            ``_fail_unsent_entry`` cancels it with its WAITING_TRIGGER legs and fails the
+            WAITING transaction. A calendar failure leaves it waiting, at ERROR: it is never
+            sent while its staleness is unknown.
+          * market still closed (``is_market_open`` fails closed): left waiting.
+          * market open: reset to PENDING and re-submitted through ``submit_order`` with no
+            tp/sl (its exit legs were staged at the decision). That re-runs validation
+            against the open's balances and exposure, the market gate (a race with the close
+            re-parks it) and the wash-trade gate. A raise is compensated with the reason;
+            ``None`` is a broker refusal already stamped ERROR on the row, which
+            ``_check_stranded_waiting_transactions`` (Step 4) turns into a FAILED
+            transaction.
+
+        After a release the account's orders are re-read and the WAITING_TRIGGER sweep runs
+        again, so a market entry that filled at once gets its exit order in this pass, as in
+        the expert entry loop.
+
+        Args:
+            now: the tz-aware instant to judge staleness at (test seam); defaults to now.
+        """
+        from sqlmodel import select
+        from .db import get_db
+        from ..modules.accounts import get_account_class
+        from .models import AccountDefinition
+        from ba2_common.core.market_open_wait import is_market_open_wait_stale
+
+        if now is None:
+            now = datetime.now(timezone.utc)
+
+        with get_db() as session:
+            waiting = session.exec(
+                select(TradingOrder).where(TradingOrder.status == OrderStatus.WAITING_MARKET_OPEN)
+            ).all()
+            waiting_ids = [o.id for o in sorted(
+                waiting, key=lambda o: (self._as_utc(o.created_at), o.id))]
+
+        if not waiting_ids:
+            self.logger.debug("No WAITING_MARKET_OPEN orders to check")
+            return
+
+        self.logger.info(f"Checking {len(waiting_ids)} WAITING_MARKET_OPEN order(s)")
+        account_cache: Dict[int, Any] = {}
+        released_accounts: Dict[int, Any] = {}
+
+        for order_id in waiting_ids:
+            try:
+                order = row_or_none(TradingOrder, order_id)
+                if order is None or order.status != OrderStatus.WAITING_MARKET_OPEN:
+                    continue  # changed since we listed it
+
+                try:
+                    stale = is_market_open_wait_stale(order.created_at, now)
+                except Exception as e:  # noqa: BLE001 -- refused loudly, never sent blind
+                    self.logger.error(
+                        f"WAITING_MARKET_OPEN order {order_id} ({order.symbol}): cannot tell "
+                        f"which session it waits for ({e}); it is NOT submitted until that is "
+                        f"known", exc_info=True)
+                    continue
+                if stale:
+                    self._fail_unsent_entry(
+                        order,
+                        f"it waited for the market open from {order.created_at} and its "
+                        f"session closed without it being submitted (the account was not "
+                        f"refreshed while the market was open); a decision is not sent a "
+                        f"session late")
+                    continue
+
+                account = account_cache.get(order.account_id)
+                if account is None:
+                    account_def = row_or_none(AccountDefinition, order.account_id)
+                    account_class = get_account_class(account_def.provider) if account_def else None
+                    if account_class is None:
+                        self.logger.error(
+                            f"No account class for WAITING_MARKET_OPEN order {order_id}'s account "
+                            f"{order.account_id}; it stays waiting")
+                        continue
+                    account = account_class(account_def.id)
+                    account_cache[order.account_id] = account
+
+                if not account.is_market_open():
+                    self.logger.debug(
+                        f"WAITING_MARKET_OPEN order {order_id} ({order.symbol}): market still "
+                        f"closed")
+                    continue
+
+                self.logger.info(
+                    f"Market open -- submitting WAITING_MARKET_OPEN order {order_id} "
+                    f"({order.symbol} {order.side.value} {order.quantity}), decided at "
+                    f"{order.created_at}")
+                order.status = OrderStatus.PENDING
+                update_instance(order)
+                try:
+                    result = account.submit_order(order)
+                except Exception as e:  # noqa: BLE001 -- compensated with the reason
+                    self.logger.error(
+                        f"Submitting WAITING_MARKET_OPEN order {order_id} ({order.symbol}) at the "
+                        f"open raised: {e}", exc_info=True)
+                    self._fail_unsent_entry(order, f"its submit at the market open raised: {e}")
+                    continue
+                if result is None:
+                    self.logger.error(
+                        f"WAITING_MARKET_OPEN order {order_id} ({order.symbol}) was refused at the "
+                        f"open; the reason is on the order row")
+                    continue
+                if getattr(result, "status", None) == OrderStatus.WAITING_MARKET_OPEN:
+                    self.logger.info(
+                        f"Order {order_id} ({order.symbol}) re-parked: the market closed again "
+                        f"before it was sent")
+                    continue
+                released_accounts[order.account_id] = account
+            except Exception as e:
+                self.logger.error(f"Error processing WAITING_MARKET_OPEN order {order_id}: {e}",
+                                  exc_info=True)
+
+        if not released_accounts:
+            return
+        for account_id, account in released_accounts.items():
+            try:
+                account.refresh_orders(fetch_all=True)
+            except Exception as e:
+                self.logger.error(
+                    f"Error refreshing orders of account {account_id} after releasing "
+                    f"WAITING_MARKET_OPEN entries: {e}", exc_info=True)
+        self._check_all_waiting_trigger_orders()
+
+    @staticmethod
+    def _as_utc(stamp) -> datetime:
+        """A sort key for ``created_at``: SQLite hands back naive UTC; a missing stamp sorts first."""
+        if stamp is None:
+            return datetime.min.replace(tzinfo=timezone.utc)
+        return stamp.replace(tzinfo=timezone.utc) if stamp.tzinfo is None else stamp
 
     @staticmethod
     def _is_closing_order(order) -> bool:
