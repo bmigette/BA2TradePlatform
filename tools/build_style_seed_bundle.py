@@ -15,6 +15,13 @@ A contribution may GRAFT (stage-2 job C, plan section 0.3 item 7): ``"donor": {"
 ``model:min_analysts``). So option/structure genes come from the source and expert genes from the donor, in one
 contribution (``resolved["donor"]`` records the donor). A pattern matching no gene is refused (no silent no-op).
 
+A contribution may carry ``"mandatory": [{"toggle": "exit:opt_sl:enabled", "value": "cond:sl:value", "off_value":
+-100}]`` for a style whose member has that rule ALWAYS ON (style member field ``mandatory_exits`` /
+``mandatory_entry``, so the style has no gene for the toggle). The toggle gene is removed from the contribution; when
+the source genome had it ON the ``value`` gene keeps the source's own value, when it was OFF the source's value
+described a rule that never ran, so ``value`` becomes ``off_value``. ``resolved["mandatory"]`` records each
+``{toggle, was_on, value}``. Both genes must exist in the source genome (refused otherwise).
+
 The bundle is the policy plus, per contribution, ``genes`` and ``resolved``; plus ``policy_sha256``,
 ``built_at``, ``db_path``.  The DB is opened ``mode=ro``; nothing is written to it.
 Exit 0 ok, 2 refused (message on stderr).
@@ -51,7 +58,8 @@ def _need(cond: bool, field: str, msg: str) -> None:
         raise Refused(f"policy field {field}: {msg}")
 
 
-_CONTRIBUTION_KEYS = {"member", "source", "donor", "drop"}
+_CONTRIBUTION_KEYS = {"member", "source", "donor", "drop", "mandatory"}
+_MANDATORY_KEYS = {"toggle", "value", "off_value"}
 
 
 def _glob_list(v: Any) -> bool:
@@ -105,6 +113,17 @@ def validate_policy(p: Any) -> None:
             seen.add(c["member"])
             _need(not set(c) - _CONTRIBUTION_KEYS, g, f"unknown keys {sorted(set(c) - _CONTRIBUTION_KEYS)}")
             _validate_source(c.get("source"), f"{g}.source")
+            if "mandatory" in c:
+                m = c["mandatory"]
+                _need(isinstance(m, list) and bool(m), f"{g}.mandatory",
+                      "mandatory must be a non-empty list of {toggle, value, off_value} objects")
+                for k, e in enumerate(m):
+                    _need(isinstance(e, dict) and set(e) == _MANDATORY_KEYS, f"{g}.mandatory[{k}]",
+                          'must be exactly {"toggle": gene, "value": gene, "off_value": number}')
+                    _need(all(isinstance(e[x], str) and e[x] for x in ("toggle", "value")), f"{g}.mandatory[{k}]",
+                          "toggle and value must be gene keys (non-empty strings)")
+                    _need(isinstance(e["off_value"], (int, float)) and not isinstance(e["off_value"], bool),
+                          f"{g}.mandatory[{k}].off_value", "mandatory off_value must be a number")
             if "drop" in c:
                 _need(_glob_list(c["drop"]), f"{g}.drop", "must be a non-empty list of gene globs")
             if "donor" in c:
@@ -184,12 +203,30 @@ def _years(cfg: Any) -> Optional[float]:
         return None
 
 
+def _apply_mandatory(out: Dict[str, Any], mandatory: Any, label: str) -> Dict[str, Any]:
+    """Fold the policy's ``mandatory`` entries into a resolved contribution (see the module doc)."""
+    if not mandatory:
+        return out
+    genes = dict(out["genes"])
+    record = []
+    for e in mandatory:
+        for k in ("toggle", "value"):
+            if e[k] not in genes:
+                raise Refused(f"{label}: mandatory {k} gene {e[k]!r} is not in the source genome")
+        was_on = genes.pop(e["toggle"]) == 1
+        if not was_on:
+            genes[e["value"]] = e["off_value"]
+        record.append({"toggle": e["toggle"], "was_on": was_on, "value": genes[e["value"]]})
+    out["resolved"]["mandatory"] = record
+    return {"genes": genes, "resolved": out["resolved"]}
+
+
 def resolve_contribution(con, c: Dict[str, Any], allow_running: bool, label: str) -> Dict[str, Any]:
     """The contribution's genes and ``resolved`` record; with a ``donor`` / ``drop`` the graft is applied."""
     out = _resolve_source(con, c["source"], allow_running, label)
     drop, donor = c.get("drop"), c.get("donor")
     if not drop and not donor:
-        return out
+        return _apply_mandatory(out, c.get("mandatory"), label)
     genes = dict(out["genes"])
     for pat in drop or []:
         hit = [k for k in genes if fnmatch(k, pat)]
@@ -207,7 +244,7 @@ def resolve_contribution(con, c: Dict[str, Any], allow_running: bool, label: str
                 del genes[k]         # the donor answers these genes; the source's own values go
             genes.update(hit)
         out["resolved"]["donor"] = dres["resolved"]
-    return {"genes": genes, "resolved": out["resolved"]}
+    return _apply_mandatory({"genes": genes, "resolved": out["resolved"]}, c.get("mandatory"), label)
 
 
 def _resolve_source(con, src: Dict[str, Any], allow_running: bool, label: str) -> Dict[str, Any]:
