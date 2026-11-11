@@ -27,6 +27,7 @@ from __future__ import annotations
 
 from typing import Any, Callable, Iterable, List, NamedTuple, Optional
 
+from ba2_common.core.entry_tag import MEMBER_SHARE_CAP_KEY
 from ba2_common.core.failure_modes import is_never_absorbed
 from ba2_common.core.models import ExpertRecommendation, TradingOrder, Transaction
 from ba2_common.core.position_sizing import sized_on_stop, with_max_loss_stop
@@ -142,6 +143,18 @@ def fired_entry_lot_size(evaluator: Any) -> Optional[int]:
     return None
 
 
+def fired_entry_share_cap(evaluator: Any) -> Optional[tuple]:
+    """``(entry_tag, cap_pct)`` the fired entry ``BuyAction`` carries from its rule's ``structure_share``
+    leaf, or None (every rule without one). Called by every enter path next to
+    :func:`fired_entry_lot_size`, and handed to :func:`build_entry_candidate`."""
+    from ba2_common.core.TradeActions import BuyAction
+
+    for action in evaluator.trade_actions:
+        if isinstance(action, BuyAction) and action.share_cap_pct is not None:
+            return int(action.entry_tag), float(action.share_cap_pct)
+    return None
+
+
 def select_enter_candidates(recommendations_newest_first: Iterable[ExpertRecommendation]
                             ) -> list:
     """The enter pass' evaluation order: the LATEST recommendation per symbol (the input is newest first),
@@ -156,7 +169,8 @@ def select_enter_candidates(recommendations_newest_first: Iterable[ExpertRecomme
 
 
 def build_entry_candidate(recommendation: ExpertRecommendation, account_id: int,
-                          lot_size: Optional[int] = None) -> TradingOrder:
+                          lot_size: Optional[int] = None,
+                          share_cap: Optional[tuple] = None) -> TradingOrder:
     """Build the TRANSIENT (unpersisted) candidate entry order for the temp-order-list flow.
 
     Carries exactly what ``TradeRiskManagement.size_candidate_orders`` needs to size it — symbol,
@@ -170,11 +184,19 @@ def build_entry_candidate(recommendation: ExpertRecommendation, account_id: int,
     carried only the recommendation's data, so a rule's ``lot_size`` never reached the sizing
     at all. None (every rule but O_CC / O_PP) leaves the candidate exactly as before.
 
+    ``share_cap`` (``fired_entry_share_cap(evaluator)``): ``(entry_tag, pct)`` of a stock-entry member
+    whose rule carries a ``structure_share`` leaf; merged under ``MEMBER_SHARE_CAP_KEY`` so the RM keeps
+    the member within its share of the sleeve while it sizes the batch. None (every rule without the
+    leaf) leaves the candidate exactly as before.
+
     Used identically by the live and backtest enter paths so the candidate shape can't drift.
     """
     data = getattr(recommendation, "data", None) or None
     if lot_size:
         data = {**(data or {}), "lot_size": int(lot_size)}
+    if share_cap is not None:
+        tag, pct = share_cap
+        data = {**(data or {}), MEMBER_SHARE_CAP_KEY: {"entry_tag": int(tag), "pct": float(pct)}}
     return TradingOrder(
         account_id=account_id,
         symbol=recommendation.symbol,

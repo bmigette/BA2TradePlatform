@@ -695,7 +695,8 @@ class _PassReplay:
     def _enter(self, inputs: Dict[str, Any]) -> None:
         from ba2_common.core.models import ExpertRecommendation
         from ba2_common.core.trade_cycle import (
-            ENTRY_ROUTE_OPTION, build_entry_candidate, fired_entry_lot_size, select_enter_candidates)
+            ENTRY_ROUTE_OPTION, build_entry_candidate, fired_entry_lot_size, fired_entry_share_cap,
+            select_enter_candidates)
         from ba2_common.core.db import get_db, get_instance
         from ba2_common.core.hold_entry import evaluate_hold_entries
         from ba2_common.core.types import OrderRecommendation
@@ -760,7 +761,8 @@ class _PassReplay:
             passed, route = gate_row[1]
             if not passed or route == ENTRY_ROUTE_OPTION:
                 continue
-            candidate = build_entry_candidate(recommendation, self.account.id, lot_size=fired_entry_lot_size(evaluator))
+            candidate = build_entry_candidate(recommendation, self.account.id, lot_size=fired_entry_lot_size(evaluator),
+                                              share_cap=fired_entry_share_cap(evaluator))
             candidates.append((candidate, evaluator, recommendation))
 
         # -- sizing ------------------------------------------------------------------------------

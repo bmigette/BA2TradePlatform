@@ -8559,16 +8559,16 @@ def _validate_style_structure_share(where: str, style: dict) -> None:
 
 def _validate_style_member_structure_share(mwhere: str, key: str, band, style: dict) -> None:
     """A member's OWN ``structure_share`` band: it replaces the style-level band for this member (and opts the
-    member in when the style has none). Same band rules, the style needs the option risk manager, and the member
-    must open options (an equity-entry member has no option entry rule to carry the leaf)."""
+    member in when the style has none). Same band rules; the style needs the option risk manager. An
+    equity-entry member (O_CC / O_PP, which open by buying shares) may carry one too, and ONLY its own: the
+    cap is then kept where the stock is SIZED (``TradeRiskManagement._calculate_order_quantities``, which
+    counts what the same sizing pass already granted the member), the rule-time leaf being the cheap
+    pre-check on holdings from earlier cycles."""
     where = f"{mwhere} structure_share"
     _validate_share_band(where, band)
     if "risk" not in style:
         raise ValueError(f"{where}: the style needs a risk block (risk_manager_mode classic_options); "
                          f"without the option risk manager the share is never kept")
-    if key in _STYLE_EQUITY_ENTRY:
-        raise ValueError(f"{where}: {key} opens shares, not options, so it has no option entry rule to "
-                         f"carry the share condition")
 
 
 def _style_risk(kind: "str | None") -> "dict | None":
@@ -8888,7 +8888,8 @@ def _style_entry_rules(key: str, tag: int, src_rules, action_overrides,
         if not tagged:
             raise ValueError(f"{key} entry rule {rule['id']!r}: none of its actions {types} "
                              f"opens a position that carries the member tag")
-        if structure_share is not None and any(at in option_entries for at in types):
+        if structure_share is not None and any(
+                at in option_entries or at == ExpertActionType.BUY.value for at in types):
             _style_append_structure_share(key, rule, structure_share)
     return rules, {"entry_rules": rule_map, "entry_conds": cond_map}
 
@@ -9185,7 +9186,10 @@ def _build_strategy_style(kind: str):
                 # leaf (no gene) keeps a directional member's admission what it was.
                 _append_directional_leaf(src, key)
             # the member's own share band beats the style-level one; neither = no share leaf
+            # (a stock-entry member -- O_CC / O_PP -- is capped by its OWN band only: the style-level band
+            # keeps meaning "every OPTION member", so a style holding them is unchanged by it)
             share = (mem["structure_share"] if "structure_share" in mem
+                     else None if key in _STYLE_EQUITY_ENTRY
                      else style["structure_share"] if "structure_share" in style else None)
             if mem.get("mandatory_entry"):
                 mandatory_entries[key] = [r.get("id") for r in src.entry_rules]

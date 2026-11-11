@@ -60,6 +60,7 @@ RM_BINDING_LABELS = {
     'early_skip_cap': 'cap: < 1 share',
     'early_skip_balance': 'balance: < 1 share',
     'no_price': 'no price',
+    'member_share': 'member share cap',
 }
 
 

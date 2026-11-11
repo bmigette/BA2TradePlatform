@@ -63,10 +63,10 @@
   "space": "20bde14ea5a8b6186980c86aad1cf44edfff989b53a8a8669b0e140c87efba42"
  },
  "tools/option_styles.stage2.json::premium_stop": {
-  "entry_rules": "650cd64b9b9c8c464353629bf123c54e62e929b8d79bbadb57485eb3944fa290",
+  "entry_rules": "369d763bc87510be1cb14ec42db8678e0e24e2f614527546c8291cdc48661373",
   "exit_rules": "e3963b5d02e01351f6ae01fba51f96bda0a1c1062bd5e5856a5e991aaba48c0a",
   "id_maps": "c18f807aff66f6561234547d69e7792029251882ff2dae243e8a0e04e471c4a5",
-  "n_genes": 244,
-  "space": "fa450119e5a9dcd1d957ab4d12e7e24853ae285acc66970f8f0541663ed733fd"
+  "n_genes": 246,
+  "space": "c2e80848a79b1e64966b46264c842f8870ee45710123242a97c0a316b18ae60d"
  }
 }

@@ -160,12 +160,34 @@ def test_a_bad_member_share_band_is_refused(tmp_path, band, text):
         L._load_style_spec(_write(tmp_path, _spec([{"key": "O_CSP", "structure_share": band}], risk=_RISK)), "t")
 
 
-def test_a_member_share_needs_the_risk_block_and_an_option_entry_member(tmp_path):
+def test_a_member_share_needs_the_risk_block(tmp_path):
     band = {"min": 30, "max": 60, "step": 10}
-    with pytest.raises(ValueError, match="risk block"):
-        L._load_style_spec(_write(tmp_path, _spec([{"key": "O_CSP", "structure_share": band}])), "t")
-    with pytest.raises(ValueError, match="opens shares"):
-        L._load_style_spec(_write(tmp_path, _spec([{"key": "O_CC", "structure_share": band}], risk=_RISK)), "t")
+    for key in ("O_CSP", "O_CC"):
+        with pytest.raises(ValueError, match="risk block"):
+            L._load_style_spec(_write(tmp_path, _spec([{"key": key, "structure_share": band}])), "t")
+
+
+def test_a_stock_entry_member_may_carry_its_own_share_band(tmp_path):
+    """O_CC / O_PP enter by buying shares: the cap is enforced where the stock is sized (see
+    TradeRiskManagement), and the rule-time leaf is the cheap pre-check, last in the entry rule."""
+    band = {"min": 10, "max": 60, "step": 10}
+    strat, space = build(_write(tmp_path, _spec(
+        [{"key": "O_CC", "structure_share": band}, {"key": "O_CSP"}], risk=_RISK)), "t")
+    assert (space["cond:o_cc-structure_share:value"]["min"], space["cond:o_cc-structure_share:value"]["max"]) == (10, 60)
+    assert "cond:o_csp-structure_share:value" not in space
+    rule = next(r for r in strat.entry_rules if r["id"].startswith("o_cc-"))
+    assert _fields(rule)[-1] == "structure_share"
+    buys = [a for a in rule["actions"] if a.get("action_type") == "buy"]
+    assert buys and all(a["entry_tag"] == L._STYLE_MEMBER_TAGS["O_CC"] and a["lot_size"] == 100 for a in buys)
+
+
+def test_a_style_level_band_never_reaches_a_stock_entry_member(tmp_path):
+    """Only a member's OWN band caps a stock-entry member; the style-level band keeps its meaning
+    (option members), so existing styles holding O_CC / O_PP are unchanged."""
+    _, space = build(_write(tmp_path, _spec([{"key": "O_CC"}, {"key": "O_CSP"}], risk=_RISK,
+                                            structure_share={"min": 10, "max": 60, "step": 10})), "t")
+    assert "cond:o_csp-structure_share:value" in space
+    assert "cond:o_cc-structure_share:value" not in space
 
 
 # ------------------------------------------------------------ the premium_stop style
@@ -188,7 +210,10 @@ def test_premium_stop_is_premium_plus_the_three_guarantees():
         assert sm == pm, pm["key"]
         assert mandatory == (["opt_sl"] if pm["key"] in STOP_MEMBERS else None), pm["key"]
         assert entry == (True if pm["key"] == "O_WHEEL" else None), pm["key"]
-        assert share == ({"min": 30, "max": 60, "step": 10} if pm["key"] == "O_WHEEL" else None), pm["key"]
+        want_share = {"O_WHEEL": {"min": 30, "max": 60, "step": 10},
+                      "O_CC": {"min": 10, "max": 60, "step": 10},
+                      "O_PP": {"min": 10, "max": 60, "step": 10}}.get(pm["key"])
+        assert share == want_share, pm["key"]
 
 
 def test_premium_is_byte_identical_to_the_committed_text():
@@ -209,10 +234,11 @@ def test_premium_stop_gene_space_difference_to_premium():
     _, prem = build(_STAGE2, "premium")
     strat, stop = build(_STAGE2, "premium_stop")
     gone = {f"exit:{m.lower()}-opt_sl:enabled" for m in STOP_MEMBERS} | {"entry:o_wheel-o_csp-entry:enabled"}
-    new = {f"cond:{m}-structure_share:value" for m in ("o_wheel", "o_csp", "o_bullps", "o_jl", "o_rs", "o_ic")}
+    new = {f"cond:{m}-structure_share:value"
+           for m in ("o_wheel", "o_csp", "o_bullps", "o_jl", "o_rs", "o_ic", "o_cc", "o_pp")}
     assert set(prem) - set(stop) == gone
     assert set(stop) - set(prem) == new
-    assert (len(prem), len(stop)) == (243, 244)
+    assert (len(prem), len(stop)) == (243, 246)
     for m in STOP_MEMBERS:
         assert f"cond:{m.lower()}-sl:value" in stop
     assert "exit:o_bullps-opt_sl:enabled" in stop and "exit:o_ic-opt_sl:enabled" in stop
@@ -220,7 +246,6 @@ def test_premium_stop_gene_space_difference_to_premium():
     for k in new:
         want = (30, 60, 10) if "wheel" in k else (10, 60, 10)
         assert (stop[k]["min"], stop[k]["max"], stop[k]["step"]) == want, k
-    assert not [k for k in stop if "structure_share" in k and ("o_cc" in k or "o_pp" in k)]
     # the share leaf is the LAST leaf of each member's entry rule, the wheel's entry has no toggle
     wheel = next(r for r in strat.entry_rules if r["id"] == "o_wheel-o_csp-entry")
     assert not wheel.get("toggle_optimize") and not wheel.get("toggleOptimize")
@@ -248,6 +273,29 @@ def test_premium_stop_every_decoded_genome_keeps_the_four_stops():
         ids = [r["id"] for r in decode_params(strat, genome)["exit_rules"]]
         for m in STOP_MEMBERS:
             assert f"{m.lower()}-opt_sl" in ids, (pick, m)
+
+
+def test_the_stock_members_share_leaf_reaches_the_buy_action_as_a_cap():
+    """Engine-level: the built O_CC / O_PP entry rule, converted exactly as the backtest seeds / the deploy
+    exports it, gives the evaluator a BUY carrying the member tag AND a structure_share '<' trigger,
+    from which ``_rule_share_cap_pct`` reads the cap the sizing pass keeps (the leaf's authored value is
+    the loosest: the band's max)."""
+    from types import SimpleNamespace
+
+    from ba2_common.core.rules_convert import trade_rules_to_live_export
+    from ba2_common.core.TradeActionEvaluator import _rule_share_cap_pct
+
+    strat, _ = build(_STAGE2, "premium_stop")
+    for member in ("O_CC", "O_PP"):
+        rules = [r for r in strat.entry_rules if r["id"].startswith(member.lower() + "-")]
+        assert rules, member
+        live = trade_rules_to_live_export(entry_rules=rules)["rulesets"][0]["rules"]
+        for rule in live:
+            buy = next(a for a in rule["actions"].values() if a["action_type"] == "buy")
+            assert buy["entry_tag"] == L._STYLE_MEMBER_TAGS[member] and buy["lot_size"] == 100
+            share = [t for t in rule["triggers"].values() if t["event_type"] == "structure_share"]
+            assert len(share) == 1 and share[0]["operator"] == "<", rule["triggers"]
+            assert _rule_share_cap_pct(SimpleNamespace(triggers=rule["triggers"])) == 60.0
 
 
 # ------------------------------------------------------------ the wheel's rule order
@@ -503,3 +551,15 @@ def test_the_ashare_policy_is_jobA_with_the_share_genes_filled_at_60():
 def test_premium_stop_and_mid_share_are_fingerprinted_as_new_entries():
     for name in ("mid_share", "premium_stop"):
         assert f"tools/option_styles.stage2.json::{name}" in _GOLDEN
+
+
+def test_the_pstop_fill_glob_seeds_every_share_gene_including_cc_and_pp_at_the_loosest_60():
+    from fnmatch import fnmatch
+
+    _, space = build(_STAGE2, "premium_stop")
+    fill = json.loads(_POLICY_PSTOP.read_text())["fill"]
+    glob, value = "cond:*-structure_share:value", fill["cond:*-structure_share:value"]
+    hit = {k for k in space if fnmatch(k, glob)}
+    assert hit == {f"cond:{m}-structure_share:value"
+                   for m in ("o_wheel", "o_csp", "o_bullps", "o_jl", "o_rs", "o_ic", "o_cc", "o_pp")}
+    assert value == 60 and all(space[k]["min"] <= value <= space[k]["max"] for k in hit)

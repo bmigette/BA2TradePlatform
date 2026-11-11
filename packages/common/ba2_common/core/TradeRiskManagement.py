@@ -22,6 +22,7 @@ from ba2_common.core.types import (CAPITAL_HOLDING_TRANSACTION_STATUSES, OrderSt
 from ba2_common.core.db import get_instance, get_all_instances, update_instance, get_db
 from sqlmodel import select, Session
 from ba2_common.core.failure_modes import absorb_if_benign
+from ba2_common.core.entry_tag import member_share_cap_of
 from ba2_common.core.share_grid import (
     PROTECTIVE_ORDERS_BLOCK_FRACTIONAL, WHOLE_SHARE, floor_to_unit, fractional_unit,
     is_whole_grid,
@@ -51,6 +52,7 @@ BINDING_RISK_ATR = "risk_atr"                   # sized by distance-to-stop (ris
 BINDING_EARLY_SKIP_CAP = "early_skip_cap"       # one share did not fit under the cap
 BINDING_EARLY_SKIP_BALANCE = "early_skip_balance"   # one share did not fit in the budget
 BINDING_NO_PRICE = "no_price"                   # unmeasurable: no price, so no limit can be named
+BINDING_MEMBER_SHARE = "member_share"           # a style member's structure_share cap (O_CC / O_PP stock entry)
 
 #: ``compute_risk_based_quantity``'s own ``capped_by`` -> the binding it means. The sizer
 #: speaks in terms of what it clamped ('notional' = the per-instrument notional ceiling,
@@ -64,7 +66,7 @@ _RISK_CLAMP_BINDINGS = {
 SIZING_BINDINGS = (
     BINDING_INSTRUMENT_CAP, BINDING_BALANCE, BINDING_WEIGHT, BINDING_DIVERSIFICATION,
     BINDING_MIN_ONE_SHARE, BINDING_LOT_SIZE, BINDING_RISK_ATR, BINDING_EARLY_SKIP_CAP,
-    BINDING_EARLY_SKIP_BALANCE, BINDING_NO_PRICE,
+    BINDING_EARLY_SKIP_BALANCE, BINDING_NO_PRICE, BINDING_MEMBER_SHARE,
 )
 
 #: The trace fields that become part of a decision ROW, in the order they read.
@@ -78,7 +80,7 @@ DECISION_TRACE_FIELDS = (
     "existing_allocation", "cap_available", "balance_before",
     "max_qty_by_instrument", "max_qty_by_balance", "balance_after", "binding",
     "stop_price", "stop_distance_pct", "risk_budget_pct", "risk_dollars", "qty_by_risk",
-    "refusal_reason", "safeguard_candidate",
+    "refusal_reason", "safeguard_candidate", "member_share_room",
 )
 
 
@@ -980,6 +982,14 @@ class TradeRiskManagement:
         if binding == BINDING_BALANCE and budget is not None:
             return (f"sized to zero; the {float(budget):,.2f} of budget still unspent did "
                     f"not cover a share at {price:,.2f}")
+        if binding == BINDING_MEMBER_SHARE:
+            room = extras.get("member_share_room")
+            if room is None:
+                return ("refused; the member's share of the sleeve could not be measured, so its "
+                        "structure_share cap cannot be kept")
+            return (f"sized to zero; the member's structure_share cap left {float(room):,.2f} for "
+                    f"this entry, not enough for one {'round lot' if extras.get('lot_size') else 'share'} "
+                    f"at {price:,.2f}")
         if binding == BINDING_LOT_SIZE:
             return ("sized below one whole round lot, so nothing was bought — a partial lot "
                     "is unusable to the strategy that asked for the lot size")
@@ -1467,6 +1477,13 @@ class TradeRiskManagement:
                                                               allow_fractional)
         context["allow_fractional_shares"] = allow_fractional
         
+        # STRUCTURE-SHARE CAP of a stock-entry style member (O_CC / O_PP). Opt-in per candidate: only an
+        # order whose ``data`` carries ``member_share_cap`` (the fired BuyAction's rule has a
+        # structure_share leaf) is touched; for every other order none of the three names below is ever
+        # read, and the share book is never queried. The snapshot is taken lazily, once per pass.
+        member_snapshot = None
+        member_granted: Dict[int, float] = {}
+
         # ``rank`` is the 1-based position in the FUNDING order -- the list is already sorted by
         # the priority score, so rank 1 is served first and the budget runs out somewhere down
         # this loop. It is the single most useful thing the record can carry: a refused symbol's
@@ -1497,6 +1514,48 @@ class TradeRiskManagement:
                 # intraday clock it must be the decision price, never a daily bar
                 require_decision_price(current_price, what="position size", symbol=symbol)
                 self._trace_note(trace, price=current_price)
+
+                member_cap = member_share_cap_of(order)
+                member_bound = False
+                if member_cap is not None:
+                    member_tag, member_pct = member_cap
+                    from ba2_common.core import OptionRiskManagement as orm
+                    if member_snapshot is None:
+                        member_snapshot = orm.member_share_snapshot(account, expert.id)
+                    headroom = orm.member_headroom(member_snapshot, member_tag, member_pct,
+                                                   member_granted.get(member_tag, 0.0))
+                    lot_for_member = int((order.data or {}).get("lot_size") or 0)
+                    member_unit_cost = current_price * max(lot_for_member, 1)
+                    self._trace_note(trace, member_share_room=headroom.room)
+                    if headroom.room is None:
+                        self.logger.error(
+                            f"  Order {order.id} ({symbol}) REFUSED: member {member_tag}'s share is "
+                            f"UNMEASURABLE ({'; '.join(headroom.unmeasurable)}); its structure_share "
+                            f"cap of {member_pct:g}% cannot be kept, and unknown is never read as zero")
+                        order.quantity = 0
+                        self._trace_note(trace, binding=BINDING_MEMBER_SHARE, quantity=0,
+                                         balance_after=remaining_balance)
+                        updated_orders.append(order)
+                        continue
+                    if headroom.room < member_unit_cost:
+                        self.logger.warning(
+                            f"  Order {order.id} ({symbol}) REFUSED by member share: member "
+                            f"{member_tag} holds ${headroom.committed:,.2f} and was granted "
+                            f"${headroom.granted:,.2f} this pass against its {member_pct:g}% cap of "
+                            f"${headroom.equity:,.2f}; ${max(headroom.room, 0.0):,.2f} left is less than "
+                            f"one {'lot' if lot_for_member else 'share'} (${member_unit_cost:,.2f})")
+                        order.quantity = 0
+                        self._trace_note(trace, binding=BINDING_MEMBER_SHARE, quantity=0,
+                                         balance_after=remaining_balance)
+                        updated_orders.append(order)
+                        continue
+                    if headroom.room < available_for_instrument:
+                        member_bound = True
+                        self.logger.info(
+                            f"  Member share clamp: member {member_tag} ({member_pct:g}% cap) has "
+                            f"${headroom.room:,.2f} left, below the per-instrument "
+                            f"${available_for_instrument:,.2f}")
+                        available_for_instrument = headroom.room
 
                 # THE GRID for this symbol: 1.0 (whole shares) unless the expert opted in AND
                 # the broker said True AND no round lot applies. ``min_share_cost`` is what
@@ -1719,6 +1778,12 @@ class TradeRiskManagement:
                     quantity = lot_size
                     self._trace_note(trace, binding=BINDING_LOT_SIZE)
 
+                # The member cap was the tighter of the two caps and the cap-bound branch set the size:
+                # name it (the sizers above speak of "instrument_cap"; here it was the member's).
+                if (member_bound and quantity > 0 and trace is not None
+                        and trace.get("binding") == BINDING_INSTRUMENT_CAP):
+                    self._trace_overwrite(trace, binding=BINDING_MEMBER_SHARE)
+
                 # Update order with calculated quantity
                 order.quantity = quantity
 
@@ -1726,6 +1791,8 @@ class TradeRiskManagement:
                     total_cost = quantity * current_price
                     remaining_balance -= total_cost
                     instrument_allocations[symbol] = current_allocation + total_cost
+                    if member_cap is not None:
+                        member_granted[member_tag] = member_granted.get(member_tag, 0.0) + total_cost
 
                     self.logger.info(f"  ✓ FINAL: Allocated {quantity} shares of {symbol} at ${current_price:.2f} "
                                    f"(cost: ${total_cost:.2f}, ROI: {recommendation.expected_profit_percent:.2f}%)")
