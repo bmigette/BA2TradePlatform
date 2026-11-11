@@ -1768,7 +1768,10 @@ class AccountOverviewTab:
         session = get_db()
         try:
             # Get orders with PENDING, WAITING_TRIGGER, or ERROR status with expert information
-            pending_statuses = [OrderStatus.PENDING, OrderStatus.WAITING_TRIGGER, OrderStatus.ERROR]
+            # WAITING_MARKET_OPEN: an expert entry held until the open (TastyTrade); listed so it is
+            # visible. Cancel it by closing its transaction (unsent rows are closed, nothing is sent).
+            pending_statuses = [OrderStatus.PENDING, OrderStatus.WAITING_TRIGGER,
+                                OrderStatus.WAITING_MARKET_OPEN, OrderStatus.ERROR]
             statement = (
                 select(TradingOrder, AccountDefinition)
                 .join(AccountDefinition, TradingOrder.account_id == AccountDefinition.id)
