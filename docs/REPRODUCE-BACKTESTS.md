@@ -8,18 +8,31 @@ Written 2026-09-26 against dev `d8a30842` (`APP_VERSION 2026.09.1200`, `TEST_APP
 or `--help`. A number marked **measured** comes from a run; one marked **estimate** says where it
 comes from. **(unverified)** marks what could not be checked from the repository.
 
+**Updated 2026-11-11** on top of `feat/premium-mandatory-loss-exit` (`2c933332`: `TEST_APP_VERSION
+2026.11.0199`, `APP_VERSION 2026.11.1283`, `ba2_common 2026.11.00050`). Added: §4.7 (Alpha Vantage analyst
+estimates), §4.6 (repair of a truncated option-download day), §5.6 (the goal2027 stock grid), §5.7 (stage-2 option
+style jobs) and §5.8 (the small-account chain); §6.3 gained the boundaries from 2026-11-07 to 2026-11-11. A fact that
+exists only in the owner's or operator's records, not in the repository, is marked **operator record 2026-11-11**.
+Commands of §4.1, §4.2 and §5.3 now state `--estimates-source` (required since 2026-11-07, §4.7).
+
 ---
 
 ## 0. Status of each result family
 
-| Family | Where it stands (2026-09-26) | Runbook |
+| Family | Where it stands (2026-11-11) | Runbook |
 |---|---|---|
-| Equity GA grid `goal2020` | 45 jobs, 2020-01-01..2025-12-31, scored on `consistent_annual_return` | [RUNBOOK-goal2020-grid.md](RUNBOOK-goal2020-grid.md) |
-| Option stage 1 (`-st1fix`) | Running on remote227: 16 DeterministicScorer jobs on 97 names | §5.3 below, `tools/stage1_run.sh` header |
-| Option stage 2 | Configured, not built. The 753-name data is prepared. A pilot is required before launch. | `docs/plans/2026-09-25-option-stage2-plan.md` (branch `plan/option-stage2`, not merged) |
-| Option data preparation | One-command pipeline on branch `data/stage2-universe-repair` (not merged) | `docs/RUNBOOK-option-universe-data.md` on that branch |
+| Equity GA grid `goal2020` | 45 jobs, 2020-01-01..2025-12-31, scored on `consistent_annual_return` (status of 2026-09-26, not re-checked) | [RUNBOOK-goal2020-grid.md](RUNBOOK-goal2020-grid.md) |
+| Equity walk-forward grid `goal2027` | Restarted 2026-11-11 15:11 UTC on dev `c96b00bd`, 47 cells, remote227 (**operator record 2026-11-11**). Phase A (data to 2025-12-31); phase B waits for January 2027 data. The per-calendar-year trade floor, the SPY-regime split and the S8/S9 strategies are in this restart. Never compare its fitness with goal2020 rows. | §5.6, [plans/2026-10-25-goal2027-grid-design.md](plans/2026-10-25-goal2027-grid-design.md) |
+| Option stage 1 (`-st1fix`) | 16 DeterministicScorer jobs on 97 names on remote227 (status of 2026-09-26, not re-checked) | §5.3 below, `tools/stage1_run.sh` header |
+| Option stage 2 (style jobs, 750 names) | Five jobs finished on remote227: A (mid), P (premium), P50k (premium at $50k), C (long), L10 (long10k) (**operator record 2026-11-11**). All ran BEFORE the 1-contract floor was removed (TEST 0187) and before the cap-drawdown stop (TEST 0199): redo them on the current code. The small-account chain (premium_stop, mid_share, redo of L10 and C) is prepared and NOT launched. | §5.7, §5.8, `docs/plans/2026-09-25-option-stage2-plan.md` |
+| Option data preparation | One-command pipeline `tools/prepare_option_universe.py` (merged) | §4.4, [RUNBOOK-option-universe-data.md](RUNBOOK-option-universe-data.md) |
+| Alpha Vantage option store | Download still running, about 14 days in total at the rate limit (**operator record 2026-11-11**) | §4.6 |
+| Alpha Vantage analyst estimates | Tool and `--estimates-source` flag merged 2026-11-07; the goal2027 restart uses `alphavantage` (**operator record 2026-11-11**) | §4.7 |
 
-**All option grid results produced before the 2026-09-24/25 engine fixes are void** (§6.3).
+**All option grid results produced before the 2026-09-24/25 engine fixes are void** (§6.3). §6.3 lists every later
+boundary; the ones that void or split a family are: estimates look-ahead and price-target split basis (2026-11-07),
+the Senate House-disclosure gap (TEST 0181), the 1-contract floor (TEST 0187), the per-year trade floor (TEST 0192)
+and the equity-cap wipe-out stop (TEST 0199).
 
 ---
 
@@ -82,6 +95,7 @@ ba2-test report                                                          # HTML 
 |---|---|---|---|
 | **FMP** (Financial Modeling Prep) | **Required** to warm the cache (not at run time) | Required | OHLCV, split/dividend calendars, statements, grades, price targets, earnings, insider, Senate/House, market cap |
 | **ThetaData** | **Required for option grids** (backfill only) | No | 2020+ option EOD history with greeks and open interest |
+| **Alpha Vantage** (premium, 75 calls/minute for the KEY) | **Required for two things, both warm-only**: (1) the second option store, `tools/download_av_option_chains.py` (§4.6); (2) point-in-time analyst estimates, `tools/backfill_av_estimates.py` or `ba2-test prewarm --estimates-source alphavantage` (§4.7). Not needed to run a backtest. | `ba2_providers/alpha_vantage_common.py` (news, fundamentals) only | `HISTORICAL_OPTIONS` chains; `EARNINGS_ESTIMATES` + `EARNINGS` |
 | **FRED** | Required to warm DeterministicScorer's macro series **and `DGS3MO`, the risk-free rate every option backtest prices with** (not at run time) | Required for DS live | `VIXCLS`, `UNRATE`, `BAA10Y`, `T10Y3M` (`DeterministicScorer/data.py:74`); `DGS3MO` (option Black-Scholes rate, `ba2_providers/macro/risk_free_rate.py`) |
 | **Finnhub** | Only for `FinnHubRating` | Only for `FinnHubRating` | Recommendation trends |
 | **Alpaca** | No (only the legacy `sqlite` option store, `ba2-test fetch-options`, floor 2024-01-18) | **Required** (the broker) | Orders, positions, live option snapshots |
@@ -113,6 +127,11 @@ Screener runs and the option gate also need the **screener metric store** (FMP h
 cap, `api/v3/historical-market-capitalization`). The option split-basis checks need the FMP split
 calendar (`api/v3/stock_split_calendar`) and dividend calendars.
 
+**Estimates (since 2026-11-07).** The experts that read analyst estimates (FactorRanker's SUE; the price-target model of
+DeterministicScorer, FMPEarningsDrift, FMPInsiderClusterBuy and FMPSenateTraderWeight) read them through the run's
+`--estimates-source` (4.7): FMP's snapshot cannot be read at a historical date in a backtest, so a point-in-time run needs the
+Alpha Vantage cache (`av_eps_consensus`, `mc_stock_split`). `PullbackReversion` (goal2027, 5.6) reads 1d OHLCV only.
+
 **FMP plan tier: (unverified).** No document or code names the plan. The endpoints above include
 v4 price-target history, insider trading, and Senate/House disclosures. Check that your plan
 serves them before you warm. `fmp_common.py` rate-limits and backs off globally; it does not
@@ -133,6 +152,7 @@ EOD option history with greeks (`option_history_greeks_eod`) and open interest b
 |---|---|---|
 | FMP | AppSetting `FMP_API_KEY` in the test DB, or env `FMP_API_KEY`. The launcher mirrors the DB value into the env at startup (`ba2test_launcher.py:112-117`). Scripts that bypass the launcher need `DB_FILE`/`DATABASE_URL` pointed at the test DB, or they fail with "FMP API key not configured". | AppSetting `FMP_API_KEY` (Settings page) |
 | FRED | AppSetting **`fred_api_key`** (the Settings -> API Keys page saves it under that name). Env `FRED_API_KEY` overrides it when set. Every reader in both apps goes through `ba2_common.core.fred_api_key`. | AppSetting `fred_api_key` (env `FRED_API_KEY` overrides) |
+| Alpha Vantage | AppSetting **`alpha_vantage_api_key`** (premium) in the DB passed as `--db` to `tools/download_av_option_chains.py` and `tools/backfill_av_estimates.py`; `ba2-test prewarm` reads it from the test DB (`ba2_common.config.get_app_setting`). Never printed; error text is redacted. | AppSetting `alpha_vantage_api_key` (Settings page) |
 | ThetaData | `tools/warm_options_history.py --api-key`, else env `THETADATA_API_KEY`, else AppSetting `thetadata_api_key` read from `--db <sqlite>` (`warm_options_history.py:416-440`) | — |
 | Finnhub | AppSetting `finnhub_api_key` | AppSetting / `.env` `FINNHUB_API_KEY` |
 | Alpaca | AppSettings `alpaca_market_api_key`/`_secret` (only for `fetch-options`) | Per account: `api_key`, `api_secret`, `paper_account` in the account's settings (`AlpacaAccount.py:486-488`) |
@@ -191,7 +211,7 @@ These are **estimates** derived from the figures above, not tested configuration
 | Equity grid, large band | 32 GB (4 slots × ~3.5 GB + master) | 64 GB + a remote worker |
 | Equity grid, mid/small bands or Senate | 64 GB at 4 slots (small band peaks 13 GB/slot) | 128-256 GB |
 | Option stage 1 (97 names) | 64 GB at ~8 slots after the prewarm (**estimate**: ~3 GB private × 8 + mapped columns + master) | 256 GB at 28 slots (remote227) |
-| Option stage 2 (753 names) | Unknown until the pilot measures it | — |
+| Option stage 2 (750 names), a style job | The 2026-11-05..08 jobs ran on remote227 with 24 worker slots (**operator record 2026-11-11**); the memory per trial of 750 names is **(unverified)** | — |
 | Worker slots | `ba2-test worker --workers N`; default CPU count - 1 | Size N from RAM: `(total × 0.85 - server RSS) / peak child RSS` |
 
 ### 3.4 Disk
@@ -222,9 +242,12 @@ venv's console script for `testplatform/ba2test_launcher.py`.
 
 ### 4.0 Price history: the Alpaca-built OHLCV cache (equity backtests from 2026-10-20)
 
-*Status 2026-10-20: download done, split table in progress, the `build`/`verify` steps and the
-`--ohlcv-history-source` switch are being built on `feat/alpaca-history-source`; until they merge, equity jobs
-still read the FMP cache (step 1 of §4.1). Plan: [plans/2026-10-20-alpaca-history-source.md](plans/2026-10-20-alpaca-history-source.md).*
+*Status 2026-11-11: merged. A new equity backtest or GA job is stamped `ohlcv_history_source: alpaca` by default
+(`DEFAULT_BT_HISTORY_SOURCE`, `ba2_common/core/ohlcv_history.py`); an option job stays on `fmp` unless it states
+`--ohlcv-history-source alpaca` (the stage-2 style jobs do, §5.7). The FMP cache of step 1 of §4.1 is what
+`--ohlcv-history-source fmp` reads. `grid_goal2020.sh` and `grid_goal2027.sh` pass no such flag, so their jobs take the
+equity driver default, `alpaca` (checked with `run_screener_capband_matrix.py --help`); a goal2020 relaunch therefore
+needs the Alpaca cache of this section, not only step 1 of §4.1. Plan: [plans/2026-10-20-alpaca-history-source.md](plans/2026-10-20-alpaca-history-source.md).*
 
 One command, resumable, stops for a human at the split review:
 
@@ -381,7 +404,7 @@ BUILD_REV 4 an unreviewed delisting lingered up to 35 days as a candidate the en
 | Step | Command | Notes |
 |---|---|---|
 | 1. OHLCV | `ba2-test fetch-cache --provider fmp --timeframes 5min,1d --start 2020-01-01 --end 2025-12-31 --symbols @<universe.txt> --workers 5` | goal2020 prices on **5min** bars. `grid_goal2020.sh` refuses to start below 75 % coverage per band (`tools/check_window_coverage.py`). Fetch the warmup before `--start` for FactorRanker (252 bars) and DeterministicScorer (260 bars). |
-| 2. Expert histories | `ba2-test prewarm --symbols @<universe.txt> --experts FMPRating,FMPEarningsDrift,FMPInsiderClusterBuy,FactorRanker --end 2025-12-31` | Add `FMPSenateTraderWeight` with `--start` to pre-compute Senate scores. |
+| 2. Expert histories | `ba2-test prewarm --symbols @<universe.txt> --experts FMPRating,FMPEarningsDrift,FMPInsiderClusterBuy,FactorRanker --end 2025-12-31 --estimates-source fmp` | **`--estimates-source {fmp,alphavantage}` is required** (no default; since 2026-11-07 the command refuses without it). `alphavantage` also warms the Alpha Vantage estimate namespace per symbol (§4.7). Add `FMPSenateTraderWeight` with `--start` to pre-compute Senate scores. Since TEST 0181 (2026-11-08) the Senate prewarm also warms a trader roster, the tickers it names in `[start - 300 d, end]` and the pre-cap House backfill (§6.3); a Senate cache warmed before it is incomplete. |
 | 3. Screener metric store | `ba2-test build-screener-metrics --start 2020-01-01 --end 2025-12-31 --market-cap-min <loosest cap> --cadence-days 7` | Default path `~/Documents/ba2/common/cache/screener/metric_store`. It **must reach `ym=2020-01`**; `grid_goal2020.sh` checks this. The small-band floor is $50M (`--screener-cap-band` help); the exact `--market-cap-min` of the existing store is **(unverified)**. Build time **(unverified)**. **On the Alpaca history source (from 2026-10-21)**, rows 3 and 3b in one command (`--symbols-file` and `@FILE` now resolve against the directory you run from, so relative paths work; before this fix only absolute ones did): `ba2-test build-screener-metrics --store ~/Documents/ba2/common/cache/screener/metric_store_alpaca_20261021 --ohlcv-history-source alpaca --start 2020-01-01 --end 2026-10-12 --market-cap-min 0 --cadence-days 7 --drop-days 5 --max-lookback 30 --symbols-file tools/screener_store_universe.txt --allow-stale-symbols @tools/screener_store_allow_stale_alpaca.txt --daily-panel`. The allow-stale list = the universe symbols the build's `_meta/suspensions.json` records as `delisted` (event `[last bar date, end, kind, n, ...]`) whose last bar is more than 10 days before `--end` (the build refuses any other stale symbol); regenerate it whenever the universe or the cache changes (the current 144-name file reproduces from the 2026-10-12 build, BDCIU removed). The universe file (4,733 symbols) dropped BDCIU (a SPAC unit whose real 100-share prints repeat exactly, tripping the frozen-run gate). Of record (2026-10-22, local, on Alpaca cache build `20261022T161730Z-94bd45e0`): store `metric_store_alpaca_20261022`, daily panel `03d21a4a2f176c69` (4,723 symbols, 2019-03-01..2026-10-12, the 23 reviewed exclusions of `panel_exclusions.json` incl. the 11 reused-ticker / unclean-rename entries of the 2026-10-21 rename audit and the 5 `ipo_after_resume` tickers of the 2026-10-22 gap/reuse audit; allow-stale list unchanged at 144). Previous: `metric_store_alpaca_20261021` / panel `c51b6cd21e67a890` (cache build `20261021T135237Z-4de54841`). | **Frozen-run gate (2026-10-22):** >= 3 consecutive scans with identical close / 20-day volume / RVOL fail the build only when they are served by >= 3 DISTINCT bars that are identical in Open/High/Low/Close/Volume (a feed repeating complete bars); one bar carried over several scans, or two identical real prints (a thin SPAC unit such as BDCIU: 100 shares at 10.25 twice), pass. Measured on BDCIU: old rule 1 run, new rule 0 on every weekly alignment. |
 
 | 3b. Screener simulation data (criteria `live-daily-v2`, classic `--screener` jobs) | `ba2-test prewarm --screener-panel --screener-store ~/Documents/ba2/common/cache/screener/metric_store --start 2020-01-01 --end 2025-12-31` (or `ba2-test build-screener-metrics ... --daily-panel`) | For the store's universe: the vendor's bulk share table (1 call, refreshed weekly), the vendor's dated **share history** per symbol (1 call/symbol, ~4.7k first time, ~45 min at 3/s, resumable), the **split calendar** per symbol (1 call for each symbol without one, ~2.3k first time), the market-cap/float caches where missing, then the **daily criteria panel** `<cache>/screener/daily_panel/<fingerprint>/` (~1 GB, ~13 min). Every fetch failure ends the run with an ERROR (re-run resumes). `optimize --screener` resolves the newest panel once, stamps `screener_opt.panel` (path relative to the cache root) and `panel_fingerprint` on the job, and REFUSES when the panel is missing, does not cover `[start - 260 d, end]`, was built under another `criteria_version`, lists a symbol that is in the vendor's current listing but has stale bars (or no share source, or no split calendar). Older panel directories are kept until removed by hand (the build prints their sizes). Remote workers receive the panel directory and `screener_fundamentals/{shares,splits}` with `cache push` (a new directory per build: `cache push` compares path and size, so rebuilding in place would never ship). Design and validation: [docs/plans/2026-10-08-screener-live-sim.md](plans/2026-10-08-screener-live-sim.md). |
@@ -399,7 +422,7 @@ Window 2020-01-01..2025-12-31 on the `thetadata` store (history floor 2018-09-14
 |---|---|---|---|
 | 1 | ThetaData backfill | `python tools/warm_options_history.py --provider thetadata --wide --symbols-file tools/options_universe_top100.txt --start 2020-01-01 --concurrency 3 [--db <sqlite with thetadata_api_key>]` | 857-name projection: ~6 days (**estimate**, assessment doc §3). 97 names: **(unverified)**. Run at concurrency 3 under a memory cap. The plan phase alone is ~6 GB. |
 | 2 | FMP 1d OHLCV | `ba2-test fetch-cache --provider fmp --timeframes 1d --start 2018-12-01 --end 2025-12-31 --symbols @tools/options_universe_top100.txt` | Start ~13 months early: DS needs 260 bars of warmup (×1.45 calendar days per bar, `daily_backtest_handler.py`) |
-| 3 | DS prewarm | `ba2-test prewarm --symbols @tools/options_universe_top100.txt --experts DeterministicScorer --end 2025-12-31` | — |
+| 3 | DS prewarm | `ba2-test prewarm --symbols @tools/options_universe_top100.txt --experts DeterministicScorer --end 2025-12-31 --estimates-source fmp` | `--estimates-source` is required (see 4.1). |
 | 3b | Risk-free rate | `python tools/refresh_fred_cache.py --series DGS3MO` (needs the FRED key), then on every grid host `python tools/refresh_fred_cache.py --check-rate-window 2020-01-01 2025-12-31` (cache only) | `stage1_run.sh` runs the check and refuses to launch without the series |
 | 4 | Screener gate store | `ba2-test build-screener-metrics --start 2020-01-01 --end 2025-12-31 --market-cap-min 10000000000 --cadence-days 7` | `stage1_run.sh` refuses to launch without it |
 | 5 | Market-condition manifests | `stage1_run.sh` runs `plan -> build --cache-only -> verify -> prepare-host` per profile (§4.3) | 45-70 min for both profiles cold (753 names, data runbook) |
@@ -614,6 +637,30 @@ row and checkpoint. History floor of the store: 2020-01-01. Warm the derived arr
 Caveats: AV is queried by the CURRENT ticker only; renamed names (META before 2022-06, ...) may return nothing for the old period and are recorded
 empty. Compare a job on the two vendors only after checking close/quote agreement on a sample (not done yet).
 
+**Status and a crash (operator record 2026-11-11).** The download of the owner universe is still running; about 14 days in
+total at the rate limit (the estimate above). A crash on 2026-11-10 left three TRUNCATED days for CGNX (2026-04-30,
+2026-05-01, 2026-05-04). The cause is not recorded in the repository.
+
+**Repairing a truncated or corrupt day. The tool has no command for this**; the procedure below is what the operator did,
+and it relies only on the resume rule (a day not in the ledger is fetched again; `compact` dedupes on
+`(occ_symbol, bar_date)` keeping the LAST row, `alphavantage.py`). Do it with NO downloader running on that symbol:
+
+1. Stop the downloader (Ctrl-C compacts what it holds; a kill is also safe).
+2. Back up `<cache>/AlphaVantageOptionsProvider/<SYM>/_ledger.jsonl`, then delete the lines whose `"d"` is a bad date
+   (one JSON object per line: `{"d": "2026-04-30", "s": "ok", "rows": N, ...}`).
+3. Delete `<SYM>/_days/<date>.parquet` for each bad date (a day already compacted has no staged file; step 4 replaces
+   its rows).
+4. Start the same download command again. Each removed day is owed, is fetched (one AV call) and is staged, ledgered
+   and compacted; its rows replace the old rows of the same contracts. A contract that only the truncated copy lacked is
+   simply added; there is no code path that deletes a row of a compacted partition, so if a bad day also put WRONG rows
+   (not just missing ones) into `exp=` partitions, delete that symbol's `exp=*` partitions and its ledger and re-download
+   the symbol (**untested**).
+5. Check with `--dry-run` (the calls still owed: none for that symbol afterwards) and, for the read-only coverage report,
+   `ba2-test prewarm --option-history-source alphavantage` (arguments as in its `--help`).
+
+How a truncated day is recognised is **(unverified)**: the repository has no detector (the ledger records `rows` and, when
+the mapping dropped rows, `in` and `dropped`), so the three CGNX days were found by the operator, not by a tool.
+
 ### 4.5 Alternative: import a warmed cache
 
 ```bash
@@ -628,6 +675,58 @@ Then rebuild the host-local pieces on the target: `build_shared_arrays.py` (twic
 `warm_market_conditions.py prepare-host` per digest. `_derived` is per host. A digest resolves
 only if the imported price cache is byte-identical to the one it was built from, so run
 `verify` first. Export/import time for the full cache **(unverified)**.
+
+### 4.7 Analyst estimates without look-ahead: `--estimates-source` and the Alpha Vantage cache
+
+**The defect it fixes.** FMP's `/analyst-estimates` returns only TODAY's consensus. A backtest decision in 2021 that read it
+saw the estimates as revised later, close to the actuals: look-ahead (`ba2_common/core/estimates_pit.py`, module docstring).
+Since 2026-11-07 (TEST 0172-0177, merged in dev `e9b34dfb` and its follow-ups) every job names where its estimates come from:
+
+| `--estimates-source` | Meaning |
+|---|---|
+| `fmp` | The FMP snapshot. An estimate read at a historical date RAISES `EstimatesNotPointInTime` in a backtest (the FMP price-target methods `forward` and `trailing` refuse; FactorRanker keeps the symbol with `estimate_std` empty and logs it). `reported` and `reported_2y` need no estimate (point-in-time from reported EPS). |
+| `alphavantage` | The point-in-time quarterly EPS consensus: Alpha Vantage `EARNINGS_ESTIMATES` keeps per fiscal quarter a frozen value and its 7/30/60/90-day-ago values; `quarterly_consensus` anchors them on the REPORT date (the look-ahead-safe reading), divides by every split after the freeze date (FMP split calendar, namespace `mc_stock_split`) and drops label-shifted rows (compared with the `EARNINGS` endpoint). Read from the prewarmed cache only. The price-target method `consensus` is offered to the GA only on these runs. |
+
+The flag is **required with no default** on `ba2-test optimize`, `optimize-batch` and `prewarm`, and on the grid drivers
+(`run_screener_capband_matrix.py`, `run_options_matrix.py`, `run_options2_matrix.py`, `run_convex_matrix.py`); `grid_goal2020.sh` and
+its siblings pass `fmp`, `grid_goal2027.sh` needs `ESTIMATES_SOURCE=fmp|alphavantage` in the environment. It is stamped on the
+run config (`estimates_source`) and in the checkpoint fingerprint. **Job names:** `alphavantage` adds `-estalphavantage`; `fmp`
+is the legacy implicit source and is kept OUT of names, digests and fingerprints, so every older job keeps its name, completion
+row and checkpoint. A run whose name is a COMPLETED optimization stamped with the other source is refused. A stored row that
+predates the flag re-runs on `fmp`; `tools/rerun_stored_row.py <id> --estimates-source ...` states it.
+
+**Cache.** One payload per symbol, `<CACHE_FOLDER>/fmp_history/av_eps_consensus__<SYM>.json` (the two raw AV responses; the key is
+never stored) plus `mc_stock_split__<SYM>.json`. A symbol AV has NO estimates for is stored as the empty sentinel (`[]`) so a
+backtest can tell "checked, none" from "never downloaded"; measured 2026-11-07: about 1,640 of 6,381 universe symbols, mostly small
+caps, and the empty answer is sometimes transient (a retry recovered about 5%). In a backtest such a symbol's estimate-based analysis
+FAILS (`EstimatesUnavailable`); it never falls back to a non-estimate answer and the symbol stays in the universe for every expert
+that reads no estimates. The engine counts these apart (`af.eu` per trial and job), outside the 5% failed-share refusal; a symbol
+that was never downloaded is an ordinary prewarm gap and still counts.
+
+**Command** (sequential, 2 AV calls per symbol, paced at <= 70 calls/minute, resumable: a symbol with a cached file is not asked
+again; needs the `alpha_vantage_api_key` AppSetting of `--db` and `FMP_API_KEY` for the split calendars):
+
+```bash
+python tools/backfill_av_estimates.py --symbols-file tools/screener_store_universe_dated.txt \
+    --symbols-file docs/strategy_research/atr_grid/senate_universe_2020_2025.txt \
+    --db ~/Documents/ba2/test/dl_forecasting.db --report av_estimates_report.json
+# --limit N is a smoke run; --retry-empty asks AV again for every symbol cached as "no estimates"
+```
+
+Run it with the checkout whose provider the backtests use (editable install). Time: the two files give 6,416 distinct
+symbols (measured with the tool's own reader: 6,332 + 723, overlapping) x 1.71 s = **about 3 hours at the cap (estimate** from the
+tool's pacing constant, empties paced like hits). The reader skips `#` comment lines since this update; before it, a universe
+file with a comment header (the Senate file has 42) would have been read as symbols. It does not use the shared
+rate-budget file of 4.6: while it and the option downloader run together, start the option downloader with `--calls-per-minute 25`.
+The senate file named in the tool's own docstring (`~/Documents/ba2/senate_universe.csv`) is the operator's copy; the committed one
+above is the same purpose. Then ship the namespace to the workers: the master's pre-flight pushes missing cache files (5.4), or
+`ba2-test sync-cache --worker <name> --ohlcv-history-source alpaca` (the tool's docstring says `ba2-test cache push`, which is not a
+subcommand). `ba2-test prewarm --estimates-source alphavantage --experts ...` warms the same namespace for the symbols and experts
+you name.
+
+**Not comparable across it** (also in 6.3): results of experts that read estimates (FactorRanker SUE; the DS, EarningsDrift,
+InsiderClusterBuy and Senate price-target model) from before 2026-11-07; and any two runs on different sources, which is why the
+name carries the source.
 
 ---
 
@@ -715,8 +814,12 @@ export MARKET_CONDITION_PROFILE="ohlcv-v1,ta-structure-v1"
 export MARKET_CONDITION_MANIFEST="ohlcv-v1=<digest>,ta-structure-v1=<digest>"
 export STAGE1_FITNESS=option_car_target_soft30 STAGE1_SUFFIX=-st1fix PARALLEL=28
 bash tools/stage1_run.sh --experts DeterministicScorer --dry-run        # prints every command
-nohup bash tools/stage1_run.sh --experts DeterministicScorer > /home/debian/ba2-grid/stage1.log 2>&1 &
+nohup bash tools/stage1_run.sh --experts DeterministicScorer --estimates-source fmp > /home/debian/ba2-grid/stage1.log 2>&1 &
 ```
+
+**`--estimates-source fmp` is required for a real run** (since 2026-11-07, 4.7): the driver refuses without it, and a `--dry-run`
+prints commands without the token. The script forwards its arguments to the driver (`"$@"`); `fmp` keeps the legacy job names, so a
+launch with it resumes the older `-st1fix` jobs.
 
 The equivalent direct call on any host (verified with `--dry-run` on 2026-09-26: 16 jobs):
 
@@ -725,7 +828,7 @@ python tools/run_options_matrix.py --profile discovery --experts DeterministicSc
   --launcher testplatform/ba2test_launcher.py --start 2020-01-01 --end 2025-12-31 \
   --options-store thetadata --population 200 --generations 60 --early-stop 8 --parallel 28 \
   --screener-gate-store <metric_store> --max-stock-price 0 --name-suffix=-st1fix \
-  --option-size-within-fill-volume --fitness option_car_target_soft30 \
+  --option-size-within-fill-volume --fitness option_car_target_soft30 --estimates-source fmp \
   --market-condition-profile ohlcv-v1,ta-structure-v1 \
   --market-condition-manifest "ohlcv-v1=<d>,ta-structure-v1=<d>" [--dry-run]
 ```
@@ -778,6 +881,14 @@ recovers. So:
   desyncs it from the workers.
 - A shared-package change must bump `TEST_APP_VERSION`, or workers keep running old
   `ba2_common` while they report themselves as synced (CLAUDE.md, "Versioning").
+- **A master and a worker sharing one cache must both be able to write what the other builds.** The derived-array build takes a
+  lock file inside each key directory (`_derived/<key>/...lock`). Until 2026-11-11 a lock the user could not create (the directory
+  belonged to another user and lacked group write) read as "somebody else is building": four re-runs spun silently for 1 h 45 on
+  remote227. Since `adc18215` (ba2_common 00048) it raises `PermissionError` naming the directory ("Give the directory group write").
+  The requirement behind it (**operator record 2026-11-11**): every tree a master builds on a shared worker cache (`_derived`,
+  `market_conditions`, `screener/_derived`) must be writable by the worker user too, e.g. `chmod g+ws` on the directories (group
+  `ba2worker`, the convention of the parent cache directory, goal2020 runbook, remote227 trap 3) and `chmod g+w` on the files.
+  Check it before a launch, not after a stall.
 
 ### 5.5 Resume semantics
 
@@ -794,6 +905,258 @@ recovers. So:
   See the goal2020 runbook, operator checklist item 1.
 - There is no pause. Stop and relaunch (`tools/grid_stop.sh`, then the same launch command).
 
+### 5.6 Equity walk-forward grid: goal2027
+
+Design: [plans/2026-10-25-goal2027-grid-design.md](plans/2026-10-25-goal2027-grid-design.md) (cells, genes, cost),
+[plans/2026-11-02-goal2027-two-phase-walk-forward.md](plans/2026-11-02-goal2027-two-phase-walk-forward.md) (phases A and B) and
+[plans/2026-11-10-goal2027-pullback-downmarket-design.md](plans/2026-11-10-goal2027-pullback-downmarket-design.md) (the per-year
+trade floor, the down-trend overlay, the pullback entries). Its results start a new baseline: **never compare its fitness with
+goal2020, matrix3 or atr27 rows** (design, top).
+
+**What a cell is.** `tools/run_screener_capband_matrix.py --walk-forward` turns each (expert, band, strategy) into a chain:
+`<cell>-wf1` trains 2020-01-01..2023-12-31 cold (30 generations) and tests 2024; `-wf2` trains to 2024-12-31 seeded from wf1's
+final population (20 generations) and tests 2025; `-wf3` trains to 2025-12-31 seeded from wf2 and tests 2026; `-refit` trains to
+2026-12-31 for PASSING cells only. A cell passes with `--pass-min-oos-return 0 --pass-min-oos-return-exclusive
+--pass-max-dd-mult 1.5 --pass-min-folds 2 --pass-require-fold 2026` (the wrapper's values). A cell that can no longer pass stops
+early as FAIL (`--wf-run-all-folds` turns that off). Each job resumes by name; a completed fold is skipped. Out-of-sample re-runs
+run on the MASTER one at a time (about 14 GB each; a 20 GB free-RAM floor). One walk-forward of any optimize job (stock or option)
+can also be run alone with `tools/run_walk_forward.py`; explicit folds use `--fold`:
+
+```bash
+python tools/run_walk_forward.py --prefix wf-x --fold 2020-01-01:2023-12-31:2024-01-01:2024-12-31 \
+    --top-n 3 --pass-min-oos-return 0 --pass-max-dd-mult 1.5 --pass-min-folds 1 --dry-run -- --expert FMPRating --strategy S2 ...
+# --fold TRAIN_START:TRAIN_END:TEST_START:TEST_END (repeatable; instead of --train-start/--test-years), --chain-seed, --only-fold K, --skip-train
+```
+
+**Two phases (`PHASE` is required, never defaulted).** A (Nov-Dec 2026, data to 2025-12-31): wf1 and wf2 whole, wf3 TRAINED
+only (the cell is PENDING; `--wf-defer-last-test` is passed in BOTH phases because it is part of the cell names and makes the
+tests read the current data). B (January 2027, data to 2026-12-31): wf3's 2026 test, the verdict, the refit, and full chains
+for the cells A did not reach. Since TEST 0191 (2026-11-10) an out-of-sample re-run recomputes the screener static universe for
+its own test window; before it every phase-A cell failed on a name that became selectable only in the test year (commit
+`a577103f`), so no phase-A result from before TEST 0191 exists to compare.
+
+**Data prerequisites** (each is a step elsewhere in this document; the wrapper's preflight checks the metric store span, the
+5-minute cache coverage at the window start and end, and refuses without `MC_OHLCV` / `MC_TA`): the Alpaca OHLCV cache (4.0); the
+metric store and daily panel on it (4.1 row 3; `STORE`); the two market-condition manifests covering the cap bands to the data end
+(4.3); the Alpha Vantage estimate cache when `ESTIMATES_SOURCE=alphavantage` (4.7); the FRED cache;
+`docs/strategy_research/atr_grid/excluded_symbols.txt` (passed as `--exclude-symbols`). Pushing to workers: 5.4.
+
+**Launch.** `tools/grid_goal2027.sh start|run|dry-run|status|stop|setup`. `PHASE`, `ESTIMATES_SOURCE` (`fmp` or `alphavantage`),
+`MC_OHLCV` and `MC_TA` are required and have no default. The restart of 2026-11-11 15:11 UTC (**operator record 2026-11-11**, on
+dev `c96b00bd`, TEST 2026.11.0198, ba2_common 00048, master on remote227) used this environment (`g27_env.sh`; the manifest
+digests belong to the goal2027 data of that host):
+
+```bash
+export PHASE=A
+export ESTIMATES_SOURCE=alphavantage
+export MC_OHLCV=e74b41b5b005754733d07d5efb7ecdbaf4c138d759ba1e9976ffe6ffe7ca2f69
+export MC_TA=5f99589b0446f055bddbbe3f526bd1a4941823259d23f7812e40ac697f2ad667
+export STORE=/opt/ba2worker/Documents/ba2/common/cache/screener/metric_store_alpaca_20261022
+export BA2_HOME=/home/debian/ba2-grid/home-goal2027     # the master's OWN home; its common/ links to the workers' cache
+export STEPS="fr-large ds-large pb-large fr-mid ds-mid pb-mid ed-mid icb-mid ed-small icb-small fr-small ds-small pb-small sqm-xl rank-large rank-mid rank-small s9-fr-large s9-ds-large s9-fr-mid s9-ds-mid s9-fr-small s9-ds-small s8-fr-large s8-ds-large s8-fr-mid s8-ds-mid s8-fr-small s8-ds-small"
+. ./g27_env.sh && WORKERS=remote227 PARALLEL=0 BA2_MAX_REMOTE_SLOTS=28 bash tools/grid_goal2027.sh dry-run    # then `start`
+```
+
+That `STEPS` list is the operator's: it leaves out `senate` (its universe and snapshots were not final, per the comment in the
+env file) and puts each `pb-*` step after the matching `ds-*` step. The script's own default `ALL_STEPS` is `fr-large ds-large
+fr-mid ds-mid ed-mid icb-mid ed-small icb-small fr-small ds-small sqm-xl rank-large rank-mid rank-small senate pb-large pb-mid
+pb-small`, then the late steps `s9-{fr,ds}-{large,mid,small}`, then `s8-...`. **The step list in the script's header comment is older
+than the code** (it stops at `pb-small`); trust `ALL_STEPS`. The operator's list is **47 cells**: FMPRating and DeterministicScorer
+x {S1, S2, S6} x 3 bands (18), FMPEarningsDrift x {S1, S2, S3, S5} and FMPInsiderClusterBuy x {S1} on mid and small (10), SQM on
+`xl` (1), FactorRanker x 3, PullbackReversion S2 x 3, and the late S9 and S8 cells of FMPRating and DeterministicScorer x 3 bands
+(12). Every other cell runs first, then S9, then S8 last, so S8 and S9 can still be vetoed.
+
+The master runs from a DEDICATED checkout and venv, never the owner PC's main clone (`FORBIDDEN_CHECKOUTS`) nor the fleet worker's
+tree: `setup` creates the venv on Windows; on Linux the fleet venv plus `PYTHONPATH` isolation is used, and `check_venv` asserts
+every module imports from THIS checkout. `start` on Linux runs a systemd transient unit (`ba2-goal2027`, `MemoryMax` 80G; the FMP
+key is read from the master's own DB and never put on a command line). **Trap (from reading the script, not from a failure):** that
+unit receives only the variables in `start`'s `--setenv` list (`PHASE`, `ESTIMATES_SOURCE`, `MC_*`, `WORKERS`, `PARALLEL`,
+`BA2_MAX_REMOTE_SLOTS`, `STEPS`, `BA2_HOME`, `STORE`, the budget variables, ...). `G27_MARKET_EXIT` and `G27_REGIME_SPLIT` are NOT on
+it, so under `start` they are silently dropped; use `run` under your own `systemd-run`, or add them to the list. The operator's
+launch sets neither, which is the intended default.
+
+**Budget** (design 2026-11-10): `POPULATION=300`, `WF_FIRST_GENERATIONS=30`, `WF_NEXT_GENERATIONS=20`, `WF_TOP_N=3`, `EARLY_STOP=5`
+with `EARLY_STOP_MIN_REL=0.01`, fitness `consistent_annual_return`, `--robust-fitness`, per-band spread 3 / 9 / 17 bps
+(large / mid / small; `xl` 3, Senate 9) with a stress widening of +4 / +13 / +28 bps. The restart runs 47 cells at population 300;
+the design's estimate (about 10 weeks for 36 cells at population 200, "could be off by 2x") was not redone, and no duration of the
+restarted grid is recorded in the repository.
+
+**The flags that define the down-market design.** All are matrix-driver flags forwarded to every job; each adds a name token, so a
+flag never resumes a job built without it.
+
+| Flag | What it does | Name token |
+|---|---|---|
+| `--benchmark-regime-gates` | SPY regime ENTRY gates (`spy-trend`, `spy-vol` mode genes with an off value) on every S1-S7 job | `spyreg` |
+| `--rm-toggle-policy atr-regime-searched` | ATR searched, plus the SPY-stress overlay (`rgov`: on/off and size/stop/TP scales) and, since TEST 0192, a second trigger, SPY below its 200-day, with its own scales 0.5-2.0 step 0.25 (default OFF live) | `atr27`, `rgov` |
+| `--pullback-gates` | per-symbol pullback leaves on every S1-S7 entry tree: ONE `pb-rsi` leaf with a searched period 2-5 (TEST 0193), `pb-below-high`, `pb-vs-sma200`; each can be searched to off | `pullback` |
+| `--pullback-strategies S2` | runs PullbackReversion (long only) on the cap bands; entries scanned every weekday, screener cadence 1 day (TEST 0194) | expert name |
+| `--market-exit exit,stop,tp[,rsi][,spy]` | market-condition exit rules behind rule toggles; `rsi` closes a long when the pullback RSI has recovered above 50..90; `spy` adjusts the stop while SPY is below its 200-day (needs `--benchmark-regime-gates`) | `-mx-<kinds>` when not the default |
+| `--market-exit-per-strategy` | widens `--market-exit` per strategy: S1 and S2 add `rsi`, S6 adds `rsi,spy` (`MARKET_EXIT_EXTRA_BY_STRATEGY`); needs `--market-exit` and `--benchmark-regime-gates` | `-mx-...` |
+| `--regime-split-entry {context,entry,all}` | ONE ruleset with a SPY-above-200 entry rule and a SPY-below-200 copy (own `-dn` genes), mutually exclusive. `context` splits the market, spy-vol and pullback leaves; `entry` also the expert's signal thresholds; `all` also the entry toggle and action parameters (exits stay shared). Needs `--benchmark-regime-gates`. Wrapper: `G27_REGIME_SPLIT`. Unset = today's commands and names. | `regsplit-<scope>` |
+| `--late-strategy {S9,S8}` | runs ONLY that strategy for the experts the plan's `late_strategies` section lists (DeterministicScorer, FMPRating) | the strategy key |
+
+**S8 and S9** are S6's rules with the split and the exits implied by the KEY (`_IMPLIED_RULE_SHAPE` in the launcher): S8 = split scope
+`all` + `rsi,spy` exits; S9 = scope `entry` + `rsi,spy` exits. They need `--benchmark-regime-gates` and refuse a contradicting
+`--regime-split-entry`, so the late wrapper steps carry no `regsplit` / `mx` token and refuse `G27_REGIME_SPLIT`. Test:
+`testplatform/backend/tests/test_equity_strategy_s8.py`.
+
+**Per-calendar-year trade floor (TEST 0192).** `consistent_annual_return` gains `year_gate = clamp(min over calendar-year buckets of
+structures opened / (12 x the fraction of a year the bucket covers), 0, 1)`, a soft factor on a positive base; results carry
+`fitness_year_gate` and `trades_by_year`. Reason: FMPRating S2/S6 genomes that scored well on 2022-2023 opened ZERO trades in the
+2024 test year. Related: the stress pass now keeps the unstressed run's year buckets (TEST 0196, `68a3bb2d`; before it a zero-length
+bucket divided by zero and a year could vanish silently).
+
+**Why the classic lanes run ONE ruleset and only S8/S9 split** (**operator record 2026-11-11**: DeterministicScorer S1 large, train
+2020-01-02..2023-12-31, population 150, 8 generations; no committed script or plan records the measurement):
+
+| Arm | Fitness | Return | Max drawdown | 2024 out-of-sample, top-3 genomes |
+|---|---|---|---|---|
+| `all` | 4.23 | +52% | -12.7% | -5.5 / +15.6 / -9.8% (failed) |
+| single ruleset | 3.45 | +43% | -13.6% | +20.7 / +22.3 / +21.4% |
+| `context` | 2.74 | +29% | -8.6% | +2.3 / +17.7 / +6.7% |
+| `entry` | 1.93 | +35% | -16.0% | +30.3 / +1.6 / +24.7% |
+
+Limits: one expert, three genomes per arm, and 2024 was an up year. The highest in-sample fitness (`all`) did not survive out of
+sample, hence the single ruleset for the classic lanes and the split kept only in the late, vetoable S8/S9 cells.
+
+**`strategy_plan.json` and regeneration.** `docs/strategy_research/atr_grid/strategy_plan.json` lists each expert's strategies; its
+`late_strategies` block (`S8` and `S9` -> DeterministicScorer, FMPRating) was **added by hand** in `d0d73af7`.
+`tools/strategy_research/atr_grid/select_strategies.py` writes only `experts` and `evidence`, so **regenerating the plan drops
+`late_strategies`**, and `--late-strategy` then refuses ("has no 'late_strategies' section"). Re-add the block after any
+regeneration and commit it.
+
+**Monitoring.** `bash tools/grid_goal2027.sh status [-v]` (alive?, current step, the grid summary); reports under
+`reports/goal2027_wf/` (`summary.md`, per cell `report.md`); `tools/report_grid_results.py` for the economics. `stop` stops the
+wrapper, the driver and the optimize processes in that order (a killed driver would let its wrapper start the next step), then the
+unit; a job stopped mid-way resumes from its last completed generation with the same name and gene space. A wf3 interrupted in
+phase A must COMPLETE before January's data replaces phase A's, or be deleted and retrained. `tools/merge_remote_test_db.py` merges
+a remote master's test DB into the local one (ids remapped, incremental).
+
+### 5.7 Option stage 2: the style jobs (O_STYLE x DeterministicScorer, 750 names)
+
+Plans: [plans/2026-09-25-option-stage2-plan.md](plans/2026-09-25-option-stage2-plan.md) (styles, run order),
+[plans/2026-11-04-stage2-jobA-seeding-and-gate-counter.md](plans/2026-11-04-stage2-jobA-seeding-and-gate-counter.md) (seed bundles,
+the per-gate counter) and [plans/2026-11-06-structure-share-condition-design.md](plans/2026-11-06-structure-share-condition-design.md) (+ `-plan.md`).
+The data is 4.4 (750 names, ThetaData, Alpaca history); the market-condition digests are the stage-2 row of 4.3. A style job is
+`ba2-test optimize --strategy O_STYLE --style-config tools/option_styles.stage2.json --style <name> --seed-population <bundle> ...`:
+ONE job evolves a book of several option structures ("members") under one risk block, with member order as precedence (first
+passing entry rule wins, one structure per underlying).
+
+**Styles** (`tools/option_styles.stage2.json`, schema 1; the file's own `status` says approved or draft):
+
+| Style | Status | Members in precedence order | Share cap |
+|---|---|---|---|
+| `mid` | approved | O_STRG/O_STRD (joint), O_BULLCS, O_BF, O_LC (job A) | none |
+| `mid_share` | draft (owner 2026-11-11) | `mid` verbatim | style-level 10..60 step 10 on every member, the LAST leaf of each entry rule |
+| `premium` | approved | O_WHEEL, O_CSP, O_BULLPS, O_JL, O_RS, O_CC, O_PP, O_IC (job P) | none |
+| `premium_stop` | draft (owner 2026-11-11) | `premium`, plus the three guarantees below | style 10..60; wheel 30..60; O_CC / O_PP own band 10..60 (246 genes) |
+| `long` | approved | O_CBS, O_LEAP, O_PMCC, O_CONVEX (job C) | style 20..60 step 10 |
+| `long10k` | draft (owner 2026-11-08) | O_LC, O_BULLCS, O_CONVEX, O_LEAP, for a $10k account (job L10) | style 20..80 step 10 |
+
+The member fields added on 2026-11-11 (commits `50430795`, `6522ac56`, `2c933332`; validated loudly at load, absent from every
+earlier style, whose rules and gene space are pinned by a fingerprint golden): `mandatory_exits` (named exit rules ALWAYS ON, no
+on/off gene, threshold still searched), `mandatory_entry` (entry rule always on, its gates still searched) and a per-member
+`structure_share` band overriding the style-level one. **`premium_stop`** = `premium` plus: (1) the premium-based loss exit `opt_sl`
+(close when `profit_loss_percent` < X, X searched -200..-50 step 25, i.e. 0.5x to 2x the credit) mandatory for O_WHEEL, O_CSP, O_RS
+and O_JL, the members that post full or near-full collateral on a short put; (2) the wheel entry mandatory; (3) a share gene on every
+member. **`structure_share`** passes while `member committed capital / sleeve equity` is below X (open option structures plus the
+stock lots the member opened at cost, wheel-assigned lots excluded); for option members it is checked before an entry, so a member
+can overshoot by one entry. For the stock-entry members O_CC and O_PP an equity entry is a quantity-0 candidate until the risk manager
+sizes the batch, so the rule-time leaf cannot see same-cycle candidates: the cap is ALSO enforced inside
+`TradeRiskManagement._calculate_order_quantities`, the one sizing loop live and backtest share (room = cap x sleeve equity - the
+member's committed capital - what the pass already granted it; the entry is clamped to the room in whole lots or refused, logged
+and recorded as binding `member_share`). It is opt-in: only a candidate carrying `member_share_cap` is touched (ba2_common
+2026.11.00050, APP 2026.11.1283). Why: in an earlier $50k run the covered-call member bought stock 139 times (the style's own note).
+
+**Seed bundles.** Generation 0 is seeded from stage-1 / stage-1.5 winners so the search starts from known behaviour. A POLICY
+(`tools/stage2_seed_policy.job<X>.json`: which optimization id or backtest id and which behaviour-distinct rank feeds which member,
+`fill` values, the shared genes) is resolved into a BUNDLE by a READ-ONLY extraction from the test DB (`mode=ro`; refuses a source
+job still running unless `--allow-running`); exit 2 on a refusal. The bundle names below are the ones the grid host used:
+
+```bash
+DB=~/Documents/ba2/test/dl_forecasting.db
+python tools/build_style_seed_bundle.py --policy tools/stage2_seed_policy.jobA.json      --out bundle_jobA.json      --db $DB   # style mid
+python tools/build_style_seed_bundle.py --policy tools/stage2_seed_policy.jobP.json      --out bundle_jobP.json      --db $DB   # style premium
+python tools/build_style_seed_bundle.py --policy tools/stage2_seed_policy.jobC.json      --out bundle_jobC.json      --db $DB   # style long
+python tools/build_style_seed_bundle.py --policy tools/stage2_seed_policy.jobL10.json    --out bundle_jobL10.json    --db $DB   # style long10k
+python tools/build_style_seed_bundle.py --policy tools/stage2_seed_policy.jobPstop.json  --out bundle_jobPstop.json  --db $DB   # style premium_stop
+python tools/build_style_seed_bundle.py --policy tools/stage2_seed_policy.jobAshare.json --out bundle_jobAshare.json --db $DB   # style mid_share
+```
+
+`jobPstop` and `jobAshare` (2026-11-11) re-use jobP's and jobA's individuals unchanged, with the style swapped; the new style's
+mandatory exits are folded in by the policy's `mandatory` entry (a retired stage-1 toggle that was ON keeps its threshold, one that
+was OFF becomes the off value), and seeded members start at the loosest share (fill 60, since the stage-1 sources had no cap; in `jobPstop` a seed that does not
+contribute the wheel sets the wheel's share to 30, the tightest, because the wheel is always on). Both files are DRAFTS awaiting
+the owner. **The policies name stage-1 / 1.5 optimization ids that exist only in the test DB** that ran
+them: a bundle is not reproducible from the repository alone (carry those rows with `ba2_cache_export.py --scope bt-ga`, 4.5).
+`optimize --seed-population BUNDLE` translates every seed into the style's genes, completes it (authored defaults, policy fills,
+clamps) and checks it with the GA's own strict encoder before any row is written (it refuses a bundle built for another style);
+`--seed-check-only` runs that and exits 0 without writing a Strategy or an optimization row.
+
+**The launch is `tools/option_style_job.sh`** (committed 2026-11-11; it is the host script of the 2026-11-05..08 jobs, with the host
+paths turned into environment variables whose defaults are the remote227 values, so the behaviour is unchanged):
+
+```bash
+bash tools/option_style_job.sh <style> <name-suffix> <bundle> [extra optimize args ...]
+bash tools/option_style_job.sh premium_stop s3P20 bundle_jobPstop.json --estimates-source fmp --seed-check-only   # check first, writes nothing
+```
+
+It pins: `--strategy O_STYLE`, `DeterministicScorer`, 750 names (`tools/options_universe_stage2.txt`), 2020-01-02..2025-12-31, daily
+clock, `--initial-capital 20000` and `--equity-cap 20000`, population 200 x 30 generations (`--early-stop 5 --early-stop-min-rel
+0.01`, seed 42, elitism 10%, mutation 0.3), `--options-store thetadata --option-spread-model pow-2026-09-22`,
+`--ohlcv-history-source alpaca`, `--option-size-within-fill-volume`, `--benchmark-regime-gates`, both market-condition profiles on the
+digests of 4.3, `--profit-cap-pct 2000 --profit-share-cap-pct 25`, fitness `option_car_target_soft30`, trials on one remote worker
+(`--parallel 0 --worker remote227`). The **screener restriction** (backtest only): `--screener --screener-cap-band large
+--screener-universe-file tools/options_universe_stage2.txt` on the metric store `metric_store_alpaca_20261022` and daily panel
+`03d21a4a2f176c69`, cadence 7 days: the large band is cut to the option names BEFORE the `max_stocks` cut (a listed symbol the panel
+cannot select refuses the launch; the list and its sha256 are recorded on the run). Extra arguments go last and override. The FMP key
+is read from the master's test DB at start, never written anywhere; the job refuses to start unless
+`refresh_fred_cache.py --check-rate-window 2020-01-02 2025-12-31` passes. **`optimize` refuses a run that does not state
+`--estimates-source`**: since 2026-11-07 every job needs it in the extra arguments (`fmp` so far).
+
+**Fitness keys per job:** A, P, P50k and the two new $20k styles: `option_car_target_soft30` (the script default); C and the $20k
+redo: `option_long`; L10 and the $10k redo: `option_long_dd40_50` (drawdown free to 40%, 0 at 50%). The three families are mutually
+incomparable (6.3).
+
+**The 227 master pattern.** One master per data home on the grid host (own test DB: never two masters on one DB), run from a
+DETACHED checkout of the dev commit of record (`/home/debian/ba2-grid/repo`; never the fleet worker's tree under `/opt/ba2worker`, a
+worker re-sync git-pulls it, and never the owner PC's main clone), with the fleet venv's interpreter
+(`/opt/ba2worker/ba2-venvs/test/bin/python`; the host has no venv of its own) and the checkout put first on `PYTHONPATH`
+(`packages/common`, `providers`, `experts`, `testplatform/backend`, `testplatform`), so the editable finders of the fleet venv cannot
+load fleet code. `BT_MAX_TASKS_PER_CHILD=32`, `BA2_MAX_REMOTE_SLOTS` (default 24 here). Run it DETACHED: a systemd transient unit
+(`tools/grid_goal2027.sh start` shows the pattern: `systemd-run --unit ... -p MemoryMax=... -p User=...`; the stage-2 chains were
+started the same way with `--unit ba2-s3small` etc., **operator record 2026-11-11**) or `nohup setsid`. The 24 slots are the fleet
+worker's; a second master on another TEST version makes the worker re-sync back and forth, so run masters one after another.
+
+**Past jobs (operator record 2026-11-11).** All on 24 worker slots, all BEFORE the 1-contract floor was removed (TEST 0187) and the
+cap-drawdown stop (TEST 0199): A (style `mid`, started 2026-11-05, optimization 40), P (`premium`, opt 41, 8.5 h), P50k (`premium`
+at $50k initial capital and cap, opt 42, about 16 h), C (`long`, 4.5 h, `--fitness option_long --estimates-source fmp`, opt 43), L10
+(`long10k`, 7.5 h, `--fitness option_long_dd40_50 --estimates-source fmp --initial-capital 10000 --equity-cap 10000`, opt 44). The
+host chain scripts (A then P on 2026-11-05; C on 2026-11-07 after a relaunch, because a 12/yr trade floor refused every LEAPS seed;
+L10 on 2026-11-08) were one-line wrappers of the job script and are not committed: each is the command above with the style, suffix
+(`s2A`, `s2P`, `s2C`, `s2L10`), bundle (`bundle_jobA.json`, `jobP`, `jobC`, `jobL10`) and the extra arguments given here. The extra
+arguments of P50k are not recorded in the repository (**unverified**; `--initial-capital 50000 --equity-cap 50000` is what its
+description says).
+
+**TOP-N of a `--parallel 0` job.** Job A's TOP1/3/5 were dropped by the old shared 5,400 s bound and re-persisted by a one-off script.
+That is obsolete: since TEST 0170 / 0171 (2026-11-05, `482c1d1c`, `8eeeb987`) a job with `--parallel 0` and remote workers sends its
+TOP-N re-runs to the workers only, under their own bound `BT_TOPN_EXPORT_TIMEOUT_S` (default 14,400 s), and a remote attempt waits for
+the remaining bound instead of a fixed 1,800 s. The one-off driver (`rerun_topn.py`) is therefore not committed; for a row a job still
+lost, use `tools/recover_missing_topn.py <worker> <opt>:<ranks>` (its name in the matrix driver's header; not re-checked here).
+
+### 5.8 The small-account option chain (prepared, not launched)
+
+`tools/grid_option_small_accounts.sh` runs four `option_style_job.sh` jobs one after the other (owner decisions 2026-11-11): the
+$10k `long10k` redo of L10, the $20k `premium_stop`, the $20k `mid_share`, and the $20k `long` redo of C; the exact command of each
+is in its header. It differs from the 2026-11-05..08 jobs in three ways: the 1-contract floor is off (a contract the budget cannot
+afford is refused; the long-premium sizing gene widens to 1-15%), a capped run that gives back its whole cap is stopped as wiped out
+(TEST 0199), and the two new styles of 5.7. Pre-launch checklist: (1) the branch is on dev and the master checkout of the grid host
+is detached at that commit (TEST >= 0199, ba2_common >= 00050; the worker follows at pre-flight); (2) the goal2027 grid has ended or
+is on the same commit, because both use the one worker and a second TEST version makes it re-sync back and forth (the reason this
+chain is not launched now: **operator record 2026-11-11**); (3) the six bundles of 5.7 are built and uploaded; (4) every job passes
+`--seed-check-only` first. Its `premium_stop` and `mid_share` steps pass `--estimates-source fmp`, which the host's earlier draft of
+the chain omitted (that run would have been refused).
+
 ---
 
 ## 6. Reproducibility requirements
@@ -803,6 +1166,8 @@ recovers. So:
 | What | Where to read it |
 |---|---|
 | Commit | the dev SHA the run's checkout was on (for remote227 stage 1: job 1 on `3b3465c8`, TEST 0089; jobs 2-16 on `7fc918ee`, TEST 0092) |
+| goal2027 grid | dev `c96b00bd`, TEST 2026.11.0198, ba2_common 00048 for the 2026-11-11 15:11 UTC restart (**operator record 2026-11-11**); a grid keeps that checkout until it ends: never merge into it or bump it (5.5) |
+| Stage-2 style jobs | the detached checkout of the grid host at the dev commit of record; the small-account chain needs TEST >= 0199 and ba2_common >= 00050 (5.8) |
 | `TEST_APP_VERSION` / `APP_VERSION` | `testplatform/version.py`, `ba2_trade_platform/version.py`; also on each row's config |
 | Launcher defaults | code constants such as the entry-cross band, `option_min_one_contract` and `option_fixed_settings` are part of the commit, not of the CLI |
 
@@ -814,8 +1179,12 @@ recovers. So:
   committed).
 - The same warmed cache: `ba2_cache_export.py` export/import (§4.5), or the §4 pipeline at the
   same code. The split-basis overrides and `ROOT_HISTORY` entries are code; see §6.1.
-- The options store (`--options-store thetadata`) on the command line, never only in the env:
-  distributed trials carry no environment.
+- The options store (`--options-store thetadata`, or `--option-history-source alphavantage`) on the command line, never only in the
+  env: distributed trials carry no environment.
+- The estimates source (`--estimates-source`, 4.7) and, for `alphavantage`, the `fmp_history/av_eps_consensus__*.json` and
+  `mc_stock_split__*.json` files of the symbols the run reads; the OHLCV history source and the Alpaca build id (4.0, 4.3).
+- For the stage-2 style jobs also the seed bundle (`policy_sha256` in it), the styles file and the screener restriction list: they
+  are recorded on the run (5.7).
 
 ### 6.3 Comparability boundaries: never compare across these
 
@@ -828,7 +1197,7 @@ recovers. So:
 | Robust fitness default ON, **2026-09-17** | Raw and robust scores are not comparable. Checkpoints record the setting. |
 | BT/live option parity, **2026-09-23** (`799663e7`) | New session clock, split basis and spread model `pow-2026-09-22` |
 | Option engine fixes, **2026-09-24/25** (`3b3465c8`, TEST 0089) | Split-crossing lots, DD refinement, option activity stepping, the <2-trade loophole. **Every option grid result before them is void.** |
-| Option fitness family | `option_consistent_annual_return`, `option_car_over_risk`, `option_car_target`, `option_car_target_soft30` and `option_convex` are mutually incomparable |
+| Option fitness family | `option_consistent_annual_return`, `option_car_over_risk`, `option_car_target`, `option_car_target_soft30`, `option_convex`, `option_long` and `option_long_dd40_50` are mutually incomparable |
 | FMPRating window | Starts 2022; never mix it with full-window rows in per-year comparisons |
 | OHLCV history source fmp -> alpaca, **2026-10-20** (§4.0) | Equity jobs stamp `ohlcv_history_source`; a row without the stamp ran on the FMP cache. Different price history, so never compare across it |
 | Robust x stress double count fixed, **2026-11-09** (TEST 0188) | With BOTH `robust_fitness` and `stress_spread_bps` on, the stressed re-score applied concentration × Monte Carlo itself and the outer adjustment applied them again. Fitness is now min(raw, stressed) × concentration × Monte Carlo × spread. Runs with both flags on are not comparable across it; runs with only one flag on are unchanged |
@@ -837,6 +1206,28 @@ recovers. So:
 | Long ITM single-leg option expiry at intrinsic, **2026-11-09** (`TEST 0189`) | A long ITM call or put without a combo settled at the expiry bar's premium close (floored at intrinsic, capped at spot/strike), so a print with time value left in it paid more than the option was worth at expiry. It now settles at intrinsic from the expiry close, the same formula the defined-risk combos use. Option runs that hold a long leg outside a defined-risk combo to expiry (long call/put, LEAPS, the long legs of straddles, strangles, jade lizards and ratio spreads) are not comparable across it; defined-risk combos, short legs and equity-only runs are unchanged |
 | Assignment liquidation pays fill costs, **2026-11-09** (`TEST 0189`) | The next-bar sale of stock from an assigned short put (or buy-back of short stock from an assigned naked call) filled at the raw open with no slippage, no spread and no commission, and its trade row skipped the commission. It now pays what an equity market fill of that side pays: `slippage_bps` plus half of `spread_bps`, adverse, and `commission_per_trade`, in cash and in the row. Option runs with short-option assignments that are not held (`hold_assigned_stock` off) are not comparable across it when any of those costs is non-zero; held assignments, zero-cost configs and equity-only runs are unchanged |
 | Entry fill bar tested against the stop/target, **2026-11-09** (`TEST 0190`) | An equity entry filled at the next bar's open, but its transaction was still WAITING when that bar's TP/SL check ran, and the next check read the bar after. So the bar the entry filled on was never tested: on the daily clock the whole first session, on the 5-minute clock one 5-minute bar. Live, the stop rests from the fill. The fill bar is now tested through the same bracket function (gap rule, stop wins when the bar spans both levels); results carry `fill_bar_exits`. Equity results before it are not comparable, daily clock most of all (measured on 20 symbols over 2024 with a -5%/+8% bracket: 53 of 427 entries left on their fill bar, return 40.7% -> 32.9%). On the 5-minute clock the same run changed by 0 trades. Option fills do not take this path and are unchanged; a stock entry in an option run that carries a stop/target (e.g. the `O_STK` arm) is covered |
+| Analyst-estimates look-ahead, **2026-11-07** (TEST 0172-0177, §4.7) | FMP's `/analyst-estimates` holds only today's consensus; a historical read saw later revisions. The price-target methods `forward` and `trailing` now refuse in a backtest, `reported` / `reported_2y` are point-in-time, `consensus` exists only on `--estimates-source alphavantage` runs, and every job states its source (`-estalphavantage` in the name, `fmp` keeps the legacy name). Results before it of experts that read estimates (FactorRanker SUE; the DS, EarningsDrift, InsiderClusterBuy and Senate price-target model) are not comparable, nor are two runs on different sources |
+| Price-target split basis, grades knowability, earnings-date horizon, **2026-11-07** (`91e6f088`) | Every price-target consumer reads `adjPriceTarget` (rows without it are skipped and logged; the live FMPRating consensus is rebuilt from dated rows by the same function as the backtest), FMPRating applies `published_known` on the intraday clock, and `days_to_earnings` / FMPEarningsEvent see a report date only within 30 days. FMPRating, the DS analyst section and FMPEarningsEvent results before it are not comparable (its commit message gives no TEST number) |
+| Senate disclosures, **2026-11-08** (TEST 0181) | House-latest was capped at 100 pages x 250 rows (back to about 2023-05): older House disclosures were silently missing from every Senate backtest. The prewarm now keeps a trader roster and backfills the pre-cap disclosures. **Senate results before it are void** (2020-2023 House disclosures are now included); a Senate cache warmed before it is incomplete (4.1) |
+| Screener panel exclusions ETHM / MMTXU / SATS, **2026-11-08** (TEST 0186) | Three stale-listed names (bars end in 2026 H1) left the screener universe; a screener run that could pick them is not identical across it (small) |
+| 1-contract floor OFF, **2026-11-09** (TEST 0187) | Until then the launcher authored `option_min_one_contract=True` on every entry except `O_CONVEX*`: a sizing budget that rounded to 0 contracts bought 1 up to the per-instrument cap (live: one floored MU bull call spread took 39% of the instrument's equity). Now an unaffordable contract is refused and the 5% sizing band widened 1-10 -> 1-15. Every option grid job launched before it (stage 1, 1.5 and the stage-2 jobs A, P, P50k, C, L10) is not comparable with one after it; a stored row that carries the key explicitly keeps it |
+| Fitness metrics `option_long` (TEST 0174, 2026-11-07) and `option_long_dd40_50` | New metrics for long option books (drawdown free to 25% / dead at 60%, and free to 40% / dead at 50%); incomparable with each other and with every other option metric (the family row above) |
+| Per-calendar-year trade floor, **2026-11-10** (TEST 0192) | `consistent_annual_return` gained `year_gate` (min over calendar-year buckets of structures opened / (12 x fraction of a year), a soft factor on a positive base). A genome that went quiet for a whole year is now cut. Every `consistent_annual_return` score, equity and option, before it is not comparable with one after it (rankings within one run are); rows carry `fitness_year_gate` / `trades_by_year` only after it |
+| Pullback leaves and PullbackReversion cadence, **2026-11-10/11** (TEST 0193, 0194, 0195) | TEST 0192 built the pullback entry gate as four ANDed RSI leaves; TEST 0193 replaced them with one `pb-rsi` leaf with a searched period (different gene space: a job built on 0192 does not resume). PullbackReversion in goal2027 scanned weekly with weekday genes until 0194 (11 of 11 smoke genomes opened nothing over 2022-2023); it now scans every weekday. 0195: a symbol with no bar on SPY's last session is skipped under `sma200_and_spy` instead of aborting the run |
+| Equity-cap wipe-out stop, **2026-11-11** (TEST 0199, `6acca14d`) | With `--equity-cap`, a run whose cap-denominated drawdown (cumulative real P&L down from its peak, divided by the cap) reaches 100% stops and is scored wiped out (`account_wiped_out_reason = equity_cap_drawdown`, `account_wiped_out_date`); `consistent_annual_return` returns the wipe-out sentinel at a measured drawdown >= 100%, checked first (it used to cost only `dd_guard`). Capped results before and after TEST 0199 are not comparable (every stage-2 style job was capped) |
+| Alpha Vantage option store vs ThetaData (§4.6) | `--option-history-source alphavantage` is a different store (close-only OHLC, AV greeks, `-optalphavantage` in matrix job names); never compare a job on it with a ThetaData job before the close/quote agreement sample is done |
+
+**Fixes of 2026-11-09..11 that are NOT result boundaries** (listed so nobody searches for them). Live and broker paths, no
+backtest effect expected (not measured here; their package minimums were raised conservatively): breached-stop close never
+oversells and replacement stops keep their size (`4427249e`, `5c0d97cd`; `BacktestAccount` has its own `submit_order`), a covered
+call suspends the platform's own resting stop on the pledged shares (`ae5af819`; the backtest already did, `_pledged_share_lock`),
+the allocator freeze (APP 1280). Performance only: the per-session memo of finished-history measures (TEST 0197; live is never
+memoised). Opt-in features with new names, so they cannot silently mix: `--regime-split-entry`, `--market-exit rsi,spy`, S8/S9,
+`--pullback-gates`, the down-trend overlay (default off), style `mandatory_exits` / `mandatory_entry` / `structure_share` (the
+share condition itself was GA-neutral, TEST 0172). **One minimum to check:** `ba2_common` is at 2026.11.00050 but
+`testplatform/required_package_versions.py` asks for 00049; the 00050 change (the share cap in the shared equity sizing pass)
+touches a candidate only when it carries `member_share_cap`, i.e. only `premium_stop` jobs, so an older worker would size those
+differently. Raise the minimum to 00050 before the first `premium_stop` job (CLAUDE.md "Versioning").
 
 ### 6.4 Determinism caveats
 
@@ -896,7 +1287,10 @@ drawdown curve and every metric, compared as canonical JSON with only run-clock 
 | One backtest | equity: minutes (typical trial ~600 s, range 200-6,400 s); option stage-1 trial: ~16-19 min (**estimate**) | §5.1 |
 | Equity grid goal2020 (45 jobs, remote worker) | **5-7 days** (estimate from the measured job 1); local-only ~2.5x | goal2020 runbook |
 | Option stage 1 (16 jobs, 28 slots, 97 names) | **~2-10 weeks** (**estimate**, §5.3) | measured pace 80-180 min/gen |
-| Option stage 2 (753 names) | **Not measured. A pilot is required** (1 generation, pop 28, 2023-2025). Rough estimate: **1-3 weeks per style job**, ~8x the per-trial cost of 97 names; 2-3 style jobs in sequence. | stage-2 plan §4 |
+| Option stage 2 (750 names), one style job (population 200, up to 30 generations, 24 slots) | **Measured (operator record 2026-11-11): 4.5 h (C), 7.5 h (L10), 8.5 h (P), about 16 h (P50k)**; A's duration is not recorded here. This replaces the plan's earlier estimate of 1-3 weeks per job. For the small-account chain (L10 + premium + mid + C redo) the measured jobs sum to 20-36 h without the mid-style job, whose duration is not recorded here (**estimate**; the new floor and wipe-out rules can change the pace). | §5.7, stage-2 plan §4 |
+| Alpha Vantage analyst estimates, 6,416 symbols | **~3 h** at the tool's 70 calls/minute cap (**estimate**, `tools/backfill_av_estimates.py` pacing constant) | §4.7 |
+| Alpha Vantage option store, 856 names x 1,722 sessions | **13.7-17.1 days** at 75 to 60 calls/minute (**estimate**, §4.6); the running download is about 14 days in total (**operator record 2026-11-11**) | §4.6 |
+| Equity grid goal2027 (47 cells, remote227, 28 slots) | **Not measured.** The design estimated about 10 weeks for 36 cells at population 200, "off by 2x either way"; the restart has more cells and population 300 (about 1.5x per job by the design's own figure). No duration of the restarted grid is recorded in the repository. | §5.6, design 4.1 |
 
 ---
 
@@ -907,8 +1301,14 @@ drawdown curve and every metric, compared as canonical JSON with only run-clock 
 | [RUNBOOK-goal2020-grid.md](RUNBOOK-goal2020-grid.md) | Equity grid operations, the market-condition store, remote227 traps, backups |
 | `tools/stage1_run.sh` header | Option stage-1 operations |
 | `tools/run_options_matrix.py` header | Option grid operator checklist, discovery naming |
-| RUNBOOK-option-universe-data.md (branch `data/stage2-universe-repair`) | Option universe data pipeline |
-| `docs/plans/2026-09-25-option-stage2-plan.md` and `-build.md` (branch `plan/option-stage2`) | Stage 2 |
+| [RUNBOOK-option-universe-data.md](RUNBOOK-option-universe-data.md) | Option universe data pipeline |
+| [plans/2026-09-25-option-stage2-plan.md](plans/2026-09-25-option-stage2-plan.md) and [`-build.md`](plans/2026-09-25-option-stage2-build.md) | Stage 2 |
+| [plans/2026-11-04-stage2-jobA-seeding-and-gate-counter.md](plans/2026-11-04-stage2-jobA-seeding-and-gate-counter.md), [plans/2026-11-06-structure-share-condition-design.md](plans/2026-11-06-structure-share-condition-design.md) | Seed bundles, the per-gate counter, the structure-share condition (§5.7) |
+| `tools/option_style_job.sh`, `tools/grid_option_small_accounts.sh` headers | The stage-2 style job and the small-account chain (§5.7, §5.8) |
+| [plans/2026-10-25-goal2027-grid-design.md](plans/2026-10-25-goal2027-grid-design.md), [plans/2026-11-02-goal2027-two-phase-walk-forward.md](plans/2026-11-02-goal2027-two-phase-walk-forward.md), [plans/2026-11-10-goal2027-pullback-downmarket-design.md](plans/2026-11-10-goal2027-pullback-downmarket-design.md) | The goal2027 stock grid (§5.6) |
+| `tools/grid_goal2027.sh` (header is older than the code: read `ALL_STEPS`), `tools/run_walk_forward.py` header | goal2027 operations, standalone walk-forward |
+| `tools/backfill_av_estimates.py`, `ba2_common/core/estimates_pit.py` docstrings | Alpha Vantage estimates and the point-in-time rules (§4.7) |
+| `tools/download_av_option_chains.py` docstring, `ba2_providers/options/alphavantage.py` | Alpha Vantage option store, ledger and layout (§4.6) |
 | [docs/superpowers/specs/2026-08-27-option-ga-grid-design.md](superpowers/specs/2026-08-27-option-ga-grid-design.md) | Option grid design (stages, fitness, universe) |
 | [docs/plans/2026-09-14-shared-arrays-across-workers.md](plans/2026-09-14-shared-arrays-across-workers.md) | Derived cache, prewarm, parity tool |
 | [docs/plans/2026-09-24-option-bt-engine-bug-fixes.md](plans/2026-09-24-option-bt-engine-bug-fixes.md) | The engine fixes that voided earlier option results |
