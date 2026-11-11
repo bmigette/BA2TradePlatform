@@ -439,3 +439,67 @@ def test_a_premium_stop_backtest_exports_the_stop_rule_enabled():
         assert not r.get("toggle_optimize") and not r.get("toggleOptimize")
         leaf = next(c for c in r["conditions"]["conditions"] if c["field"] == "profit_loss_percent")
         assert (leaf.get("comparison") or leaf.get("op")) == "<"
+
+
+# ------------------------------------------------------------ mid_share (mid + a share cap on every member)
+_POLICY_A = _ROOT / "tools/stage2_seed_policy.jobA.json"
+_POLICY_ASHARE = _ROOT / "tools/stage2_seed_policy.jobAshare.json"
+MID_MEMBERS = ["O_STRG", "O_STRD", "O_BULLCS", "O_BF", "O_LC"]
+
+
+def test_mid_share_is_mid_plus_a_style_level_share_band():
+    mid, ms = _style("mid"), _style("mid_share")
+    assert ms["status"] == "draft"
+    assert ms["structure_share"] == {"min": 10, "max": 60, "step": 10}
+    assert "structure_share" not in mid
+    for field in ("price_cap_policy", "risk", "members"):
+        assert ms[field] == mid[field], field
+
+
+def test_mid_is_byte_identical_to_the_committed_text():
+    import subprocess
+
+    old = subprocess.run(["git", "show", "6acca14d:tools/option_styles.stage2.json"], cwd=_ROOT,
+                         capture_output=True, check=True).stdout.decode("utf-8")
+    new = Path(_STAGE2).read_text(encoding="utf-8")
+
+    def block(t, nxt):
+        a = t.index('    "mid": {')
+        return t[a:t.index(nxt, a)]
+    assert block(old, '    "premium": {') == block(new, '    "mid_share": {')
+
+
+def test_mid_share_adds_exactly_one_share_gene_per_member_including_the_joint_members():
+    _, mid = build(_STAGE2, "mid")
+    strat, ms = build(_STAGE2, "mid_share")
+    assert set(ms) - set(mid) == {f"cond:{m.lower()}-structure_share:value" for m in MID_MEMBERS}
+    assert not set(mid) - set(ms)
+    assert (len(mid), len(ms)) == (145, 150)
+    for k in set(ms) - set(mid):
+        assert (ms[k]["min"], ms[k]["max"], ms[k]["step"]) == (10, 60, 10), k
+    # every entry rule of every member -- the joint members O_STRG / O_STRD have a hold and a
+    # low_confidence rule -- ends in the share leaf and its action carries the member tag the
+    # condition reads (entry_tag_of_actions refuses disagreeing tags)
+    by_member = {}
+    for r in strat.entry_rules:
+        member = next(m for m in MID_MEMBERS if r["id"].startswith(m.lower() + "-"))
+        assert _fields(r)[-1] == "structure_share", r["id"]
+        tags = {a["option_entry_tag"] for a in r["actions"]}
+        assert tags == {L._STYLE_MEMBER_TAGS[member]}, r["id"]
+        by_member.setdefault(member, []).append(r["id"])
+    assert set(by_member) == set(MID_MEMBERS)
+    assert len(by_member["O_STRG"]) == len(by_member["O_STRD"]) == 2
+
+
+def test_the_ashare_policy_is_jobA_with_the_share_genes_filled_at_60():
+    p, q = json.loads(_POLICY_A.read_text()), json.loads(_POLICY_ASHARE.read_text())
+    assert (p["style"], q["style"]) == ("mid", "mid_share")
+    assert q["fill"] == {**p["fill"], "cond:*-structure_share:value": 60}
+    assert q["individuals"] == p["individuals"] and len(q["individuals"]) == 24
+    assert {k: v for k, v in q.items() if k not in ("style", "fill", "note")} == \
+        {k: v for k, v in p.items() if k not in ("style", "fill", "note", "individuals")} | {"individuals": p["individuals"]}
+
+
+def test_premium_stop_and_mid_share_are_fingerprinted_as_new_entries():
+    for name in ("mid_share", "premium_stop"):
+        assert f"tools/option_styles.stage2.json::{name}" in _GOLDEN
