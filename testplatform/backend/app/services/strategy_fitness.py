@@ -1558,6 +1558,16 @@ def _consistent_annual_return(results: dict) -> float:
     NOTE: the external ``fitness_trade_scale`` multiplier is intentionally NOT applied to this
     metric (compute_fitness returns before that block) — trade_gate replaces it.
     """
+    # --- wipe-out: a measured drawdown of 100% or more is terminal, checked FIRST ----------------
+    # Mirrors the option metrics. The engine's own stop (net liquidation <= 0, or a capped run
+    # losing the whole cap) sets account_wiped_out and compute_fitness returns before this, but
+    # the intraday drawdown refinement can measure a deeper drawdown than the daily snapshots
+    # did, so the measured figure is checked here too. Before 2026-11 this only cost dd_guard
+    # (x0.2 at 100%) instead of disqualifying.
+    dd = abs(float(results.get("max_drawdown") or 0.0))
+    if dd >= _CONVEX_WIPED_OUT_DD_PCT:
+        return WIPED_OUT_SENTINEL
+
     # --- base: (adjusted) annualized return, %/yr ---------------------------------------------
     if results.get("profit_cap_pct") or results.get("profit_share_cap_pct"):
         base = results.get("adjusted_annualized_return")
@@ -1616,7 +1626,6 @@ def _consistent_annual_return(results: dict) -> float:
     # `consistent_calmar` proposed in docs/plans/2026-07-29-regime-risk-scaling-overlay.md -- one
     # fix serves both and no second metric is needed. CAR fitness numbers from BEFORE this change
     # are NOT comparable with numbers after it; rankings within a single run still are.
-    dd = abs(float(results.get("max_drawdown") or 0.0))
     dd_guard = min(_CAR_DD_REFERENCE / max(dd, _CAR_DD_FLOOR), _CAR_DD_GUARD_MAX)
 
     # --- yearly consistency ----------------------------------------------------------------------

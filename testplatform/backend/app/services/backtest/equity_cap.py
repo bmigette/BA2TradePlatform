@@ -101,6 +101,26 @@ def scoring_curve(equity_curve: Sequence[Dict[str, Any]],
     return out
 
 
+#: A cap-denominated drawdown of this many percent is terminal: cumulative real-dollar P&L has
+#: fallen from its running peak by the whole cap ("a 10k cap with a 10k drawdown is dead").
+CAP_DRAWDOWN_KILL_PCT = 100.0
+
+
+def cap_drawdown_pct(pnl: float, peak_pnl: float, cap: float) -> float:
+    """One point of the cap-denominated drawdown, in percent (<= 0): ``(pnl - peak) / cap * 100``.
+
+    THE definition: ``capped_drawdown_curve`` (the reported curve) and
+    ``drawdown_reached_cap`` (the run-stopping rule) both call this, so what is reported and what
+    kills the run cannot drift apart.
+    """
+    return (float(pnl) - float(peak_pnl)) / float(cap) * 100.0
+
+
+def drawdown_reached_cap(pnl: float, peak_pnl: float, cap: float) -> bool:
+    """True when the drawdown from the running P&L peak is at least the whole cap."""
+    return cap_drawdown_pct(pnl, peak_pnl, cap) <= -CAP_DRAWDOWN_KILL_PCT
+
+
 def capped_drawdown_curve(equity_curve: Sequence[Dict[str, Any]],
                           *, cap: Optional[float]) -> List[Dict[str, Any]]:
     """Peak-to-trough on cumulative P&L, divided by the CAP.
@@ -122,5 +142,5 @@ def capped_drawdown_curve(equity_curve: Sequence[Dict[str, Any]],
     for pt in pts:
         pnl = float(pt["equity"]) - base
         peak_pnl = max(peak_pnl, pnl)
-        out.append({"date": pt["date"], "drawdown": (pnl - peak_pnl) / float(cap) * 100.0})
+        out.append({"date": pt["date"], "drawdown": cap_drawdown_pct(pnl, peak_pnl, cap)})
     return out
