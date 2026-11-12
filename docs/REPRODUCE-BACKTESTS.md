@@ -14,7 +14,8 @@ estimates), §4.6 (repair of a truncated option-download day), §5.6 (the goal20
 style jobs) and §5.8 (the small-account chain); §6.3 gained the boundaries from 2026-11-07 to 2026-11-11. A fact that
 exists only in the owner's or operator's records, not in the repository, is marked **operator record 2026-11-11**.
 Commands of §4.1, §4.2 and §5.3 now state `--estimates-source` (required since 2026-11-07, §4.7).
-2026-11-12: the `burst10k` style, its `jobBurst` seed policy and job 5 of the small-account chain (§5.7, §5.8).
+2026-11-12: the `burst10k` style, its `jobBurst` seed policy and job 5 of the small-account chain (§5.7, §5.8); the
+`wheel50k_ndx` style, `jobNdx`, the NASDAQ universe, the `ndx30` screen preset and job 6 (§5.7, §5.8).
 
 ---
 
@@ -25,7 +26,7 @@ Commands of §4.1, §4.2 and §5.3 now state `--estimates-source` (required sinc
 | Equity GA grid `goal2020` | 45 jobs, 2020-01-01..2025-12-31, scored on `consistent_annual_return` (status of 2026-09-26, not re-checked) | [RUNBOOK-goal2020-grid.md](RUNBOOK-goal2020-grid.md) |
 | Equity walk-forward grid `goal2027` | Restarted 2026-11-11 15:11 UTC on dev `c96b00bd`, 47 cells, remote227 (**operator record 2026-11-11**). Phase A (data to 2025-12-31); phase B waits for January 2027 data. The per-calendar-year trade floor, the SPY-regime split and the S8/S9 strategies are in this restart. Never compare its fitness with goal2020 rows. | §5.6, [plans/2026-10-25-goal2027-grid-design.md](plans/2026-10-25-goal2027-grid-design.md) |
 | Option stage 1 (`-st1fix`) | 16 DeterministicScorer jobs on 97 names on remote227 (status of 2026-09-26, not re-checked) | §5.3 below, `tools/stage1_run.sh` header |
-| Option stage 2 (style jobs, 750 names) | Five jobs finished on remote227: A (mid), P (premium), P50k (premium at $50k), C (long), L10 (long10k) (**operator record 2026-11-11**). All ran BEFORE the 1-contract floor was removed (TEST 0187) and before the cap-drawdown stop (TEST 0200): redo them on the current code. The small-account chain (premium_stop, mid_share, redo of L10 and C, and since 2026-11-12 the $10k burst10k) is prepared and NOT launched. | §5.7, §5.8, `docs/plans/2026-09-25-option-stage2-plan.md` |
+| Option stage 2 (style jobs, 750 names) | Five jobs finished on remote227: A (mid), P (premium), P50k (premium at $50k), C (long), L10 (long10k) (**operator record 2026-11-11**). All ran BEFORE the 1-contract floor was removed (TEST 0187) and before the cap-drawdown stop (TEST 0200): redo them on the current code. The small-account chain (premium_stop, mid_share, redo of L10 and C, and since 2026-11-12 the $10k burst10k and the $50k wheel50k_ndx) is prepared and NOT launched. | §5.7, §5.8, `docs/plans/2026-09-25-option-stage2-plan.md` |
 | Option data preparation | One-command pipeline `tools/prepare_option_universe.py` (merged) | §4.4, [RUNBOOK-option-universe-data.md](RUNBOOK-option-universe-data.md) |
 | Alpha Vantage option store | Download still running, about 14 days in total at the rate limit (**operator record 2026-11-11**) | §4.6 |
 | Alpha Vantage analyst estimates | Tool and `--estimates-source` flag merged 2026-11-07; the goal2027 restart uses `alphavantage` (**operator record 2026-11-11**) | §4.7 |
@@ -1054,6 +1055,7 @@ passing entry rule wins, one structure per underlying).
 | `long` | approved | O_CBS, O_LEAP, O_PMCC, O_CONVEX (job C) | style 20..60 step 10 |
 | `long10k` | draft (owner 2026-11-08) | O_LC, O_BULLCS, O_CONVEX, O_LEAP, for a $10k account (job L10) | style 20..80 step 10 |
 | `burst10k` | draft (owner idea 2026-11-12) | O_LC, O_BULLCS, short-dated momentum burst for a $10k account, exits always on (job Burst) | style 20..60 step 10 (68 genes without the job's gate flags) |
+| `wheel50k_ndx` | draft (owner 2026-11-12) | O_WHEEL, O_CSP: `premium_stop` reduced to the wheel family, $50k, 30 largest NASDAQ names (job Ndx) | wheel 30..60, CSP 10..60 step 10 (84 genes without the job's gate flags) |
 
 The member fields added on 2026-11-11 (commits `d8f51138`, `237bdc9c`, `66c769f0` after the 2026-11-12 rebase; validated loudly at load, absent from every
 earlier style, whose rules and gene space are pinned by a fingerprint golden): `mandatory_exits` (named exit rules ALWAYS ON, no
@@ -1088,6 +1090,33 @@ long-leg delta gene on the vertical, which does not exist); and a style can move
 are the authored ones (O_LC 0..8% OTM or delta 0.05..0.50). A **post-earnings** variant (enter after the print) is a possible second
 burst style, pending a check of earnings-date coverage on the option universe; it is not built.
 
+**`wheel50k_ndx`** (2026-11-12, owner-approved; job 6 of 5.8): a $50k cash-secured-put / wheel book on the 30 largest NASDAQ-listed
+names. `premium_stop` reduced to the wheel family: O_WHEEL first, then O_CSP; covered calls only as the wheel's own continuation
+after an assignment (its `cc_*` exit overlay), so O_CC / O_PP (which buy stock) and O_BULLPS, O_JL, O_RS, O_IC are left out (no
+style-format or seed-builder assumption needed them). Both members are premium_stop's verbatim: `opt_sl` mandatory on both (X searched
+-200..-50 step 25, 0.5x to 2x the credit), the wheel entry mandatory, the wheel's own share band 30..60 step 10; O_CSP takes the
+style-level band 10..60 step 10 (the mid_share convention); DTE window centre 12..30 step 2 (5..37 DTE) and `option_sizing` 5..100 step
+5; premium_stop's risk block. No price cap: the members' $100 `screener_gate_base` is read only by gate-only
+(`--screener-gate-store`) jobs, never by a `--screener` job, and the screen states no `price_max`; a put the account cannot secure is
+refused by sizing. **Universe and screen** (launch arguments, not style fields): `UFILE=tools/options_universe_nasdaq.txt` (201
+names; `--universe` and `--screener-universe-file`) and `SCREEN="--screen-preset ndx30"`, a FIXED screen added to the launcher's
+`_SCREEN_PRESETS` beside `xl` (the xl floors: cap >= $10B, price >= $10, volume >= 500k, float >= 10M; `max_stocks` 30,
+`sort_metric` market_cap; no screener genes): at each weekly scan the restricted list is ranked by market cap, point in time through
+the metric store, and cut to 30 (the restriction applies BEFORE the cut). Caveats: (a) the list is NASDAQ-listed large caps, a PROXY
+for the Nasdaq-100, because FMP's index-constituent endpoints are not in our plan (HTTP 402): 200 names of FMP's company-screener
+(exchange NASDAQ, cap > $10B, no ETFs or funds, retrieved 2026-11-12) plus GOOGL; (b) the exchange is as of 2026-11-12, so names that
+moved to NASDAQ in 2023-2025 (WMT, PLTR, LIN, SHOP) can be selected before they really listed there; (c) ten names had NO option data
+on 2026-11-12 and are being downloaded from Alpha Vantage: ADBE, CHTR, INTU, ISRG, ADP, REGN, VRTX, SNPS, CDNS, ATVI. **The job must
+not be launched before they are in the option store the job reads**, and that store is ThetaData (`--options-store thetadata` is
+pinned): an Alpha Vantage download lands in `AlphaVantageOptionsProvider/` (4.6), which this job does not read. Either the ten names
+are fetched into the ThetaData tree, or the job is moved to `--option-history-source alphavantage` once that store holds all 201
+names (a different result family, 6.3). The check is `tools/option_universe_preflight.py --universe-file
+tools/options_universe_nasdaq.txt --start 2020-01-02 --end 2025-12-31 --ohlcv-history-source alpaca --sections coverage --out ...`
+(cache-only): exit 0 = no blocking finding; the chain runs it and SKIPS job 6 otherwise. Run on the owner PC's cache on 2026-11-12 it
+exited 1 with 47 blocking findings: the ten names without a tree, and 37 names whose local partitions were fetched for 2025-06..12
+only (that cache is not the grid host's; the grid host's must be checked there). ATVI was delisted in 2023: the `--print-universe` dry
+run of the job shows whether the screener panel can select every listed name (a name it cannot select refuses the launch).
+
 **Seed bundles.** Generation 0 is seeded from stage-1 / stage-1.5 winners so the search starts from known behaviour. A POLICY
 (`tools/stage2_seed_policy.job<X>.json`: which optimization id or backtest id and which behaviour-distinct rank feeds which member,
 `fill` values, the shared genes) is resolved into a BUNDLE by a READ-ONLY extraction from the test DB (`mode=ro`; refuses a source
@@ -1102,6 +1131,7 @@ python tools/build_style_seed_bundle.py --policy tools/stage2_seed_policy.jobL10
 python tools/build_style_seed_bundle.py --policy tools/stage2_seed_policy.jobPstop.json  --out bundle_jobPstop.json  --db $DB   # style premium_stop
 python tools/build_style_seed_bundle.py --policy tools/stage2_seed_policy.jobAshare.json --out bundle_jobAshare.json --db $DB   # style mid_share
 python tools/build_style_seed_bundle.py --policy tools/stage2_seed_policy.jobBurst.json  --out bundle_jobBurst.json  --db $DB   # style burst10k
+python tools/build_style_seed_bundle.py --policy tools/stage2_seed_policy.jobNdx.json    --out bundle_jobNdx.json    --db $DB   # style wheel50k_ndx
 ```
 
 `jobPstop` and `jobAshare` (2026-11-11) re-use jobP's and jobA's individuals unchanged, with the style swapped; the new style's
@@ -1112,7 +1142,7 @@ the owner. `jobBurst` (2026-11-12, draft) seeds `burst10k` from the DS stage-1 w
 ranks 1-4 alone and together) plus six copies whose `set` turns the breakout (`close_vs_prior_high_20_atr` above 0) and
 vol-expansion (`underlying_realized_vol_ratio_5_20` above 1.0) gates on; each contribution folds the three stage-1 exit toggles
 (`opt_tp`, `opt_sl_ml`, `opt_time`) with the loosest burst level as the off value (200, 70, 7), and the stage-1 tenor, sizing and
-time-stop genes clamp into the burst bands. Its `set` keys exist only with the job's market-condition profiles on. **The policies name stage-1 / 1.5 optimization ids that exist only in the test DB** that ran
+time-stop genes clamp into the burst bands. Its `set` keys exist only with the job's market-condition profiles on. `jobNdx` (2026-11-12, draft) is jobPstop's WHEEL and CSP individuals (O_WHEEL opt 121, O_CSP opt 127, ranks 1-4 alone and together, the same `opt_sl` fold with off value -100, the SPY pullback gate set ON for the rank 1-2 CSP and combined seeds, a CSP-only seed setting the always-on wheel's share to 30) with jobPstop's fill; the stage-2 premium winners are NOT sources (a style genome carries member-namespaced, other members' and screener genes, which the seed translator refuses and the bundle tool cannot rename). **The policies name stage-1 / 1.5 optimization ids that exist only in the test DB** that ran
 them: a bundle is not reproducible from the repository alone (carry those rows with `ba2_cache_export.py --scope bt-ga`, 4.5).
 `optimize --seed-population BUNDLE` translates every seed into the style's genes, completes it (authored defaults, policy fills,
 clamps) and checks it with the GA's own strict encoder before any row is written (it refuses a bundle built for another style);
@@ -1124,6 +1154,8 @@ paths turned into environment variables whose defaults are the remote227 values,
 ```bash
 bash tools/option_style_job.sh <style> <name-suffix> <bundle> [extra optimize args ...]
 bash tools/option_style_job.sh premium_stop s3P20 bundle_jobPstop.json --estimates-source fmp --seed-check-only   # check first, writes nothing
+UFILE=tools/options_universe_nasdaq.txt SCREEN="--screen-preset ndx30" bash tools/option_style_job.sh wheel50k_ndx s3N50 bundle_jobNdx.json \
+    --estimates-source fmp --initial-capital 50000 --equity-cap 50000 --seed-check-only                         # job 6
 ```
 
 It pins: `--strategy O_STYLE`, `DeterministicScorer`, 750 names (`tools/options_universe_stage2.txt`), 2020-01-02..2025-12-31, daily
@@ -1134,12 +1166,12 @@ digests of 4.3, `--profit-cap-pct 2000 --profit-share-cap-pct 25`, fitness `opti
 (`--parallel 0 --worker remote227`). The **screener restriction** (backtest only): `--screener --screener-cap-band large
 --screener-universe-file tools/options_universe_stage2.txt` on the metric store `metric_store_alpaca_20261022` and daily panel
 `03d21a4a2f176c69`, cadence 7 days: the large band is cut to the option names BEFORE the `max_stocks` cut (a listed symbol the panel
-cannot select refuses the launch; the list and its sha256 are recorded on the run). Extra arguments go last and override. The FMP key
+cannot select refuses the launch; the list and its sha256 are recorded on the run). Two environment variables change the screen (2026-11-12, defaults unchanged): `UFILE` (the list, read with `#` comments skipped) and `SCREEN` (default `--screener-cap-band large`; job 6 passes `--screen-preset ndx30`). Extra arguments go last and override. The FMP key
 is read from the master's test DB at start, never written anywhere; the job refuses to start unless
 `refresh_fred_cache.py --check-rate-window 2020-01-02 2025-12-31` passes. **`optimize` refuses a run that does not state
 `--estimates-source`**: since 2026-11-07 every job needs it in the extra arguments (`fmp` so far).
 
-**Fitness keys per job:** A, P, P50k and the two new $20k styles: `option_car_target_soft30` (the script default); C and the $20k
+**Fitness keys per job:** A, P, P50k, the two new $20k styles and `wheel50k_ndx`: `option_car_target_soft30` (the script default); C and the $20k
 redo: `option_long`; L10, the $10k redo and `burst10k`: `option_long_dd40_50` (drawdown free to 40%, 0 at 50%). The three families are mutually
 incomparable (6.3).
 
@@ -1171,16 +1203,16 @@ lost, use `tools/recover_missing_topn.py <worker> <opt>:<ranks>` (its name in th
 
 ### 5.8 The small-account option chain (prepared, not launched)
 
-`tools/grid_option_small_accounts.sh` runs five `option_style_job.sh` jobs one after the other (owner decisions 2026-11-11, job 5
-added 2026-11-12): the $10k `long10k` redo of L10, the $20k `premium_stop`, the $20k `mid_share`, the $20k `long` redo of C, and the
+`tools/grid_option_small_accounts.sh` runs six `option_style_job.sh` jobs one after the other (owner decisions 2026-11-11, jobs 5
+and 6 added 2026-11-12): the $10k `long10k` redo of L10, the $20k `premium_stop`, the $20k `mid_share`, the $20k `long` redo of C, and the
 $10k `burst10k` (suffix `s3B10`, bundle `bundle_jobBurst.json`, the long10k flags: `--fitness option_long_dd40_50 --estimates-source
-fmp --initial-capital 10000 --equity-cap 10000`); the exact command of each is in its header. It differs from the 2026-11-05..08 jobs in three ways: the 1-contract floor is off (a contract the budget cannot
+fmp --initial-capital 10000 --equity-cap 10000`), and the $50k `wheel50k_ndx` (suffix `s3N50`, bundle `bundle_jobNdx.json`, `UFILE=$REPO/tools/options_universe_nasdaq.txt SCREEN="--screen-preset ndx30"`, `--estimates-source fmp --initial-capital 50000 --equity-cap 50000`, default fitness; it runs only after the coverage preflight of 5.7 passes, else it is SKIPPED and the status file says why); the exact command of each is in its header. It differs from the 2026-11-05..08 jobs in three ways: the 1-contract floor is off (a contract the budget cannot
 afford is refused; the long-premium sizing gene widens to 1-15%), a capped run that gives back its whole cap is stopped as wiped out
 (TEST 0200), and the new styles of 5.7. Pre-launch checklist: (1) the branch is on dev and the master checkout of the grid host
 is detached at that commit (TEST >= 0200, ba2_common >= 00051; the worker follows at pre-flight); (2) the goal2027 grid has ended or
 is on the same commit, because both use the one worker and a second TEST version makes it re-sync back and forth (the reason this
 chain is not launched now: **operator record 2026-11-11**); (3) the bundles of 5.7 the chain names (jobL10, jobPstop, jobAshare, jobC,
-jobBurst) are built and uploaded; (4) every job passes
+jobBurst, jobNdx) are built and uploaded; (4) every job passes
 `--seed-check-only` first. Its `premium_stop` and `mid_share` steps pass `--estimates-source fmp`, which the host's earlier draft of
 the chain omitted (that run would have been refused).
 
