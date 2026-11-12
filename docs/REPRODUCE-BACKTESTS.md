@@ -14,6 +14,7 @@ estimates), §4.6 (repair of a truncated option-download day), §5.6 (the goal20
 style jobs) and §5.8 (the small-account chain); §6.3 gained the boundaries from 2026-11-07 to 2026-11-11. A fact that
 exists only in the owner's or operator's records, not in the repository, is marked **operator record 2026-11-11**.
 Commands of §4.1, §4.2 and §5.3 now state `--estimates-source` (required since 2026-11-07, §4.7).
+2026-11-12: the `burst10k` style, its `jobBurst` seed policy and job 5 of the small-account chain (§5.7, §5.8).
 
 ---
 
@@ -24,7 +25,7 @@ Commands of §4.1, §4.2 and §5.3 now state `--estimates-source` (required sinc
 | Equity GA grid `goal2020` | 45 jobs, 2020-01-01..2025-12-31, scored on `consistent_annual_return` (status of 2026-09-26, not re-checked) | [RUNBOOK-goal2020-grid.md](RUNBOOK-goal2020-grid.md) |
 | Equity walk-forward grid `goal2027` | Restarted 2026-11-11 15:11 UTC on dev `c96b00bd`, 47 cells, remote227 (**operator record 2026-11-11**). Phase A (data to 2025-12-31); phase B waits for January 2027 data. The per-calendar-year trade floor, the SPY-regime split and the S8/S9 strategies are in this restart. Never compare its fitness with goal2020 rows. | §5.6, [plans/2026-10-25-goal2027-grid-design.md](plans/2026-10-25-goal2027-grid-design.md) |
 | Option stage 1 (`-st1fix`) | 16 DeterministicScorer jobs on 97 names on remote227 (status of 2026-09-26, not re-checked) | §5.3 below, `tools/stage1_run.sh` header |
-| Option stage 2 (style jobs, 750 names) | Five jobs finished on remote227: A (mid), P (premium), P50k (premium at $50k), C (long), L10 (long10k) (**operator record 2026-11-11**). All ran BEFORE the 1-contract floor was removed (TEST 0187) and before the cap-drawdown stop (TEST 0199): redo them on the current code. The small-account chain (premium_stop, mid_share, redo of L10 and C) is prepared and NOT launched. | §5.7, §5.8, `docs/plans/2026-09-25-option-stage2-plan.md` |
+| Option stage 2 (style jobs, 750 names) | Five jobs finished on remote227: A (mid), P (premium), P50k (premium at $50k), C (long), L10 (long10k) (**operator record 2026-11-11**). All ran BEFORE the 1-contract floor was removed (TEST 0187) and before the cap-drawdown stop (TEST 0199): redo them on the current code. The small-account chain (premium_stop, mid_share, redo of L10 and C, and since 2026-11-12 the $10k burst10k) is prepared and NOT launched. | §5.7, §5.8, `docs/plans/2026-09-25-option-stage2-plan.md` |
 | Option data preparation | One-command pipeline `tools/prepare_option_universe.py` (merged) | §4.4, [RUNBOOK-option-universe-data.md](RUNBOOK-option-universe-data.md) |
 | Alpha Vantage option store | Download still running, about 14 days in total at the rate limit (**operator record 2026-11-11**) | §4.6 |
 | Alpha Vantage analyst estimates | Tool and `--estimates-source` flag merged 2026-11-07; the goal2027 restart uses `alphavantage` (**operator record 2026-11-11**) | §4.7 |
@@ -1052,6 +1053,7 @@ passing entry rule wins, one structure per underlying).
 | `premium_stop` | draft (owner 2026-11-11) | `premium`, plus the three guarantees below | style 10..60; wheel 30..60; O_CC / O_PP own band 10..60 (246 genes) |
 | `long` | approved | O_CBS, O_LEAP, O_PMCC, O_CONVEX (job C) | style 20..60 step 10 |
 | `long10k` | draft (owner 2026-11-08) | O_LC, O_BULLCS, O_CONVEX, O_LEAP, for a $10k account (job L10) | style 20..80 step 10 |
+| `burst10k` | draft (owner idea 2026-11-12) | O_LC, O_BULLCS, short-dated momentum burst for a $10k account, exits always on (job Burst) | style 20..60 step 10 (68 genes without the job's gate flags) |
 
 The member fields added on 2026-11-11 (commits `50430795`, `6522ac56`, `2c933332`; validated loudly at load, absent from every
 earlier style, whose rules and gene space are pinned by a fingerprint golden): `mandatory_exits` (named exit rules ALWAYS ON, no
@@ -1068,6 +1070,24 @@ member's committed capital - what the pass already granted it; the entry is clam
 and recorded as binding `member_share`). It is opt-in: only a candidate carrying `member_share_cap` is touched (ba2_common
 2026.11.00050, APP 2026.11.1283). Why: in an earlier $50k run the covered-call member bought stock 139 times (the style's own note).
 
+**`burst10k`** (2026-11-12, pure configuration, no engine change): a $10k momentum-burst book, short-dated, high reward-to-risk,
+quick exits. Members O_LC then O_BULLCS (existing structures). DTE: `action_overrides` author the window 7..21 and search its centre
+14..18 step 2; the decode keeps a half-width of at least 7, so the window is 7..21, 9..23 or 11..25 and never starts below 7 (daily
+bars cannot represent shorter tenors). Sizing: `option_sizing` 3..5 step 1 (% of equity per structure). Exits, ALWAYS ON on both
+members (`mandatory_exits`): `opt_tp` (`profit_loss_percent` > X, X 60..200 step 20 % of the premium), `opt_sl_ml`
+(`loss_pct_of_max_loss` > X, X 30..70 step 5: for a debit structure the measured max loss is the debit paid, so this IS the
+premium-based loss exit; `opt_sl` exists only on credit members) and `opt_time` (`days_opened` > X, X 3..7 step 1, calendar days);
+the levels are set with `exit_overrides`. `opt_dte` keeps its on/off gene with its band moved to 0..6 step 3, so it can never close
+a fresh 7+ DTE entry at once. Entry: each member's own gates (signal, confidence, iv_rank, ...) plus the market-condition leaves of
+the job's two profiles, all searched: `close_vs_prior_high_20_atr` (breakout), `underlying_realized_vol_ratio_5_20`,
+`underlying_trend_slope_50_atr14`, `structure_state` and the rest. Concurrency: `max_concurrent_structures` fixed 10, a
+`structure_share` gene per member 20..60 step 10, `max_deployment_pct` 20..60, per-instrument cap 5..15. Two limits of the existing
+members, recorded in the style note and NOT worked around: O_BULLCS selects both legs from ONE strike target (percent OTM 0..6 or one
+delta), so its short leg is the adjacent listed strike, not 5-10% above the long leg (a wide spread needs a per-leg percent or
+long-leg delta gene on the vertical, which does not exist); and a style can move only the DTE and sizing bands, so the strike bands
+are the authored ones (O_LC 0..8% OTM or delta 0.05..0.50). A **post-earnings** variant (enter after the print) is a possible second
+burst style, pending a check of earnings-date coverage on the option universe; it is not built.
+
 **Seed bundles.** Generation 0 is seeded from stage-1 / stage-1.5 winners so the search starts from known behaviour. A POLICY
 (`tools/stage2_seed_policy.job<X>.json`: which optimization id or backtest id and which behaviour-distinct rank feeds which member,
 `fill` values, the shared genes) is resolved into a BUNDLE by a READ-ONLY extraction from the test DB (`mode=ro`; refuses a source
@@ -1081,13 +1101,18 @@ python tools/build_style_seed_bundle.py --policy tools/stage2_seed_policy.jobC.j
 python tools/build_style_seed_bundle.py --policy tools/stage2_seed_policy.jobL10.json    --out bundle_jobL10.json    --db $DB   # style long10k
 python tools/build_style_seed_bundle.py --policy tools/stage2_seed_policy.jobPstop.json  --out bundle_jobPstop.json  --db $DB   # style premium_stop
 python tools/build_style_seed_bundle.py --policy tools/stage2_seed_policy.jobAshare.json --out bundle_jobAshare.json --db $DB   # style mid_share
+python tools/build_style_seed_bundle.py --policy tools/stage2_seed_policy.jobBurst.json  --out bundle_jobBurst.json  --db $DB   # style burst10k
 ```
 
 `jobPstop` and `jobAshare` (2026-11-11) re-use jobP's and jobA's individuals unchanged, with the style swapped; the new style's
 mandatory exits are folded in by the policy's `mandatory` entry (a retired stage-1 toggle that was ON keeps its threshold, one that
 was OFF becomes the off value), and seeded members start at the loosest share (fill 60, since the stage-1 sources had no cap; in `jobPstop` a seed that does not
 contribute the wheel sets the wheel's share to 30, the tightest, because the wheel is always on). Both files are DRAFTS awaiting
-the owner. **The policies name stage-1 / 1.5 optimization ids that exist only in the test DB** that ran
+the owner. `jobBurst` (2026-11-12, draft) seeds `burst10k` from the DS stage-1 winners job L10 used (O_LC opt 117, O_BULLCS opt 119;
+ranks 1-4 alone and together) plus six copies whose `set` turns the breakout (`close_vs_prior_high_20_atr` above 0) and
+vol-expansion (`underlying_realized_vol_ratio_5_20` above 1.0) gates on; each contribution folds the three stage-1 exit toggles
+(`opt_tp`, `opt_sl_ml`, `opt_time`) with the loosest burst level as the off value (200, 70, 7), and the stage-1 tenor, sizing and
+time-stop genes clamp into the burst bands. Its `set` keys exist only with the job's market-condition profiles on. **The policies name stage-1 / 1.5 optimization ids that exist only in the test DB** that ran
 them: a bundle is not reproducible from the repository alone (carry those rows with `ba2_cache_export.py --scope bt-ga`, 4.5).
 `optimize --seed-population BUNDLE` translates every seed into the style's genes, completes it (authored defaults, policy fills,
 clamps) and checks it with the GA's own strict encoder before any row is written (it refuses a bundle built for another style);
@@ -1115,7 +1140,7 @@ is read from the master's test DB at start, never written anywhere; the job refu
 `--estimates-source`**: since 2026-11-07 every job needs it in the extra arguments (`fmp` so far).
 
 **Fitness keys per job:** A, P, P50k and the two new $20k styles: `option_car_target_soft30` (the script default); C and the $20k
-redo: `option_long`; L10 and the $10k redo: `option_long_dd40_50` (drawdown free to 40%, 0 at 50%). The three families are mutually
+redo: `option_long`; L10, the $10k redo and `burst10k`: `option_long_dd40_50` (drawdown free to 40%, 0 at 50%). The three families are mutually
 incomparable (6.3).
 
 **The 227 master pattern.** One master per data home on the grid host (own test DB: never two masters on one DB), run from a
@@ -1146,14 +1171,16 @@ lost, use `tools/recover_missing_topn.py <worker> <opt>:<ranks>` (its name in th
 
 ### 5.8 The small-account option chain (prepared, not launched)
 
-`tools/grid_option_small_accounts.sh` runs four `option_style_job.sh` jobs one after the other (owner decisions 2026-11-11): the
-$10k `long10k` redo of L10, the $20k `premium_stop`, the $20k `mid_share`, and the $20k `long` redo of C; the exact command of each
-is in its header. It differs from the 2026-11-05..08 jobs in three ways: the 1-contract floor is off (a contract the budget cannot
+`tools/grid_option_small_accounts.sh` runs five `option_style_job.sh` jobs one after the other (owner decisions 2026-11-11, job 5
+added 2026-11-12): the $10k `long10k` redo of L10, the $20k `premium_stop`, the $20k `mid_share`, the $20k `long` redo of C, and the
+$10k `burst10k` (suffix `s3B10`, bundle `bundle_jobBurst.json`, the long10k flags: `--fitness option_long_dd40_50 --estimates-source
+fmp --initial-capital 10000 --equity-cap 10000`); the exact command of each is in its header. It differs from the 2026-11-05..08 jobs in three ways: the 1-contract floor is off (a contract the budget cannot
 afford is refused; the long-premium sizing gene widens to 1-15%), a capped run that gives back its whole cap is stopped as wiped out
 (TEST 0199), and the two new styles of 5.7. Pre-launch checklist: (1) the branch is on dev and the master checkout of the grid host
 is detached at that commit (TEST >= 0199, ba2_common >= 00050; the worker follows at pre-flight); (2) the goal2027 grid has ended or
 is on the same commit, because both use the one worker and a second TEST version makes it re-sync back and forth (the reason this
-chain is not launched now: **operator record 2026-11-11**); (3) the six bundles of 5.7 are built and uploaded; (4) every job passes
+chain is not launched now: **operator record 2026-11-11**); (3) the bundles of 5.7 the chain names (jobL10, jobPstop, jobAshare, jobC,
+jobBurst) are built and uploaded; (4) every job passes
 `--seed-check-only` first. Its `premium_stop` and `mid_share` steps pass `--estimates-source fmp`, which the host's earlier draft of
 the chain omitted (that run would have been refused).
 

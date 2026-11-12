@@ -10,6 +10,7 @@
 #   2. $20k  premium_stop s3P20   bundle_jobPstop.json   (default fitness soft30)
 #   3. $20k  mid_share    s3A20   bundle_jobAshare.json  (default fitness soft30)
 #   4. $20k  long         s3C20   bundle_jobC.json       --fitness option_long           redo of job C (opt 43)
+#   5. $10k  burst10k     s3B10   bundle_jobBurst.json   --fitness option_long_dd40_50   new (owner idea 2026-11-12)
 # Differences from the 2026-11-05..08 stage-2 jobs (A, P, P50k, C, L10):
 #   - the 1-contract floor is OFF (TEST >= 0187): those jobs still carried it;
 #   - a capped run that gives back the whole cap is stopped and scored as wiped out (TEST >= 0199,
@@ -17,7 +18,10 @@
 #   - premium_stop (owner 2026-11-11): the premium-based loss exit is ALWAYS ON for WHEEL/CSP/RS/JL (level still
 #     searched, 0.5x..2x the credit); the wheel entry is always on with a capital-share gene 30..60%; every other
 #     member 10..60% (O_CC / O_PP included, enforced where their stock is sized: ba2_common 2026.11.00050);
-#   - mid_share = mid + a 10..60% structure_share gene on every member.
+#   - mid_share = mid + a 10..60% structure_share gene on every member;
+#   - burst10k (owner idea 2026-11-12, added as job 5 the same day): O_LC > O_BULLCS at 7..25 DTE (never below 7),
+#     3..5% per structure, take-profit 60..200% / loss exit 30..70% of the premium / time stop 3..7 days ALWAYS ON
+#     (levels searched), at most 10 structures; the $10k flags of job 1.
 #
 # PRE-LAUNCH CHECKLIST (do not skip):
 #   1. $REPO is DETACHED at the dev commit that carries the points above (TEST >= 0199, ba2_common >= 00050) and
@@ -51,3 +55,8 @@ echo "jobA20 exit $? $(date -Is)" >> s3chain_small.status
 # 4. $20k: long-dated (CBS > LEAP > PMCC > CONVEX). Redo of job C (opt 43).
 bash "$JOB" long s3C20 "$B/bundle_jobC.json" --fitness option_long --estimates-source fmp > s3C20_run.log 2>&1
 echo "jobC20 exit $? $(date -Is)" >> s3chain_small.status
+
+# 5. $10k: momentum burst (LC > BULLCS, short-dated, exits always on), style burst10k. Same account flags as job 1.
+bash "$JOB" burst10k s3B10 "$B/bundle_jobBurst.json" --fitness option_long_dd40_50 --estimates-source fmp \
+    --initial-capital 10000 --equity-cap 10000 > s3B10_run.log 2>&1
+echo "jobB10 exit $? $(date -Is)" >> s3chain_small.status

@@ -13,6 +13,7 @@
 # Extra args go LAST, so they override the defaults above (argparse keeps the last value):
 #   --fitness option_long --estimates-source fmp                 job C (style long)
 #   --fitness option_long_dd40_50 --estimates-source fmp --initial-capital 10000 --equity-cap 10000   job L10 (long10k)
+#                                                                 and job Burst (burst10k), same flags
 #   --seed-check-only                                            assemble + check the seeds, write nothing
 #   --print-universe                                             (optimize flag) print the resolved universe
 # `optimize` REFUSES a run that does not state --estimates-source (no default): jobs launched after
@@ -37,7 +38,7 @@
 # (DGS3MO cached for the window) or the job does not start.
 #
 # Run it detached: a systemd transient unit (systemd-run --unit <name> -p MemoryMax=... ) or nohup + setsid, as
-# tools/grid_goal2027.sh does for its `start`. Tools/grid_option_small_accounts.sh chains four of these.
+# tools/grid_goal2027.sh does for its `start`. Tools/grid_option_small_accounts.sh chains five of these.
 set -u
 STYLE="$1"; SUFFIX="$2"; BUNDLE="$3"; shift 3
 REPO="${REPO:-/home/debian/ba2-grid/repo}"
