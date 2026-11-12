@@ -9,7 +9,7 @@ or `--help`. A number marked **measured** comes from a run; one marked **estimat
 comes from. **(unverified)** marks what could not be checked from the repository.
 
 **Updated 2026-11-11** on top of `feat/premium-mandatory-loss-exit` (`2c933332`: `TEST_APP_VERSION
-2026.11.0199`, `APP_VERSION 2026.11.1283`, `ba2_common 2026.11.00050`). Added: §4.7 (Alpha Vantage analyst
+2026.11.0199`, `APP_VERSION 2026.11.1283`, `ba2_common 2026.11.00050`; after the rebase onto dev `f8f065a2` on 2026-11-12 the branch's own changes carry `TEST_APP_VERSION 2026.11.0200`, `APP_VERSION 2026.11.1287`, `ba2_common 2026.11.00051`, because dev had reached 0199 / 1286 / 00050 with other work). Added: §4.7 (Alpha Vantage analyst
 estimates), §4.6 (repair of a truncated option-download day), §5.6 (the goal2027 stock grid), §5.7 (stage-2 option
 style jobs) and §5.8 (the small-account chain); §6.3 gained the boundaries from 2026-11-07 to 2026-11-11. A fact that
 exists only in the owner's or operator's records, not in the repository, is marked **operator record 2026-11-11**.
@@ -25,7 +25,7 @@ Commands of §4.1, §4.2 and §5.3 now state `--estimates-source` (required sinc
 | Equity GA grid `goal2020` | 45 jobs, 2020-01-01..2025-12-31, scored on `consistent_annual_return` (status of 2026-09-26, not re-checked) | [RUNBOOK-goal2020-grid.md](RUNBOOK-goal2020-grid.md) |
 | Equity walk-forward grid `goal2027` | Restarted 2026-11-11 15:11 UTC on dev `c96b00bd`, 47 cells, remote227 (**operator record 2026-11-11**). Phase A (data to 2025-12-31); phase B waits for January 2027 data. The per-calendar-year trade floor, the SPY-regime split and the S8/S9 strategies are in this restart. Never compare its fitness with goal2020 rows. | §5.6, [plans/2026-10-25-goal2027-grid-design.md](plans/2026-10-25-goal2027-grid-design.md) |
 | Option stage 1 (`-st1fix`) | 16 DeterministicScorer jobs on 97 names on remote227 (status of 2026-09-26, not re-checked) | §5.3 below, `tools/stage1_run.sh` header |
-| Option stage 2 (style jobs, 750 names) | Five jobs finished on remote227: A (mid), P (premium), P50k (premium at $50k), C (long), L10 (long10k) (**operator record 2026-11-11**). All ran BEFORE the 1-contract floor was removed (TEST 0187) and before the cap-drawdown stop (TEST 0199): redo them on the current code. The small-account chain (premium_stop, mid_share, redo of L10 and C, and since 2026-11-12 the $10k burst10k) is prepared and NOT launched. | §5.7, §5.8, `docs/plans/2026-09-25-option-stage2-plan.md` |
+| Option stage 2 (style jobs, 750 names) | Five jobs finished on remote227: A (mid), P (premium), P50k (premium at $50k), C (long), L10 (long10k) (**operator record 2026-11-11**). All ran BEFORE the 1-contract floor was removed (TEST 0187) and before the cap-drawdown stop (TEST 0200): redo them on the current code. The small-account chain (premium_stop, mid_share, redo of L10 and C, and since 2026-11-12 the $10k burst10k) is prepared and NOT launched. | §5.7, §5.8, `docs/plans/2026-09-25-option-stage2-plan.md` |
 | Option data preparation | One-command pipeline `tools/prepare_option_universe.py` (merged) | §4.4, [RUNBOOK-option-universe-data.md](RUNBOOK-option-universe-data.md) |
 | Alpha Vantage option store | Download still running, about 14 days in total at the rate limit (**operator record 2026-11-11**) | §4.6 |
 | Alpha Vantage analyst estimates | Tool and `--estimates-source` flag merged 2026-11-07; the goal2027 restart uses `alphavantage` (**operator record 2026-11-11**) | §4.7 |
@@ -33,7 +33,7 @@ Commands of §4.1, §4.2 and §5.3 now state `--estimates-source` (required sinc
 **All option grid results produced before the 2026-09-24/25 engine fixes are void** (§6.3). §6.3 lists every later
 boundary; the ones that void or split a family are: estimates look-ahead and price-target split basis (2026-11-07),
 the Senate House-disclosure gap (TEST 0181), the 1-contract floor (TEST 0187), the per-year trade floor (TEST 0192)
-and the equity-cap wipe-out stop (TEST 0199).
+and the equity-cap wipe-out stop (TEST 0200).
 
 ---
 
@@ -1055,7 +1055,7 @@ passing entry rule wins, one structure per underlying).
 | `long10k` | draft (owner 2026-11-08) | O_LC, O_BULLCS, O_CONVEX, O_LEAP, for a $10k account (job L10) | style 20..80 step 10 |
 | `burst10k` | draft (owner idea 2026-11-12) | O_LC, O_BULLCS, short-dated momentum burst for a $10k account, exits always on (job Burst) | style 20..60 step 10 (68 genes without the job's gate flags) |
 
-The member fields added on 2026-11-11 (commits `50430795`, `6522ac56`, `2c933332`; validated loudly at load, absent from every
+The member fields added on 2026-11-11 (commits `d8f51138`, `237bdc9c`, `66c769f0` after the 2026-11-12 rebase; validated loudly at load, absent from every
 earlier style, whose rules and gene space are pinned by a fingerprint golden): `mandatory_exits` (named exit rules ALWAYS ON, no
 on/off gene, threshold still searched), `mandatory_entry` (entry rule always on, its gates still searched) and a per-member
 `structure_share` band overriding the style-level one. **`premium_stop`** = `premium` plus: (1) the premium-based loss exit `opt_sl`
@@ -1068,7 +1068,7 @@ sizes the batch, so the rule-time leaf cannot see same-cycle candidates: the cap
 `TradeRiskManagement._calculate_order_quantities`, the one sizing loop live and backtest share (room = cap x sleeve equity - the
 member's committed capital - what the pass already granted it; the entry is clamped to the room in whole lots or refused, logged
 and recorded as binding `member_share`). It is opt-in: only a candidate carrying `member_share_cap` is touched (ba2_common
-2026.11.00050, APP 2026.11.1283). Why: in an earlier $50k run the covered-call member bought stock 139 times (the style's own note).
+2026.11.00051, APP 2026.11.1287 after the rebase). Why: in an earlier $50k run the covered-call member bought stock 139 times (the style's own note).
 
 **`burst10k`** (2026-11-12, pure configuration, no engine change): a $10k momentum-burst book, short-dated, high reward-to-risk,
 quick exits. Members O_LC then O_BULLCS (existing structures). DTE: `action_overrides` author the window 7..21 and search its centre
@@ -1154,7 +1154,7 @@ started the same way with `--unit ba2-s3small` etc., **operator record 2026-11-1
 worker's; a second master on another TEST version makes the worker re-sync back and forth, so run masters one after another.
 
 **Past jobs (operator record 2026-11-11).** All on 24 worker slots, all BEFORE the 1-contract floor was removed (TEST 0187) and the
-cap-drawdown stop (TEST 0199): A (style `mid`, started 2026-11-05, optimization 40), P (`premium`, opt 41, 8.5 h), P50k (`premium`
+cap-drawdown stop (TEST 0200): A (style `mid`, started 2026-11-05, optimization 40), P (`premium`, opt 41, 8.5 h), P50k (`premium`
 at $50k initial capital and cap, opt 42, about 16 h), C (`long`, 4.5 h, `--fitness option_long --estimates-source fmp`, opt 43), L10
 (`long10k`, 7.5 h, `--fitness option_long_dd40_50 --estimates-source fmp --initial-capital 10000 --equity-cap 10000`, opt 44). The
 host chain scripts (A then P on 2026-11-05; C on 2026-11-07 after a relaunch, because a 12/yr trade floor refused every LEAPS seed;
@@ -1176,8 +1176,8 @@ added 2026-11-12): the $10k `long10k` redo of L10, the $20k `premium_stop`, the 
 $10k `burst10k` (suffix `s3B10`, bundle `bundle_jobBurst.json`, the long10k flags: `--fitness option_long_dd40_50 --estimates-source
 fmp --initial-capital 10000 --equity-cap 10000`); the exact command of each is in its header. It differs from the 2026-11-05..08 jobs in three ways: the 1-contract floor is off (a contract the budget cannot
 afford is refused; the long-premium sizing gene widens to 1-15%), a capped run that gives back its whole cap is stopped as wiped out
-(TEST 0199), and the two new styles of 5.7. Pre-launch checklist: (1) the branch is on dev and the master checkout of the grid host
-is detached at that commit (TEST >= 0199, ba2_common >= 00050; the worker follows at pre-flight); (2) the goal2027 grid has ended or
+(TEST 0200), and the new styles of 5.7. Pre-launch checklist: (1) the branch is on dev and the master checkout of the grid host
+is detached at that commit (TEST >= 0200, ba2_common >= 00051; the worker follows at pre-flight); (2) the goal2027 grid has ended or
 is on the same commit, because both use the one worker and a second TEST version makes it re-sync back and forth (the reason this
 chain is not launched now: **operator record 2026-11-11**); (3) the bundles of 5.7 the chain names (jobL10, jobPstop, jobAshare, jobC,
 jobBurst) are built and uploaded; (4) every job passes
@@ -1194,7 +1194,7 @@ the chain omitted (that run would have been refused).
 |---|---|
 | Commit | the dev SHA the run's checkout was on (for remote227 stage 1: job 1 on `3b3465c8`, TEST 0089; jobs 2-16 on `7fc918ee`, TEST 0092) |
 | goal2027 grid | dev `c96b00bd`, TEST 2026.11.0198, ba2_common 00048 for the 2026-11-11 15:11 UTC restart (**operator record 2026-11-11**); a grid keeps that checkout until it ends: never merge into it or bump it (5.5) |
-| Stage-2 style jobs | the detached checkout of the grid host at the dev commit of record; the small-account chain needs TEST >= 0199 and ba2_common >= 00050 (5.8) |
+| Stage-2 style jobs | the detached checkout of the grid host at the dev commit of record; the small-account chain needs TEST >= 0200 and ba2_common >= 00051 (5.8) |
 | `TEST_APP_VERSION` / `APP_VERSION` | `testplatform/version.py`, `ba2_trade_platform/version.py`; also on each row's config |
 | Launcher defaults | code constants such as the entry-cross band, `option_min_one_contract` and `option_fixed_settings` are part of the commit, not of the CLI |
 
@@ -1241,7 +1241,7 @@ the chain omitted (that run would have been refused).
 | Fitness metrics `option_long` (TEST 0174, 2026-11-07) and `option_long_dd40_50` | New metrics for long option books (drawdown free to 25% / dead at 60%, and free to 40% / dead at 50%); incomparable with each other and with every other option metric (the family row above) |
 | Per-calendar-year trade floor, **2026-11-10** (TEST 0192) | `consistent_annual_return` gained `year_gate` (min over calendar-year buckets of structures opened / (12 x fraction of a year), a soft factor on a positive base). A genome that went quiet for a whole year is now cut. Every `consistent_annual_return` score, equity and option, before it is not comparable with one after it (rankings within one run are); rows carry `fitness_year_gate` / `trades_by_year` only after it |
 | Pullback leaves and PullbackReversion cadence, **2026-11-10/11** (TEST 0193, 0194, 0195) | TEST 0192 built the pullback entry gate as four ANDed RSI leaves; TEST 0193 replaced them with one `pb-rsi` leaf with a searched period (different gene space: a job built on 0192 does not resume). PullbackReversion in goal2027 scanned weekly with weekday genes until 0194 (11 of 11 smoke genomes opened nothing over 2022-2023); it now scans every weekday. 0195: a symbol with no bar on SPY's last session is skipped under `sma200_and_spy` instead of aborting the run |
-| Equity-cap wipe-out stop, **2026-11-11** (TEST 0199, `6acca14d`) | With `--equity-cap`, a run whose cap-denominated drawdown (cumulative real P&L down from its peak, divided by the cap) reaches 100% stops and is scored wiped out (`account_wiped_out_reason = equity_cap_drawdown`, `account_wiped_out_date`); `consistent_annual_return` returns the wipe-out sentinel at a measured drawdown >= 100%, checked first (it used to cost only `dd_guard`). Capped results before and after TEST 0199 are not comparable (every stage-2 style job was capped) |
+| Equity-cap wipe-out stop, **2026-11-11** (TEST 0200, `0f3c6fef`; numbered 0199 before the 2026-11-12 rebase, a number dev's walk-forward change `f8f065a2` also carries) | With `--equity-cap`, a run whose cap-denominated drawdown (cumulative real P&L down from its peak, divided by the cap) reaches 100% stops and is scored wiped out (`account_wiped_out_reason = equity_cap_drawdown`, `account_wiped_out_date`); `consistent_annual_return` returns the wipe-out sentinel at a measured drawdown >= 100%, checked first (it used to cost only `dd_guard`). Capped results before and after TEST 0200 are not comparable (every stage-2 style job was capped) |
 | Alpha Vantage option store vs ThetaData (§4.6) | `--option-history-source alphavantage` is a different store (close-only OHLC, AV greeks, `-optalphavantage` in matrix job names); never compare a job on it with a ThetaData job before the close/quote agreement sample is done |
 
 **Fixes of 2026-11-09..11 that are NOT result boundaries** (listed so nobody searches for them). Live and broker paths, no
@@ -1251,10 +1251,7 @@ call suspends the platform's own resting stop on the pledged shares (`ae5af819`;
 the allocator freeze (APP 1280). Performance only: the per-session memo of finished-history measures (TEST 0197; live is never
 memoised). Opt-in features with new names, so they cannot silently mix: `--regime-split-entry`, `--market-exit rsi,spy`, S8/S9,
 `--pullback-gates`, the down-trend overlay (default off), style `mandatory_exits` / `mandatory_entry` / `structure_share` (the
-share condition itself was GA-neutral, TEST 0172). **One minimum to check:** `ba2_common` is at 2026.11.00050 but
-`testplatform/required_package_versions.py` asks for 00049; the 00050 change (the share cap in the shared equity sizing pass)
-touches a candidate only when it carries `member_share_cap`, i.e. only `premium_stop` jobs, so an older worker would size those
-differently. Raise the minimum to 00050 before the first `premium_stop` job (CLAUDE.md "Versioning").
+share condition itself was GA-neutral, TEST 0172). **Package minimum:** the share cap in the shared equity sizing pass touches a candidate only when it carries `member_share_cap`, i.e. only `premium_stop` jobs, so an older worker would size those differently: `testplatform/required_package_versions.py` asks for `ba2_common` 2026.11.00051, the version that carries it (CLAUDE.md "Versioning").
 
 ### 6.4 Determinism caveats
 

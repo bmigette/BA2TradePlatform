@@ -13,18 +13,18 @@
 #   5. $10k  burst10k     s3B10   bundle_jobBurst.json   --fitness option_long_dd40_50   new (owner idea 2026-11-12)
 # Differences from the 2026-11-05..08 stage-2 jobs (A, P, P50k, C, L10):
 #   - the 1-contract floor is OFF (TEST >= 0187): those jobs still carried it;
-#   - a capped run that gives back the whole cap is stopped and scored as wiped out (TEST >= 0199,
+#   - a capped run that gives back the whole cap is stopped and scored as wiped out (TEST >= 0200,
 #     account_wiped_out_reason = equity_cap_drawdown): results before and after are not comparable;
 #   - premium_stop (owner 2026-11-11): the premium-based loss exit is ALWAYS ON for WHEEL/CSP/RS/JL (level still
 #     searched, 0.5x..2x the credit); the wheel entry is always on with a capital-share gene 30..60%; every other
-#     member 10..60% (O_CC / O_PP included, enforced where their stock is sized: ba2_common 2026.11.00050);
+#     member 10..60% (O_CC / O_PP included, enforced where their stock is sized: ba2_common 2026.11.00051);
 #   - mid_share = mid + a 10..60% structure_share gene on every member;
 #   - burst10k (owner idea 2026-11-12, added as job 5 the same day): O_LC > O_BULLCS at 7..25 DTE (never below 7),
 #     3..5% per structure, take-profit 60..200% / loss exit 30..70% of the premium / time stop 3..7 days ALWAYS ON
 #     (levels searched), at most 10 structures; the $10k flags of job 1.
 #
 # PRE-LAUNCH CHECKLIST (do not skip):
-#   1. $REPO is DETACHED at the dev commit that carries the points above (TEST >= 0199, ba2_common >= 00050) and
+#   1. $REPO is DETACHED at the dev commit that carries the points above (TEST >= 0200, ba2_common >= 00051) and
 #      the fleet worker is on the same commit (the master's pre-flight syncs it; check GET /version).
 #   2. No other master uses the fleet worker on another TEST version: the goal2027 grid must have ended or be on
 #      this same commit, otherwise the worker re-syncs back and forth.
