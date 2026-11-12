@@ -2447,6 +2447,13 @@ _SCREEN_PRESETS = {
     "xl": {"market_cap_min": 1e10, "market_cap_max": 0, "price_min": 10, "volume_min": 500000,
            "dollar_volume_min": 0, "float_min": 10000000, "relative_volume_min": 0, "price_drop_pct": 0,
            "price_drop_days": 5, "weinstein_stage2_only": False, "max_stocks": 50},
+    # ``ndx30`` (small-account job 6, style wheel50k_ndx, owner 2026-11-12): the xl floors with a 30-name cut ranked by
+    # market cap, so with --screener-universe-file tools/options_universe_nasdaq.txt each scan keeps the 30 largest of
+    # those NASDAQ-listed names (point in time, through the metric store). No price cap (an unaffordable put is
+    # refused by sizing). sort_metric is stated although market_cap is also the off value: the ranking IS the screen.
+    "ndx30": {"market_cap_min": 1e10, "market_cap_max": 0, "price_min": 10, "volume_min": 500000,
+              "dollar_volume_min": 0, "float_min": 10000000, "relative_volume_min": 0, "price_drop_pct": 0,
+              "price_drop_days": 5, "weinstein_stage2_only": False, "max_stocks": 30, "sort_metric": "market_cap"},
 }
 
 

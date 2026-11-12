@@ -36,6 +36,8 @@ def read_symbols(paths: Sequence[str]) -> List[str]:
     out: List[str] = []
     for p in paths:
         text = open(os.path.expanduser(p), encoding="utf-8").read()
+        # '#' starts a comment to the end of its line (a header line's words are not symbols)
+        text = "\n".join(line.split("#", 1)[0] for line in text.splitlines())
         for tok in text.replace(",", "\n").split():
             tok = tok.strip().upper()
             if tok and not tok.startswith("#") and tok not in out:

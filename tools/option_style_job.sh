@@ -32,7 +32,10 @@
 #                 20261104T193527Z-5773e25c digests of record, docs/REPRODUCE-BACKTESTS.md 4.3)
 #   SCREENER_STORE, SCREENER_PANEL   the metric store and daily-panel directory NAMES under
 #                 $BA2_HOME/common/cache/screener (default metric_store_alpaca_20261022 and 03d21a4a2f176c69)
-#   UFILE         the option universe file (default $REPO/tools/options_universe_stage2.txt)
+#   UFILE         the option universe file (default $REPO/tools/options_universe_stage2.txt): the --universe AND the
+#                 --screener-universe-file restriction; '#' comments (whole-line or trailing) and blank lines skipped
+#   SCREEN        the screen (default "--screener-cap-band large": searched screener genes on the large band);
+#                 job 6 passes "--screen-preset ndx30" (a FIXED screen: the 30 largest by market cap, no genes)
 # The FMP key is read from the master's test DB (appsetting FMP_API_KEY) into the environment of the job; it is
 # never written to a file, an argument or a log. Needs `refresh_fred_cache.py --check-rate-window` to pass
 # (DGS3MO cached for the window) or the job does not start.
@@ -63,7 +66,8 @@ MC_OHLCV="${MC_OHLCV:-f0fe573aa4c92ca0f3a6cb88553c085f43b6dfe93b4994ab6c0a8d21e5
 MC_TA="${MC_TA:-e2ff85f617671c4b5ff8fde1e0375ecf7a4424b13ed9a12918c69df7624d1be4}"
 SCREENER_STORE="${SCREENER_STORE:-metric_store_alpaca_20261022}"
 SCREENER_PANEL="${SCREENER_PANEL:-03d21a4a2f176c69}"
-UNIVERSE=$(grep -v '^[[:space:]]*$' "$UFILE" | tr -d '\r' | paste -sd, -)
+SCREEN="${SCREEN:---screener-cap-band large}"
+UNIVERSE=$(tr -d '\r' < "$UFILE" | sed 's/#.*//; s/[[:space:]]//g' | grep -v '^$' | paste -sd, -)
 exec $PY testplatform/ba2test_launcher.py optimize --expert DeterministicScorer \
   --universe "$UNIVERSE" --strategy O_STYLE \
   --style-config $REPO/tools/option_styles.stage2.json --style "$STYLE" \
@@ -78,6 +82,6 @@ exec $PY testplatform/ba2test_launcher.py optimize --expert DeterministicScorer 
   --market-condition-profile ohlcv-v1,ta-structure-v1 \
   --market-condition-manifest "ohlcv-v1=$MC_OHLCV,ta-structure-v1=$MC_TA" \
   --screener --screener-store $CACHE/screener/$SCREENER_STORE \
-  --screener-panel $CACHE/screener/daily_panel/$SCREENER_PANEL --screener-cap-band large \
+  --screener-panel $CACHE/screener/daily_panel/$SCREENER_PANEL $SCREEN \
   --screener-universe-file "$UFILE" --screener-cadence-days 7 \
   --seed-population "$BUNDLE" "$@"
