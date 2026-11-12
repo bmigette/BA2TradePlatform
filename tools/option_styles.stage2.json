@@ -160,6 +160,26 @@
           "max_virtual_equity_per_instrument_percent": {"min": 5, "max": 15, "step": 5}
         }
       }
+    },
+    "wheel50k_ndx": {
+      "status": "draft",
+      "note": "WHEEL50K_NDX (draft, owner-approved 2026-11-12): small-account job 6, a $50k cash-secured-put / wheel book on the 30 largest NASDAQ-listed names (the universe restriction tools/options_universe_nasdaq.txt and the fixed 30-name market-cap screen --screen-preset ndx30 are launch flags, as are the $50k initial capital and equity cap). premium_stop reduced to the wheel family: O_WHEEL first, then O_CSP; covered calls only as the wheel's own continuation after an assignment (the wheel's cc_* exit overlay), so O_CC / O_PP (which BUY stock) are left out, and so are O_BULLPS, O_JL, O_RS and O_IC. Always-on rules exactly as premium_stop: the premium-based loss exit opt_sl (profit_loss_percent < X, X searched -200..-50 step 25 = a loss of 0.5x to 2x the credit) is MANDATORY on both members, the wheel's ENTRY is mandatory (its gates still searched), the wheel's structure_share band is its own 30..60 step 10, and O_CSP takes the style-level band 10..60 step 10 (the mid_share convention). DTE and sizing overrides are premium_stop's (window centre 12..30 step 2 around 15..29, half-width 7, so 5..37 DTE; option_sizing 5..100 step 5 so one contract can use the per-instrument cap). No price cap: the members' $100 screener_gate_base is read only by gate-only (--screener-gate-store) jobs, never by a --screener job, and price_cap_policy 'none' is kept from premium_stop; a put the account cannot secure is refused by sizing. Risk block = premium_stop's (undefined_risk_max_pct 100 because a cash-secured put is classed as undefined risk; the real limits are max_deployment_pct, the per-instrument cap and the assignment-cash rail).",
+      "price_cap_policy": "none",
+      "structure_share": {"min": 10, "max": 60, "step": 10},
+      "members": [
+        {"key": "O_WHEEL", "mandatory_exits": ["opt_sl"], "mandatory_entry": true, "structure_share": {"min": 30, "max": 60, "step": 10}, "action_overrides": {"option_dte_min": 15, "option_dte_max": 29, "option_dte_min_range": 12, "option_dte_max_range": 30, "option_dte_step": 2, "option_sizing_min": 5, "option_sizing_max": 100, "option_sizing_step": 5}},
+        {"key": "O_CSP", "mandatory_exits": ["opt_sl"], "action_overrides": {"option_dte_min": 15, "option_dte_max": 29, "option_dte_min_range": 12, "option_dte_max_range": 30, "option_dte_step": 2, "option_sizing_min": 5, "option_sizing_max": 100, "option_sizing_step": 5}}
+      ],
+      "risk": {
+        "risk_manager_mode": "classic_options",
+        "fixed": {"max_concurrent_structures": 20, "undefined_risk_max_pct": 100},
+        "genes": {
+          "max_deployment_pct": {"min": 30, "max": 100, "step": 10},
+          "circuit_breaker_pct": {"min": 20, "max": 50, "step": 10},
+          "max_notional_leverage": {"min": 1, "max": 5, "step": 1},
+          "max_virtual_equity_per_instrument_percent": {"min": 10, "max": 100, "step": 10}
+        }
+      }
     }
   }
 }

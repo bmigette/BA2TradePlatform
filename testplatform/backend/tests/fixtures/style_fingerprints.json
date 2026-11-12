@@ -75,5 +75,12 @@
   "id_maps": "c18f807aff66f6561234547d69e7792029251882ff2dae243e8a0e04e471c4a5",
   "n_genes": 246,
   "space": "c2e80848a79b1e64966b46264c842f8870ee45710123242a97c0a316b18ae60d"
+ },
+ "tools/option_styles.stage2.json::wheel50k_ndx": {
+  "entry_rules": "1d7be58f11e0a16d08496d42fe81368d4526c54b6fb427c0d09238ad4cc378f9",
+  "exit_rules": "2a0b51ce30ab111541c72e59dd0084555bdfe73099829ad856f9aab5ef38f754",
+  "id_maps": "674e1f46f06d1038d936c3d0bac483369b4b994c48b5aa9692e2e4ff1fcf0c0d",
+  "n_genes": 84,
+  "space": "6b845ad53a5ae8d11b1431a5a81e38a77d4310dddae7deb205bcae5b34ec2643"
  }
 }
