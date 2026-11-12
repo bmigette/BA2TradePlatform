@@ -27,6 +27,13 @@
   "n_genes": 134,
   "space": "56a514f987bfde318fe944533c8eeb35e81772b8dc47a26ac79313373a73ef7f"
  },
+ "tools/option_styles.stage2.json::burst10k": {
+  "entry_rules": "dbd1a41a967bc486112bddbb011345378feff843df93e5352fc50e7f51a31a25",
+  "exit_rules": "088f9a905696a24db40b934c74c93374908a650f9fc8c1b2bf54184cd8850bc3",
+  "id_maps": "05790a12d89f0336e472a8b449dcbc12e289a90860bc99e9ba9a35c98b0a6ec6",
+  "n_genes": 68,
+  "space": "dcf40b7ca6849ce640221768e861589545c71d77f152bb6d9f038db623682e53"
+ },
  "tools/option_styles.stage2.json::long": {
   "entry_rules": "5deea9c8c95bcda55a2139c53aa81b705bb04ac53623614560c0d6536f7e56cd",
   "exit_rules": "bf8d7ca79fc8eb614d06933785dea776f07274f81da09fbb0503917022ea7654",

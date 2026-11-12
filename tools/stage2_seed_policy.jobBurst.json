@@ -1,0 +1,770 @@
+{
+ "fill": {
+  "cond:*-market-*:mode": "off",
+  "cond:*-market-*:value": "$authored",
+  "cond:*-spy-trend:mode": "off",
+  "cond:*-spy-vol:mode": "off",
+  "cond:*-structure_share:value": 60,
+  "model:circuit_breaker_pct": 50,
+  "model:max_deployment_pct": 60,
+  "model:max_notional_leverage": 10
+ },
+ "individuals": [
+  {
+   "contributions": [
+    {
+     "mandatory": [
+      {
+       "off_value": 200,
+       "toggle": "exit:opt_tp:enabled",
+       "value": "cond:tp:value"
+      },
+      {
+       "off_value": 70,
+       "toggle": "exit:opt_sl_ml:enabled",
+       "value": "cond:sl_ml:value"
+      },
+      {
+       "off_value": 7,
+       "toggle": "exit:opt_time:enabled",
+       "value": "cond:td:value"
+      }
+     ],
+     "member": "O_LC",
+     "source": {
+      "opt_id": 117,
+      "pick": "distinct",
+      "rank": 1
+     }
+    }
+   ],
+   "other_members": "off",
+   "shared_from": 0
+  },
+  {
+   "contributions": [
+    {
+     "mandatory": [
+      {
+       "off_value": 200,
+       "toggle": "exit:opt_tp:enabled",
+       "value": "cond:tp:value"
+      },
+      {
+       "off_value": 70,
+       "toggle": "exit:opt_sl_ml:enabled",
+       "value": "cond:sl_ml:value"
+      },
+      {
+       "off_value": 7,
+       "toggle": "exit:opt_time:enabled",
+       "value": "cond:td:value"
+      }
+     ],
+     "member": "O_LC",
+     "source": {
+      "opt_id": 117,
+      "pick": "distinct",
+      "rank": 2
+     }
+    }
+   ],
+   "other_members": "off",
+   "shared_from": 0
+  },
+  {
+   "contributions": [
+    {
+     "mandatory": [
+      {
+       "off_value": 200,
+       "toggle": "exit:opt_tp:enabled",
+       "value": "cond:tp:value"
+      },
+      {
+       "off_value": 70,
+       "toggle": "exit:opt_sl_ml:enabled",
+       "value": "cond:sl_ml:value"
+      },
+      {
+       "off_value": 7,
+       "toggle": "exit:opt_time:enabled",
+       "value": "cond:td:value"
+      }
+     ],
+     "member": "O_LC",
+     "source": {
+      "opt_id": 117,
+      "pick": "distinct",
+      "rank": 3
+     }
+    }
+   ],
+   "other_members": "off",
+   "shared_from": 0
+  },
+  {
+   "contributions": [
+    {
+     "mandatory": [
+      {
+       "off_value": 200,
+       "toggle": "exit:opt_tp:enabled",
+       "value": "cond:tp:value"
+      },
+      {
+       "off_value": 70,
+       "toggle": "exit:opt_sl_ml:enabled",
+       "value": "cond:sl_ml:value"
+      },
+      {
+       "off_value": 7,
+       "toggle": "exit:opt_time:enabled",
+       "value": "cond:td:value"
+      }
+     ],
+     "member": "O_LC",
+     "source": {
+      "opt_id": 117,
+      "pick": "distinct",
+      "rank": 4
+     }
+    }
+   ],
+   "other_members": "off",
+   "shared_from": 0
+  },
+  {
+   "contributions": [
+    {
+     "mandatory": [
+      {
+       "off_value": 200,
+       "toggle": "exit:opt_tp:enabled",
+       "value": "cond:tp:value"
+      },
+      {
+       "off_value": 70,
+       "toggle": "exit:opt_sl_ml:enabled",
+       "value": "cond:sl_ml:value"
+      },
+      {
+       "off_value": 7,
+       "toggle": "exit:opt_time:enabled",
+       "value": "cond:td:value"
+      }
+     ],
+     "member": "O_BULLCS",
+     "source": {
+      "opt_id": 119,
+      "pick": "distinct",
+      "rank": 1
+     }
+    }
+   ],
+   "other_members": "off",
+   "shared_from": 0
+  },
+  {
+   "contributions": [
+    {
+     "mandatory": [
+      {
+       "off_value": 200,
+       "toggle": "exit:opt_tp:enabled",
+       "value": "cond:tp:value"
+      },
+      {
+       "off_value": 70,
+       "toggle": "exit:opt_sl_ml:enabled",
+       "value": "cond:sl_ml:value"
+      },
+      {
+       "off_value": 7,
+       "toggle": "exit:opt_time:enabled",
+       "value": "cond:td:value"
+      }
+     ],
+     "member": "O_BULLCS",
+     "source": {
+      "opt_id": 119,
+      "pick": "distinct",
+      "rank": 2
+     }
+    }
+   ],
+   "other_members": "off",
+   "shared_from": 0
+  },
+  {
+   "contributions": [
+    {
+     "mandatory": [
+      {
+       "off_value": 200,
+       "toggle": "exit:opt_tp:enabled",
+       "value": "cond:tp:value"
+      },
+      {
+       "off_value": 70,
+       "toggle": "exit:opt_sl_ml:enabled",
+       "value": "cond:sl_ml:value"
+      },
+      {
+       "off_value": 7,
+       "toggle": "exit:opt_time:enabled",
+       "value": "cond:td:value"
+      }
+     ],
+     "member": "O_BULLCS",
+     "source": {
+      "opt_id": 119,
+      "pick": "distinct",
+      "rank": 3
+     }
+    }
+   ],
+   "other_members": "off",
+   "shared_from": 0
+  },
+  {
+   "contributions": [
+    {
+     "mandatory": [
+      {
+       "off_value": 200,
+       "toggle": "exit:opt_tp:enabled",
+       "value": "cond:tp:value"
+      },
+      {
+       "off_value": 70,
+       "toggle": "exit:opt_sl_ml:enabled",
+       "value": "cond:sl_ml:value"
+      },
+      {
+       "off_value": 7,
+       "toggle": "exit:opt_time:enabled",
+       "value": "cond:td:value"
+      }
+     ],
+     "member": "O_BULLCS",
+     "source": {
+      "opt_id": 119,
+      "pick": "distinct",
+      "rank": 4
+     }
+    }
+   ],
+   "other_members": "off",
+   "shared_from": 0
+  },
+  {
+   "contributions": [
+    {
+     "mandatory": [
+      {
+       "off_value": 200,
+       "toggle": "exit:opt_tp:enabled",
+       "value": "cond:tp:value"
+      },
+      {
+       "off_value": 70,
+       "toggle": "exit:opt_sl_ml:enabled",
+       "value": "cond:sl_ml:value"
+      },
+      {
+       "off_value": 7,
+       "toggle": "exit:opt_time:enabled",
+       "value": "cond:td:value"
+      }
+     ],
+     "member": "O_LC",
+     "source": {
+      "opt_id": 117,
+      "pick": "distinct",
+      "rank": 1
+     }
+    },
+    {
+     "mandatory": [
+      {
+       "off_value": 200,
+       "toggle": "exit:opt_tp:enabled",
+       "value": "cond:tp:value"
+      },
+      {
+       "off_value": 70,
+       "toggle": "exit:opt_sl_ml:enabled",
+       "value": "cond:sl_ml:value"
+      },
+      {
+       "off_value": 7,
+       "toggle": "exit:opt_time:enabled",
+       "value": "cond:td:value"
+      }
+     ],
+     "member": "O_BULLCS",
+     "source": {
+      "opt_id": 119,
+      "pick": "distinct",
+      "rank": 1
+     }
+    }
+   ],
+   "other_members": "off",
+   "shared_from": 0
+  },
+  {
+   "contributions": [
+    {
+     "mandatory": [
+      {
+       "off_value": 200,
+       "toggle": "exit:opt_tp:enabled",
+       "value": "cond:tp:value"
+      },
+      {
+       "off_value": 70,
+       "toggle": "exit:opt_sl_ml:enabled",
+       "value": "cond:sl_ml:value"
+      },
+      {
+       "off_value": 7,
+       "toggle": "exit:opt_time:enabled",
+       "value": "cond:td:value"
+      }
+     ],
+     "member": "O_LC",
+     "source": {
+      "opt_id": 117,
+      "pick": "distinct",
+      "rank": 2
+     }
+    },
+    {
+     "mandatory": [
+      {
+       "off_value": 200,
+       "toggle": "exit:opt_tp:enabled",
+       "value": "cond:tp:value"
+      },
+      {
+       "off_value": 70,
+       "toggle": "exit:opt_sl_ml:enabled",
+       "value": "cond:sl_ml:value"
+      },
+      {
+       "off_value": 7,
+       "toggle": "exit:opt_time:enabled",
+       "value": "cond:td:value"
+      }
+     ],
+     "member": "O_BULLCS",
+     "source": {
+      "opt_id": 119,
+      "pick": "distinct",
+      "rank": 2
+     }
+    }
+   ],
+   "other_members": "off",
+   "shared_from": 0
+  },
+  {
+   "contributions": [
+    {
+     "mandatory": [
+      {
+       "off_value": 200,
+       "toggle": "exit:opt_tp:enabled",
+       "value": "cond:tp:value"
+      },
+      {
+       "off_value": 70,
+       "toggle": "exit:opt_sl_ml:enabled",
+       "value": "cond:sl_ml:value"
+      },
+      {
+       "off_value": 7,
+       "toggle": "exit:opt_time:enabled",
+       "value": "cond:td:value"
+      }
+     ],
+     "member": "O_LC",
+     "source": {
+      "opt_id": 117,
+      "pick": "distinct",
+      "rank": 3
+     }
+    },
+    {
+     "mandatory": [
+      {
+       "off_value": 200,
+       "toggle": "exit:opt_tp:enabled",
+       "value": "cond:tp:value"
+      },
+      {
+       "off_value": 70,
+       "toggle": "exit:opt_sl_ml:enabled",
+       "value": "cond:sl_ml:value"
+      },
+      {
+       "off_value": 7,
+       "toggle": "exit:opt_time:enabled",
+       "value": "cond:td:value"
+      }
+     ],
+     "member": "O_BULLCS",
+     "source": {
+      "opt_id": 119,
+      "pick": "distinct",
+      "rank": 3
+     }
+    }
+   ],
+   "other_members": "off",
+   "shared_from": 0
+  },
+  {
+   "contributions": [
+    {
+     "mandatory": [
+      {
+       "off_value": 200,
+       "toggle": "exit:opt_tp:enabled",
+       "value": "cond:tp:value"
+      },
+      {
+       "off_value": 70,
+       "toggle": "exit:opt_sl_ml:enabled",
+       "value": "cond:sl_ml:value"
+      },
+      {
+       "off_value": 7,
+       "toggle": "exit:opt_time:enabled",
+       "value": "cond:td:value"
+      }
+     ],
+     "member": "O_LC",
+     "source": {
+      "opt_id": 117,
+      "pick": "distinct",
+      "rank": 4
+     }
+    },
+    {
+     "mandatory": [
+      {
+       "off_value": 200,
+       "toggle": "exit:opt_tp:enabled",
+       "value": "cond:tp:value"
+      },
+      {
+       "off_value": 70,
+       "toggle": "exit:opt_sl_ml:enabled",
+       "value": "cond:sl_ml:value"
+      },
+      {
+       "off_value": 7,
+       "toggle": "exit:opt_time:enabled",
+       "value": "cond:td:value"
+      }
+     ],
+     "member": "O_BULLCS",
+     "source": {
+      "opt_id": 119,
+      "pick": "distinct",
+      "rank": 4
+     }
+    }
+   ],
+   "other_members": "off",
+   "shared_from": 0
+  },
+  {
+   "contributions": [
+    {
+     "mandatory": [
+      {
+       "off_value": 200,
+       "toggle": "exit:opt_tp:enabled",
+       "value": "cond:tp:value"
+      },
+      {
+       "off_value": 70,
+       "toggle": "exit:opt_sl_ml:enabled",
+       "value": "cond:sl_ml:value"
+      },
+      {
+       "off_value": 7,
+       "toggle": "exit:opt_time:enabled",
+       "value": "cond:td:value"
+      }
+     ],
+     "member": "O_LC",
+     "source": {
+      "opt_id": 117,
+      "pick": "distinct",
+      "rank": 1
+     }
+    }
+   ],
+   "other_members": "off",
+   "set": {
+    "cond:o_lc-market-rv:mode": "above",
+    "cond:o_lc-market-rv:value": 1.0,
+    "cond:o_lc-market-vs-prior-high:mode": "above",
+    "cond:o_lc-market-vs-prior-high:value": 0.0
+   },
+   "shared_from": 0
+  },
+  {
+   "contributions": [
+    {
+     "mandatory": [
+      {
+       "off_value": 200,
+       "toggle": "exit:opt_tp:enabled",
+       "value": "cond:tp:value"
+      },
+      {
+       "off_value": 70,
+       "toggle": "exit:opt_sl_ml:enabled",
+       "value": "cond:sl_ml:value"
+      },
+      {
+       "off_value": 7,
+       "toggle": "exit:opt_time:enabled",
+       "value": "cond:td:value"
+      }
+     ],
+     "member": "O_LC",
+     "source": {
+      "opt_id": 117,
+      "pick": "distinct",
+      "rank": 2
+     }
+    }
+   ],
+   "other_members": "off",
+   "set": {
+    "cond:o_lc-market-rv:mode": "above",
+    "cond:o_lc-market-rv:value": 1.0,
+    "cond:o_lc-market-vs-prior-high:mode": "above",
+    "cond:o_lc-market-vs-prior-high:value": 0.0
+   },
+   "shared_from": 0
+  },
+  {
+   "contributions": [
+    {
+     "mandatory": [
+      {
+       "off_value": 200,
+       "toggle": "exit:opt_tp:enabled",
+       "value": "cond:tp:value"
+      },
+      {
+       "off_value": 70,
+       "toggle": "exit:opt_sl_ml:enabled",
+       "value": "cond:sl_ml:value"
+      },
+      {
+       "off_value": 7,
+       "toggle": "exit:opt_time:enabled",
+       "value": "cond:td:value"
+      }
+     ],
+     "member": "O_BULLCS",
+     "source": {
+      "opt_id": 119,
+      "pick": "distinct",
+      "rank": 1
+     }
+    }
+   ],
+   "other_members": "off",
+   "set": {
+    "cond:o_bullcs-market-rv:mode": "above",
+    "cond:o_bullcs-market-rv:value": 1.0,
+    "cond:o_bullcs-market-vs-prior-high:mode": "above",
+    "cond:o_bullcs-market-vs-prior-high:value": 0.0
+   },
+   "shared_from": 0
+  },
+  {
+   "contributions": [
+    {
+     "mandatory": [
+      {
+       "off_value": 200,
+       "toggle": "exit:opt_tp:enabled",
+       "value": "cond:tp:value"
+      },
+      {
+       "off_value": 70,
+       "toggle": "exit:opt_sl_ml:enabled",
+       "value": "cond:sl_ml:value"
+      },
+      {
+       "off_value": 7,
+       "toggle": "exit:opt_time:enabled",
+       "value": "cond:td:value"
+      }
+     ],
+     "member": "O_BULLCS",
+     "source": {
+      "opt_id": 119,
+      "pick": "distinct",
+      "rank": 2
+     }
+    }
+   ],
+   "other_members": "off",
+   "set": {
+    "cond:o_bullcs-market-rv:mode": "above",
+    "cond:o_bullcs-market-rv:value": 1.0,
+    "cond:o_bullcs-market-vs-prior-high:mode": "above",
+    "cond:o_bullcs-market-vs-prior-high:value": 0.0
+   },
+   "shared_from": 0
+  },
+  {
+   "contributions": [
+    {
+     "mandatory": [
+      {
+       "off_value": 200,
+       "toggle": "exit:opt_tp:enabled",
+       "value": "cond:tp:value"
+      },
+      {
+       "off_value": 70,
+       "toggle": "exit:opt_sl_ml:enabled",
+       "value": "cond:sl_ml:value"
+      },
+      {
+       "off_value": 7,
+       "toggle": "exit:opt_time:enabled",
+       "value": "cond:td:value"
+      }
+     ],
+     "member": "O_LC",
+     "source": {
+      "opt_id": 117,
+      "pick": "distinct",
+      "rank": 1
+     }
+    },
+    {
+     "mandatory": [
+      {
+       "off_value": 200,
+       "toggle": "exit:opt_tp:enabled",
+       "value": "cond:tp:value"
+      },
+      {
+       "off_value": 70,
+       "toggle": "exit:opt_sl_ml:enabled",
+       "value": "cond:sl_ml:value"
+      },
+      {
+       "off_value": 7,
+       "toggle": "exit:opt_time:enabled",
+       "value": "cond:td:value"
+      }
+     ],
+     "member": "O_BULLCS",
+     "source": {
+      "opt_id": 119,
+      "pick": "distinct",
+      "rank": 1
+     }
+    }
+   ],
+   "other_members": "off",
+   "set": {
+    "cond:o_bullcs-market-rv:mode": "above",
+    "cond:o_bullcs-market-rv:value": 1.0,
+    "cond:o_bullcs-market-vs-prior-high:mode": "above",
+    "cond:o_bullcs-market-vs-prior-high:value": 0.0,
+    "cond:o_lc-market-rv:mode": "above",
+    "cond:o_lc-market-rv:value": 1.0,
+    "cond:o_lc-market-vs-prior-high:mode": "above",
+    "cond:o_lc-market-vs-prior-high:value": 0.0
+   },
+   "shared_from": 0
+  },
+  {
+   "contributions": [
+    {
+     "mandatory": [
+      {
+       "off_value": 200,
+       "toggle": "exit:opt_tp:enabled",
+       "value": "cond:tp:value"
+      },
+      {
+       "off_value": 70,
+       "toggle": "exit:opt_sl_ml:enabled",
+       "value": "cond:sl_ml:value"
+      },
+      {
+       "off_value": 7,
+       "toggle": "exit:opt_time:enabled",
+       "value": "cond:td:value"
+      }
+     ],
+     "member": "O_LC",
+     "source": {
+      "opt_id": 117,
+      "pick": "distinct",
+      "rank": 2
+     }
+    },
+    {
+     "mandatory": [
+      {
+       "off_value": 200,
+       "toggle": "exit:opt_tp:enabled",
+       "value": "cond:tp:value"
+      },
+      {
+       "off_value": 70,
+       "toggle": "exit:opt_sl_ml:enabled",
+       "value": "cond:sl_ml:value"
+      },
+      {
+       "off_value": 7,
+       "toggle": "exit:opt_time:enabled",
+       "value": "cond:td:value"
+      }
+     ],
+     "member": "O_BULLCS",
+     "source": {
+      "opt_id": 119,
+      "pick": "distinct",
+      "rank": 2
+     }
+    }
+   ],
+   "other_members": "off",
+   "set": {
+    "cond:o_bullcs-market-rv:mode": "above",
+    "cond:o_bullcs-market-rv:value": 1.0,
+    "cond:o_bullcs-market-vs-prior-high:mode": "above",
+    "cond:o_bullcs-market-vs-prior-high:value": 0.0,
+    "cond:o_lc-market-rv:mode": "above",
+    "cond:o_lc-market-rv:value": 1.0,
+    "cond:o_lc-market-vs-prior-high:mode": "above",
+    "cond:o_lc-market-vs-prior-high:value": 0.0
+   },
+   "shared_from": 0
+  }
+ ],
+ "note": "DRAFT for the owner (2026-11-12): seed policy of the burst10k job (style burst10k: O_LC > O_BULLCS, $10k, 7..25 DTE, exits always on). Sources are the DS-native stage-1 winners job L10 and job A used: O_LC opt 117, O_BULLCS opt 119 (behaviour-distinct ranks). 18 individuals: ranks 1-4 of each member alone (other member off), ranks 1-4 of both together (shared genes from O_LC), and 6 BURST-GATED copies (ranks 1-2 of LC alone, BULLCS alone and both) whose `set` turns on the breakout gate close_vs_prior_high_20_atr above 0.0 ATR (close above the prior 20-day high) and the volatility-expansion gate underlying_realized_vol_ratio_5_20 above 1.0 (5-day realised vol above the 20-day one), overriding the source's own values of those two gates; every other seed carries its source's market-gate genes as they were (opt 117 and 119 searched the same two profiles; the opt 117 winners gate vs-prior-high BELOW +1 ATR, i.e. not extended, the opposite of a breakout, which is why the gated copies exist). MANDATORY EXITS: the style has no on/off gene for opt_tp, opt_sl_ml and opt_time, so every contribution carries a `mandatory` entry per rule: the stage-1 toggle is removed, the source's own level is kept when its rule was ON and replaced by the LOOSEST level of the burst band when it was OFF (take-profit 200%, loss exit 70% of the premium, time stop 7 days: the nearest the style gets to the source's 'rule off'). The stage-1 sources searched 20..60 DTE, 1..10% sizing, a 10..45-day time stop and a 0..21 DTE exit: those genes CLAMP into the burst bands (DTE centre 14..18, sizing 3..5, time stop 3..7, DTE exit 0..6); the seeds carry the sources' expert, gate and strike genes, not their tenor. Fill (only for genes a contribution does not carry): SPY and market gates off (market thresholds at their authored value), structure_share at its loosest 60, RM rails at their loosest within the burst10k bands (deployment 60, circuit breaker 50, notional leverage 10). Out-of-range genes are clamped.",
+ "out_of_range": "clamp",
+ "schema": 1,
+ "style": "burst10k"
+}

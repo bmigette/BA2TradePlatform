@@ -140,6 +140,26 @@
           "max_virtual_equity_per_instrument_percent": {"min": 10, "max": 40, "step": 5}
         }
       }
+    },
+    "burst10k": {
+      "status": "draft",
+      "note": "BURST10K (draft, owner-approved idea 2026-11-12): a $10k MOMENTUM-BURST option book, short-dated, high reward-to-risk, quick exits. The $10k initial capital and equity cap and the fitness option_long_dd40_50 are launch flags (the long10k job's). Members (existing structures, member order = precedence, first passing rule wins): O_LC (long call) then O_BULLCS (bull call debit vertical). DTE (action_overrides): authored window 7..21, centre searched 14..18 step 2; the decode keeps a half-width of at least 7, so the window is 7..21, 9..23 or 11..25 and NEVER starts below 7 (daily bars cannot represent shorter tenors). Sizing (action_overrides): option_sizing 3..5 step 1 (% of equity per structure). EXITS ALWAYS ON (mandatory_exits: no on/off gene, only the level is searched), on both members: opt_tp (profit_loss_percent > X, X = 60..200 step 20 percent of the premium paid), opt_sl_ml (loss_pct_of_max_loss > X, X = 30..70 step 5: for a debit structure the measured max loss IS the premium paid, so this is the premium-based loss exit; opt_sl exists only on credit members) and opt_time (days_opened > X, X = 3..7 step 1 calendar days, the time stop). The remaining-life exit opt_dte keeps its on/off gene but its band is moved to 0..6 step 3 so it can never close a fresh 7+ DTE entry on the first check. Entry: each member's own gates (bullish signal, confidence, iv_rank, expected profit, ...) plus the market-condition leaves the job's --market-condition-profile ohlcv-v1,ta-structure-v1 adds (close_vs_prior_high_20_atr breakout, underlying_realized_vol_ratio_5_20, underlying_trend_slope_50_atr14, structure_state, ...), all searched. Concurrency: max_concurrent_structures fixed 10 (10 x 5% = half the book at most), max_deployment_pct searched 20..60, and a structure_share gene per member 20..60 step 10. KNOWN LIMITS (no engine change made): (1) O_BULLCS has ONE strike target for both legs (percent OTM 0..6 or one delta 0.05..0.50, the strike-method gene), so its short leg is the ADJACENT listed strike, not 5-10% above the long leg; a wide spread needs a per-leg percent (or long-leg delta) gene on the vertical, which does not exist. (2) The strike bands are the members' authored ones (O_LC 0..8% OTM or delta 0.05..0.50): style action_overrides can move only the DTE and sizing bands. Possible second variant, NOT in this style: a post-earnings burst (enter after the print), pending a check of earnings-date coverage on the option universe.",
+      "price_cap_policy": "none",
+      "structure_share": {"min": 20, "max": 60, "step": 10},
+      "members": [
+        {"key": "O_LC", "mandatory_exits": ["opt_tp", "opt_sl_ml", "opt_time"], "action_overrides": {"option_dte_min": 7, "option_dte_max": 21, "option_dte_min_range": 14, "option_dte_max_range": 18, "option_dte_step": 2, "option_sizing_min": 3, "option_sizing_max": 5, "option_sizing_step": 1}, "exit_overrides": {"tp": {"value": 100, "value_min": 60, "value_max": 200, "value_step": 20}, "sl_ml": {"value": 50, "value_min": 30, "value_max": 70, "value_step": 5}, "td": {"value": 5, "value_min": 3, "value_max": 7, "value_step": 1}, "dte": {"value": 3, "value_min": 0, "value_max": 6, "value_step": 3}}},
+        {"key": "O_BULLCS", "mandatory_exits": ["opt_tp", "opt_sl_ml", "opt_time"], "action_overrides": {"option_dte_min": 7, "option_dte_max": 21, "option_dte_min_range": 14, "option_dte_max_range": 18, "option_dte_step": 2, "option_sizing_min": 3, "option_sizing_max": 5, "option_sizing_step": 1}, "exit_overrides": {"tp": {"value": 100, "value_min": 60, "value_max": 200, "value_step": 20}, "sl_ml": {"value": 50, "value_min": 30, "value_max": 70, "value_step": 5}, "td": {"value": 5, "value_min": 3, "value_max": 7, "value_step": 1}, "dte": {"value": 3, "value_min": 0, "value_max": 6, "value_step": 3}}}
+      ],
+      "risk": {
+        "risk_manager_mode": "classic_options",
+        "fixed": {"max_concurrent_structures": 10, "undefined_risk_max_pct": 0},
+        "genes": {
+          "max_deployment_pct": {"min": 20, "max": 60, "step": 10},
+          "circuit_breaker_pct": {"min": 20, "max": 50, "step": 10},
+          "max_notional_leverage": {"min": 2, "max": 10, "step": 2},
+          "max_virtual_equity_per_instrument_percent": {"min": 5, "max": 15, "step": 5}
+        }
+      }
     }
   }
 }
