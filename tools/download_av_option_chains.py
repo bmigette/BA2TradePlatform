@@ -54,6 +54,16 @@ def trading_days(start: date, end: date) -> List[date]:
     return [o.astimezone(ny).date() for o, _c in nyse_regular_sessions(start, end)]
 
 
+def owed_by_symbol(store, symbols: Sequence[str], days: Sequence[date]) -> Dict[str, int]:
+    """``{symbol: sessions still owed}`` for every symbol that owes at least one (read-only)."""
+    out: Dict[str, int] = {}
+    for s in symbols:
+        n = len(store.pending_days(s, days))
+        if n:
+            out[s] = n
+    return out
+
+
 def latest_session(today: Optional[date] = None) -> date:
     """The most recent session strictly before ``today`` (a chain is final after the close)."""
     today = today or date.today()
@@ -190,6 +200,10 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--root", default=None, help="store root (default <cache>/AlphaVantageOptionsProvider)")
     ap.add_argument("--report", default=None, help="write a JSON report (per-symbol counts, failures with reasons)")
     ap.add_argument("--dry-run", action="store_true", help="count the calls still owed; fetch nothing")
+    ap.add_argument("--require-complete", action="store_true",
+                    help="a launch GUARD (implies --dry-run, fetches nothing): exit 3 and name the incomplete symbols "
+                         "when any session of [--start, --end] is still owed for any listed symbol, else exit 0. "
+                         "Complete = every session is in the symbol's ledger (an empty chain is recorded too).")
     ap.add_argument("--db", required=True,
                     help="sqlite DB holding the API key (AppSetting), e.g. ~/Documents/ba2/test/dl_forecasting.db")
     return ap
@@ -215,10 +229,16 @@ def main(argv=None) -> int:
     store = AvOptionStore(os.path.expanduser(args.root) if args.root else None)
     print(f"{len(symbols)} symbols x {len(days)} sessions ({start}..{end}); store {store.root}", flush=True)
 
-    if args.dry_run:
-        owed = sum(len(store.pending_days(s, days)) for s in symbols)
+    if args.dry_run or args.require_complete:
+        by_symbol = owed_by_symbol(store, symbols, days)
+        owed = sum(by_symbol.values())
         print(f"calls owed: {owed:,} (~{owed / max(args.calls_per_minute, 1) / 60 / 24:.1f} days at "
               f"{args.calls_per_minute}/min)")
+        if args.require_complete and owed:
+            worst = ", ".join(f"{s}:{n}" for s, n in sorted(by_symbol.items(), key=lambda kv: -kv[1])[:20])
+            print(f"INCOMPLETE: {len(by_symbol)} of {len(symbols)} symbol(s) still owe sessions "
+                  f"(worst first: {worst})", file=sys.stderr)
+            return 3
         return 0
 
     api_key = get_app_setting("alpha_vantage_api_key")

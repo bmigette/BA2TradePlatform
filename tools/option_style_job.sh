@@ -6,7 +6,8 @@
 # What it pins (the stage-2 recipe; change one and the job is a different experiment, so give it a new suffix):
 #   O_STYLE <style> from tools/option_styles.stage2.json, DeterministicScorer, 2020-01-02..2025-12-31 on the daily
 #   clock, $20k initial capital + $20k equity cap, population 200 x 30 generations (patience 5, min gain 1%),
-#   seed 42, fitness option_car_target_soft30, ThetaData options store with the pow-2026-09-22 spread model,
+#   seed 42, fitness option_car_target_soft30, the ThetaData options store (OPTION_HISTORY_SOURCE below) with the
+#   pow-2026-09-22 spread model,
 #   Alpaca OHLCV history, SPY regime gates, the screener's LARGE band restricted (backtest only) to the
 #   tools/options_universe_stage2.txt names, both market-condition profiles on the pinned digests below,
 #   trials on one remote worker (--parallel 0), generation 0 seeded from <seed bundle>.
@@ -34,6 +35,11 @@
 #                 $BA2_HOME/common/cache/screener (default metric_store_alpaca_20261022 and 03d21a4a2f176c69)
 #   UFILE         the option universe file (default $REPO/tools/options_universe_stage2.txt): the --universe AND the
 #                 --screener-universe-file restriction; '#' comments (whole-line or trailing) and blank lines skipped
+#   OPTION_HISTORY_SOURCE  whose option history the job reads: thetadata (default: `--options-store thetadata`, the
+#                 name and every flag exactly as the stage-2 jobs had them) or alphavantage (the Alpha Vantage store,
+#                 docs/REPRODUCE-BACKTESTS.md 4.6: `--options-store alphavantage --option-history-source alphavantage`,
+#                 BACKTEST_OPTIONS_STORE=alphavantage and an -optalphavantage name suffix, like the matrix drivers);
+#                 the small-account chain sets alphavantage (owner 2026-11-12)
 #   SCREEN        the screen (default "--screener-cap-band large": searched screener genes on the large band);
 #                 job 6 passes "--screen-preset ndx30" (a FIXED screen: the 30 largest by market cap, no genes)
 # The FMP key is read from the master's test DB (appsetting FMP_API_KEY) into the environment of the job; it is
@@ -55,7 +61,14 @@ r = sqlite3.connect(sys.argv[1]).execute("SELECT value_str FROM appsetting WHERE
 print(r[0] if r and r[0] else "")' "$DB_FILE")"
 [ -n "$FMP_API_KEY" ] || { echo "no FMP key in $DB_FILE" >&2; exit 1; }
 export FMP_API_KEY
-export BACKTEST_OPTIONS_STORE=thetadata BT_MAX_TASKS_PER_CHILD=32 PYTHONUNBUFFERED=1
+OPTION_HISTORY_SOURCE="${OPTION_HISTORY_SOURCE:-thetadata}"
+case "$OPTION_HISTORY_SOURCE" in
+  thetadata)    OPT_STORE_ARGS="--options-store thetadata"; OPT_NAME_TAG="" ;;
+  alphavantage) OPT_STORE_ARGS="--options-store alphavantage --option-history-source alphavantage"
+                OPT_NAME_TAG="-optalphavantage" ;;
+  *) echo "OPTION_HISTORY_SOURCE must be thetadata or alphavantage, got '$OPTION_HISTORY_SOURCE'" >&2; exit 2 ;;
+esac
+export BACKTEST_OPTIONS_STORE=$OPTION_HISTORY_SOURCE BT_MAX_TASKS_PER_CHILD=32 PYTHONUNBUFFERED=1
 export BA2_MAX_REMOTE_SLOTS="${BA2_MAX_REMOTE_SLOTS:-24}"
 export PYTHONPATH=$REPO/packages/common:$REPO/packages/providers:$REPO/packages/experts:$REPO/testplatform/backend:$REPO/testplatform
 $PY tools/refresh_fred_cache.py --check-rate-window 2020-01-02 2025-12-31 || exit 1
@@ -73,9 +86,9 @@ exec $PY testplatform/ba2test_launcher.py optimize --expert DeterministicScorer 
   --style-config $REPO/tools/option_styles.stage2.json --style "$STYLE" \
   --start 2020-01-02 --end 2025-12-31 --interval 1d \
   --population 200 --generations 30 --initial-capital 20000.0 --run-schedule daily \
-  --name "optm-DeterministicScorer-O_STYLE-$STYLE-$SUFFIX" \
+  --name "optm-DeterministicScorer-O_STYLE-$STYLE-$SUFFIX$OPT_NAME_TAG" \
   --parallel 0 --worker "$WORKER" --seed 42 --elitism-percent 10.0 \
-  --options-store thetadata --option-spread-model pow-2026-09-22 \
+  $OPT_STORE_ARGS --option-spread-model pow-2026-09-22 \
   --fitness option_car_target_soft30 --early-stop 5 --early-stop-min-rel 0.01 --mutation-prob 0.3 \
   --ohlcv-history-source alpaca --profit-cap-pct 2000.0 --profit-share-cap-pct 25.0 \
   --option-size-within-fill-volume --equity-cap 20000 --benchmark-regime-gates \

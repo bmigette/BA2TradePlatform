@@ -5,7 +5,9 @@ large caps, a Nasdaq-100 proxy) and the fixed screen ``--screen-preset ndx30`` (
 Pins: only wheel-family rules are built; the loss exit and the wheel entry survive every decoded genome and every
 assembled seed; the universe parses to 201 unique names in every reader; the preset is a 30-name market-cap screen the
 live simulation can serve; and the job command (tools/grid_option_small_accounts.sh job 6 through
-tools/option_style_job.sh) carries the restriction, the preset and the $50k account."""
+tools/option_style_job.sh) carries the restriction, the preset and the $50k account; every chain job reads the Alpha
+Vantage option store (owner 2026-11-12) behind a completeness check of its universe, while the job script's default
+(thetadata) command stays byte-identical."""
 from __future__ import annotations
 
 import json
@@ -159,29 +161,53 @@ def test_the_ndx30_preset_is_a_30_name_market_cap_screen_with_no_genes_and_no_pr
         L._screener_launch_inputs(_launch_args(screen_preset="ndx30", screener_cap_band="large"))
 
 
-# ------------------------------------------------------------ the job command
-def _job6_command():
-    """The job-6 logical line of the grid script: (env assignments, argv after `bash "$JOB"`)."""
+# ------------------------------------------------------------ the job commands
+def _grid_code():
+    """The grid script without comment lines, continuation lines joined."""
     text = _GRID.read_text(encoding="utf-8").replace("\\\n", " ")
-    (line,) = [x for x in text.splitlines() if " wheel50k_ndx s3N50 " in x and not x.lstrip().startswith("#")]
-    toks = shlex.split(line.split(">", 1)[0])
-    i = toks.index("bash")
-    env = dict(t.split("=", 1) for t in toks[:i])
-    assert toks[i + 1] == "$JOB"
-    return env, toks[i + 2:]
+    return "\n".join(x for x in text.splitlines() if not x.lstrip().startswith("#"))
 
 
-def test_job6_in_the_chain_carries_the_restriction_the_preset_and_the_50k_account():
-    env, argv = _job6_command()
+def _grid_jobs():
+    """Every `[ENV=..] bash "$JOB" <style> <suffix> ...` command of the grid script: [(env, argv after "$JOB")]."""
+    out = []
+    for line in _grid_code().splitlines():
+        if 'bash "$JOB"' not in line:
+            continue
+        toks = shlex.split(line.split(">", 1)[0])
+        i = toks.index("bash")
+        assert toks[i + 1] == "$JOB"
+        out.append((dict(t.split("=", 1) for t in toks[:i]), toks[i + 2:]))
+    return out
+
+
+def test_the_chain_has_six_jobs_and_job6_carries_the_restriction_the_preset_and_the_50k_account():
+    jobs = _grid_jobs()
+    assert [(a[0], a[1]) for _, a in jobs] == [("long10k", "s3L10"), ("premium_stop", "s3P20"), ("mid_share", "s3A20"),
+                                               ("long", "s3C20"), ("burst10k", "s3B10"), ("wheel50k_ndx", "s3N50")]
+    env, argv = jobs[-1]
     assert env == {"UFILE": "$NDX", "SCREEN": "--screen-preset ndx30"}
-    assert argv[:3] == ["wheel50k_ndx", "s3N50", "$B/bundle_jobNdx.json"]
-    flags = " ".join(argv[3:])
-    assert flags == "--estimates-source fmp --initial-capital 50000 --equity-cap 50000"   # default fitness (soft30)
-    grid = _GRID.read_text(encoding="utf-8")
-    assert 'NDX="$REPO/tools/options_universe_nasdaq.txt"' in grid
-    # the job runs only behind the cache-only coverage preflight of the same list
-    pre, job = grid.index("tools/option_universe_preflight.py --universe-file \"$NDX\""), grid.index('bash "$JOB" wheel50k_ndx s3N50 ')
-    assert pre < job and "--sections coverage" in grid[pre:job] and "SKIPPED" in grid[job:]
+    assert argv[2] == "$B/bundle_jobNdx.json"
+    assert " ".join(argv[3:]) == "--estimates-source fmp --initial-capital 50000 --equity-cap 50000"   # soft30
+    assert all(e == {} for e, _ in jobs[:-1])
+    assert all("--estimates-source fmp" in " ".join(a) for _, a in jobs)
+
+
+def test_the_chain_reads_the_av_store_and_guards_each_universe_on_it():
+    code = _grid_code()
+    assert "export OPTION_HISTORY_SOURCE=alphavantage" in code
+    assert "thetadata" not in code and "option_universe_preflight" not in code     # no ThetaData check is left
+    fn = code[code.index("av_complete() {"):code.index("STAGE2=")]
+    assert "tools/download_av_option_chains.py" in fn and "--require-complete" in fn
+    assert "--start 2020-01-02 --end 2025-12-31" in fn
+    # jobs 1-5 behind the stage-2 list's check, job 6 behind the NASDAQ list's check, each skipped (and said) otherwise
+    g1, j1 = code.index('if av_complete "$STAGE2" s3stage2'), code.index('bash "$JOB" long10k')
+    g6, j6 = code.index('if av_complete "$NDX" s3N50'), code.index('bash "$JOB" wheel50k_ndx')
+    assert g1 < j1 < code.index('bash "$JOB" burst10k') < code.index("SKIPPED", j1) < g6 < j6 < code.index("SKIPPED", j6)
+    assert 'NDX="$REPO/tools/options_universe_nasdaq.txt"' in code
+    extra = [x for x in (_TOOLS / "options_universe_nasdaq_av_extra.txt").read_text(encoding="utf-8").split("\n")
+             if x and not x.startswith("#")]
+    assert sorted(extra) == sorted(NO_OPTION_DATA)
 
 
 def test_the_job_script_feeds_ufile_to_both_universe_flags_and_screen_replaces_the_cap_band():
@@ -192,6 +218,8 @@ def test_the_job_script_feeds_ufile_to_both_universe_flags_and_screen_replaces_t
     assert '--screener-universe-file "$UFILE"' in job and '--universe "$UNIVERSE"' in job
     assert '< "$UFILE"' in job and "s/#.*//" in job                          # comment lines never reach --universe
     assert "--initial-capital 20000.0" in job and "--equity-cap 20000" in job  # overridden by job 6's later flags
+    assert 'OPTION_HISTORY_SOURCE="${OPTION_HISTORY_SOURCE:-thetadata}"' in job
+    assert "--option-spread-model pow-2026-09-22" in job
 
 
 def _bash():
@@ -206,43 +234,129 @@ def _bash():
     return exe if ok.returncode == 0 else None
 
 
-@pytest.mark.skipif(_bash() is None, reason="no bash that can read the repository path")
-@pytest.mark.parametrize("job6", [True, False])
-def test_the_job_script_really_emits_the_command(tmp_path, job6):
-    """Runs tools/option_style_job.sh with a stub interpreter that records the optimize argv: job 6's environment
-    and flags give the NASDAQ restriction, the ndx30 preset and $50k; without them the earlier recipe is unchanged."""
-    exe = _bash()
-    out = tmp_path / "argv.txt"
+_NEEDS_BASH = pytest.mark.skipif(_bash() is None, reason="no bash that can read the repository path")
+
+
+def _run_job_script(tmp_path, args, env_extra=None, script=None, drop=("UFILE", "SCREEN", "OPTION_HISTORY_SOURCE")):
+    """Run the job script with a stub interpreter; -> (returncode, optimize argv, BACKTEST_OPTIONS_STORE, stderr)."""
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    out, store = tmp_path / "argv.txt", tmp_path / "store.txt"
     stub = tmp_path / "py.sh"
     stub.write_text('case "$1" in\n  -c) echo stub-not-a-key ;;\n  tools/refresh_fred_cache.py) exit 0 ;;\n'
-                    '  *) printf "%s\\n" "$@" > "$ARGS_OUT" ;;\nesac\n', newline="\n")
-    env = {**os.environ, "REPO": _ROOT.as_posix(), "PY": f"bash {stub.as_posix()}", "BA2_HOME": tmp_path.as_posix(),
-           "ARGS_OUT": out.as_posix()}
-    args = ["wheel50k_ndx", "s3N50", "b.json"]
-    if job6:
-        env.update(UFILE=_UNIVERSE.as_posix(), SCREEN="--screen-preset ndx30")
-        args += ["--estimates-source", "fmp", "--initial-capital", "50000", "--equity-cap", "50000"]
-    else:
-        env.pop("UFILE", None)
-        env.pop("SCREEN", None)
-    r = subprocess.run([exe, _JOB.as_posix(), *args], env=env, capture_output=True, text=True, timeout=120)
-    assert r.returncode == 0, r.stderr
-    argv = out.read_text().splitlines()
+                    '  *) printf "%s\\n" "$@" > "$ARGS_OUT"; printf "%s" "$BACKTEST_OPTIONS_STORE" > "$STORE_OUT" ;;\n'
+                    'esac\n', newline="\n")
+    env = {k: v for k, v in os.environ.items() if k not in drop}
+    env.update({"REPO": _ROOT.as_posix(), "PY": f"bash {stub.as_posix()}", "BA2_HOME": tmp_path.as_posix(),
+                "ARGS_OUT": out.as_posix(), "STORE_OUT": store.as_posix(), **(env_extra or {})})
+    r = subprocess.run([_bash(), (script or _JOB).as_posix(), *args], env=env, capture_output=True, text=True,
+                       timeout=120)
+    argv = out.read_text().splitlines() if out.exists() else []
+    return r.returncode, argv, (store.read_text() if store.exists() else None), r.stderr
 
-    def last(flag):
-        return argv[len(argv) - 1 - argv[::-1].index(flag) + 1]
-    universe = last("--universe").split(",")
+
+def _last(argv, flag):
+    return argv[len(argv) - 1 - argv[::-1].index(flag) + 1]
+
+
+@_NEEDS_BASH
+@pytest.mark.parametrize("job6", [True, False])
+def test_the_job_script_really_emits_the_command(tmp_path, job6):
+    """Job 6's environment and flags give the NASDAQ restriction, the ndx30 preset and $50k; without them the
+    earlier recipe is unchanged."""
+    args = ["wheel50k_ndx", "s3N50", "b.json"]
+    extra = {}
+    if job6:
+        extra = {"UFILE": _UNIVERSE.as_posix(), "SCREEN": "--screen-preset ndx30"}
+        args += ["--estimates-source", "fmp", "--initial-capital", "50000", "--equity-cap", "50000"]
+    rc, argv, _, err = _run_job_script(tmp_path, args, extra)
+    assert rc == 0, err
+    universe = _last(argv, "--universe").split(",")
     if job6:
         assert len(universe) == len(set(universe)) == 201 and not [u for u in universe if "#" in u]
-        assert last("--screener-universe-file").replace("\\", "/").endswith("tools/options_universe_nasdaq.txt")
-        assert last("--screen-preset") == "ndx30" and "--screener-cap-band" not in argv
-        assert last("--initial-capital") == "50000" and last("--equity-cap") == "50000"
-        assert last("--estimates-source") == "fmp" and last("--fitness") == "option_car_target_soft30"
+        assert _last(argv, "--screener-universe-file").endswith("tools/options_universe_nasdaq.txt")
+        assert _last(argv, "--screen-preset") == "ndx30" and "--screener-cap-band" not in argv
+        assert _last(argv, "--initial-capital") == "50000" and _last(argv, "--equity-cap") == "50000"
+        assert _last(argv, "--estimates-source") == "fmp" and _last(argv, "--fitness") == "option_car_target_soft30"
     else:
-        assert last("--screener-cap-band") == "large" and "--screen-preset" not in argv
-        assert last("--screener-universe-file").replace("\\", "/").endswith("tools/options_universe_stage2.txt")
+        assert _last(argv, "--screener-cap-band") == "large" and "--screen-preset" not in argv
+        assert _last(argv, "--screener-universe-file").endswith("tools/options_universe_stage2.txt")
         assert len(universe) == len([x for x in (_TOOLS / "options_universe_stage2.txt").read_text().split() if x])
-    assert last("--style") == "wheel50k_ndx" and last("--seed-population") == "b.json"
+    assert _last(argv, "--style") == "wheel50k_ndx" and _last(argv, "--seed-population") == "b.json"
+
+
+#: The job script as it was before the option history source became a variable (commit 40f5ef57).
+_PRE_AV_SHA = "40f5ef57"
+
+
+@_NEEDS_BASH
+@pytest.mark.parametrize("style, suffix", [("premium_stop", "s3P20"), ("long", "s2C")])
+def test_the_default_thetadata_command_is_byte_identical_to_the_script_before_the_variable(tmp_path, style, suffix):
+    try:
+        old = subprocess.run(["git", "show", f"{_PRE_AV_SHA}:tools/option_style_job.sh"], cwd=_ROOT,
+                             capture_output=True, check=True).stdout
+    except (OSError, subprocess.CalledProcessError):
+        pytest.skip(f"commit {_PRE_AV_SHA} is not in this clone")
+    old_script = tmp_path / "old" / "option_style_job.sh"
+    old_script.parent.mkdir()
+    old_script.write_bytes(old)
+    args = [style, suffix, "b.json", "--estimates-source", "fmp"]
+    home = {"BA2_HOME": (tmp_path / "home").as_posix()}           # one data home: the cache paths are compared too
+    rc_new, new_argv, new_store, err = _run_job_script(tmp_path / "new", args, home)
+    rc_old, old_argv, old_store, err_old = _run_job_script(tmp_path / "old", args, home, script=old_script)
+    assert rc_new == rc_old == 0, (err, err_old)
+    assert new_argv == old_argv and new_store == old_store == "thetadata"
+    assert _last(new_argv, "--options-store") == "thetadata" and "--option-history-source" not in new_argv
+    assert _last(new_argv, "--name") == f"optm-DeterministicScorer-O_STYLE-{style}-{suffix}"
+
+
+@_NEEDS_BASH
+def test_every_chain_job_reads_the_av_store_and_names_it(tmp_path):
+    """Each of the six chain commands, run through the job script with the chain's OPTION_HISTORY_SOURCE: the AV store
+    and vendor flags, no thetadata anywhere, the -optalphavantage name and BACKTEST_OPTIONS_STORE=alphavantage."""
+    repl = {"$NDX": _UNIVERSE.as_posix(), "$B/": ""}
+    for n, (env, argv) in enumerate(_grid_jobs()):
+        env = {k: repl.get(v, v) for k, v in env.items()}
+        argv = [a.replace("$B/", "") for a in argv]
+        rc, got, store, err = _run_job_script(tmp_path / str(n), argv, {"OPTION_HISTORY_SOURCE": "alphavantage", **env})
+        assert rc == 0, (argv[:2], err)
+        assert store == "alphavantage", argv[:2]
+        assert [t for t in got if "thetadata" in t] == [], argv[:2]
+        assert _last(got, "--options-store") == "alphavantage" and _last(got, "--option-history-source") == "alphavantage"
+        assert _last(got, "--name") == f"optm-DeterministicScorer-O_STYLE-{argv[0]}-{argv[1]}-optalphavantage"
+        assert _last(got, "--option-spread-model") == "pow-2026-09-22"
+
+
+@_NEEDS_BASH
+def test_an_unknown_option_history_source_is_refused(tmp_path):
+    rc, argv, _, err = _run_job_script(tmp_path, ["mid", "x", "b.json"], {"OPTION_HISTORY_SOURCE": "theta"})
+    assert rc == 2 and argv == [] and "OPTION_HISTORY_SOURCE" in err
+
+
+def test_the_av_completeness_check_exits_3_until_every_session_is_recorded(tmp_path, monkeypatch, capsys):
+    """tools/download_av_option_chains.py --require-complete, the chain's guard: read-only, no network, no key."""
+    from datetime import date
+
+    sys.path.insert(0, str(_TOOLS))
+    import download_av_option_chains as D
+    from ba2_providers.options.alphavantage import AvOptionStore
+
+    root = tmp_path / "av"
+    syms = tmp_path / "u.txt"
+    syms.write_text("# header words\nAAA\nBBB\n")
+    days = D.trading_days(date(2024, 6, 3), date(2024, 6, 5))
+    assert len(days) == 3
+    store = AvOptionStore(str(root))
+    for d in days:
+        store._append_ledger("AAA", {"d": d.isoformat(), "s": "ok", "rows": 0})
+    store._append_ledger("BBB", {"d": days[0].isoformat(), "s": "ok", "rows": 0})
+    argv = ["--symbols-file", str(syms), "--start", "2024-06-03", "--end", "2024-06-05", "--root", str(root),
+            "--db", str(tmp_path / "t.db")]
+    assert D.main(argv + ["--require-complete"]) == 3
+    assert "BBB:2" in capsys.readouterr().err
+    assert D.main(argv + ["--dry-run"]) == 0                    # the plain dry run still only reports
+    for d in days[1:]:
+        store._append_ledger("BBB", {"d": d.isoformat(), "s": "ok", "rows": 0})
+    assert D.main(argv + ["--require-complete"]) == 0
 
 
 # ------------------------------------------------------------ the seed policy
