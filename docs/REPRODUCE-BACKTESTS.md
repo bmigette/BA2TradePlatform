@@ -15,7 +15,8 @@ style jobs) and §5.8 (the small-account chain); §6.3 gained the boundaries fro
 exists only in the owner's or operator's records, not in the repository, is marked **operator record 2026-11-11**.
 Commands of §4.1, §4.2 and §5.3 now state `--estimates-source` (required since 2026-11-07, §4.7).
 2026-11-12: the `burst10k` style, its `jobBurst` seed policy and job 5 of the small-account chain (§5.7, §5.8); the
-`wheel50k_ndx` style, `jobNdx`, the NASDAQ universe, the `ndx30` screen preset and job 6 (§5.7, §5.8).
+`wheel50k_ndx` style, `jobNdx`, the NASDAQ universe, the `ndx30` screen preset and job 6 (§5.7, §5.8); the whole
+small-account chain moved to the Alpha Vantage option store (§4.6, §5.8, §6.3).
 
 ---
 
@@ -26,7 +27,7 @@ Commands of §4.1, §4.2 and §5.3 now state `--estimates-source` (required sinc
 | Equity GA grid `goal2020` | 45 jobs, 2020-01-01..2025-12-31, scored on `consistent_annual_return` (status of 2026-09-26, not re-checked) | [RUNBOOK-goal2020-grid.md](RUNBOOK-goal2020-grid.md) |
 | Equity walk-forward grid `goal2027` | Restarted 2026-11-11 15:11 UTC on dev `c96b00bd`, 47 cells, remote227 (**operator record 2026-11-11**). Phase A (data to 2025-12-31); phase B waits for January 2027 data. The per-calendar-year trade floor, the SPY-regime split and the S8/S9 strategies are in this restart. Never compare its fitness with goal2020 rows. | §5.6, [plans/2026-10-25-goal2027-grid-design.md](plans/2026-10-25-goal2027-grid-design.md) |
 | Option stage 1 (`-st1fix`) | 16 DeterministicScorer jobs on 97 names on remote227 (status of 2026-09-26, not re-checked) | §5.3 below, `tools/stage1_run.sh` header |
-| Option stage 2 (style jobs, 750 names) | Five jobs finished on remote227: A (mid), P (premium), P50k (premium at $50k), C (long), L10 (long10k) (**operator record 2026-11-11**). All ran BEFORE the 1-contract floor was removed (TEST 0187) and before the cap-drawdown stop (TEST 0200): redo them on the current code. The small-account chain (premium_stop, mid_share, redo of L10 and C, and since 2026-11-12 the $10k burst10k and the $50k wheel50k_ndx) is prepared and NOT launched. | §5.7, §5.8, `docs/plans/2026-09-25-option-stage2-plan.md` |
+| Option stage 2 (style jobs, 750 names) | Five jobs finished on remote227: A (mid), P (premium), P50k (premium at $50k), C (long), L10 (long10k) (**operator record 2026-11-11**). All ran BEFORE the 1-contract floor was removed (TEST 0187) and before the cap-drawdown stop (TEST 0200): redo them on the current code. The small-account chain (premium_stop, mid_share, redo of L10 and C, and since 2026-11-12 the $10k burst10k and the $50k wheel50k_ndx; all six on the Alpha Vantage option store, owner 2026-11-12, waiting for the AV download) is prepared and NOT launched. | §5.7, §5.8, `docs/plans/2026-09-25-option-stage2-plan.md` |
 | Option data preparation | One-command pipeline `tools/prepare_option_universe.py` (merged) | §4.4, [RUNBOOK-option-universe-data.md](RUNBOOK-option-universe-data.md) |
 | Alpha Vantage option store | Download still running, about 14 days in total at the rate limit (**operator record 2026-11-11**) | §4.6 |
 | Alpha Vantage analyst estimates | Tool and `--estimates-source` flag merged 2026-11-07; the goal2027 restart uses `alphavantage` (**operator record 2026-11-11**) | §4.7 |
@@ -628,7 +629,7 @@ against ~18 GB for the ThetaData store; staged days add <1 GB transiently per sy
 | `strike`, `contractID` | `strike`, `occ_symbol` | **As-traded** strikes, like ThetaData: NVDA 2024-05-31 (10:1 split 2024-06-10) lists 1,005..1,165 around a ~$1,100 spot. The Part E split-basis machinery therefore applies unchanged. |
 
 **Switching a job.** `--option-history-source alphavantage` on `optimize`, `optimize-batch`, `prewarm` (read-only coverage report of the AV store) and
-`scripts/run_daily_backtest.py`; it selects `options_store=alphavantage` and is recorded on the run config as `option_history_source`
+`scripts/run_daily_backtest.py` (and `OPTION_HISTORY_SOURCE=alphavantage` for `tools/option_style_job.sh`, 5.7); it selects `options_store=alphavantage` and is recorded on the run config as `option_history_source`
 (stating it with a contradicting `--options-store` is refused). The drivers `run_options_matrix.py`, `run_options2_matrix.py`,
 `run_convex_matrix.py` take `--option-history-source` too (default `thetadata`, which is what they always did through `--options-store thetadata`):
 `alphavantage` adds `--options-store alphavantage --option-history-source alphavantage` to every job, an `-optalphavantage` name suffix, and
@@ -639,8 +640,24 @@ row and checkpoint. History floor of the store: 2020-01-01. Warm the derived arr
 Caveats: AV is queried by the CURRENT ticker only; renamed names (META before 2022-06, ...) may return nothing for the old period and are recorded
 empty. Compare a job on the two vendors only after checking close/quote agreement on a sample (not done yet).
 
+**What a row carries and what the backtest reads (from the code, 2026-11-12).** Both parquet stores have the same base
+columns (`open high low close volume bid ask iv open_interest` per contract and day: ThetaData's EOD NBBO is real too, it is
+not a close proxy). The AV store adds `mark`, `bid_size`, `ask_size` and the vendor's `delta gamma theta vega rho`, and has NO
+open/high/low (they equal the close on a traded day, null otherwise). The reader (`parquet_options_provider.py`) maps
+`bid`/`ask` onto every chain contract and every bar, keeps the vendor IV only as `vendor_iv` (selection uses its own IV), and
+IGNORES the five vendor greeks and `mark`/`*_size`: greeks are Black-Scholes-inverted from the row's own close, on both stores.
+**Fills do not trade at the stored bid/ask.** Under `next_bar_open` the reference price is the FILL day's `open`
+(`BacktestAccount`, option fill path), which on the AV store is that day's last print (no print = no fill that day, the order
+retries); the order then crosses half a spread: with `--option-spread-model pow-2026-09-22` (the job default) that half spread is
+the DECISION bar's real quoted `(ask - bid) / 2` when the quote is valid (`bid > 0`, `ask > bid`), else the power law fitted on
+ThetaData EOD quotes (`ba2_common/core/option_spread_model.py`). The model is store-agnostic: it reads `bid`/`ask`/`close`/`volume`
+of whatever store the run reads, so it is the right one for the AV store as for ThetaData, and the only non-legacy model there is
+(`legacy-pct` ignores quotes). Entry LIMIT prices are quoted from the chain contract's real bid/ask (the entry-cross gene concedes a
+fraction of that spread).
+
 **Status and a crash (operator record 2026-11-11).** The download of the owner universe is still running; about 14 days in
-total at the rate limit (the estimate above). A crash on 2026-11-10 left three TRUNCATED days for CGNX (2026-04-30,
+total at the rate limit (the estimate above). On 2026-11-12 it was at symbol 247 of 856, about 12 more days at 62 calls/min
+(**operator record 2026-11-12**). A crash on 2026-11-10 left three TRUNCATED days for CGNX (2026-04-30,
 2026-05-01, 2026-05-04). The cause is not recorded in the repository.
 
 **Repairing a truncated or corrupt day. The tool has no command for this**; the procedure below is what the operator did,
@@ -659,6 +676,30 @@ and it relies only on the resume rule (a day not in the ledger is fetched again;
    the symbol (**untested**).
 5. Check with `--dry-run` (the calls still owed: none for that symbol afterwards) and, for the read-only coverage report,
    `ba2-test prewarm --option-history-source alphavantage` (arguments as in its `--help`).
+
+**Completeness check (2026-11-12).** `--require-complete` makes the downloader a launch guard (implies `--dry-run`: reads only the
+ledgers, fetches nothing, needs no key): exit 0 when every session of `[--start, --end]` is recorded for every listed symbol (an
+empty chain counts), exit 3 and the symbols that still owe sessions otherwise:
+
+```bash
+python tools/download_av_option_chains.py --symbols-file tools/options_universe_stage2.txt --start 2020-01-02 --end 2025-12-31 \
+    --require-complete --db ~/Documents/ba2/test/dl_forecasting.db
+```
+
+On the owner PC on 2026-11-12: exit 3 for both small-account universes (531 of the 750 stage-2 names and 153 of the 201 NASDAQ
+names still owe sessions). `tools/option_universe_preflight.py` reads only the ThetaData tree and is not the check for an AV job.
+
+**The ten NASDAQ names outside the owner universe** (`tools/options_universe_nasdaq_av_extra.txt`: ADBE ADP ATVI CDNS CHTR INTU ISRG
+REGN SNPS VRTX, needed by small-account job 6) are downloaded separately into the same store. With the main download running at
+62 calls/min, give this one the rest of the key's 75 (the shared budget file keeps the sum under `--key-limit`); never run two
+downloaders on the SAME symbol (one ledger, one staging directory):
+
+```bash
+python tools/download_av_option_chains.py --symbols-file tools/options_universe_nasdaq_av_extra.txt --start 2020-01-01 \
+    --db ~/Documents/ba2/test/dl_forecasting.db --calls-per-minute 13 --report av_options_nasdaq_extra_report.json
+```
+
+About 17,300 calls (10 x ~1,730 sessions), ~22 h at 13 calls/min (**estimate**).
 
 How a truncated day is recognised is **(unverified)**: the repository has no detector (the ledger records `rows` and, when
 the mapping dropped rows, `in` and `dropped`), so the three CGNX days were found by the operator, not by a tool.
@@ -1106,15 +1147,12 @@ the metric store, and cut to 30 (the restriction applies BEFORE the cut). Caveat
 for the Nasdaq-100, because FMP's index-constituent endpoints are not in our plan (HTTP 402): 200 names of FMP's company-screener
 (exchange NASDAQ, cap > $10B, no ETFs or funds, retrieved 2026-11-12) plus GOOGL; (b) the exchange is as of 2026-11-12, so names that
 moved to NASDAQ in 2023-2025 (WMT, PLTR, LIN, SHOP) can be selected before they really listed there; (c) ten names had NO option data
-on 2026-11-12 and are being downloaded from Alpha Vantage: ADBE, CHTR, INTU, ISRG, ADP, REGN, VRTX, SNPS, CDNS, ATVI. **The job must
-not be launched before they are in the option store the job reads**, and that store is ThetaData (`--options-store thetadata` is
-pinned): an Alpha Vantage download lands in `AlphaVantageOptionsProvider/` (4.6), which this job does not read. Either the ten names
-are fetched into the ThetaData tree, or the job is moved to `--option-history-source alphavantage` once that store holds all 201
-names (a different result family, 6.3). The check is `tools/option_universe_preflight.py --universe-file
-tools/options_universe_nasdaq.txt --start 2020-01-02 --end 2025-12-31 --ohlcv-history-source alpaca --sections coverage --out ...`
-(cache-only): exit 0 = no blocking finding; the chain runs it and SKIPS job 6 otherwise. Run on the owner PC's cache on 2026-11-12 it
-exited 1 with 47 blocking findings: the ten names without a tree, and 37 names whose local partitions were fetched for 2025-06..12
-only (that cache is not the grid host's; the grid host's must be checked there). ATVI was delisted in 2023: the `--print-universe` dry
+on 2026-11-12: ADBE, CHTR, INTU, ISRG, ADP, REGN, VRTX, SNPS, CDNS, ATVI. Since the owner decision of 2026-11-12 every small-account
+job reads the **Alpha Vantage** store (5.8), and these ten are outside the AV owner download, so they are downloaded separately into
+the same store (4.6, `tools/options_universe_nasdaq_av_extra.txt`). **The job must not be launched before the AV store holds all 201
+names over 2020-01-02..2025-12-31**: the check is `download_av_option_chains.py --symbols-file tools/options_universe_nasdaq.txt
+--start 2020-01-02 --end 2025-12-31 --require-complete --db ...` (exit 0 = complete), which the chain runs and SKIPS job 6 on
+anything else. ATVI was delisted in 2023: the `--print-universe` dry
 run of the job shows whether the screener panel can select every listed name (a name it cannot select refuses the launch).
 
 **Seed bundles.** Generation 0 is seeded from stage-1 / stage-1.5 winners so the search starts from known behaviour. A POLICY
@@ -1154,7 +1192,8 @@ paths turned into environment variables whose defaults are the remote227 values,
 ```bash
 bash tools/option_style_job.sh <style> <name-suffix> <bundle> [extra optimize args ...]
 bash tools/option_style_job.sh premium_stop s3P20 bundle_jobPstop.json --estimates-source fmp --seed-check-only   # check first, writes nothing
-UFILE=tools/options_universe_nasdaq.txt SCREEN="--screen-preset ndx30" bash tools/option_style_job.sh wheel50k_ndx s3N50 bundle_jobNdx.json \
+OPTION_HISTORY_SOURCE=alphavantage UFILE=tools/options_universe_nasdaq.txt SCREEN="--screen-preset ndx30" \
+    bash tools/option_style_job.sh wheel50k_ndx s3N50 bundle_jobNdx.json \
     --estimates-source fmp --initial-capital 50000 --equity-cap 50000 --seed-check-only                         # job 6
 ```
 
@@ -1166,7 +1205,12 @@ digests of 4.3, `--profit-cap-pct 2000 --profit-share-cap-pct 25`, fitness `opti
 (`--parallel 0 --worker remote227`). The **screener restriction** (backtest only): `--screener --screener-cap-band large
 --screener-universe-file tools/options_universe_stage2.txt` on the metric store `metric_store_alpaca_20261022` and daily panel
 `03d21a4a2f176c69`, cadence 7 days: the large band is cut to the option names BEFORE the `max_stocks` cut (a listed symbol the panel
-cannot select refuses the launch; the list and its sha256 are recorded on the run). Two environment variables change the screen (2026-11-12, defaults unchanged): `UFILE` (the list, read with `#` comments skipped) and `SCREEN` (default `--screener-cap-band large`; job 6 passes `--screen-preset ndx30`). Extra arguments go last and override. The FMP key
+cannot select refuses the launch; the list and its sha256 are recorded on the run). Three environment variables (2026-11-12, defaults unchanged): `UFILE` (the list, read with `#` comments skipped), `SCREEN`
+(default `--screener-cap-band large`; job 6 passes `--screen-preset ndx30`) and `OPTION_HISTORY_SOURCE` (default `thetadata`:
+`BACKTEST_OPTIONS_STORE=thetadata --options-store thetadata` and the plain name, byte-identical to the stage-2 jobs, pinned by a
+stub-interpreter test against the script before the change; `alphavantage`: `BACKTEST_OPTIONS_STORE=alphavantage --options-store
+alphavantage --option-history-source alphavantage` and the name suffix `-optalphavantage`, the 4.6 mechanism; anything else exits
+2). `--option-spread-model pow-2026-09-22` stays for both stores (4.6: it charges the decision bar's real quote when valid). Extra arguments go last and override. The FMP key
 is read from the master's test DB at start, never written anywhere; the job refuses to start unless
 `refresh_fred_cache.py --check-rate-window 2020-01-02 2025-12-31` passes. **`optimize` refuses a run that does not state
 `--estimates-source`**: since 2026-11-07 every job needs it in the extra arguments (`fmp` so far).
@@ -1206,14 +1250,30 @@ lost, use `tools/recover_missing_topn.py <worker> <opt>:<ranks>` (its name in th
 `tools/grid_option_small_accounts.sh` runs six `option_style_job.sh` jobs one after the other (owner decisions 2026-11-11, jobs 5
 and 6 added 2026-11-12): the $10k `long10k` redo of L10, the $20k `premium_stop`, the $20k `mid_share`, the $20k `long` redo of C, and the
 $10k `burst10k` (suffix `s3B10`, bundle `bundle_jobBurst.json`, the long10k flags: `--fitness option_long_dd40_50 --estimates-source
-fmp --initial-capital 10000 --equity-cap 10000`), and the $50k `wheel50k_ndx` (suffix `s3N50`, bundle `bundle_jobNdx.json`, `UFILE=$REPO/tools/options_universe_nasdaq.txt SCREEN="--screen-preset ndx30"`, `--estimates-source fmp --initial-capital 50000 --equity-cap 50000`, default fitness; it runs only after the coverage preflight of 5.7 passes, else it is SKIPPED and the status file says why); the exact command of each is in its header. It differs from the 2026-11-05..08 jobs in three ways: the 1-contract floor is off (a contract the budget cannot
+fmp --initial-capital 10000 --equity-cap 10000`), and the $50k `wheel50k_ndx` (suffix `s3N50`, bundle `bundle_jobNdx.json`, `UFILE=$REPO/tools/options_universe_nasdaq.txt SCREEN="--screen-preset ndx30"`, `--estimates-source fmp --initial-capital 50000 --equity-cap 50000`, default fitness); the exact command of each is in its header. **All six read the Alpha Vantage option store** (owner decision
+2026-11-12, "Use alpha for opt data"): the script exports `OPTION_HISTORY_SOURCE=alphavantage`, so every job runs with
+`--options-store alphavantage --option-history-source alphavantage` under the name `optm-DeterministicScorer-O_STYLE-<style>-<suffix>-optalphavantage`.
+A completeness check of the AV store (4.6, `--require-complete`) runs on the grid host before jobs 1-5 (the 750 stage-2 names) and
+before job 6 (the 201 NASDAQ names); an incomplete universe SKIPS its jobs, with the reason in the status file. The scratchpad host
+copy of the chain is the same file (it calls `tools/option_style_job.sh`, not the host wrapper `s2job_run.sh`, which hard-codes
+the ThetaData store, the stage-2 list and the large band). It differs from the 2026-11-05..08 jobs in four ways: the option store,
+the 1-contract floor is off (a contract the budget cannot
 afford is refused; the long-premium sizing gene widens to 1-15%), a capped run that gives back its whole cap is stopped as wiped out
 (TEST 0200), and the new styles of 5.7. Pre-launch checklist: (1) the branch is on dev and the master checkout of the grid host
 is detached at that commit (TEST >= 0200, ba2_common >= 00051; the worker follows at pre-flight); (2) the goal2027 grid has ended or
 is on the same commit, because both use the one worker and a second TEST version makes it re-sync back and forth (the reason this
-chain is not launched now: **operator record 2026-11-11**); (3) the bundles of 5.7 the chain names (jobL10, jobPstop, jobAshare, jobC,
-jobBurst, jobNdx) are built and uploaded; (4) every job passes
-`--seed-check-only` first. Its `premium_stop` and `mid_share` steps pass `--estimates-source fmp`, which the host's earlier draft of
+chain is not launched now: **operator record 2026-11-11**); (3) the AV download is COMPLETE for both universes over
+2020-01-02..2025-12-31 (on 2026-11-12 it was at symbol 247 of 856, about 12 more days at 62 calls/min; the ten extra NASDAQ names
+are downloaded separately, 4.6), checked with `download_av_option_chains.py --symbols-file <list> --start 2020-01-02 --end
+2025-12-31 --require-complete --db <test DB>`; (4) the AV store is in the cache the grid host's master and worker share
+(`$BA2_HOME/common/cache/AlphaVantageOptionsProvider/`): from the machine holding the complete store, `ba2-test sync-cache --worker
+remote227 --ohlcv-history-source alpaca` (5.4; it also PRUNES worker files that machine's cache does not list, so compare the two
+manifests first: on 2026-11-12 the owner PC's ThetaData tree held only 2025-06..12 partitions for 37 large names, per its coverage
+preflight); then the host-local shared arrays of the AV store, run twice per list on the grid host (the second run must report 0
+built): `python tools/build_shared_arrays.py --options-store alphavantage --universe-file tools/options_universe_stage2.txt
+--ohlcv-provider AlpacaHistoryOHLCVProvider --interval 1d --start 2020-01-02 --end 2025-12-31 --jobs 4`, and the same with
+`tools/options_universe_nasdaq.txt`; (5) the bundles of 5.7 the chain names (jobL10, jobPstop, jobAshare, jobC, jobBurst, jobNdx)
+are built and uploaded; (6) every job passes `--seed-check-only` first, with `OPTION_HISTORY_SOURCE=alphavantage`. Its `premium_stop` and `mid_share` steps pass `--estimates-source fmp`, which the host's earlier draft of
 the chain omitted (that run would have been refused).
 
 ---
@@ -1274,6 +1334,7 @@ the chain omitted (that run would have been refused).
 | Per-calendar-year trade floor, **2026-11-10** (TEST 0192) | `consistent_annual_return` gained `year_gate` (min over calendar-year buckets of structures opened / (12 x fraction of a year), a soft factor on a positive base). A genome that went quiet for a whole year is now cut. Every `consistent_annual_return` score, equity and option, before it is not comparable with one after it (rankings within one run are); rows carry `fitness_year_gate` / `trades_by_year` only after it |
 | Pullback leaves and PullbackReversion cadence, **2026-11-10/11** (TEST 0193, 0194, 0195) | TEST 0192 built the pullback entry gate as four ANDed RSI leaves; TEST 0193 replaced them with one `pb-rsi` leaf with a searched period (different gene space: a job built on 0192 does not resume). PullbackReversion in goal2027 scanned weekly with weekday genes until 0194 (11 of 11 smoke genomes opened nothing over 2022-2023); it now scans every weekday. 0195: a symbol with no bar on SPY's last session is skipped under `sma200_and_spy` instead of aborting the run |
 | Equity-cap wipe-out stop, **2026-11-11** (TEST 0200, `0f3c6fef`; numbered 0199 before the 2026-11-12 rebase, a number dev's walk-forward change `f8f065a2` also carries) | With `--equity-cap`, a run whose cap-denominated drawdown (cumulative real P&L down from its peak, divided by the cap) reaches 100% stops and is scored wiped out (`account_wiped_out_reason = equity_cap_drawdown`, `account_wiped_out_date`); `consistent_annual_return` returns the wipe-out sentinel at a measured drawdown >= 100%, checked first (it used to cost only `dd_guard`). Capped results before and after TEST 0200 are not comparable (every stage-2 style job was capped) |
+| Small-account chain on the Alpha Vantage store, **2026-11-12** (owner decision; §5.8) | The six jobs of `tools/grid_option_small_accounts.sh` (long10k, premium_stop, mid_share, long, burst10k, wheel50k_ndx; names ending `-optalphavantage`) are a NEW RESULT FAMILY: not comparable with any ThetaData result (stage 1, stage 1.5, the stage-2 jobs A, P, P50k, C, L10) nor with the 2026-11-05..09 small-account runs. Their seeds are stage-1 genomes optimised on ThetaData data: starting points only, never evidence that a seeded configuration works on the AV store |
 | Alpha Vantage option store vs ThetaData (§4.6) | `--option-history-source alphavantage` is a different store (close-only OHLC, AV greeks, `-optalphavantage` in matrix job names); never compare a job on it with a ThetaData job before the close/quote agreement sample is done |
 
 **Fixes of 2026-11-09..11 that are NOT result boundaries** (listed so nobody searches for them). Live and broker paths, no
