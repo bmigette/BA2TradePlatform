@@ -2454,6 +2454,15 @@ _SCREEN_PRESETS = {
     "ndx30": {"market_cap_min": 1e10, "market_cap_max": 0, "price_min": 10, "volume_min": 500000,
               "dollar_volume_min": 0, "float_min": 10000000, "relative_volume_min": 0, "price_drop_pct": 0,
               "price_drop_days": 5, "weinstein_stage2_only": False, "max_stocks": 30, "sort_metric": "market_cap"},
+    # ``cheap50`` (small-account job 7, style cheap10k, owner 2026-11-13): the xl floors with a share-price CEILING of
+    # $50, so a $10k account can secure one put (strike x 100 <= $5,000). The ceiling is a screen key, evaluated at
+    # every scan on the price knowable at the decision (the panel's "now" x its as-traded split factor ``fac``,
+    # ``live_sim.select_from_columns``): a name enters and leaves as its price crosses $50, never a list of today's
+    # cheap names. With --screener-universe-file tools/options_universe_stage2.txt each scan keeps the 50 largest by
+    # market cap of the listed names that pass (the restriction and the price test act BEFORE the cut).
+    "cheap50": {"market_cap_min": 1e10, "market_cap_max": 0, "price_min": 10, "price_max": 50, "volume_min": 500000,
+                "dollar_volume_min": 0, "float_min": 10000000, "relative_volume_min": 0, "price_drop_pct": 0,
+                "price_drop_days": 5, "weinstein_stage2_only": False, "max_stocks": 50, "sort_metric": "market_cap"},
 }
 
 
