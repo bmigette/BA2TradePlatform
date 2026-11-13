@@ -180,6 +180,28 @@
           "max_virtual_equity_per_instrument_percent": {"min": 10, "max": 100, "step": 10}
         }
       }
+    },
+    "cheap10k": {
+      "status": "draft",
+      "note": "CHEAP10K (draft, owner 2026-11-13): small-account job 7, a $10k cash-secured-put / wheel book on CHEAP large caps. One contract of a $170 stock needs $17,000 of collateral, so a $10k account cannot sell a put on a normally priced name; the job's fixed screen --screen-preset cheap50 (the xl floors: cap >= $10B, price >= $10, volume >= 500k, float >= 10M; plus a share-price CEILING of $50; the 50 largest by market cap) on the restriction tools/options_universe_stage2.txt makes one contract cost at most about $5,000. The ceiling is a SCREEN key evaluated at every weekly scan on the price knowable then (point in time; a name enters and leaves as its price crosses $50), not a list of today's cheap names; the screen, the $10k initial capital and the $10k equity cap are launch flags. Members, in precedence order: O_WHEEL and O_CSP verbatim from wheel50k_ndx (= premium_stop: opt_sl MANDATORY on both, X searched -200..-50 step 25 = a loss of 0.5x to 2x the credit; the wheel ENTRY mandatory; the wheel's own share 30..60 step 10; DTE window centre 12..30 step 2, so 5..37 DTE; option_sizing 5..100 step 5), covered calls only as the wheel's own continuation after an assignment; then O_BULLPS verbatim from premium_stop (defined-risk bullish credit, its authored sizing band 5..30); then O_LC with long10k's DTE override (window 30..50, centre 25..65 step 5) and long10k's share band 20..80 step 10 as its own member band, so the search can choose a long call on a name the premium members refuse. O_CSP and O_BULLPS take the style-level share 10..60 step 10 (premium_stop's). Risk block = premium_stop's / wheel50k_ndx's with TWO bands narrowed so the rails can secure a $50 put on $10k: max_virtual_equity_per_instrument_percent 50..100 step 10 (was 10..100: the sizing budget is equity x min(option_sizing, per-instrument cap), one $50 put reserves strike x 100 <= $5,000 = 50% of $10k, so every value below 50 refuses every put on a $45-50 name) and max_deployment_pct 50..100 step 10 (was 30..100: 50 admits one $5,000 put, 100 admits two). Unchanged and sufficient: max_notional_leverage 1..5 (1x = $10,000 of short-put notional = two $50 puts), undefined_risk_max_pct fixed 100 (a cash-secured put is classed as undefined risk and charges its collateral to that sub-cap: two $5,000 puts = 100%), circuit_breaker_pct 20..50, max_concurrent_structures 20. price_cap_policy 'none': the members' $100 screener_gate_base is read only by gate-only (--screener-gate-store) jobs, never by a --screener job; the $50 ceiling is the screen's.",
+      "price_cap_policy": "none",
+      "structure_share": {"min": 10, "max": 60, "step": 10},
+      "members": [
+        {"key": "O_WHEEL", "mandatory_exits": ["opt_sl"], "mandatory_entry": true, "structure_share": {"min": 30, "max": 60, "step": 10}, "action_overrides": {"option_dte_min": 15, "option_dte_max": 29, "option_dte_min_range": 12, "option_dte_max_range": 30, "option_dte_step": 2, "option_sizing_min": 5, "option_sizing_max": 100, "option_sizing_step": 5}},
+        {"key": "O_CSP", "mandatory_exits": ["opt_sl"], "action_overrides": {"option_dte_min": 15, "option_dte_max": 29, "option_dte_min_range": 12, "option_dte_max_range": 30, "option_dte_step": 2, "option_sizing_min": 5, "option_sizing_max": 100, "option_sizing_step": 5}},
+        {"key": "O_BULLPS", "action_overrides": {"option_dte_min": 15, "option_dte_max": 29, "option_dte_min_range": 12, "option_dte_max_range": 30, "option_dte_step": 2}},
+        {"key": "O_LC", "structure_share": {"min": 20, "max": 80, "step": 10}, "action_overrides": {"option_dte_min": 30, "option_dte_max": 50, "option_dte_min_range": 25, "option_dte_max_range": 65, "option_dte_step": 5}}
+      ],
+      "risk": {
+        "risk_manager_mode": "classic_options",
+        "fixed": {"max_concurrent_structures": 20, "undefined_risk_max_pct": 100},
+        "genes": {
+          "max_deployment_pct": {"min": 50, "max": 100, "step": 10},
+          "circuit_breaker_pct": {"min": 20, "max": 50, "step": 10},
+          "max_notional_leverage": {"min": 1, "max": 5, "step": 1},
+          "max_virtual_equity_per_instrument_percent": {"min": 50, "max": 100, "step": 10}
+        }
+      }
     }
   }
 }

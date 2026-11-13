@@ -181,15 +181,16 @@ def _grid_jobs():
     return out
 
 
-def test_the_chain_has_six_jobs_and_job6_carries_the_restriction_the_preset_and_the_50k_account():
+def test_the_chain_has_seven_jobs_and_job6_carries_the_restriction_the_preset_and_the_50k_account():
     jobs = _grid_jobs()
     assert [(a[0], a[1]) for _, a in jobs] == [("long10k", "s3L10"), ("premium_stop", "s3P20"), ("mid_share", "s3A20"),
-                                               ("long", "s3C20"), ("burst10k", "s3B10"), ("wheel50k_ndx", "s3N50")]
-    env, argv = jobs[-1]
+                                               ("long", "s3C20"), ("burst10k", "s3B10"), ("wheel50k_ndx", "s3N50"),
+                                               ("cheap10k", "s3W10")]     # job 7: test_option_style_cheap10k.py
+    env, argv = jobs[5]
     assert env == {"UFILE": "$NDX", "SCREEN": "--screen-preset ndx30"}
     assert argv[2] == "$B/bundle_jobNdx.json"
     assert " ".join(argv[3:]) == "--estimates-source fmp --initial-capital 50000 --equity-cap 50000"   # soft30
-    assert all(e == {} for e, _ in jobs[:-1])
+    assert all(e == {} for e, _ in jobs[:5])
     assert all("--estimates-source fmp" in " ".join(a) for _, a in jobs)
 
 
@@ -311,7 +312,7 @@ def test_the_default_thetadata_command_is_byte_identical_to_the_script_before_th
 
 @_NEEDS_BASH
 def test_every_chain_job_reads_the_av_store_and_names_it(tmp_path):
-    """Each of the six chain commands, run through the job script with the chain's OPTION_HISTORY_SOURCE: the AV store
+    """Each of the chain commands (seven since job 7), run through the job script with the chain's OPTION_HISTORY_SOURCE: the AV store
     and vendor flags, no thetadata anywhere, the -optalphavantage name and BACKTEST_OPTIONS_STORE=alphavantage."""
     repl = {"$NDX": _UNIVERSE.as_posix(), "$B/": ""}
     for n, (env, argv) in enumerate(_grid_jobs()):

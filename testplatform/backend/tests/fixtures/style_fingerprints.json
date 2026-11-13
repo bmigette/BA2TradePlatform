@@ -82,5 +82,12 @@
   "id_maps": "674e1f46f06d1038d936c3d0bac483369b4b994c48b5aa9692e2e4ff1fcf0c0d",
   "n_genes": 84,
   "space": "6b845ad53a5ae8d11b1431a5a81e38a77d4310dddae7deb205bcae5b34ec2643"
+ },
+ "tools/option_styles.stage2.json::cheap10k": {
+  "entry_rules": "ba764c3f5b5de40c39348a606eeeed43d16b3d3df6bf224f0b0a0c31c1cc0757",
+  "exit_rules": "3860d08d7560edae63c0614e5819f21114f1a87965854cc656ac2029d7e1790d",
+  "id_maps": "05d607d6ac898f9631bd7efc1c25cac07b80c9e65692acef9eafebd1b0a0ba8f",
+  "n_genes": 136,
+  "space": "60cfa41a3758b7583af3c8a726b2311311a0f7de3a14cd10b74df14c589bcb48"
  }
 }
