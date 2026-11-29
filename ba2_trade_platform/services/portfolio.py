@@ -491,6 +491,63 @@ def _usable_stored_dividends(account_id: int):
     return stored
 
 
+#: How long the "Don't sell at a loss" dividend read may take before the dry run gives up on it (the dialog is waiting,
+#: with Submit locked, while it runs).
+LOSS_TEST_DIVIDENDS_TIMEOUT_S = 20.0
+
+
+def dividends_for_loss_test(account_id: int, account, *, timeout_s: float = LOSS_TEST_DIVIDENDS_TIMEOUT_S):
+    """The cash dividends per symbol for the dry run's "Don't sell at a loss" test (``allocator_keep_losers``).
+
+    The SAME rows the page's "w/ div" figure is drawn from, summed by the same helper (``cash_dividends_by_symbol``):
+    the stored copy when it is at most ``STORED_DIVIDENDS_MAX_AGE_S`` old (the page's own rule; its age is stated),
+    else the broker's history read now through the STRICT variant (``get_dividends_strict``), whose ``[]`` really
+    means "no dividends". An adapter without it falls back to the lenient ``get_dividends``, whose ``[]`` cannot be
+    told from a failed fetch and is therefore reported as unavailable. The broker read is bounded by ``timeout_s``:
+    a read that does not answer is unavailable too (the worker thread is abandoned, not joined). Unavailable means
+    the test uses the price result alone, and the dry run says so. Read-only: nothing is stored. The page calls it
+    ONCE per dry-run flow and reuses the answer on re-solves. Blocking; never raises.
+    """
+    from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
+    from ..core.allocator_keep_losers import DividendFacts
+
+    try:
+        stored = _usable_stored_dividends(account_id)
+    except Exception as e:  # noqa: BLE001 -- an unreadable stored copy falls through to the broker
+        logger.warning(f"Don't sell at a loss: the stored dividends of account {account_id} are unreadable ({e})")
+        stored = None
+    if stored is not None:
+        return DividendFacts(available=True, by_symbol=cash_dividends_by_symbol(stored.rows),
+                             source='stored', as_of=stored.fetched_at)
+    fetched_at = datetime.now(timezone.utc)
+    strict = getattr(account, 'get_dividends_strict', None)
+    read = strict if strict is not None else account.get_dividends
+    pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix='loss-test-dividends')
+    try:
+        rows = pool.submit(read).result(timeout=timeout_s)
+    except FutureTimeout:
+        logger.warning(f"Don't sell at a loss: the dividend history of account {account_id} did not answer within "
+                       f"{timeout_s:.0f} s; the loss test uses the price result alone")
+        return DividendFacts.unavailable(f"the broker's dividend history did not answer within {timeout_s:.0f} s")
+    except Exception as e:  # noqa: BLE001 -- every adapter failure is "could not be read"
+        logger.warning(f"Don't sell at a loss: the dividend history of account {account_id} could not be read "
+                       f"({type(e).__name__}: {e}); the loss test uses the price result alone")
+        return DividendFacts.unavailable(f"the broker's dividend history could not be read: {type(e).__name__}")
+    finally:
+        pool.shutdown(wait=False)
+    if rows is None:
+        logger.warning(f"Don't sell at a loss: the dividend read of account {account_id} returned None; "
+                       f"the loss test uses the price result alone")
+        return DividendFacts.unavailable("the broker's dividend read returned nothing at all")
+    if strict is None and not rows:
+        logger.warning(f"Don't sell at a loss: account {account_id} returned no dividend rows and has no strict "
+                       f"read to tell that from a failed fetch; the loss test uses the price result alone")
+        return DividendFacts.unavailable("the broker returned no dividend rows, which this account type cannot "
+                                         "tell apart from a failed fetch")
+    return DividendFacts(available=True, by_symbol=cash_dividends_by_symbol(rows), source='broker',
+                         as_of=fetched_at)
+
+
 def _store_dividends(account_id: int, rows, fetched_at) -> bool:
     """Store the account's dividend rows; True when stored. An EMPTY answer is never stored (``save_dividends``' rule,
     shared with the growth tab): the lenient ``get_dividends`` returns ``[]`` on a failed fetch too, so it neither

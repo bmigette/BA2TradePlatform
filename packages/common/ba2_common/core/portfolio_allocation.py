@@ -1043,6 +1043,11 @@ class AllocationPlan:
     #: columns, which survive a dry run the user cancelled.
     labels: List[LabelTarget] = field(default_factory=list)
     warnings: List[str] = field(default_factory=list)
+    #: The live "Don't sell at a loss" option's record for THIS plan (JSON-safe dict), or ``None`` when the option
+    #: was off -- which is every plan the engine itself builds. Set by the live layer
+    #: (``ba2_trade_platform/core/allocator_keep_losers.py``); a pure CARRIER here: no solver reads it.
+    #: ``filter_plan_rows`` and ``apply_order_impacts`` carry it, ``to_dict`` writes it only when set.
+    keep_losers: Optional[Dict[str, Any]] = None
 
     @property
     def investable_notional(self) -> float:
@@ -1090,8 +1095,11 @@ class AllocationPlan:
         return max(0.0, self.total_buy_value - self.total_sell_value)
 
     def to_dict(self) -> Dict[str, Any]:
-        """JSON-safe dict for ``portfolio_allocation_run.plan_json``."""
-        return {
+        """JSON-safe dict for ``portfolio_allocation_run.plan_json``.
+
+        ``keep_losers`` is written ONLY when set, so a plan solved with the option off stores exactly the keys it
+        always did."""
+        out = {
             "rows": [r.to_dict() for r in self.rows],
             "base_notional": self.base_notional,
             "available_buying_power": self.available_buying_power,
@@ -1124,6 +1132,9 @@ class AllocationPlan:
                        for lt in self.labels],
             "warnings": list(self.warnings),
         }
+        if self.keep_losers is not None:
+            out["keep_losers"] = copy.deepcopy(self.keep_losers)
+        return out
 
 
 def current_value(state: Optional[PositionState], valuation_mode: str) -> float:
@@ -3067,6 +3078,7 @@ def apply_order_impacts(plan: AllocationPlan, impacts: Dict[str, OrderImpact], *
         allocation_basis=plan.allocation_basis,
         labels=list(plan.labels),
         warnings=list(plan.warnings),
+        keep_losers=plan.keep_losers,
     )
     for row in out.rows:
         impact = (impacts or {}).get(row.symbol)
@@ -3925,6 +3937,9 @@ def filter_plan_rows(plan: "AllocationPlan", selected_symbols: List[str]) -> "Al
         allocation_basis=plan.allocation_basis,
         labels=list(plan.labels),
         warnings=list(plan.warnings),
+        # Not recomputed either: what the "Don't sell at a loss" option kept is a property of the SOLVE, and the
+        # filtered plan is what Submit sends and ``plan_json`` stores.
+        keep_losers=plan.keep_losers,
     )
 
 

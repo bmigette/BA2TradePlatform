@@ -132,6 +132,7 @@ from ...config import get_app_setting
 from ...core import allocator_csv
 from ...core import allocator_exclusion as exclusion_store
 from ...core import allocator_freeze as freeze_store
+from ...core import allocator_keep_losers as loss_guard
 from ...core import allocator_protection_service as protect_svc
 from ...core import portfolio_allocation_service as svc
 from ...core.db import get_db
@@ -429,8 +430,16 @@ def labels_for_persist(account_id: int, labels):
 def _solve_plan(account_id: int, *, mode: str, labels, scope_label, amount: float,
                 allow_fractional: bool, valuation_mode: str,
                 unallocated_pct: float = 0.0,
-                force_market_refresh: bool = False, on_progress=None):
+                force_market_refresh: bool = False, on_progress=None,
+                keep_losers: bool = False, dividend_cache: Optional[Dict[str, Any]] = None):
     """Solve one dry run against FRESH positions, prices and margin info. Blocking.
+
+    ``keep_losers`` is the dry run's "Don't sell at a loss" checkbox (``allocator_keep_losers``), per run and
+    never stored. Off, the solve is exactly what it always was. On, a would-be seller whose total result (price
+    P/L plus cash dividends) is negative is kept through the freeze seam, re-solving until no loser is sold;
+    the plan then carries ``keep_losers`` (its record) and says what was kept. Refused for an invest run, which
+    never sells. ``dividend_cache`` (a dict the flow keeps for the dialog's life) holds the dividends read for
+    the first such solve, so a re-solve reuses them instead of reading the broker again.
 
     Re-reads everything rather than reusing the open dialog's snapshot: Refresh
     exists precisely because the numbers move, and a plan solved against a stale
@@ -470,38 +479,58 @@ def _solve_plan(account_id: int, *, mode: str, labels, scope_label, amount: floa
         scope = next((lt for lt in labels if lt.label == scope_label), None)
         if scope is None:
             raise ValueError(f"Label {scope_label!r} is no longer managed")
+    if keep_losers and mode == ALLOCATION_MODE_INVEST_LABEL:
+        raise ValueError(loss_guard.KEEP_LOSERS_INVEST_REFUSED)
     if mode == ALLOCATION_MODE_REBALANCE_LABEL:
         # ONE label, on the money its own positions are worth now: no account base, no reserve, no
         # other label. Re-checked on every solve (Refresh, Retry), like the freeze below.
         block = label_rebalance_block(scope, labels, current)
         if block is not None:
             raise ValueError(block)
-        plan = compute_label_rebalance(
-            scope, current, margin,
-            available_buying_power=base.available_buying_power,
-            allow_fractional=allow_fractional, default_bp_factor=base.default_bp_factor,
-            valuation_mode=valuation_mode,
-            frozen_symbols=freeze_store.frozen_symbols(account_id))
-    elif mode == ALLOCATION_MODE_INVEST_LABEL:
-        plan = compute_label_investment(
-            scope, float(amount), current, margin,
-            available_buying_power=base.available_buying_power,
-            allow_fractional=allow_fractional, default_bp_factor=base.default_bp_factor,
-            valuation_mode=valuation_mode,
-            frozen_symbols=freeze_store.frozen_symbols(account_id))
-    else:
+
+    def _solve(frozen_symbols):
+        """One engine solve with ``frozen_symbols`` -- the operator's freezes, plus (with "Don't sell at a
+        loss") the kept losers of this run."""
+        if mode == ALLOCATION_MODE_REBALANCE_LABEL:
+            return compute_label_rebalance(
+                scope, current, margin,
+                available_buying_power=base.available_buying_power,
+                allow_fractional=allow_fractional, default_bp_factor=base.default_bp_factor,
+                valuation_mode=valuation_mode,
+                frozen_symbols=frozen_symbols)
+        if mode == ALLOCATION_MODE_INVEST_LABEL:
+            return compute_label_investment(
+                scope, float(amount), current, margin,
+                available_buying_power=base.available_buying_power,
+                allow_fractional=allow_fractional, default_bp_factor=base.default_bp_factor,
+                valuation_mode=valuation_mode,
+                frozen_symbols=frozen_symbols)
         # ``unsellable_symbols`` is deliberately NOT populated from untracked broker
         # holdings: those are sold directly as closing orders (ACTION_SELL_UNTRACKED),
         # so their proceeds are real and must keep funding the plan. The parameter
         # remains for a sale that genuinely has no route.
-        plan = compute_allocation(
+        return compute_allocation(
             base.base_notional, base.available_buying_power, labels, current, margin,
             allow_fractional=allow_fractional,
             default_bp_factor=base.default_bp_factor, valuation_mode=valuation_mode,
             unallocated_pct=unallocated_pct,
-            # THE FREEZE: read from the DB at solve time (like the exclusions), so a freeze set after
-            # the dialog opened still applies to the Refresh re-solve.
-            frozen_symbols=freeze_store.frozen_symbols(account_id))
+            frozen_symbols=frozen_symbols)
+
+    # THE FREEZE: read from the DB at solve time (like the exclusions), so a freeze set after
+    # the dialog opened still applies to the Refresh re-solve.
+    frozen = freeze_store.frozen_symbols(account_id)
+    if keep_losers:
+        dividends = dividend_cache.get('facts') if dividend_cache is not None else None
+        if dividends is None:
+            dividends = portfolio_svc.dividends_for_loss_test(account_id, account)
+            if dividend_cache is not None:
+                dividend_cache['facts'] = dividends
+        plan = loss_guard.solve_keeping_losers(
+            _solve, current, dividends, operator_frozen=frozen, valuation_mode=valuation_mode,
+            # An excluded symbol still in cached labels belongs to the exclusion handling, never to the option.
+            excluded=exclusion_store.excluded_symbols(account_id))
+    else:
+        plan = _solve(frozen)
     # ``margin`` is REQUIRED and is the SAME dict the plan above was solved with:
     # the precheck may re-solve, and a re-solve without it rebuilds a bare
     # MarginInfo per fractional row and rounds on the default 4dp grid, losing
@@ -4465,7 +4494,11 @@ async def _open_allocation_flow(account_id: int, valuation_mode: str,
     state = {'mode': mode, 'scope_label': scope_label, 'amount': float(invest_amount or 0.0),
              'labels': labels, 'allow_fractional': allow_fractional,
              'unallocated_pct': unallocated_pct,
-             'base': base, 'current': {}}
+             'base': base, 'current': {},
+             # "Don't sell at a loss": OFF on every flow that opens, never stored. The dry run's checkbox
+             # sets it (``_on_refresh``) and a Retry re-solves with what the box SHOWS, since a Retry is the
+             # same rebalance. Its dividends are read once for the flow and reused (``dividend_cache``).
+             'keep_losers': False, 'dividend_cache': {}}
 
     def _persist_choices(mode: str, labels, allow_fractional: bool,
                          unallocated_pct: float) -> None:
@@ -4547,7 +4580,8 @@ async def _open_allocation_flow(account_id: int, valuation_mode: str,
                 scope_label=state['scope_label'], amount=state['amount'],
                 allow_fractional=state['allow_fractional'],
                 valuation_mode=valuation_mode,
-                unallocated_pct=state['unallocated_pct'])
+                unallocated_pct=state['unallocated_pct'],
+                keep_losers=state['keep_losers'], dividend_cache=state['dividend_cache'])
         except PositionFetchFailed as e:
             logger.error(f"Portfolio allocation dry run: position fetch failed: {e}")
             ui.notify(f'Broker position fetch FAILED: {e}', type='negative')
@@ -4559,8 +4593,11 @@ async def _open_allocation_flow(account_id: int, valuation_mode: str,
         state['base'] = new_base
         state['current'] = current
 
-        def _on_refresh(allow_fractional: bool):
+        def _on_refresh(allow_fractional: bool, keep_losers: Optional[bool] = None):
             """Called from the wizard (sync): re-solve, and hand back the CLOCK too.
+
+            ``keep_losers`` is the dry run's "Don't sell at a loss" checkbox; ``None`` (a wizard that does not
+            offer it) keeps the flow's current choice.
 
             The market hours are part of the same solve -- ``_solve_plan`` reads
             them once so the banner and the gate cannot describe different instants
@@ -4572,6 +4609,7 @@ async def _open_allocation_flow(account_id: int, valuation_mode: str,
             """
             state['allow_fractional'] = bool(allow_fractional)
             svc.remember_fractional_choice(account_id, bool(allow_fractional))
+            wanted_keep = state['keep_losers'] if keep_losers is None else bool(keep_losers)
             fresh_base, fresh_plan, fresh_current, fresh_hours = _solve_plan(
                 account_id, mode=state['mode'], labels=state['labels'],
                 scope_label=state['scope_label'], amount=state['amount'],
@@ -4579,7 +4617,11 @@ async def _open_allocation_flow(account_id: int, valuation_mode: str,
                 # The reserve the dialog was CONTINUED with, not a re-read: Refresh
                 # re-prices the book, it does not re-open the question.
                 unallocated_pct=state['unallocated_pct'],
-                force_market_refresh=True)
+                force_market_refresh=True, keep_losers=wanted_keep,
+                dividend_cache=state['dividend_cache'])
+            # Only once the solve SUCCEEDED: a failed refresh leaves the dialog on its old plan, and the
+            # flow's choice must keep describing that plan (a Retry re-solves with it).
+            state['keep_losers'] = wanted_keep
             state['base'] = fresh_base
             state['current'] = fresh_current
             return fresh_plan, _market_gate_for(fresh_hours)
@@ -4608,9 +4650,13 @@ async def _open_allocation_flow(account_id: int, valuation_mode: str,
                       'scope_label': state['scope_label']}
         if before_open is not None:
             before_open()
+        # "Don't sell at a loss" is offered on a REBALANCE (whole account or one label) only: an invest run never
+        # sells, so ``None`` there draws no checkbox at all.
+        keep_offer = None if state['mode'] == ALLOCATION_MODE_INVEST_LABEL else bool(state['keep_losers'])
         state['wizard'] = open_allocation_wizard(
             new_base, plan, market=_market_gate_for(hours),
-            on_refresh=_on_refresh, on_submit=_on_submit, on_validate=_on_validate, **scoped)
+            on_refresh=_on_refresh, on_submit=_on_submit, on_validate=_on_validate,
+            keep_losers=keep_offer, **scoped)
         return True
 
     async def _do_submit(selected_plan) -> None:
@@ -4692,6 +4738,11 @@ async def _open_allocation_flow(account_id: int, valuation_mode: str,
                 sink['done'], sink['total'] = done, total
 
             async def _resolve() -> None:
+                # "Don't sell at a loss": the Retry solves with what the box SHOWS (the last toggle), not with
+                # whichever solve happened to finish last.
+                shown = getattr(wizard, 'keep_losers', None)
+                if shown is not None:
+                    state['keep_losers'] = bool(shown)
                 painter = ui.timer(
                     0.2, lambda: wizard.retry_progress(sink['done'], sink['total']))
                 try:

@@ -2017,7 +2017,8 @@ def _eligibility_block(account) -> Optional[str]:
 
 
 def _stale_plan_block(account, plan: AllocationPlan,
-                      current: Dict[str, PositionState]) -> Optional[str]:
+                      current: Dict[str, PositionState],
+                      fresh_out: Optional[Dict[str, PositionState]] = None) -> Optional[str]:
     """PA-01. Refuse a plan whose world has moved since it was reviewed.
 
     ``run_allocation`` used to submit the deltas exactly as the dry run computed
@@ -2033,6 +2034,9 @@ def _stale_plan_block(account, plan: AllocationPlan,
     Positions are re-read for the ROWS THAT WOULD TRADE only. A symbol the plan
     leaves alone can drift without changing anything this run does, and blocking
     on it would make Submit unusable on an account someone else also touches.
+
+    ``fresh_out``, when given, receives the freshly read states, so the "Don't sell at a loss" re-check can
+    measure on the SAME read instead of asking the broker a second time.
     """
     symbols = sorted({row.symbol for row in plan.rows
                       if row.side is not None and row.delta_quantity})
@@ -2045,6 +2049,8 @@ def _stale_plan_block(account, plan: AllocationPlan,
         # only safe direction: the whole point of this gate is that submitting
         # blind is what caused the defect.
         return f"current positions could not be re-read before submitting ({e})"
+    if fresh_out is not None:
+        fresh_out.update(fresh)
     for row in plan.rows:
         if row.side is None or not row.delta_quantity:
             continue
@@ -2221,6 +2227,36 @@ def _strip_frozen_symbols(account, plan: AllocationPlan) -> Tuple[AllocationPlan
     return _drop_symbols(plan, ordering), outcomes
 
 
+KEPT_AT_A_LOSS_FMT = (
+    "{symbol}: not traded -- kept by \"Don't sell at a loss\" ({why}). The dry run kept it as it is; an order "
+    "for it in the submitted plan is refused.")
+
+
+def _strip_kept_losers(account, plan: AllocationPlan) -> Tuple[AllocationPlan, List[RowOutcome]]:
+    """Remove every row that would ORDER something for a symbol the "Don't sell at a loss" option KEPT.
+
+    The solve made each kept row a no-op (``allocator_keep_losers``) and the dry run cannot tick one, so on the
+    plan the operator reviewed this finds nothing. It is the boundary guarantee that a plan carrying the option's
+    record (``plan.keep_losers``, which ``filter_plan_rows`` keeps) can never sell a kept loser, whatever path it
+    came by. Option off (no record): nothing to do, today's run exactly.
+    """
+    from .allocator_keep_losers import kept_symbols
+    kept = kept_symbols(plan.keep_losers)
+    if not kept:
+        return plan, []
+    ordering = [r.symbol for r in plan.rows
+                if r.symbol.strip().upper() in kept and (r.side is not None or r.delta_quantity)]
+    if not ordering:
+        return plan, []
+    outcomes = [RowOutcome(symbol=sym, action=ACTION_SKIP, status=OUTCOME_SKIPPED,
+                           message=KEPT_AT_A_LOSS_FMT.format(symbol=sym, why=kept[sym.strip().upper()]["why"]))
+                for sym in ordering]
+    # Cannot happen on a plan the dry run produced: ERROR, and the run's activity is raised to a WARNING.
+    logger.error(f"Allocation for account {account.id}: the submitted plan ORDERS symbols that \"Don't sell at a "
+                 f"loss\" kept ({', '.join(ordering)}); those rows are dropped, not traded")
+    return _drop_symbols(plan, ordering), outcomes
+
+
 def _frozen_message(symbol: str, frozen) -> str:
     since = f" on {frozen.since:%Y-%m-%d}" if getattr(frozen, "since", None) else ""
     note = f", note: {frozen.note}" if getattr(frozen, "note", None) else ""
@@ -2391,7 +2427,9 @@ def _run_allocation_locked(account, plan: AllocationPlan, current: Dict[str, Pos
     plan, excluded_outcomes = _strip_excluded_symbols(account, plan)
     # A FROZEN symbol is never ordered either (a plan solved before the freeze may still carry one).
     plan, frozen_outcomes = _strip_frozen_symbols(account, plan)
-    excluded_outcomes = excluded_outcomes + frozen_outcomes
+    # Nor a symbol "Don't sell at a loss" kept for this run (a no-op unless the plan carries the option's record).
+    plan, kept_outcomes = _strip_kept_losers(account, plan)
+    excluded_outcomes = excluded_outcomes + frozen_outcomes + kept_outcomes
 
     # Market-hours gate, FIRST, before anything is written. Disabling the Submit
     # button is a courtesy; this is the enforcement -- the wizard can sit open across
@@ -2454,8 +2492,15 @@ def _run_allocation_locked(account, plan: AllocationPlan, current: Dict[str, Pos
             reason = INELIGIBLE_ACCOUNT_BLOCK_FMT.format(account_id=account.id, why=why)
     if reason is None:
         reason = _working_orders_block(account.id, plan)
+    # "Don't sell at a loss" (only when the plan carries the option's record): the stale-plan gate's fresh read is
+    # kept, and every planned SELL is re-measured on it. A sale that is now a loss BLOCKS the whole submission --
+    # dropping it would leave the buys it funds short and break the fixed point the plan was solved to.
+    fresh_states: Optional[Dict[str, PositionState]] = {} if plan.keep_losers is not None else None
     if reason is None:
-        reason = _stale_plan_block(account, plan, current)
+        reason = _stale_plan_block(account, plan, current, fresh_out=fresh_states)
+    if reason is None and fresh_states is not None:
+        from .allocator_keep_losers import recheck_planned_sells
+        reason = recheck_planned_sells(plan, fresh_states)
     if reason is None:
         reason = _budget_block(account, plan, current)
     if reason is not None:
@@ -2601,6 +2646,9 @@ def _run_allocation_locked(account, plan: AllocationPlan, current: Dict[str, Pos
     else:
         # Nothing at all got out. WARNING would read as "mostly fine".
         severity = ActivityLogSeverity.FAILURE
+    if kept_outcomes and severity == ActivityLogSeverity.SUCCESS:
+        # The boundary dropped an order for a symbol "Don't sell at a loss" kept: a plan that should not exist.
+        severity = ActivityLogSeverity.WARNING
 
     description = RUN_ACTIVITY_FMT.format(
         run_id=run_id,
@@ -2619,19 +2667,25 @@ def _run_allocation_locked(account, plan: AllocationPlan, current: Dict[str, Pos
         description += RUN_REFRESH_FAILED_FMT
     elif not totals.settled:
         description += RUN_UNSETTLED_FMT.format(orders=len(totals.working_order_ids))
+    activity_data = {
+        "run_id": run_id,
+        "mode": mode,
+        "scope_label": scope_label,
+        "filled": totals.to_dict(),
+        "income_consumed": income_consumed,
+        "rows": [o.to_dict() for o in outcomes],
+    }
+    if plan.keep_losers is not None:
+        kept_names = [k["symbol"] for k in plan.keep_losers["kept"]]
+        description += (f"; Don't sell at a loss: kept {len(kept_names)}"
+                        + (f" ({', '.join(kept_names)})" if kept_names else ""))
+        activity_data["keep_losers"] = plan.keep_losers
 
     log_activity(
         severity,
         ActivityLogType.ORDER_SUBMITTED,
         description,
-        data={
-            "run_id": run_id,
-            "mode": mode,
-            "scope_label": scope_label,
-            "filled": totals.to_dict(),
-            "income_consumed": income_consumed,
-            "rows": [o.to_dict() for o in outcomes],
-        },
+        data=activity_data,
         source_account_id=account.id,
     )
 

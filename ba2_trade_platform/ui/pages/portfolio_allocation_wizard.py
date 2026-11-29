@@ -107,6 +107,9 @@ from ..utils.portfolio_allocation_view import (
     STATUS_OVER_COLOR, MarketGateResult, class_color_style,
     important_color_style, market_provenance_notice, plan_warning_lines,
 )
+from ...core.allocator_keep_losers import (
+    KEEP_LOSERS_LABEL, KEEP_LOSERS_TOOLTIP, keep_summary_line, kept_display_rows, kept_exceeds_line,
+)
 from ...core.portfolio_allocation_service import (
     OUTCOME_FAILED,
     OUTCOME_PARTIAL,
@@ -154,6 +157,18 @@ MARKER_ORDER_KIND = 'dry-run-order-kind'
 
 #: NiceGUI marker on the dry-run table's per-row tick box. Rendered in plan order.
 MARKER_ROW_TICK = 'dry-run-row-tick'
+
+#: Markers of "Don't sell at a loss": its checkbox, the kept section (an expansion whose header is the summary
+#: line), the dividend sentence in it, and one per kept position.
+MARKER_KEEP_LOSERS = 'dry-run-keep-losers'
+MARKER_KEPT_SECTION = 'dry-run-kept-section'
+MARKER_KEPT_DIVIDENDS = 'dry-run-kept-dividends'
+MARKER_KEPT_ROW = 'dry-run-kept-row'
+MARKER_KEPT_EXCEEDS = 'dry-run-kept-exceeds'
+
+#: Submit's refusal while the checkbox and the plan on screen disagree (a re-solve is in flight).
+KEEP_LOSERS_RESOLVING = ("\"Don't sell at a loss\" changed and the plan is being re-solved - Submit is off until "
+                         "the new plan is on screen.")
 
 #: Markers on the dry-run table's CURRENT-HOLDING columns -- what is owned, what it
 #: cost, what it is worth now -- in plan order. By marker and never by text: every
@@ -1001,8 +1016,19 @@ class AllocationWizard:
         on_validate: Optional[Callable[[AllocationPlan], Dict]] = None,
         title: str = 'Portfolio allocation - dry run',
         scope_label: Optional[str] = None,
+        keep_losers: Optional[bool] = None,
     ):
         self.base = base
+        #: The "Don't sell at a loss" checkbox (``allocator_keep_losers``): ``None`` = not offered (an invest run,
+        #: or a caller that predates it; no checkbox is drawn and ``on_refresh`` is called as it always was),
+        #: else the choice the CURRENT plan was solved with. Toggling it re-solves, like the fractional switch.
+        self.keep_losers = keep_losers
+        self._keep_losers_box = None
+        self._kept_container = None
+        #: True while a "Don't sell at a loss" re-solve runs (``_resolve_keep_losers``), or any re-solve
+        #: (``_refresh``): re-solves are serialised so the last toggle wins.
+        self._keep_resolving = False
+        self._refreshing = False
         #: The label of a label-only run (``compute_label_rebalance``), else None. Display only:
         #: it adds the "which money" line; the plan itself already carries the scope.
         self.scope_label = scope_label
@@ -1096,7 +1122,8 @@ class AllocationWizard:
         """
         for element, flag in ((self._submit_button, False),
                               (self._refresh_button, False),
-                              (getattr(self, '_fractional_switch', None), False)):
+                              (getattr(self, '_fractional_switch', None), False),
+                              (getattr(self, '_keep_losers_box', None), False)):
             if element is not None:
                 element.set_enabled(flag)
         for box in getattr(self, '_tick_boxes', {}).values():
@@ -1313,7 +1340,8 @@ class AllocationWizard:
                     .classes('text-sm').mark(MARKER_RETRY_PROGRESS)
         self._retry_progress_row = row
         self._retry_rearm = (button, fired)
-        for element in (self._refresh_button, getattr(self, '_fractional_switch', None)):
+        for element in (self._refresh_button, getattr(self, '_fractional_switch', None),
+                        getattr(self, '_keep_losers_box', None)):
             if element is not None:
                 element.set_enabled(False)
 
@@ -1349,6 +1377,9 @@ class AllocationWizard:
         switch = getattr(self, '_fractional_switch', None)
         if switch is not None:
             switch.set_enabled(bool(self.base.supports_fractional))
+        box = getattr(self, '_keep_losers_box', None)
+        if box is not None:
+            box.set_enabled(True)
 
     def finish_submit(self, summary: str, *, run_id: Optional[int] = None,
                       outcomes=None, on_retry=None, interrupted: bool = False) -> None:
@@ -1379,6 +1410,9 @@ class AllocationWizard:
         switch = getattr(self, '_fractional_switch', None)
         if switch is not None:
             switch.set_enabled(bool(self.base.supports_fractional))
+        box = getattr(self, '_keep_losers_box', None)
+        if box is not None:
+            box.set_enabled(True)
         self._exit_reads_close(highlighted=True)
         self._render_retry(outcomes, on_retry)
 
@@ -1429,6 +1463,15 @@ class AllocationWizard:
                         if not self.base.supports_fractional:
                             _label(NO_FRACTIONAL_SUPPORT_NOTE,
                                    'text-xs text-gray-400')
+                        # "Don't sell at a loss": per run, OFF when the dialog opens, and it RE-SOLVES
+                        # like the switch beside it (a checkbox, not a switch: the two are told apart).
+                        if self.keep_losers is not None:
+                            self._keep_losers_box = ui.checkbox(
+                                KEEP_LOSERS_LABEL, value=bool(self.keep_losers),
+                                on_change=lambda e: self._on_keep_losers_change(bool(e.value))) \
+                                .mark(MARKER_KEEP_LOSERS)
+                            with self._keep_losers_box:
+                                ui.tooltip(KEEP_LOSERS_TOOLTIP).classes('max-w-sm')
                     # ABOVE the scrolling viewport, so the buttons that decide
                     # what Submit sends never scroll out of reach.
                     self._selection_container = ui.row() \
@@ -1436,6 +1479,8 @@ class AllocationWizard:
                     self._rows_container = ui.column().classes(DIALOG_ROWS_CLASSES) \
                         .mark(MARKER_ROWS_VIEWPORT)
                     self._no_order_container = ui.column().classes('w-full shrink-0')
+                    if self.keep_losers is not None:
+                        self._kept_container = ui.column().classes('w-full shrink-0')
                 with ui.tab_panel(TAB_NOTICES).classes(TAB_PANEL_CLASSES):
                     with ui.column().classes(DIALOG_NOTICES_CLASSES):
                         self._render_base_figures()
@@ -1446,6 +1491,7 @@ class AllocationWizard:
             self._render_notices()
             self._render_rows()
             self._render_no_order_rows()
+            self._render_kept_rows()
             self._render_totals()
             # The validation verdict, ABOVE the buttons and inside the card so it
             # cannot be lost behind a tab. Empty until Validate is pressed.
@@ -1602,7 +1648,21 @@ class AllocationWizard:
         base_block = self._base_block()
         if base_block is not None:
             return base_block
-        return self._target_block()
+        target_block = self._target_block()
+        if target_block is not None:
+            return target_block
+        return self._keep_losers_block()
+
+    def _keep_losers_block(self) -> Optional[str]:
+        """``KEEP_LOSERS_RESOLVING`` while the "Don't sell at a loss" checkbox and the plan on screen disagree
+        (the re-solve it started has not landed), else ``None``. Without it, ticking the box and pressing Submit
+        before the re-solve returns would send the OLD plan -- the one that sells the loser."""
+        wanted = getattr(self, 'keep_losers', None)
+        if wanted is None:
+            return None
+        if bool(wanted) != (getattr(self.plan, 'keep_losers', None) is not None):
+            return KEEP_LOSERS_RESOLVING
+        return None
 
     def _sync_submit_button(self):
         """Point the Submit button at the CURRENT gate. Idempotent.
@@ -1752,6 +1812,52 @@ class AllocationWizard:
                         # straight off the right-hand edge.
                         _reasons_cell(row['reasons'],
                                       f"flex-1 text-xs text-gray-400 {_nt('why')}")
+
+    def _render_kept_rows(self):
+        """What "Don't sell at a loss" KEPT: one line per position with its result, under a summary line.
+
+        Drawn only when the plan carries the option's record (``plan.keep_losers``). A kept row has no order, so
+        the order table above never shows it; this is where it is marked -- with its price result, dividends and
+        total, in money and % -- and the header says how much money stays in them and is not redistributed.
+        OPEN by default: the operator has just ticked the box and is asking what it did. Distinct from the
+        operator's freeze, which has no section here (its line is on the Notices tab)."""
+        container = getattr(self, '_kept_container', None)
+        if container is None:
+            return
+        container.clear()
+        record = getattr(self.plan, 'keep_losers', None)
+        if not record:
+            return
+        rows = kept_display_rows(record)
+        with container:
+            with ui.expansion(keep_summary_line(record), icon='savings', value=bool(rows)) \
+                    .classes('w-full mt-1').mark(MARKER_KEPT_SECTION):
+                exceeds = kept_exceeds_line(record)
+                if exceeds is not None:
+                    _label(exceeds, 'text-sm font-medium text-orange-400').mark(MARKER_KEPT_EXCEEDS)
+                _label(record['dividends']['note'],
+                       'text-xs ' + ('text-gray-400' if record['dividends']['available']
+                                     else 'text-orange-400')).mark(MARKER_KEPT_DIVIDENDS)
+                if not rows:
+                    return
+                with ui.row().classes(GRID_HEAD_CLASSES + ' ' + CARD_HEAD_CLASS):
+                    for header, width in (('Symbol', 'w-24'), ('Held', 'w-20 text-right'),
+                                          ('Value', 'w-28 text-right'),
+                                          ('Planned sale', 'w-32 text-right'),
+                                          ('Price P/L', 'w-36 text-right'),
+                                          ('Dividends', 'w-28 text-right'),
+                                          ('Total result', 'w-36 text-right'), ('Why kept', 'flex-1')):
+                        ui.label(header).classes(width)
+                for row in rows:
+                    with ui.row().classes(f'{GRID_ROW_CLASSES} {CARD_ROW_CLASS}').mark(MARKER_KEPT_ROW):
+                        ui.label(row['symbol']).classes('w-24 font-medium')
+                        ui.label(row['held']).classes('w-20 text-right')
+                        ui.label(row['value']).classes('w-28 text-right')
+                        ui.label(row['would_sell']).classes('w-32 text-right')
+                        ui.label(row['price_result']).classes('w-36 text-right')
+                        ui.label(row['dividends']).classes('w-28 text-right')
+                        _label(row['total_result'], 'w-36 text-right text-orange-400')
+                        _label(row['why'], 'flex-1 text-xs text-gray-400')
 
     @staticmethod
     def _default_selection(plan: AllocationPlan) -> set:
@@ -2457,15 +2563,34 @@ class AllocationWizard:
         re-reads positions, quotes and the clock and then solves the whole plan again.
         Run inline it blocks every browser this server is serving, and past the
         websocket heartbeat it costs the user the dialog.
+
+        With "Don't sell at a loss" offered, the solve carries the box's value; a box toggled while this solve
+        ran is picked up when it lands (``_resolve_keep_losers``), so the plan always ends up matching the box.
         """
         self.allow_fractional = allow_fractional
+        keep = getattr(self, 'keep_losers', None)
+        self._refreshing = True
         try:
-            self.plan, self.market = await asyncio.to_thread(
-                self.on_refresh, allow_fractional)
+            if keep is None:
+                self.plan, self.market = await asyncio.to_thread(
+                    self.on_refresh, allow_fractional)
+            else:
+                self.plan, self.market = await asyncio.to_thread(
+                    self.on_refresh, allow_fractional, keep_losers=bool(keep))
         except Exception as e:
             logger.error(f"Allocation dry-run refresh failed: {e}", exc_info=True)
             ui.notify(f'Refresh failed: {e}', type='negative')
-            return
+            return False
+        finally:
+            self._refreshing = False
+        self._show_resolved_plan()
+        ui.notify('Dry run refreshed', type='info')
+        if self._keep_losers_block() is not None and not getattr(self, '_keep_resolving', False):
+            await self._resolve_keep_losers()
+        return True
+
+    def _show_resolved_plan(self):
+        """Redraw everything a re-solve changes (``self.plan`` / ``self.market`` already replaced)."""
         # After a Submit the selection is what was SENT: re-ticking the re-solved plan
         # would make the footer count orders nobody placed.
         if not getattr(self, '_submitted', False):
@@ -2479,8 +2604,72 @@ class AllocationWizard:
         self._render_notices()
         self._render_rows()
         self._render_no_order_rows()
+        self._render_kept_rows()
         self._render_totals()
-        ui.notify('Dry run refreshed', type='info')
+
+    def _on_keep_losers_change(self, value: bool):
+        """The "Don't sell at a loss" checkbox's event callback. SYNCHRONOUS for the state change.
+
+        The new choice is recorded and Submit is locked (``_keep_losers_block``) HERE, in the event callback, before
+        anything is awaited: a Submit event processed next can therefore never send the plan on screen, which was
+        solved for the other choice. Only then is the re-solve scheduled (the returned coroutine; NiceGUI runs it).
+        Re-solves are SERIALISED: a toggle while one is in flight starts nothing, the running one re-solves for
+        the box's value when it lands, so the LAST toggle wins and the box, the plan and the flow cannot disagree.
+        """
+        if value == bool(self.keep_losers):
+            return None
+        self.keep_losers = value
+        self._sync_submit_button()
+        if getattr(self, '_keep_resolving', False) or getattr(self, '_refreshing', False):
+            return None
+        return self._resolve_keep_losers()
+
+    def _set_solve_controls(self, enabled: bool):
+        """Refresh and the fractional switch, off while a "Don't sell at a loss" re-solve runs (a second solve
+        over the same positions would be two plans) and back afterwards. The checkbox itself stays live."""
+        if self._refresh_button is not None:
+            self._refresh_button.set_enabled(enabled)
+        switch = getattr(self, '_fractional_switch', None)
+        if switch is not None:
+            switch.set_enabled(enabled and bool(self.base.supports_fractional))
+
+    async def _resolve_keep_losers(self):
+        """Re-solve until the plan on screen matches the box. A solve whose value the box no longer shows is
+        discarded and the box's value solved instead; a solve that FAILS for the value still shown puts the box
+        back to the plan on screen (a ticked box over a plan that keeps nothing would lie about what Submit
+        sends) -- setting it back fires the callback with the plan's value, which is then a no-op."""
+        self._keep_resolving = True
+        self._set_solve_controls(False)
+        try:
+            while True:
+                wanted = bool(self.keep_losers)
+                try:
+                    plan, market = await asyncio.to_thread(
+                        self.on_refresh, self.allow_fractional, keep_losers=wanted)
+                except Exception as e:
+                    logger.error(f"Allocation dry-run re-solve for \"Don't sell at a loss\" failed: {e}",
+                                 exc_info=True)
+                    ui.notify(f'Refresh failed: {e}', type='negative')
+                    if bool(self.keep_losers) != wanted:
+                        continue
+                    self.keep_losers = getattr(self.plan, 'keep_losers', None) is not None
+                    if self._keep_losers_box is not None:
+                        self._keep_losers_box.value = self.keep_losers
+                    return
+                if bool(self.keep_losers) != wanted:
+                    logger.info("Don't sell at a loss: the box changed while re-solving; that solve is "
+                                "discarded and the box's value is solved")
+                    continue
+                self.plan, self.market = plan, market
+                self._show_resolved_plan()
+                ui.notify('Dry run refreshed', type='info')
+                return
+        finally:
+            self._keep_resolving = False
+            # No submit can be in flight here: Submit is locked while the box and the plan disagree, and a
+            # submit disables the box (``begin_submit``), so no re-solve starts during one.
+            self._set_solve_controls(True)
+            self._sync_submit_button()
 
     def _submit(self):
         """Hand the ticked rows to ``on_submit``. ONCE, whatever the user clicks.
@@ -2534,6 +2723,10 @@ class AllocationWizard:
         if target_block is not None:
             ui.notify(target_block, type='negative')
             return
+        keep_block = self._keep_losers_block()
+        if keep_block is not None:
+            ui.notify(keep_block, type='warning')
+            return
         if self._submitted:
             logger.warning('Allocation submit ignored: this dry run has already been '
                            'submitted (a second click during a blocking submit)')
@@ -2558,6 +2751,7 @@ def open_allocation_wizard(
     on_validate: Optional[Callable[[AllocationPlan], Dict]] = None,
     title: str = 'Portfolio allocation - dry run',
     scope_label: Optional[str] = None,
+    keep_losers: Optional[bool] = None,
 ) -> AllocationWizard:
     """Open the dry-run dialog. Returns the wizard so the caller can keep a handle.
 
@@ -2577,10 +2771,13 @@ def open_allocation_wizard(
     re-reads the broker anyway, and the market hours it reads there are the ONLY
     thing that can move the gate while this dialog is open. Returning just the plan
     froze the gate at whatever it was when the wizard opened.
+
+    ``keep_losers`` offers the "Don't sell at a loss" checkbox at that value (``None``: not offered). When offered,
+    ``on_refresh`` is called as ``on_refresh(allow_fractional, keep_losers=bool)``.
     """
     wizard = AllocationWizard(base, plan, market=market, on_refresh=on_refresh,
                               on_submit=on_submit, on_validate=on_validate,
-                              title=title, scope_label=scope_label)
+                              title=title, scope_label=scope_label, keep_losers=keep_losers)
     wizard.open()
     return wizard
 
