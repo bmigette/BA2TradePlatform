@@ -18,16 +18,16 @@ WHERE EACH NUMBER COMES FROM (the same sources the other Overview views use):
     anywhere) plus, for the entry, ``Transaction.open_date`` (set when the platform first saw the entry filled);
   * market cap -- FMP ``/quote`` (``marketCap``), 100 symbols per call (``core.fmp_live_price.fetch_fmp_quote_rows``),
     cached per symbol for a day in the shared ``fmp_common`` live cache;
-  * splits -- FMP's per-symbol split calendar (``ba2_providers.symbol_info.fetch_splits``: 1-day memo, which the FMP
-    history provider's own daily refresh already fills);
+  * splits -- the STORED split calendars (``services.split_calendar_store``: FMP's per-symbol calendar, kept on disk
+    and re-read in the background at most once a day per symbol). The load only reads the store: a symbol never
+    checked is drawn assuming no split; the tab redraws when a background check changes the picture;
   * labels -- ``Instrument.labels`` (``core.utils.get_labels_by_symbol``), the portfolio allocator's labels.
 
 BOUNDS. Each account's broker work runs in its own thread under ``BROKER_DEADLINE_S`` (a hung IBKR Gateway or
 TastyTrade session marks that account "timed out"); the history reads share ``HISTORY_BUDGET_S``; the market caps
-run in their own thread WHILE the history is read; the split calendar is read AFTER it (the history refresh fills the
-same memo), at most ``price_history.MAX_CONCURRENT`` requests at a time ON THE HISTORY PATH'S SHARED download
-slots, and keeps every calendar that arrived within
-``MARKET_DATA_DEADLINE_S`` (only the rest are "not checked"). The broker's transaction history (TastyTrade) and the
+run in their own thread WHILE the history is read (``MARKET_DATA_DEADLINE_S``); the split calendars are a store read
+with no network call, and the symbols due a check are queued for the background AFTER the history (whose refresh fills
+FMP's split memo: those checks then cost no request). The broker's transaction history (TastyTrade) and the
 platform's filled orders it is cross-checked with run in their own thread from the end of the positions reads, WHILE
 the tile inputs are read, and are joined last with what is left of ``broker_share_history.WAIT_S`` (never extending
 the load); anything failing there makes only that account's "My P/L" n/a. The tab adds an overall bound on top.
@@ -40,8 +40,10 @@ CACHES. Reference closes are kept per (history source, symbol) for ``CLOSES_TTL_
 session close (the next session's reference close would be missing). Concurrent loads of the same scope (two browser
 tabs) share ONE in-flight load.
 
-No value is defaulted: a symbol whose price, close, market cap or split calendar could not be had is absent from that
-map and its reason is in the matching ``*_missing`` map."""
+No value is defaulted: a symbol whose price, close or market cap could not be had is absent from that map and its
+reason is in the matching ``*_missing`` map. A symbol with no stored split calendar is absent from ``splits``; it is in
+``splits_missing`` only when its background checks have failed (until then "no split" is assumed, and the tab says the
+check is running)."""
 import hashlib
 import math
 import threading
@@ -68,6 +70,7 @@ from ..ui.utils.position_heatmap import (NO_EXPERT, ORDER_LOOKBACK_S, TIMEFRAMES
                                         regular_session_close_utc, warm_calendar)
 from . import broker_share_history as bsh
 from . import price_history
+from . import split_calendar_store
 from .errors import PriceSourceUnreachable
 from ._positions_cache import POSITIONS_TTL_S, read_positions, share_positions
 from .account_scope import account_transaction_ids
@@ -79,7 +82,7 @@ from .position_prices import broker_position_prices_from, held_position_prices
 # BROKER_DEADLINE_S (account_fanout): one account's positions read + price-feed call.
 #: Every account's history reads together.
 HISTORY_BUDGET_S = 45.0
-#: The market caps, and separately the split calendars.
+#: The market caps.
 MARKET_DATA_DEADLINE_S = 20.0
 #: How long to wait before asking a BUSY history source again (every shared download slot in use).
 HISTORY_BUSY_RETRY_S = 1.0
@@ -98,8 +101,12 @@ class HeatmapData:
     lots: List[Lot]
     market: MarketInputs
     #: what the load cost: positions reads, feed price calls, history symbols read (one provider read each; cache
-    #: hits are not counted), FMP quote calls, split-calendar reads (FMP-memo hits included)
+    #: hits are not counted), FMP quote calls
     calls: Dict[str, int] = field(default_factory=dict)
+    #: the symbols whose split calendars were read (and, when due, queued for the background check)
+    split_symbols: Tuple[str, ...] = ()
+    #: the last successful split-calendar read of each symbol that has a stored calendar
+    splits_checked_at: Dict[str, datetime] = field(default_factory=dict)
 
 
 def _canonical(raw) -> str:
@@ -212,7 +219,7 @@ def _read_rows(account_id: Optional[int]):
 
 
 # --------------------------------------------------------------------------------------------------------------
-# market caps and splits
+# market caps
 # --------------------------------------------------------------------------------------------------------------
 
 def fetch_market_caps(symbols: Iterable[str], *, quote_fn: Optional[Callable] = None,
@@ -269,101 +276,6 @@ def fetch_market_caps(symbols: Iterable[str], *, quote_fn: Optional[Callable] = 
             else:
                 missing.update({s: "FMP returned no market cap" for s in to_ask[f]})
     return caps, missing
-
-
-def fetch_split_days(symbols: Iterable[str], *, calls: Optional[Dict[str, int]] = None,
-                     deadline_s: float = None, workers: int = None,
-                     progress: Optional[Callable[[str], None]] = None
-                     ) -> Tuple[Dict[str, List[date]], Dict[str, str]]:
-    """``({symbol: [split dates]}, {symbol: why unknown})`` from FMP's split calendar (``symbol_info.fetch_splits``:
-    one FMP request per symbol through ``fmp_http_get``, 1-day memo). Every dated split counts, its ratio known or not.
-
-    A symbol whose calendar is already in the memo (the FMP history provider's daily refresh puts it there) is a memo
-    hit. The rest are read by at most ``price_history.MAX_CONCURRENT`` threads, each request holding one of the
-    history path's shared download slots. PARTIAL on timeout: after ``deadline_s`` every
-    calendar that arrived is returned; only the symbols still unanswered are "did not answer". ``calls`` (when given)
-    must carry ``split_calendar_reads``, ``split_memo_hits`` and ``split_timed_out``."""
-    from ba2_providers import symbol_info
-    from ba2_providers.fmp_common import FMP_LIVE_CACHE_MISS, fmp_live_cache_get, redact
-    from ..core.fmp_live_price import to_fmp_symbol
-
-    deadline_s = MARKET_DATA_DEADLINE_S if deadline_s is None else deadline_s
-    workers = price_history.MAX_CONCURRENT if workers is None else min(workers, price_history.MAX_CONCURRENT)
-    ends = time.monotonic() + deadline_s
-    stop = threading.Event()
-    wanted = list(dict.fromkeys(symbols))
-    if not wanted:
-        return {}, {}
-    api_key = get_app_setting("FMP_API_KEY")
-    if not api_key:
-        return {}, {s: "FMP_API_KEY is not configured" for s in wanted}
-    lock = threading.Lock()
-    out: Dict[str, List[date]] = {}
-    missing: Dict[str, str] = {}
-    done = threading.Event()
-    state = {"finished": 0}
-
-    def count(key):
-        if calls is not None:
-            with lock:
-                calls[key] += 1
-
-    def read(s):
-        try:
-            got = [e.date for e in symbol_info.parse_splits(symbol_info.fetch_splits(api_key, to_fmp_symbol(s)))]
-        except Exception as e:  # noqa: BLE001 -- deliberate: one symbol's calendar failing is that symbol's note
-            got, why = None, f"the FMP split calendar failed ({type(e).__name__}: {redact(str(e))})"
-        with lock:
-            if got is None:
-                missing[s] = why
-            else:
-                out[s] = got
-            state["finished"] += 1
-            finished = state["finished"]
-            if finished == len(wanted):
-                done.set()
-        if progress is not None:
-            progress(f"Checking splits: {finished} of {len(wanted)} symbols")
-
-    queue = []
-    for s in wanted:
-        # The memo key of ``symbol_info.fetch_splits`` (pinned by test_a_split_calendar_the_history_read_...): a hit
-        # is read straight away, the rest go to the pool.
-        if fmp_live_cache_get(f"{symbol_info._KEY_PREFIX}:stock_split:{to_fmp_symbol(s).upper()}",
-                              symbol_info.CACHE_TTL_SECONDS) is not FMP_LIVE_CACHE_MISS:
-            count("split_memo_hits")
-            read(s)
-        else:
-            queue.append(s)
-    pending = list(queue)
-    if queue:
-        def worker():
-            # Each request holds one of the history path's SHARED download slots (``price_history.download_slot``):
-            # the process-wide cap on calls against the FMP key is never exceeded, whoever else is downloading.
-            # After the deadline nothing new starts.
-            while not stop.is_set():
-                with price_history.download_slot(ends - time.monotonic()) as slot:
-                    if not slot or stop.is_set():
-                        return
-                    with lock:
-                        if not pending:
-                            return
-                        s = pending.pop(0)
-                    count("split_calendar_reads")
-                    read(s)
-
-        for i in range(min(workers, len(queue))):
-            threading.Thread(target=worker, daemon=True, name=f"heatmap-splits-{i}").start()
-        done.wait(max(0.0, deadline_s))
-        stop.set()
-    with lock:
-        late = [s for s in wanted if s not in out and s not in missing]
-        pending.clear()                        # nothing new starts after the deadline
-        for s in late:
-            missing[s] = f"the split calendar did not answer within {deadline_s:.0f}s"
-        if calls is not None:
-            calls["split_timed_out"] += len(late)
-        return dict(out), dict(missing)
 
 
 # --------------------------------------------------------------------------------------------------------------
@@ -873,8 +785,7 @@ def _load(account_id: Optional[int], now: datetime, timing,
     say = progress or (lambda text: None)
     calls: Dict[str, int] = {"positions": 0, "feed_price_calls": 0, "history_symbols": 0, "history_cache_hits": 0,
                              "history_failed": 0, "history_timed_out": 0, "history_topped_up": 0, "fmp_quote_calls": 0,
-                             "market_cap_cache_hits": 0, "split_calendar_reads": 0, "split_memo_hits": 0,
-                             "split_timed_out": 0, "history_busy": 0, "history_syncs": 0}
+                             "market_cap_cache_hits": 0, "history_busy": 0, "history_syncs": 0}
     say("Reading open positions...")
     with _step(timing, "calendar"):
         warm_calendar(now)                     # the session tables are built here, never on the event loop
@@ -904,14 +815,15 @@ def _load(account_id: Optional[int], now: datetime, timing,
         entry.note = (f"{len(symbols)} symbols: {calls['history_cache_hits']} cache hits, "
                       f"{calls['history_symbols']} read from disk, {calls['history_topped_up']} topped up, "
                       f"{calls['history_failed']} failed, {calls['history_timed_out']} timed out")
-    # AFTER the history: the FMP history provider's daily refresh has just put most split calendars in the memo.
-    say(f"Checking splits: 0 of {len(symbols)} symbols")
+    # The stored calendars, no network call. The checks due are queued AFTER the history: the FMP history provider's
+    # refresh has just put many split calendars in FMP's memo, where the background check reads them for free.
+    say("Reading the stored split calendars...")
     with _step(timing, "splits") as entry:
-        splits, splits_missing = fetch_split_days(symbols, calls=calls, progress=say) if symbols else ({}, {})
-        entry.note = (f"{len(symbols)} symbols: {calls['split_memo_hits']} memo hits, "
-                      f"{calls['split_calendar_reads']} read, "
-                      f"{len(splits_missing) - calls['split_timed_out']} failed, "
-                      f"{calls['split_timed_out']} timed out")
+        stored = split_calendar_store.split_inputs(symbols)
+        split_calendar_store.queue_due(symbols)
+        waiting = split_calendar_store.pending(symbols)
+        entry.note = (f"{len(symbols)} symbols: {len(stored.splits)} stored, {len(stored.never_checked)} never "
+                      f"checked, {len(waiting)} queued for the background check")
     if finish_caps is not None:
         say("Reading market caps...")
         (caps, caps_missing), seconds, note = finish_caps()
@@ -928,10 +840,11 @@ def _load(account_id: Optional[int], now: datetime, timing,
         histories, orders = {}, {}
     say("Drawing...")
     market = MarketInputs(prices=read.prices, price_missing=read.missing, closes=closes, closes_missing=closes_missing,
-                          market_caps=caps, market_caps_missing=caps_missing, labels=labels, splits=splits,
-                          splits_missing=splits_missing, broker_qty=read.broker_qty, broker_failed=read.broker_failed,
+                          market_caps=caps, market_caps_missing=caps_missing, labels=labels, splits=stored.splits,
+                          splits_missing=stored.missing, broker_qty=read.broker_qty, broker_failed=read.broker_failed,
                           broker_option_rows=read.option_rows, broker_history=histories, platform_orders=orders)
-    return HeatmapData(lots=lots, market=market, calls=calls)
+    return HeatmapData(lots=lots, market=market, calls=calls, split_symbols=tuple(symbols),
+                       splits_checked_at=stored.checked_at)
 
 
 def _labels(symbols: List[str], spellings: Iterable[str]) -> Dict[str, List[str]]:

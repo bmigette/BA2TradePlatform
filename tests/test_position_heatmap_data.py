@@ -13,11 +13,14 @@ from ba2_trade_platform.core.db import add_instance
 from ba2_trade_platform.core.models import Instrument, Transaction
 from ba2_trade_platform.core.types import AssetClass, OrderDirection, OrderStatus, OrderType, TransactionStatus
 from ba2_trade_platform.services import position_heatmap as svc
+from ba2_trade_platform.services import split_calendar_store as splits_store
 from ba2_trade_platform.services.errors import PriceSourceUnreachable
 from ba2_trade_platform.ui.utils.position_heatmap import NO_EXPERT
 from tests.factories import create_account_definition, create_expert_instance, create_trading_order
 
 NOW = datetime(2026, 11, 24, 15, 0, tzinfo=timezone.utc)        # Tuesday, 10:00 ET
+#: the real background-queue entry point (``world`` replaces it with a recorder)
+_REAL_QUEUE_DUE = splits_store.queue_due
 
 
 class Broker:
@@ -66,10 +69,29 @@ def _open(account_id, symbol, qty=10.0, price=100.0, side=OrderDirection.BUY, ex
     return tx
 
 
+def _seed_split_store(folder, symbols):
+    """Write the split-calendar store file in ``folder`` (the cache folder) with ``{symbol: entry}``."""
+    import json
+    path = folder / "heatmap" / "split_calendar.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"version": 1, "symbols": symbols}), encoding="utf-8")
+
+
 @pytest.fixture
-def world(monkeypatch):
+def world(monkeypatch, tmp_path):
+    from ba2_providers import fmp_common
+    from ba2_trade_platform import config
     from ba2_trade_platform.services import _positions_cache
     _positions_cache.clear()
+    # The split calendar: a stored one for AAPL (checked an hour ago) in a temporary cache folder; the background
+    # check is a recorder (no thread, no FMP). Tests that want the real queue put ``_REAL_QUEUE_DUE`` back.
+    monkeypatch.setattr(config, "CACHE_FOLDER", str(tmp_path))
+    monkeypatch.setattr(fmp_common, "_LIVE_BULK_CACHES", {})
+    splits_store.reset_state()
+    _seed_split_store(tmp_path, {"AAPL": {"splits": ["2026-11-02"], "checked_at": (
+        datetime.now(timezone.utc) - timedelta(hours=1)).isoformat()}})
+    queued = []
+    monkeypatch.setattr(splits_store, "queue_due", lambda symbols: queued.extend(symbols) or 0)
     svc.clear_caches()
     a1 = create_account_definition(name="One")
     a2 = create_account_definition(name="Two")
@@ -93,8 +115,9 @@ def world(monkeypatch):
     caps = {"AAPL": 3.5e12, "XOM": 4.5e11}
     monkeypatch.setattr(svc, "fetch_market_caps", lambda symbols, **kw: (
         {s: caps[s] for s in symbols if s in caps}, {s: "FMP returned no market cap" for s in symbols if s not in caps}))
-    monkeypatch.setattr(svc, "fetch_split_days", lambda symbols, **kw: ({"AAPL": [date(2026, 11, 2)]}, {}))
-    return a1, a2, brokers, history_calls
+    yield a1, a2, brokers, history_calls
+    assert splits_store.wait_until_idle(5)
+    splits_store.reset_state()
 
 
 def test_open_equity_transactions_become_lots_with_their_expert_and_account(world):
@@ -415,25 +438,6 @@ def test_market_caps_without_an_fmp_key_say_so(monkeypatch):
     assert caps == {} and "FMP_API_KEY" in missing["AAPL"]
 
 
-def test_split_days_come_from_the_fmp_split_calendar(fresh_fmp_cache, monkeypatch):
-    from ba2_providers import symbol_info
-    payload = {"historical": [{"date": "2026-11-02", "numerator": 2, "denominator": 1}]}
-    monkeypatch.setattr(symbol_info, "fetch_splits", lambda key, sym: payload if sym == "AAPL" else {"historical": []})
-    splits, missing = svc.fetch_split_days(["AAPL", "MSFT"])
-    assert splits == {"AAPL": [date(2026, 11, 2)], "MSFT": []} and missing == {}
-
-
-def test_split_calendar_failure_is_reported_per_symbol(fresh_fmp_cache, monkeypatch):
-    from ba2_providers import symbol_info
-
-    def boom(key, sym):
-        raise ConnectionError("down")
-
-    monkeypatch.setattr(symbol_info, "fetch_splits", boom)
-    splits, missing = svc.fetch_split_days(["AAPL"])
-    assert splits == {} and "ConnectionError" in missing["AAPL"]
-
-
 def test_the_fmp_quote_helpers_used_here_are_public():
     from ba2_providers.fmp_common import FMPError
     from ba2_trade_platform.core import fmp_live_price
@@ -446,62 +450,49 @@ def test_the_fmp_quote_helpers_used_here_are_public():
 
 # ---- the first load of the day: split calendar, step order, timing, progress ------------------------------------
 
-def _split_payload(symbol):
-    return {"symbol": symbol, "historical": [{"date": "2026-11-02", "numerator": 2, "denominator": 1}]}
-
-
-def test_a_cold_split_calendar_for_150_symbols_finishes_inside_its_budget(fresh_fmp_cache, monkeypatch):
+def test_the_load_draws_from_the_stored_split_calendar_and_never_waits_for_fmp(world, monkeypatch):
+    """AAPL has a stored calendar; MSFT was never checked: it is drawn as "no split" (neither split nor missing) and
+    queued for the background check, which is still held when the load has returned."""
     from ba2_providers import symbol_info
+    from ba2_trade_platform.services.load_timing import LoadBreakdown
+    a1, *_ = world
+    _open(a1.id, "AAPL")
+    _open(a1.id, "MSFT")
+    gate = threading.Event()
+    asked = []
 
-    def slow(key, sym):
-        time.sleep(0.3)                       # a cold FMP call
-        return _split_payload(sym)
+    def held(key, sym):
+        asked.append(sym)
+        gate.wait(5)
+        return {"symbol": sym, "historical": []}
 
-    monkeypatch.setattr(symbol_info, "fetch_splits", slow)
-    symbols = [f"S{i:03d}" for i in range(150)]
-    calls = {"split_calendar_reads": 0, "split_memo_hits": 0, "split_timed_out": 0}
-    began = time.monotonic()
-    splits, missing = svc.fetch_split_days(symbols, calls=calls)        # the real budget (20 s), the shared cap (4)
-    assert time.monotonic() - began < svc.MARKET_DATA_DEADLINE_S        # one at a time this would take 45 s
-    assert missing == {} and len(splits) == 150 and splits["S000"] == [date(2026, 11, 2)]
-    assert calls["split_calendar_reads"] == 150 and calls["split_timed_out"] == 0
-
-
-def test_a_split_calendar_too_slow_to_finish_keeps_what_arrived(fresh_fmp_cache, monkeypatch):
-    from ba2_providers import symbol_info
-    release = threading.Event()
-
-    def mixed(key, sym):
-        if sym.startswith("SLOW"):
-            release.wait(5)
-        return _split_payload(sym)
-
-    monkeypatch.setattr(symbol_info, "fetch_splits", mixed)
-    calls = {"split_calendar_reads": 0, "split_memo_hits": 0, "split_timed_out": 0}
+    monkeypatch.setattr(symbol_info, "fetch_splits", held)
+    monkeypatch.setattr(splits_store, "get_app_setting", lambda key: "k")
+    monkeypatch.setattr(splits_store, "queue_due", _REAL_QUEUE_DUE)
+    timing = LoadBreakdown("Heatmap", "account=1")
     try:
-        splits, missing = svc.fetch_split_days(["FAST1", "FAST2", "SLOW1", "SLOW2"], calls=calls, deadline_s=0.5)
+        data = svc.load_heatmap_data(a1.id, NOW, timing=timing)
+        still_pending = splits_store.pending(["AAPL", "MSFT"])
     finally:
-        release.set()
-    assert set(splits) == {"FAST1", "FAST2"}
-    assert set(missing) == {"SLOW1", "SLOW2"} and "did not answer within" in missing["SLOW1"]
-    assert calls["split_timed_out"] == 2
+        gate.set()
+        assert splits_store.wait_until_idle(5)
+    assert still_pending == {"MSFT"}                       # the load returned while MSFT's check was held
+    assert asked == ["MSFT"]
+    assert data.market.splits == {"AAPL": [date(2026, 11, 2)]}
+    assert data.market.splits_missing == {}
+    assert data.split_symbols == ("AAPL", "MSFT")
+    assert set(data.splits_checked_at) == {"AAPL"}
+    assert "2 symbols: 1 stored, 1 never checked, 1 queued for the background check" in timing.summary()
 
 
-def test_a_split_calendar_the_history_read_already_fetched_is_a_memo_hit(fresh_fmp_cache, monkeypatch):
-    from ba2_providers import symbol_info
-    requests = []
-
-    def get_json(path, api_key, symbol, endpoint, extra=None, base=None):
-        requests.append(symbol)
-        return _split_payload(symbol)
-
-    monkeypatch.setattr(symbol_info, "_get_json", get_json)
-    symbol_info.fetch_splits("k", "AAPL")          # what the FMP history provider's refresh does
-    calls = {"split_calendar_reads": 0, "split_memo_hits": 0, "split_timed_out": 0}
-    splits, missing = svc.fetch_split_days(["AAPL", "MSFT"], calls=calls)
-    assert requests == ["AAPL", "MSFT"]            # AAPL was not asked again
-    assert calls["split_memo_hits"] == 1 and calls["split_calendar_reads"] == 1
-    assert splits["AAPL"] == [date(2026, 11, 2)]
+def test_a_symbol_whose_only_checks_failed_is_missing_with_the_reason(world, tmp_path):
+    a1, *_ = world
+    _open(a1.id, "MSFT")
+    _seed_split_store(tmp_path, {"MSFT": {"failed_at": datetime.now(timezone.utc).isoformat(),
+                                          "failure": "the FMP split calendar failed (HTTPError: 429)"}})
+    data = svc.load_heatmap_data(a1.id, NOW)
+    assert data.market.splits_missing == {"MSFT": "the FMP split calendar failed (HTTPError: 429)"}
+    assert "MSFT" not in data.market.splits
 
 
 def test_the_split_step_runs_after_the_history_step(world, monkeypatch):
@@ -517,7 +508,7 @@ def test_the_split_step_runs_after_the_history_step(world, monkeypatch):
         return got
 
     monkeypatch.setattr(svc.price_history, "fetch_closes", closes)
-    monkeypatch.setattr(svc, "fetch_split_days", lambda symbols, **kw: (order.append("splits") or ({}, {})))
+    monkeypatch.setattr(splits_store, "queue_due", lambda symbols: order.append("splits") or 0)
     svc.load_heatmap_data(a1.id, NOW)
     assert order == ["history", "splits"]
 
@@ -539,7 +530,7 @@ def test_the_timing_line_carries_each_steps_real_time_and_counts(world, monkeypa
     line = timing.summary()
     caps_ms = int(re.search(r"market caps \(parallel\) (\d+)ms", line).group(1))
     assert caps_ms >= 250, line
-    for piece in ("broker ", "history ", "splits ", "2 symbols", "positions read", "cache hits", "memo hits"):
+    for piece in ("broker ", "history ", "splits ", "2 symbols", "positions read", "cache hits", "stored"):
         assert piece in line, (piece, line)
 
 
@@ -678,55 +669,6 @@ def test_the_whole_account_scope_is_every_account_the_scheduled_refresh_reads(wo
     a1, a2, brokers, _h = world
     svc.load_heatmap_data(None, NOW)
     assert brokers[a1.id].position_reads == 1 and brokers[a2.id].position_reads == 1
-
-
-# ---- the split calendar shares the history download slots ----------------------------------------------------
-
-def test_split_reads_never_exceed_the_shared_download_cap(fresh_fmp_cache, monkeypatch):
-    from contextlib import ExitStack
-    from ba2_providers import symbol_info
-    lock = threading.Lock()
-    state = {"now": 0, "max": 0}
-
-    def tracked(key, sym):
-        with lock:
-            state["now"] += 1
-            state["max"] = max(state["max"], state["now"])
-        time.sleep(0.05)
-        with lock:
-            state["now"] -= 1
-        return _split_payload(sym)
-
-    monkeypatch.setattr(symbol_info, "fetch_splits", tracked)
-    symbols = [f"S{i:02d}" for i in range(40)]
-    calls = {"split_calendar_reads": 0, "split_memo_hits": 0, "split_timed_out": 0}
-    with ExitStack() as held:                       # another page is downloading with two of the shared slots
-        for _ in range(2):
-            assert held.enter_context(svc.price_history.download_slot(1.0))
-        splits, missing = svc.fetch_split_days(symbols, calls=calls, deadline_s=10.0)
-    assert missing == {} and len(splits) == 40
-    assert state["max"] <= svc.price_history.MAX_CONCURRENT - 2
-
-
-def test_no_split_request_starts_after_the_deadline(fresh_fmp_cache, monkeypatch):
-    from ba2_providers import symbol_info
-    release = threading.Event()
-    started = []
-
-    def stuck(key, sym):
-        started.append(sym)
-        release.wait(5)
-        return _split_payload(sym)
-
-    monkeypatch.setattr(symbol_info, "fetch_splits", stuck)
-    calls = {"split_calendar_reads": 0, "split_memo_hits": 0, "split_timed_out": 0}
-    splits, missing = svc.fetch_split_days([f"S{i:02d}" for i in range(20)], calls=calls, deadline_s=0.3)
-    in_flight = len(started)
-    release.set()
-    time.sleep(0.3)
-    assert in_flight <= svc.price_history.MAX_CONCURRENT
-    assert len(started) == in_flight                # nothing new started once the deadline had passed
-    assert len(missing) == 20 - len(splits)
 
 
 # ---- one symbol identity -----------------------------------------------------------------------------------------
@@ -953,7 +895,7 @@ def test_a_failure_in_the_history_path_leaves_every_tile_standing(world, monkeyp
     assert data.market.broker_qty == {a1.id: {"AAOI": 10.6809}}
     assert data.market.prices["AAOI"] == 38.0
     assert history_calls and "AAOI" in history_calls[0][0][a1.id]          # the closes were read
-    assert data.market.splits == {"AAPL": [date(2026, 11, 2)]}             # and the split calendar
+    assert "AAOI" in data.split_symbols                                    # and the split calendar
     assert data.market.broker_history[a1.id].failure
 
 

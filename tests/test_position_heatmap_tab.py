@@ -189,3 +189,167 @@ def test_the_status_line_shows_the_loads_progress(nicegui_client, storage):
     tab, shown = asyncio.run(run())
     assert 'Reading history: 3 of 5 symbols' in shown
     assert tab._status.text == ''
+
+
+# ---- the split calendar: drawn from the store, redrawn when a background check changes it -------------------------
+
+from ba2_trade_platform.services.split_calendar_store import SplitInputs  # noqa: E402
+
+
+class FakeSplits:
+    """Stands in for ``services.split_calendar_store`` as the tab sees it: memory reads only."""
+
+    def __init__(self, pending=(), inputs=None):
+        self.pend = set(pending)
+        self.gen = 0
+        self.inputs = inputs or SplitInputs(splits={}, missing={}, checked_at={}, never_checked=('AAPL', 'MSFT'))
+        self.reads = 0
+
+    def generation(self):
+        return self.gen
+
+    def pending(self, symbols):
+        return {s for s in symbols if s in self.pend}
+
+    def split_inputs(self, symbols, *, reload=True):
+        assert reload is False, 'the tab must not read the file on the event loop'
+        self.reads += 1
+        return self.inputs
+
+    def finish(self, inputs, changed=True):
+        self.pend.clear()
+        self.inputs = inputs
+        if changed:
+            self.gen += 1
+
+
+def _split_data():
+    """``_data()`` as the loader returns it after the store read: AAPL and MSFT never checked."""
+    from dataclasses import replace
+    return replace(_data(), split_symbols=('AAPL', 'MSFT'), splits_checked_at={})
+
+
+@pytest.fixture
+def builds(monkeypatch):
+    count = {'n': 0}
+    real = tab_mod.hm.build_view
+
+    def counting(*a, **k):
+        count['n'] += 1
+        return real(*a, **k)
+
+    monkeypatch.setattr(tab_mod.hm, 'build_view', counting)
+    return count
+
+
+def _render_with_splits(client, splits, loads=None):
+    def loader(aid, now, timing, progress=None):
+        if loads is not None:
+            loads.append(1)
+        return _split_data()
+    return _render(client, loader=loader, split_source=splits)
+
+
+def _poll(client, tab):
+    with client:
+        tab._poll_splits()
+
+
+def test_pending_first_checks_show_one_status_line_and_start_the_watch(nicegui_client, storage, builds):
+    splits = FakeSplits(pending={'AAPL', 'MSFT'})
+    tab = _render_with_splits(nicegui_client, splits)
+    assert tab._splits_note.text == 'Splits: checking 2 symbols in the background'
+    assert tab._split_timer.active
+    assert not any('split' in t for t in _texts(tab._issues_box))        # merely pending: no per-symbol issue
+
+
+def test_a_tab_with_nothing_pending_does_not_watch(nicegui_client, storage):
+    tab = _render_with_splits(nicegui_client, FakeSplits())
+    assert not tab._split_timer.active and tab._splits_note.text == ''
+
+
+def test_a_background_result_that_changes_the_picture_redraws_once_from_the_held_data(nicegui_client, storage,
+                                                                                         builds):
+    splits = FakeSplits(pending={'AAPL'})
+    loads = []
+    tab = _render_with_splits(nicegui_client, splits, loads)
+    assert builds['n'] == 1
+    _poll(nicegui_client, tab)                                            # still pending, nothing new: no redraw
+    assert builds['n'] == 1 and tab._split_timer.active
+    splits.finish(SplitInputs(splits={'AAPL': [date(2026, 11, 24)], 'MSFT': []}, missing={},
+                              checked_at={'AAPL': NOW, 'MSFT': NOW}, never_checked=()))
+    _poll(nicegui_client, tab)
+    assert builds['n'] == 2 and loads == [1]                              # redrawn, not reloaded
+    assert any('AAPL: split on 2026-11-24 inside the period' in t for t in _texts(tab._issues_box))
+    assert tab._data.market.splits == {'AAPL': [date(2026, 11, 24)], 'MSFT': []}
+    assert not tab._split_timer.active and tab._splits_note.text == ''
+    _poll(nicegui_client, tab)
+    assert builds['n'] == 2
+
+
+def test_a_background_result_that_changes_nothing_on_screen_does_not_redraw(nicegui_client, storage, builds):
+    splits = FakeSplits(pending={'AAPL', 'MSFT'})
+    tab = _render_with_splits(nicegui_client, splits)
+    splits.finish(SplitInputs(splits={'AAPL': [], 'MSFT': []}, missing={}, checked_at={'AAPL': NOW, 'MSFT': NOW},
+                              never_checked=()), changed=False)
+    _poll(nicegui_client, tab)
+    assert builds['n'] == 1
+    assert tab._splits_note.text == '' and not tab._split_timer.active    # the status line still updates
+
+
+def test_a_first_check_that_fails_names_the_symbol_and_refuses_my_pnl_after_the_redraw(nicegui_client, storage,
+                                                                                       builds):
+    storage[KEY] = {'timeframe': 'month', 'metric': 'pnl'}
+    splits = FakeSplits(pending={'MSFT'})
+    tab = _render_with_splits(nicegui_client, splits)
+    assert not any('MSFT' in t and 'split' in t for t in _texts(tab._issues_box))
+    why = 'the FMP split calendar failed (HTTPError: 429 Too Many Requests)'
+    splits.finish(SplitInputs(splits={'AAPL': []}, missing={'MSFT': why}, checked_at={'AAPL': NOW},
+                              never_checked=('MSFT',)))
+    _poll(nicegui_client, tab)
+    texts = _texts(tab._issues_box)
+    assert any(t == f'MSFT: not checked for splits: {why}' for t in texts)
+    assert any(t.startswith('MSFT: split calendar unavailable') for t in texts)
+
+
+def test_a_poll_after_the_page_closed_is_quiet(nicegui_client, storage, monkeypatch):
+    errors = []
+    monkeypatch.setattr(tab_mod.logger, 'error', lambda msg, *a, **k: errors.append(msg))
+    splits = FakeSplits(pending={'AAPL'})
+    tab = _render_with_splits(nicegui_client, splits)
+    nicegui_client.remove_elements(nicegui_client.elements.values())
+    splits.finish(SplitInputs(splits={'AAPL': [date(2026, 11, 24)]}, missing={}, checked_at={'AAPL': NOW},
+                              never_checked=('MSFT',)))
+    tab._poll_splits()
+    assert errors == []
+
+
+
+def test_a_redraw_that_fails_is_shown_and_retried_on_the_next_tick(nicegui_client, storage, builds, monkeypatch):
+    splits = FakeSplits(pending={'AAPL'})
+    tab = _render_with_splits(nicegui_client, splits)
+    held = tab._data
+    with nicegui_client:
+        tab._split_timer.deactivate()                                     # the retry must not depend on it
+    real_draw = tab._draw
+    calls = {'n': 0}
+
+    def flaky_draw():
+        calls['n'] += 1
+        if calls['n'] == 1:
+            raise RuntimeError('echart refused the options')
+        real_draw()
+
+    monkeypatch.setattr(tab, '_draw', flaky_draw)
+    monkeypatch.setattr(tab_mod.logger, 'error', lambda *a, **k: None)
+    splits.finish(SplitInputs(splits={'AAPL': [date(2026, 11, 24)]}, missing={}, checked_at={'AAPL': NOW},
+                              never_checked=('MSFT',)))
+    _poll(nicegui_client, tab)
+    assert 'Could not update the split calendar' in tab._status.text and 'RuntimeError' in tab._status.text
+    assert tab._data is held                                              # nothing taken as done
+    assert tab._split_timer.active                                        # so the next tick tries again
+    _poll(nicegui_client, tab)
+    assert calls['n'] == 2 and builds['n'] == 2
+    assert any('AAPL: split on 2026-11-24 inside the period' in t for t in _texts(tab._issues_box))
+    assert tab._data.market.splits == {'AAPL': [date(2026, 11, 24)]}
+    assert not tab._split_timer.active

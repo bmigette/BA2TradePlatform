@@ -1081,3 +1081,37 @@ def test_each_broker_row_matches_one_recent_order_only():
 
 def test_an_order_older_than_thirty_minutes_is_not_matched_one_by_one():
     assert tile_of(_mixed(recent_age_min=40), "AAOI").pnl_amount is not None
+
+
+# ---- the split-calendar status line (one line, never a per-symbol list) ------------------------------------------
+
+_NOTE_NOW = datetime(2026, 11, 30, 15, 0, tzinfo=timezone.utc)
+
+
+def test_splits_note_is_empty_when_every_drawn_calendar_is_recent_and_nothing_first_time_is_pending():
+    checked = {"AAPL": _NOTE_NOW - timedelta(hours=30), "MSFT": _NOTE_NOW - timedelta(days=1)}
+    assert hm.splits_note(["AAPL", "MSFT"], pending={"AAPL"}, checked_at=checked, now=_NOTE_NOW) == ""
+
+
+def test_splits_note_counts_first_time_checks_running_in_the_background():
+    note = hm.splits_note(["AAPL", "MSFT", "XOM"], pending={"MSFT", "XOM", "AAPL", "NOTDRAWN"},
+                          checked_at={"AAPL": _NOTE_NOW}, now=_NOTE_NOW)
+    assert note == "Splits: checking 2 symbols in the background"
+    assert hm.splits_note(["XOM"], pending={"XOM"}, checked_at={}, now=_NOTE_NOW) == \
+        "Splits: checking 1 symbol in the background"
+
+
+def test_splits_note_names_calendars_older_than_two_days_once():
+    checked = {"A": datetime(2026, 11, 26, 9, tzinfo=timezone.utc), "B": datetime(2026, 11, 26, 20, tzinfo=timezone.utc),
+               "C": _NOTE_NOW - timedelta(hours=47)}
+    assert hm.splits_note(["A", "B", "C"], pending=set(), checked_at=checked, now=_NOTE_NOW) == \
+        "Splits last checked 26 Nov for 2 symbols"
+    checked["C"] = datetime(2026, 11, 27, 1, tzinfo=timezone.utc)
+    assert hm.splits_note(["A", "B", "C"], pending=set(), checked_at=checked, now=_NOTE_NOW) == \
+        "Splits last checked 26 Nov - 27 Nov for 3 symbols"
+
+
+def test_splits_note_joins_both_parts():
+    note = hm.splits_note(["A", "NEW"], pending={"NEW"}, checked_at={"A": datetime(2026, 11, 20, tzinfo=timezone.utc)},
+                          now=_NOTE_NOW)
+    assert note == "Splits: checking 1 symbol in the background; last checked 20 Nov for 1 symbol"

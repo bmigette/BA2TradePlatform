@@ -79,7 +79,7 @@ import math
 import re
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
-from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple, Union
+from typing import Any, Collection, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple, Union
 
 from ba2_common.core.market_calendar import (
     NY_TZ, is_regular_session, next_regular_session, nyse_regular_sessions, prior_regular_session,
@@ -1112,6 +1112,42 @@ def _today_sentence(view: HeatmapView) -> str:
     if view.today_status == OPEN:
         return f"Today: the {shown} session is in progress, against the close of {ref}."
     return f"Today: the {shown} session against the close of {ref}."
+
+
+#: A drawn symbol's split calendar older than this is named (once, as a count) under the chart.
+SPLITS_STALE_AFTER = timedelta(days=2)
+
+
+def _day_month(moment: datetime) -> str:
+    return f"{moment.day} {moment:%b}"
+
+
+def splits_note(drawn: Iterable[str], pending: Collection[str], checked_at: Mapping[str, datetime],
+                now: datetime) -> str:
+    """ONE line about the drawn symbols' split calendars, or ``""``: how many are being checked for the FIRST time in
+    the background (drawn meanwhile as "no split"), and how many are drawn from a calendar last read successfully more
+    than ``SPLITS_STALE_AFTER`` ago (their refreshes keep failing). Never a per-symbol list."""
+    drawn = list(dict.fromkeys(drawn))
+    checking = [s for s in drawn if s in pending and s not in checked_at]
+    stale = sorted(checked_at[s] for s in drawn if s in checked_at and now - checked_at[s] > SPLITS_STALE_AFTER)
+    parts = []
+    if checking:
+        parts.append(f"checking {len(checking)} symbol{'s' if len(checking) != 1 else ''} in the background")
+    if stale:
+        first, last = _day_month(stale[0]), _day_month(stale[-1])
+        when = first if first == last else f"{first} - {last}"
+        parts.append(f"last checked {when} for {len(stale)} symbol{'s' if len(stale) != 1 else ''}")
+    if not parts:
+        return ""
+    if not checking:
+        return f"Splits {parts[0]}"
+    return "Splits: " + "; ".join(parts)
+
+
+def split_picture(splits: Mapping[str, Sequence[date]], missing: Mapping[str, str]) -> Tuple[Dict, frozenset]:
+    """What the split calendar changes on screen: each symbol's split dates (none = no entry) and which symbols are
+    "not checked for splits". Two calendars with the same picture draw the same heatmap."""
+    return ({s: tuple(sorted(days)) for s, days in splits.items() if days}, frozenset(missing))
 
 
 def caption(view: HeatmapView) -> str:
