@@ -142,53 +142,49 @@ def test_the_ticker_is_normalised_before_the_cache_key(expert, monkeypatch):
     assert len(calls) == 1
 
 
-# --- LIVE path: no process-lifetime memo, no stored empty map ---------------------------------
+# --- LIVE path: the disk cache (tests in test_senate_live_prices.py), never the process-lifetime memo ---
 
-@pytest.fixture()
-def live(monkeypatch):
-    """Freeze flag OFF (the live process) with a fake raw fetcher and a controllable clock."""
+def test_live_uses_the_disk_cache_and_never_the_process_lifetime_memo(expert, monkeypatch, tmp_path):
+    import ba2_common.config as config
     import ba2_providers.fmp_common as fc
     fc.set_ttl_frozen(False)
-    state = {"calls": 0, "payload": _history(), "now": 1000.0}
+    monkeypatch.setattr(config, 'CACHE_FOLDER', str(tmp_path))
+    mod.clear_price_map_memo()
+    calls = []
 
-    def _fetch(self, symbol):
-        state["calls"] += 1
-        return state["payload"]
+    def _fetch(self, symbols, from_day):
+        calls.append(list(symbols))
+        return {s: {"2020-01-01": 100.0, "2020-01-02": 101.0} for s in symbols}
 
-    monkeypatch.setattr(FMPSenateTraderWeight, '_fetch_price_history_uncached', _fetch)
-    monkeypatch.setattr(mod.time, 'time', lambda: state["now"])
-    return state
+    monkeypatch.setattr(FMPSenateTraderWeight, '_fetch_live_opens', _fetch)
+    got = [expert._get_price_at_date('AAPL', datetime(2020, 1, d)) for d in (1, 2, 3)]
 
-
-def test_live_never_touches_the_process_lifetime_memo(expert, live):
-    expert._get_price_at_date('AAPL', datetime(2020, 1, 1))
-
+    assert got == [100.0, 101.0, None]
+    assert calls == [['AAPL']]
     assert 'AAPL' not in mod._PRICE_MAP_MEM
+    mod.clear_price_map_memo()
 
 
-def test_live_a_later_date_sees_a_refreshed_map(expert, live):
-    assert expert._get_price_at_date('AAPL', datetime(2020, 1, 5)) is None
-    live["payload"] = _history(n=6)          # a new session has printed since
-    live["now"] += mod._LIVE_PRICE_MAP_TTL_S + 1
+def test_live_a_failed_fetch_gives_no_price_and_is_retried(expert, monkeypatch, tmp_path):
+    import ba2_common.config as config
+    import ba2_providers.fmp_common as fc
+    fc.set_ttl_frozen(False)
+    monkeypatch.setattr(config, 'CACHE_FOLDER', str(tmp_path))
+    mod.clear_price_map_memo()
+    expert.logger = mod.get_expert_logger('FMPSenateTraderWeight', 0)
+    answers = [fc.FMPError("down"), {"AAPL": {"2020-01-01": 100.0}}]
 
-    assert expert._get_price_at_date('AAPL', datetime(2020, 1, 5)) == 104.0
-    assert live["calls"] == 2
+    def _fetch(self, symbols, from_day):
+        answer = answers.pop(0)
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
 
-
-def test_live_many_dates_of_one_symbol_share_one_fetch_inside_the_ttl(expert, live):
-    for d in (1, 2, 3):
-        expert._get_price_at_date('AAPL', datetime(2020, 1, d))
-
-    assert live["calls"] == 1
-
-
-def test_live_a_failed_fetch_is_retried_not_remembered_as_no_prices(expert, live):
-    live["payload"] = []
+    monkeypatch.setattr(FMPSenateTraderWeight, '_fetch_live_opens', _fetch)
     assert expert._get_price_at_date('AAPL', datetime(2020, 1, 1)) is None
-    live["payload"] = _history()
-
+    monkeypatch.setattr('ba2_experts.senate_live_prices.FAIL_TTL_S', 0.0)
     assert expert._get_price_at_date('AAPL', datetime(2020, 1, 1)) == 100.0
-    assert live["calls"] == 2
+    mod.clear_price_map_memo()
 
 
 def test_frozen_many_dates_one_fetch_and_same_values(expert, monkeypatch):

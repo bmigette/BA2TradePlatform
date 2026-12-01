@@ -135,13 +135,6 @@ _WORKER_SCORING_CACHE_MAX = int(os.environ.get("BA2_SCORING_LRU_MAX", "3"))
 _PRICE_MAP_MEM: "OrderedDict[str, Dict[str, Any]]" = OrderedDict()
 _PRICE_MAP_MEM_MAX = int(os.environ.get("BA2_SENATE_PRICE_MAP_MAX", "4096"))
 
-#: LIVE-only counterpart of ``_PRICE_MAP_MEM`` (which is backtest-only): ``{sym: (fetched_at, map)}``
-#: with a short TTL so a long-lived live process neither serves a stale map nor refetches the full
-#: history once per disclosure. Never holds an empty map.
-_LIVE_PRICE_MAP_MEM: Dict[str, Any] = {}
-_LIVE_PRICE_MAP_TTL_S = 600.0
-_LIVE_PRICE_MAP_MAX = 256
-
 #: How many HELD-BACK symbols a live basket analysis keeps in its state row.
 #:
 #: A cycle scans the whole disclosure feed -- measured on prod 2026-09-15 at up to ~250 symbols,
@@ -160,7 +153,8 @@ _ESTIMATES_UNAVAILABLE = object()
 def clear_price_map_memo() -> None:
     """Drop the projection memo (tests / between unrelated universes)."""
     _PRICE_MAP_MEM.clear()
-    _LIVE_PRICE_MAP_MEM.clear()
+    from ba2_experts import senate_live_prices
+    senate_live_prices.clear_stores()
 
 
 def _shard_filename(base_filename: str, suffix: str) -> str:
@@ -1133,6 +1127,10 @@ class FMPSenateTraderWeight(AnalysisStatusRenderMixin, FMPCongressTradingMixin, 
         # _price_cache_miss_exceptions' docstring for why BacktestCacheMiss is best-effort.
         cache_miss_excs = self._price_cache_miss_exceptions()
 
+        from ba2_providers.fmp_common import _is_ttl_frozen
+        if as_of is None and not _is_ttl_frozen():
+            self._prime_live_opens(trades_by_symbol)
+
         bundle_by_symbol: Dict[str, Dict[str, Any]] = {}
         for symbol, symbol_trades in trades_by_symbol.items():
             try:
@@ -1659,27 +1657,53 @@ class FMPSenateTraderWeight(AnalysisStatusRenderMixin, FMPCongressTradingMixin, 
         if _is_ttl_frozen():
             raise ValueError(msg) from None
 
-    def _live_price_map(self, sym: str) -> Dict[str, Any]:
-        """LIVE ``{date: open}`` map for ``sym``, memoised for ``_LIVE_PRICE_MAP_TTL_S`` only.
+    def _fetch_live_opens(self, symbols: List[str], from_day) -> Dict[str, Dict[str, float]]:
+        """LIVE ``{SYMBOL: {date: open}}`` since ``from_day``, in one request. Raises when the request fails.
 
-        ``_gather`` resolves one price per trade, so a symbol with N disclosures would pull its
-        full (~3 MB) history N times per analysis with no memo; the TTL collapses that to one
-        fetch per symbol per window while a long-lived live process still sees new sessions.
-        An EMPTY result (a failed fetch returns ``[]``) is never stored, so the next call retries.
-        """
-        now = time.time()
-        hit = _LIVE_PRICE_MAP_MEM.get(sym)
-        if hit is not None and (now - hit[0]) < _LIVE_PRICE_MAP_TTL_S:
-            return hit[1]
-        hist = self._fetch_price_history_uncached(sym) or []
-        smap = {row.get("date"): row.get("open") for row in hist if row.get("date")}
-        if not smap:
-            _LIVE_PRICE_MAP_MEM.pop(sym, None)
-            return smap
-        _LIVE_PRICE_MAP_MEM[sym] = (now, smap)
-        while len(_LIVE_PRICE_MAP_MEM) > _LIVE_PRICE_MAP_MAX:
-            _LIVE_PRICE_MAP_MEM.pop(next(iter(_LIVE_PRICE_MAP_MEM)))
-        return smap
+        The same endpoint and field as the backtest's ``_fetch_price_history_uncached``, only windowed."""
+        from ba2_providers.fmp_common import fmp_http_get
+        url = f"https://financialmodelingprep.com/api/v3/historical-price-full/{','.join(symbols)}"
+        params = {"from": from_day.isoformat(), "apikey": self._api_key}
+        try:
+            data = fmp_http_get(url, params, symbol=",".join(symbols), endpoint="historical-price-full",
+                                timeout=60).json()
+        except requests.exceptions.HTTPError as e:
+            if _http_status(e) in (400, 404):
+                return {}  # DEFINITIVE "FMP has no history for this ticker"
+            raise
+        if not isinstance(data, dict):
+            raise ValueError(f"unexpected historical-price-full answer: {type(data).__name__}")
+        entries = data.get("historicalStockList") or ([data] if data.get("historical") else [])
+        opens = {str(e.get("symbol") or "").upper(): {r["date"]: r["open"] for r in e.get("historical") or []
+                                                      if r.get("date") and r.get("open") is not None}
+                 for e in entries}
+        if len(symbols) == 1 and len(opens) == 1:
+            return {symbols[0]: next(iter(opens.values()))}   # the answer, whatever spelling FMP echoes
+        return opens
+
+    def _live_open(self, sym: str, date: datetime) -> Optional[float]:
+        """LIVE open of ``sym`` on ``date`` through the disk cache (``senate_live_prices``); None on a failed fetch."""
+        from ba2_experts import senate_live_prices
+        from ba2_providers.fmp_common import FMPError
+        try:
+            return senate_live_prices.get_store().open_on(sym, date.date(), self._fetch_live_opens)
+        except (FMPError, requests.exceptions.RequestException, ValueError) as e:
+            self._fetch_failed(f"price history for {sym}", e)
+            return None
+
+    def _prime_live_opens(self, trades_by_symbol: Dict[str, List[Dict[str, Any]]]) -> None:
+        """LIVE: bring the basket's price cache up to date in a few multi-symbol requests."""
+        from ba2_experts import senate_live_prices
+        oldest: Dict[str, Any] = {}
+        for symbol, trades in trades_by_symbol.items():
+            for trade in trades:
+                try:
+                    day = _parse_ymd_utc(trade.get('transactionDate', '')).date()
+                except (ValueError, TypeError):
+                    continue
+                oldest[symbol] = min(day, oldest.get(symbol, day))
+        if getattr(self, "_api_key", None) and oldest:
+            senate_live_prices.get_store().prime(oldest, self._fetch_live_opens)
 
     def _get_price_at_date(self, symbol: str, date: datetime) -> Optional[float]:
         """Opening price for ``symbol`` on ``date`` (or None if not a trading day / unavailable).
@@ -1692,8 +1716,8 @@ class FMPSenateTraderWeight(AnalysisStatusRenderMixin, FMPCongressTradingMixin, 
         THAT — see ``_PRICE_MAP_MEM``.
 
         LIVE (freeze flag off): never reads or writes ``_PRICE_MAP_MEM`` (it would serve the
-        first-built map for the life of the process); uses ``_live_price_map``, a short-TTL memo
-        that never stores an empty map.
+        first-built map for the life of the process); uses the ``senate_live_prices`` disk cache,
+        re-verified against FMP at most an hour before it is used.
         """
         if not self._api_key:
             return None
@@ -1705,7 +1729,7 @@ class FMPSenateTraderWeight(AnalysisStatusRenderMixin, FMPCongressTradingMixin, 
 
         from ba2_providers.fmp_common import _is_ttl_frozen
         if not _is_ttl_frozen():
-            return self._live_price_map(sym).get(date.strftime("%Y-%m-%d"))
+            return self._live_open(sym, date)
 
         smap = _PRICE_MAP_MEM.get(sym)
         if smap is None:
