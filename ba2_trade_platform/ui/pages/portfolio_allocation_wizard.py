@@ -2943,6 +2943,14 @@ def open_invest_scope(base: BaseSnapshot, labels: List[LabelTarget], *,
     return scope
 
 
+#: The income card's 'Unallocated' figure, Refresh and Invest buttons: hidden (owner, 2026-12-01) and kept for
+#: later use. The page still syncs the income once on load.
+SHOW_INCOME_ACTIONS = False
+
+#: Rows per page of the income table.
+INCOME_ROWS_PER_PAGE = 10
+
+
 def render_income_panel(events: List[Dict], open_total: float,
                         *, on_sync: Callable[[], None],
                         on_invest: Callable[[float], None],
@@ -2984,12 +2992,13 @@ def render_income_panel(events: List[Dict], open_total: float,
                 ui.label(text).classes('text-sm').mark(MARKER_WORKING_ORDERS)
         with ui.row().classes('w-full items-center justify-between'):
             ui.label('Income (last 30 days)').classes('text-lg font-bold')
-            with ui.row().classes('gap-2 items-center'):
-                _label(f'Unallocated: {open_total:,.2f}', 'font-bold text-green-500')
-                refresh_button(on_sync, dense=True)
-                # Nothing to invest is not a run worth opening the wizard for.
-                ui.button('Invest', on_click=lambda: on_invest(open_total)) \
-                    .props('color=primary dense').set_enabled(open_total > 0)
+            if SHOW_INCOME_ACTIONS:
+                with ui.row().classes('gap-2 items-center'):
+                    _label(f'Unallocated: {open_total:,.2f}', 'font-bold text-green-500')
+                    refresh_button(on_sync, dense=True)
+                    # Nothing to invest is not a run worth opening the wizard for.
+                    ui.button('Invest', on_click=lambda: on_invest(open_total)) \
+                        .props('color=primary dense').set_enabled(open_total > 0)
         if not events:
             _label('No deposits or dividends in the last 30 days.',
                    'text-sm text-gray-400')
@@ -3030,7 +3039,7 @@ def render_income_panel(events: List[Dict], open_total: float,
             'open_amount': float(event['open_amount']),
             'external_id': event['external_id'],
         } for event in events]
-        ui.table(columns=columns, rows=rows, row_key='external_id') \
+        ui.table(columns=columns, rows=rows, row_key='external_id', pagination=INCOME_ROWS_PER_PAGE) \
             .classes('w-full dark-pagination')
 
 

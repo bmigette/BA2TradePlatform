@@ -939,7 +939,29 @@ def _income_table(root):
     return next(el for el in root.descendants() if isinstance(el, ui.table))
 
 
-def test_the_income_panel_draws_every_event_with_what_is_left(nicegui_client):
+@pytest.fixture()
+def income_actions(monkeypatch):
+    """The income card's hidden controls, shown (they are kept for later use)."""
+    from ba2_trade_platform.ui.pages import portfolio_allocation_wizard as wiz
+    monkeypatch.setattr(wiz, 'SHOW_INCOME_ACTIONS', True)
+
+
+def test_the_income_table_is_paginated_and_the_card_shows_no_controls(nicegui_client):
+    from ba2_trade_platform.ui.pages import portfolio_allocation_wizard as wiz
+
+    with nicegui_client:
+        wiz.render_income_panel(_income_events(), 1_542.5, working_note=None,
+                                on_sync=lambda: None, on_invest=lambda a: None)
+        texts = _rendered_texts(nicegui_client.layout)
+        table = _income_table(nicegui_client.layout)
+
+    assert any('Income (last 30 days)' in t for t in texts)
+    assert not any('Unallocated' in t or t in ('Refresh', 'Invest') for t in texts)
+    assert table._props['pagination']['rowsPerPage'] == wiz.INCOME_ROWS_PER_PAGE == 10
+    assert len(table.rows) == 2
+
+
+def test_the_income_panel_draws_every_event_with_what_is_left(income_actions, nicegui_client):
     from ba2_trade_platform.ui.pages import portfolio_allocation_wizard as wiz
 
     with nicegui_client:
@@ -983,7 +1005,7 @@ def test_the_income_panel_says_so_when_there_is_no_income(nicegui_client):
     assert any("No deposits or dividends" in t for t in texts)
 
 
-def test_the_income_panel_refresh_button_calls_the_sync(nicegui_client):
+def test_the_income_panel_refresh_button_calls_the_sync(income_actions, nicegui_client):
     from ba2_trade_platform.ui.pages import portfolio_allocation_wizard as wiz
 
     synced = []
@@ -998,7 +1020,7 @@ def test_the_income_panel_refresh_button_calls_the_sync(nicegui_client):
     assert invested == []
 
 
-def test_the_income_panel_invest_button_hands_over_the_unallocated_total(nicegui_client):
+def test_the_income_panel_invest_button_hands_over_the_unallocated_total(income_actions, nicegui_client):
     """The Invest shortcut pre-fills an INVEST_LABEL run with the OPEN total, not
     with the sum of the amounts -- the consumed part is already spent."""
     from ba2_trade_platform.ui.pages import portfolio_allocation_wizard as wiz
@@ -1012,7 +1034,7 @@ def test_the_income_panel_invest_button_hands_over_the_unallocated_total(nicegui
     assert invested == [pytest.approx(1_542.5)]
 
 
-def test_the_income_panel_cannot_invest_when_there_is_nothing_unallocated(nicegui_client):
+def test_the_income_panel_cannot_invest_when_there_is_nothing_unallocated(income_actions, nicegui_client):
     from ba2_trade_platform.ui.pages import portfolio_allocation_wizard as wiz
 
     with nicegui_client:
@@ -2000,7 +2022,7 @@ def test_the_income_table_renders_the_date_as_text_not_a_date_object(nicegui_cli
     assert all(isinstance(r['event_date'], str) for r in table.rows)
 
 
-def test_the_income_panel_header_row_is_untouched(nicegui_client):
+def test_the_income_panel_header_row_is_untouched(income_actions, nicegui_client):
     """The title, the green unallocated total, Refresh and Invest stay exactly as
     they were: this change was about the table underneath them."""
     from ba2_trade_platform.ui.pages import portfolio_allocation_wizard as wiz

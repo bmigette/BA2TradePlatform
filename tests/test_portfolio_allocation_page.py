@@ -8993,6 +8993,8 @@ def test_a_dialog_opened_from_the_income_panel_is_built_outside_what_refresh_cle
         monkeypatch, nicegui_client, account_id):
     """The Invest button's timer must be parented to the page's dialog host, not to the
     income panel: invest-scope and the dry run opened from it hang off that parent."""
+    from ba2_trade_platform.ui.pages import portfolio_allocation_wizard as wiz
+    monkeypatch.setattr(wiz, 'SHOW_INCOME_ACTIONS', True)
     ui = _ui()
     monkeypatch.setattr(page.svc, 'refresh_symbol_stats', lambda *a, **k: None)
     root = _drawn_page(monkeypatch, nicegui_client, account_id)
