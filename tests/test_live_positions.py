@@ -194,7 +194,7 @@ def test_phone_shows_symbol_then_the_three_pl_columns_first():
 
 def test_the_desktop_order():
     assert lp.column_names(phone=False, show_account=True) == [
-        "symbol", "account", "qty", "price", "day_chg_pct", "pl_day", "pl_day_pct", "pl_open_pct", "pl_open",
+        "symbol", "account", "qty", "price", "day_chg_pct", "pl_day", "pl_open_pct", "pl_open",
         "avg_cost", "cost_basis", "mkt_value", "weight_pct", "asset_class", "labels"]
 
 

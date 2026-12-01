@@ -88,7 +88,7 @@ def test_the_essentials_are_visible_without_a_tap():
         assert essential in tiers[rsp.TIER_HEAD] + tiers[rsp.TIER_PRIMARY] \
             + tiers[rsp.TIER_WIDE], essential
     sym = rsp.columns_by_tier(page.SYMBOL_CARD)
-    for essential in ('symbol', 'weight_pct', 'current_value', 'target_value', 'pnl'):
+    for essential in ('symbol', 'weight_pct', 'cost_basis', 'target_value', 'pnl'):
         assert essential in sym[rsp.TIER_HEAD] + sym[rsp.TIER_PRIMARY] \
             + sym[rsp.TIER_WIDE], essential
 
@@ -183,7 +183,8 @@ def test_the_card_names_every_non_header_column_and_shares_the_write_paths():
     assert 'props.row.value_delta' in template and 'props.row.qty_delta' in template
     # the detail columns sit behind the fold, and only they
     fold = template[template.index('<q-expansion-item'):]
-    assert 'props.row.cost_basis' in fold and 'props.row.current_value' not in fold
+    assert 'props.row.market_value' in fold and 'props.row.cost_basis' not in fold
+    assert 'props.row.current_value' not in template
 
 
 def test_the_registry_repins_live_tables_and_forgets_dead_ones(nicegui_client):
@@ -374,9 +375,13 @@ def test_every_figure_is_a_tile_in_a_regular_grid():
     # every primary and detail column is exactly one tile, plus the wide P&L tile
     assert sorted(tiles) == sorted(by_tier[rsp.TIER_PRIMARY] + by_tier[rsp.TIER_DETAIL]
                                    + ['pnl'])
-    # an even number of half-width tiles in the grid and in the fold: no ragged last row
+    # an even number of half-width tiles in the grid: no ragged last row
     assert len(by_tier[rsp.TIER_PRIMARY]) % 2 == 0
-    assert len(by_tier[rsp.TIER_DETAIL]) % 2 == 0
+    # the fold: an odd count ends on ONE full-width tile, so it has no ragged row either
+    fold = template[template.index('<q-expansion-item'):]
+    wide_in_fold = re.findall(r'<div class="pf-tile pf-tile--wide" data-field="([a-z_]+)"', fold)
+    detail = by_tier[rsp.TIER_DETAIL]
+    assert wide_in_fold == ([detail[-1]] if len(detail) % 2 else [])
     # no caption-beside-value rows left over from the first design
     assert 'pf-kv' not in template and 'pf-k"' not in template
 

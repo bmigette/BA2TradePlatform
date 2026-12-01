@@ -8645,12 +8645,14 @@ def _column_names(root, index=0):
     return [c['name'] for c in _tables(root)[index].columns]
 
 
-def test_the_held_quantity_sits_immediately_after_the_current_value(nicegui_client,
-                                                                    account_id):
+def test_there_is_no_current_value_column_and_the_held_quantity_follows_the_symbol(nicegui_client,
+                                                                                   account_id):
+    # "Current value" always duplicated the cost basis (cost mode) or the market value (market mode).
     root = _draw(nicegui_client, account_id, _one_label(account_id))
     names = _column_names(root)
 
-    assert names[names.index('current_value') + 1] == 'quantity'
+    assert 'current_value' not in names
+    assert names[names.index('info') + 1] == 'quantity'
 
 
 def test_the_target_quantity_sits_immediately_after_the_target_value(nicegui_client,

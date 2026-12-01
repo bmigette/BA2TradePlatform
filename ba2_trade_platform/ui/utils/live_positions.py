@@ -102,7 +102,8 @@ COLUMNS: Tuple[Column, ...] = (
     Column("price", "Price", "price"),
     Column("day_chg_pct", "Day chg %", "pct2", coloured=True),
     Column("pl_day", "P/L Day", "money", coloured=True),
-    Column("pl_day_pct", "P/L Day %", "pct2", coloured=True),
+    # No "P/L Day %" column (2026-12-01, owner): it equals "Day chg %" unless shares were bought today, and
+    # "P/L Day" already counts those from their fill. ``PositionRow.pl_day_pct`` stays as data.
     Column("pl_open_pct", "P/L Opn%", "pct1", coloured=True),
     Column("pl_open", "P/L Open", "money", coloured=True),
     Column("avg_cost", "Avg cost", "price"),
@@ -127,7 +128,7 @@ TOTALLED = ("pl_day", "pl_open", "cost_basis", "mkt_value", "pl_open_pct")
 LIVE_PINNED: Tuple[PinnedColumn, ...] = (PinnedColumn("symbol", 0, 84),)
 LIVE_MIN_WIDTHS: Dict[str, int] = {
     "pl_day": 92, "pl_open_pct": 76, "pl_open": 104, "account": 110, "qty": 64, "price": 84, "day_chg_pct": 84,
-    "pl_day_pct": 84, "avg_cost": 84, "cost_basis": 104, "mkt_value": 104, "weight_pct": 76, "asset_class": 96,
+    "avg_cost": 84, "cost_basis": 104, "mkt_value": 104, "weight_pct": 76, "asset_class": 96,
     "labels": 140,
 }
 
@@ -323,7 +324,7 @@ def table_rows(rows: Sequence[PositionRow]) -> List[dict]:
     out = []
     for r in rows:
         values = {"qty": r.qty, "price": r.price, "day_chg_pct": r.day_chg_pct, "pl_day": r.pl_day,
-                  "pl_day_pct": r.pl_day_pct, "pl_open_pct": r.pl_open_pct, "pl_open": r.pl_open,
+                  "pl_open_pct": r.pl_open_pct, "pl_open": r.pl_open,
                   "avg_cost": r.avg_cost, "cost_basis": r.cost_basis, "mkt_value": r.mkt_value,
                   "weight_pct": shares[r.key]}
         d: Dict[str, Any] = {"key": r.key, "account_id": r.account_id, "account": r.account, "symbol": r.symbol,
