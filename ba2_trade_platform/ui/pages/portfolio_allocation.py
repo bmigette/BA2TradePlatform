@@ -2820,10 +2820,10 @@ MARKER_SEGMENT_PREFIX = 'pf-label-seg-'
 #:   * header: the multi-label flag, the SYMBOL, the ⓘ and the broker chips;
 #:   * the Share-of-label % box first (it is the thing this page exists to edit), on
 #:     its own full-width line with a numeric keyboard;
-#:   * always visible, captioned, two to a line: current value, qty, target value,
+#:   * always visible, captioned, two to a line: cost basis, qty, target value,
 #:     target qty, Last %;
 #:   * P&L and the comment on their own lines;
-#:   * folded behind "Details": the two percentages-of-label/total, cost basis, price
+#:   * folded behind "Details": the two percentages-of-label/total, price
 #:     and market value.
 #: ``check_card_columns`` pins that this accounts for exactly the table's columns.
 SYMBOL_CARD = (
@@ -2831,7 +2831,7 @@ SYMBOL_CARD = (
     CardColumn('symbol', 'Symbol', TIER_HEAD),
     CardColumn('info', '', TIER_HEAD),
     CardColumn('weight_pct', 'Share of label %', TIER_WIDE),
-    CardColumn('current_value', 'Current value', TIER_PRIMARY),
+    CardColumn('cost_basis', 'Cost basis', TIER_PRIMARY),
     CardColumn('quantity', 'Qty', TIER_PRIMARY),
     CardColumn('target_value', 'Target value', TIER_PRIMARY),
     CardColumn('target_quantity', 'Target qty', TIER_PRIMARY),
@@ -2840,7 +2840,6 @@ SYMBOL_CARD = (
     CardColumn('pnl', 'P&L', TIER_WIDE),
     CardColumn('comment', 'Comment', TIER_WIDE),
     CardColumn('pct_of_label_target', '% of label tgt', TIER_DETAIL),
-    CardColumn('cost_basis', 'Cost basis', TIER_DETAIL),
     CardColumn('price', 'Price', TIER_DETAIL),
     CardColumn('market_value', 'Market value', TIER_DETAIL),
 )
@@ -2936,10 +2935,10 @@ def card_tile_html(caption: str, value_html: str, *, sub_html: str = '',
             f'<div class="pf-tile-v">{value_html}</div>{sub_html}</div>')
 
 
-def _card_tile(column: CardColumn) -> str:
+def _card_tile(column: CardColumn, *, wide: bool = False) -> str:
     return card_tile_html(column.caption, '{{ props.row.' + column.name + ' }}',
                           sub_html=CARD_SUB_TEMPLATES.get(column.name, ''),
-                          field=column.name)
+                          wide=wide, field=column.name)
 
 
 def symbol_card_template(card_columns=SYMBOL_CARD) -> str:
@@ -2978,15 +2977,18 @@ def symbol_card_template(card_columns=SYMBOL_CARD) -> str:
         if column.tier == TIER_PRIMARY:
             grid.append(_card_tile(column))
         elif column.tier == TIER_DETAIL:
-            details.append(_card_tile(column))
+            details.append(column)
         else:
             flush()
             parts.append(wide[column.name])
     flush()
     if details:
+        # An odd number of folded tiles: the last one spans the row, so the fold has no ragged half-row.
+        tiles = [_card_tile(c, wide=(i == len(details) - 1 and len(details) % 2 == 1))
+                 for i, c in enumerate(details)]
         parts.append('<q-expansion-item dense dense-toggle label="Details" '
                      'class="pf-fold" header-class="pf-sym-more"><div class="pf-tiles">'
-                     + ''.join(details) + '</div></q-expansion-item>')
+                     + ''.join(tiles) + '</div></q-expansion-item>')
     return (
         '<div class="col-12" style="width:100%">'
         '<div class="pf-sym-card" :class="{\'pf-sym-card--sel\': props.selected, '
@@ -3228,7 +3230,9 @@ def symbol_table_columns(dividends_as_of: Optional[datetime] = None) -> List[Dic
         # eleven columns. ``field`` is required by Quasar and is never printed --
         # the slot below draws a button over it.
         {'name': 'info', 'label': '', 'field': 'symbol', 'align': 'center'},
-        {'name': 'current_value', 'label': 'Current value', 'field': 'current_value', 'sortable': True, 'align': 'right'},
+        # No "Current value" column (2026-12-01): it always duplicated another one -- the cost basis in ``cost``
+        # valuation mode, quantity x price (the market value) in ``market`` mode. ``current_value`` stays in the
+        # row DATA: the two percentage columns and "Load current" are measured with it.
         # THE HELD SHARES, beside the held money they are the other half of. This
         # column already existed, out past ``Target value`` and wearing the buy/sell
         # change as its caption -- which reads as a target column, and had the
