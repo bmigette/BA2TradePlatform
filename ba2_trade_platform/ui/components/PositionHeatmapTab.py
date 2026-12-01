@@ -16,16 +16,18 @@ await (storage needs the UI context), validated against what the loaded data off
 stored expert / label that is not available for the current account is kept in storage (it applies again when an
 account that has it is selected), not applied here, and named on screen.
 
-SPLITS. The load draws from the STORED split calendars (``services.split_calendar_store``) and queues the symbols due
-a check for the background. While a check of one of this tab's symbols is pending, a ``ui.timer`` (created in
-``render``, before any await; inactive otherwise) polls the store's memory every ``SPLIT_POLL_S``: when a result
-changes what the heatmap draws (a symbol's split dates, or a first check that failed), the tab redraws from the data it
-already holds with the new calendar swapped in -- nothing is re-read from the broker or the history. One status line
-under the chart says what is still being checked or how old the calendars are (``position_heatmap.splits_note``).
+THE BACKGROUND. The load draws at once from the STORES -- reference closes (``services.reference_close_store``),
+market caps (the shared FMP live cache) and split calendars (``services.split_calendar_store``) -- and queues what they
+lack for the background (``services.heatmap_loader``, the split checker); a tile waiting for its close is drawn as
+LOADING, not listed. While anything of this tab's symbols is pending, a ``ui.timer`` (created in ``render``, before any
+await; inactive otherwise) checks ``background_marker`` (memory only) every ``BACKGROUND_POLL_S``: when a result
+arrived it rebuilds the held data from the stores' memory (``refresh_market``: a NEW object, the broker's numbers kept)
+and redraws when that changes what is drawn -- at most once per tick, keeping the user's timeframe and filters; nothing
+is re-read from the broker. One status line under the chart says what is still loading
+(``position_heatmap.loading_note``). Each redraw is a DEBUG line; one INFO line per load says how many it took.
 
 No page CSS is added (inline styles only), so NiceGUI's "add_css after an await is dropped" trap does not apply."""
 import asyncio
-from dataclasses import replace
 from datetime import datetime, timezone
 from typing import Any, Callable, Dict, List, Optional
 
@@ -40,8 +42,9 @@ from ..utils import position_heatmap as hm
 LOAD_DEADLINE_S = 120.0
 #: How often the status line shows the load's progress.
 PROGRESS_POLL_S = 0.5
-#: How often a pending background split check is looked for (memory only, while one of this tab's symbols is pending).
-SPLIT_POLL_S = 2.0
+#: How often the background is looked at (memory only, while something of this tab's symbols is pending): also the
+#: fastest the tab redraws as results arrive.
+BACKGROUND_POLL_S = 2.0
 
 
 def _port() -> Optional[int]:
@@ -75,9 +78,9 @@ def _default_loader(account_id, now, timing, progress=None):
     return load_heatmap_data(account_id, now, timing=timing, progress=progress)
 
 
-def _default_split_source():
-    from ...services import split_calendar_store
-    return split_calendar_store
+def _default_background():
+    from ...services import position_heatmap
+    return position_heatmap
 
 
 def _default_account_id() -> Optional[int]:
@@ -91,16 +94,17 @@ def _why(e: BaseException) -> str:
 
 class PositionHeatmapTab:
     """``loader(account_id, now, timing, progress) -> services.position_heatmap.HeatmapData``; injectable (the demo).
-    ``progress(text)`` is called from the worker thread with the step it is on. ``split_source``: the split-calendar
-    store as the tab reads it (``generation``, ``pending``, ``split_inputs``); injectable for tests."""
+    ``progress(text)`` is called from the worker thread with the step it is on. ``background``: what the tab's poll
+    reads (``background_marker(data)``, ``refresh_market(data, now)``; ``services.position_heatmap`` by default);
+    injectable for tests."""
 
     CHART_HEIGHT = '560px'
 
     def __init__(self, loader: Callable = None, now_fn: Callable[[], datetime] = None,
                  account_id_fn: Callable[[], Optional[int]] = None, storage_port: Optional[int] = None,
-                 split_source=None):
+                 background=None):
         self._loader = loader or _default_loader
-        self._splits_src = split_source or _default_split_source()
+        self._bg = background or _default_background()
         self._now_fn = now_fn or _now_utc
         self._account_id = (account_id_fn or _default_account_id)()
         self._key = hm.storage_key(storage_port if storage_port is not None else _port())
@@ -113,8 +117,8 @@ class PositionHeatmapTab:
         self._syncing = False
         self._loading = False
         self._drawn: List[str] = []                          # the symbols of the drawn tiles
-        self._split_pending = None                           # this tab's symbols with a background check pending
-        self._split_gen = None                               # the store generation last looked at
+        self._bg_marker = None                               # the background marker last looked at
+        self._redraws = 0                                    # redraws since the load, for its one INFO line
         self.render()
 
     # ------------------------------------------------------------------ layout
@@ -128,7 +132,8 @@ class PositionHeatmapTab:
                     self._updated = ui.label('').classes('text-xs text-gray-500')
                     self._reload_btn = ui.button(icon='refresh', on_click=self._reload).props(
                         'flat round dense').classes('ba2-ctl')
-                    self._reload_btn.tooltip('Reload positions, prices, history and market caps now')
+                    self._reload_btn.tooltip('Reload positions and prices now; daily closes and market caps not '
+                                             'stored yet keep loading in the background')
             with ui.row().classes('w-full items-center gap-3 mb-2'):
                 self._tf = ui.toggle(hm.TIMEFRAMES, value=s.timeframe).props('dense no-caps').classes('ba2-ctl')
                 self._metric = ui.toggle(hm.METRICS, value=s.metric).props('dense no-caps').classes('ba2-ctl')
@@ -144,8 +149,8 @@ class PositionHeatmapTab:
                                             clearable=True).props('dense outlined').classes('w-64')
             self._filter_note = ui.label('').classes('text-xs text-orange-600')
             self._status = ui.label('Loading positions...').classes('text-sm text-gray-500')
-            self._splits_note = ui.label('').classes('text-xs text-gray-500')
-            self._split_timer = ui.timer(SPLIT_POLL_S, self._poll_splits, active=False)
+            self._loading_note = ui.label('').classes('text-xs text-gray-500')
+            self._bg_timer = ui.timer(BACKGROUND_POLL_S, self._poll_background, active=False)
             self._chart_box = ui.column().classes('w-full')
             with self._chart_box:
                 ui.skeleton(type='rect', height=self.CHART_HEIGHT).classes('w-full')
@@ -167,6 +172,13 @@ class PositionHeatmapTab:
             self._status.classes(replace='text-sm text-red-600' if error else 'text-sm text-gray-500')
         except Exception as e:  # noqa: BLE001 -- the client went away: there is nothing left to tell
             logger.debug(f"Heatmap: status not shown ({type(e).__name__}: {e})")
+
+    def _page_gone(self) -> bool:
+        """The page was closed: its elements were deleted, or their client was (and was garbage-collected)."""
+        try:
+            return self._chart_box.is_deleted or self._chart_box.client is None
+        except RuntimeError:                                 # "The client this element belongs to has been deleted."
+            return True
 
     def _set_busy(self, busy: bool):
         self._loading = busy
@@ -195,6 +207,9 @@ class PositionHeatmapTab:
             if self._data is None:
                 self._clear_chart()
         except Exception as e:  # noqa: BLE001 -- deliberate: every failure ends in the status line, never a blank card
+            if self._page_gone():                            # the user left while it loaded: nobody to tell
+                logger.debug(f"Heatmap: load result dropped, the page is gone ({type(e).__name__}: {e})")
+                return
             logger.error(f"Heatmap: load failed: {_why(e)}", exc_info=True)
             self._set_status(f'Could not load the heatmap: {_why(e)}', error=True)
             if self._data is None:
@@ -256,11 +271,11 @@ class PositionHeatmapTab:
                          + ('' if self._state.labels else ' (showing all labels)'))
         self._filter_note.set_text(('Filter reset: ' + '; '.join(notes) + '.') if notes else '')
         self._updated.set_text(f"Updated {datetime.now().strftime('%H:%M:%S')}")
-        self._split_pending = None
-        self._split_gen = None
+        self._bg_marker = None
+        self._redraws = 0
         self._draw()
         self._set_status('')
-        self._poll_splits()                                  # a check may have finished since the load read the store
+        self._poll_background()                              # a result may have arrived since the load read the stores
 
     def _reload(self):
         if self._loading:
@@ -319,7 +334,7 @@ class PositionHeatmapTab:
                                                 'padding:0 8px; font-size:11px; margin-left:8px')
         self._caption.set_text(hm.caption(view))
         self._drawn = [t.symbol for t in view.tiles]
-        self._show_splits_note()
+        self._show_loading_note()
         self._issues_box.clear()
         if view.issues:
             with self._issues_box:
@@ -336,64 +351,74 @@ class PositionHeatmapTab:
                     ui.label(f'{symbol} (account {account_id}): platform {mine:g}, broker {theirs:g}').classes(
                         'text-xs text-gray-400')
 
-    # ------------------------------------------------------------------ splits (background check)
+    # ------------------------------------------------------------------ the background (loader + split checks)
 
-    def _show_splits_note(self):
+    def _show_loading_note(self):
         data = self._data
         if data is None:
             return
-        self._splits_note.set_text(hm.splits_note(self._drawn, self._split_pending or set(),
-                                                  data.splits_checked_at, self._now_fn()))
+        m = data.market
+        self._loading_note.set_text(hm.loading_note(self._drawn, m.closes_loading, m.market_caps_loading,
+                                                    data.splits_pending, data.splits_checked_at, self._now_fn()))
 
-    def _poll_splits(self):
-        """The ``ui.timer`` callback (and once after every load): memory reads only. Redraws when a background check
-        changed what the split calendar draws for one of this tab's symbols; otherwise only the status line is
-        updated. The timer is active only while one of this tab's symbols is pending."""
+    def _poll_background(self):
+        """The ``ui.timer`` callback (and once after every load): memory reads only. When a background result arrived
+        for this tab's symbols, the held data is rebuilt from the stores and redrawn if that changes what is drawn;
+        otherwise only the status line is updated. The timer is active only while something is pending."""
         data = self._data
-        symbols = data.split_symbols if data is not None else ()
         try:
-            if self._chart_box.is_deleted:                   # the page is gone: stop watching
-                self._split_timer.cancel()
+            if self._page_gone():                            # the page is gone: stop watching
+                self._bg_timer.cancel()
                 return
-            if not symbols:
-                self._split_timer.deactivate()
+            if data is None or not data.split_symbols:
+                self._bg_timer.deactivate()
                 return
-            pending = self._splits_src.pending(symbols)      # BEFORE the generation: a check leaves "pending" only
-            gen = self._splits_src.generation()              # after its result is in the store
-            if pending == self._split_pending and gen == self._split_gen:
+            marker = self._bg.background_marker(data)
+            if marker == self._bg_marker:
                 return
-            inputs = self._splits_src.split_inputs(symbols, reload=False)
-            market = data.market
-            changed = (hm.split_picture(inputs.splits, inputs.missing)
-                       != hm.split_picture(market.splits, market.splits_missing))
-            # A new object: a load's data can be shared with another browser tab, it is never changed in place.
-            # Taken as done only once drawn: a failed redraw leaves the old data and markers, so the next tick retries.
-            previous = (self._data, self._split_pending)
-            self._data = replace(data, market=replace(market, splits=inputs.splits, splits_missing=inputs.missing),
-                                 splits_checked_at=inputs.checked_at)
-            self._split_pending = pending                    # what the status line counts
+            fresh = self._bg.refresh_market(data, self._now_fn())
+            changed = _drawn_inputs(fresh) != _drawn_inputs(data)
+            # Taken as done only once drawn: a failed redraw leaves the old data and marker, so the next tick retries.
+            self._data = fresh
             try:
                 if changed:
-                    logger.info("Heatmap: a background split check changed the split calendar of a held symbol; "
-                                "redrawing")
+                    self._redraws += 1
+                    logger.debug(f"Heatmap(account={self._account_id}): background results arrived; redraw "
+                                 f"{self._redraws}")
                     self._draw()
                 else:
-                    self._show_splits_note()
+                    self._show_loading_note()
             except Exception:
-                self._data, self._split_pending = previous
+                self._data = data
                 raise
-            self._split_gen = gen
-            if pending:
-                self._split_timer.activate()
+            self._bg_marker = marker
+            if _pending(fresh):
+                self._bg_timer.activate()
             else:
-                self._split_timer.deactivate()
+                self._bg_timer.deactivate()
+                if self._redraws:
+                    logger.info(f"Heatmap(account={self._account_id}): background loading finished after "
+                                f"{self._redraws} redraw{'s' if self._redraws != 1 else ''}")
+                    self._redraws = 0
         except Exception as e:  # noqa: BLE001 -- deliberate: the client went away, or a redraw failed
-            if self._chart_box.is_deleted:
-                logger.debug(f"Heatmap: split update dropped, the page is gone ({type(e).__name__}: {e})")
+            if self._page_gone():
+                logger.debug(f"Heatmap: background update dropped, the page is gone ({type(e).__name__}: {e})")
                 return
-            logger.error(f"Heatmap: split update failed: {_why(e)}", exc_info=True)
-            self._set_status(f'Could not update the split calendar: {_why(e)}', error=True)
+            logger.error(f"Heatmap: background update failed: {_why(e)}", exc_info=True)
+            self._set_status(f'Could not update the heatmap: {_why(e)}', error=True)
             try:
-                self._split_timer.activate()                 # nothing was taken as done: the next tick retries
+                self._bg_timer.activate()                    # nothing was taken as done: the next tick retries
             except Exception as again:  # noqa: BLE001 -- the timer is gone with the page: nothing to retry
-                logger.debug(f"Heatmap: split retry not scheduled ({type(again).__name__}: {again})")
+                logger.debug(f"Heatmap: background retry not scheduled ({type(again).__name__}: {again})")
+
+
+def _drawn_inputs(data) -> tuple:
+    """What the background can change on screen: two equal tuples draw the same heatmap."""
+    m = data.market
+    return (m.closes, m.closes_missing, frozenset(m.closes_loading), m.market_caps, m.market_caps_missing,
+            frozenset(m.market_caps_loading), hm.split_picture(m.splits, m.splits_missing))
+
+
+def _pending(data) -> bool:
+    m = data.market
+    return bool(m.closes_loading or m.market_caps_loading or data.splits_pending)

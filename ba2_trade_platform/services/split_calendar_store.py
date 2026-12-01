@@ -20,13 +20,15 @@ WHAT. One JSON file per instance, ``<CACHE_FOLDER>/heatmap/split_calendar.json``
   * ``queue_due(symbols)`` -- queues, for a process-wide background check, every symbol whose last successful read is
     older than ``REFRESH_AFTER_S`` (or absent), unless it is already queued / in flight or its last read FAILED less
     than ``FAILURE_COOLDOWN_S`` ago (a rate-limited key is not hammered by repeated renders). The checks run in daemon
-    threads, at most ``WORKERS`` (half of ``price_history.MAX_CONCURRENT``), each FMP request holding one of the
-    history path's shared download slots; no deadline (``fmp_http_get``'s own retry/backoff runs). A calendar already in FMP's in-memory memo
-    (the FMP history provider's refresh fills it) is read without a slot and costs no request.
+    threads, at most ``WORKERS``, each FMP request holding one of the history path's shared download slots through
+    ``price_history.background_slot`` (waited for, never refused; this checker and the heatmap's background loader hold
+    at most ``price_history.BACKGROUND_SLOTS`` of them together); no deadline (``fmp_http_get``'s own retry/backoff
+    runs). A calendar already in FMP's in-memory memo (the FMP history provider's refresh fills it) is read without a
+    slot and costs no request.
   * ``generation()`` -- bumped whenever a result changes what the heatmap draws for a symbol (its split dates, or
     whether its calendar is missing); ``pending(symbols)`` -- the symbols queued or in flight. The tab watches both.
 
-THE FILE. Written atomically (temp file + ``os.replace``) under a process lock, read-merge-write: per symbol the newer
+THE FILE. Written atomically (``_json_file.write_atomically``: temp file + ``os.replace``) under a process lock, read-merge-write: per symbol the newer
 successful read and the newer failure win, so two instances sharing the folder keep each other's symbols. A corrupt
 or unreadable file is logged ONCE (per version of the file) and read as empty; the next write replaces it."""
 import json
@@ -42,22 +44,21 @@ from ba2_common.config import get_app_setting
 
 from ..logger import logger
 from . import price_history
+from ._json_file import write_atomically
 
 #: A symbol's calendar is re-read once its last successful read is this old.
 REFRESH_AFTER_S = 24 * 3600.0
 #: After a failed read the symbol is not asked again for this long.
 FAILURE_COOLDOWN_S = 15 * 60.0
-#: How long a background check waits for a shared download slot before asking again (no overall deadline).
-SLOT_WAIT_S = 30.0
-#: At most this many background checks at once: half the shared download slots (``price_history.MAX_CONCURRENT``).
-#: A check rate-limited by FMP holds its slot through ``fmp_http_get``'s backoff (up to about a minute), and a history
-#: read that finds every slot in use is refused at once ("busy"): the interactive reads keep the other half.
+#: At most this many background checks at once. Each FMP request holds a shared download slot through
+#: ``price_history.background_slot``, which caps this checker and the heatmap's loader TOGETHER at
+#: ``price_history.BACKGROUND_SLOTS`` (a check rate-limited by FMP holds its slot through ``fmp_http_get``'s backoff, up
+#: to about a minute; an interactive history read that finds every slot in use is refused at once).
 WORKERS = 2
 FILE_VERSION = 1
 _SUBDIR = "heatmap"
 _FILE = "split_calendar.json"
-#: ``os.replace`` onto a file another process has open fails on Windows: retried this many times.
-_REPLACE_ATTEMPTS = 5
+#: ``os.replace`` onto a file another process has open fails on Windows: retried after this pause.
 _REPLACE_RETRY_S = 0.05
 
 
@@ -279,35 +280,14 @@ def _persist() -> None:
         with _STATE_LOCK:
             _adopt(entries)
             doc = {"version": FILE_VERSION, "symbols": {s: _entry_json(e) for s, e in sorted(_MIRROR.items())}}
-        tmp = f"{path}.{os.getpid()}.{threading.get_ident()}.tmp"
-        replaced = False
         try:
-            os.makedirs(os.path.dirname(path), exist_ok=True)
-            with open(tmp, "w", encoding="utf-8") as f:
-                json.dump(doc, f, indent=1)
-            for attempt in range(_REPLACE_ATTEMPTS):
-                try:
-                    os.replace(tmp, path)
-                    replaced = True
-                    break
-                except PermissionError:
-                    if attempt == _REPLACE_ATTEMPTS - 1:
-                        raise
-                    time.sleep(_REPLACE_RETRY_S)
+            write_atomically(path, doc, retry_s=_REPLACE_RETRY_S, what="Heatmap splits")
             st = os.stat(path)
             with _STATE_LOCK:
                 _SEEN["signature"] = (path, st.st_mtime_ns, st.st_size)
         except OSError as e:
             logger.warning(f"Heatmap splits: could not write {path} ({type(e).__name__}: {e}); the result is kept in "
                            f"memory and written with the next check")
-        finally:                                # whatever failed (also a non-OSError from json.dump): no temp file left
-            if not replaced:
-                try:
-                    os.remove(tmp)
-                except FileNotFoundError:
-                    pass
-                except OSError as e:
-                    logger.warning(f"Heatmap splits: could not remove the temp file {tmp} ({type(e).__name__}: {e})")
 
 
 # --------------------------------------------------------------------------------------------------------------
@@ -390,11 +370,8 @@ def _check(symbol: str) -> None:
             _record(symbol, None, "FMP_API_KEY is not configured")
             return
         else:
-            while True:
-                with price_history.download_slot(SLOT_WAIT_S) as slot:
-                    if slot:
-                        days = _read_calendar(api_key, fmp_symbol)
-                        break
+            with price_history.background_slot():                # waits for a slot, never refused
+                days = _read_calendar(api_key, fmp_symbol)
     except Exception as e:  # noqa: BLE001 -- deliberate: a failed read is that symbol's recorded failure
         _record(symbol, None, price_history.redact_message(f"the FMP split calendar failed ({type(e).__name__}: {e})"))
         return

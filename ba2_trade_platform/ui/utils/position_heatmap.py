@@ -71,6 +71,12 @@ a dust position (under 1e-6 shares, or worth under one cent) gets no tile.
 Size mode: ``company`` -- the company's market cap (default, like a market heat map); ``exposure`` -- the
 position's market value. An unknown size is a small minimum tile with a neutral border, listed under the chart.
 Nothing is dropped silently, no missing or non-finite number becomes a 0, and options are counted, not drawn.
+
+STILL LOADING. A reference close or a market cap that the background loader (``services.heatmap_loader``) is still
+fetching (``MarketInputs.closes_loading`` / ``market_caps_loading``) is not an issue: a tile whose colour waits for such
+a close is marked :data:`LOADING` (neutral colour) and is NOT listed under "Not measured"; a size that waits for its
+market cap is a small bordered tile, not listed. ``loading_note`` is the ONE line saying what is still loading. Once the
+loader gives up on a symbol, its reason arrives in the matching ``*_missing`` map and it is listed as before.
 """
 from __future__ import annotations
 
@@ -114,6 +120,8 @@ RED = "#f63538"
 NEUTRAL = "#414554"
 GREEN = "#30cc5a"
 NA_COLOR = "#262a35"
+#: The tile label of a value still being loaded in the background.
+LOADING = "\u2026"
 TILE_BORDER = "#1a1f2e"
 UNKNOWN_SIZE_BORDER = "#cbd5e1"
 
@@ -221,6 +229,9 @@ class MarketInputs:
     broker_history: Mapping[int, BrokerHistory] = field(default_factory=dict)
     #: account -> the platform's filled orders (cross-checked against the broker history)
     platform_orders: Mapping[int, Sequence[PlatformOrder]] = field(default_factory=dict)
+    #: symbols whose reference closes / market cap the background loader is still fetching (not issues yet)
+    closes_loading: Collection[str] = frozenset()
+    market_caps_loading: Collection[str] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -252,6 +263,8 @@ class Tile:
     label_text: str = ""
     #: where "My P/L" comes from: "the broker's transaction history" / "the platform's fills" (or both)
     pnl_source: Optional[str] = None
+    #: the colour waits for a reference close still loading in the background (drawn as :data:`LOADING`)
+    loading: bool = False
 
 
 @dataclass
@@ -835,7 +848,8 @@ def _tile(symbol: str, parts: List[_Part], market: MarketInputs, state: HeatmapS
     price_issue = None if price is not None else \
         f"no current price: {market.price_missing.get(symbol, 'the account did not return a usable one')}"
     ref_issue = None
-    if ref is None:
+    ref_loading = ref is None and symbol in market.closes_loading
+    if ref is None and not ref_loading:
         why = market.closes_missing.get(symbol)
         ref_issue = f"no daily close for {ref_day.isoformat()}" + (f": {why}" if why else "")
     split_days = sorted(d for d in (market.splits.get(symbol) or ()) if ref_day < d <= today)
@@ -848,6 +862,7 @@ def _tile(symbol: str, parts: List[_Part], market: MarketInputs, state: HeatmapS
     change = (price / ref - 1.0) * 100.0 if price is not None and ref is not None and not split_issue else None
 
     pnl = pnl_pct = None
+    pnl_waits = False                    # "My P/L" waits for the loading reference close
     pnl_issue = split_issue
     if not split_issue and symbol in market.splits_missing and state.timeframe != "today":
         pnl_issue = (f"split calendar unavailable ({market.splits_missing[symbol]}): My P/L cannot rule out a split "
@@ -861,6 +876,7 @@ def _tile(symbol: str, parts: List[_Part], market: MarketInputs, state: HeatmapS
             amount, base, why, _source = _part_pnl(symbol, part, market, price, ref, start, boundary, held)
             if why is not None:
                 pnl_issue = ref_issue if why == _NO_REFERENCE else why
+                pnl_waits = why == _NO_REFERENCE and ref_loading
                 total = None
                 break
             total += amount
@@ -875,11 +891,13 @@ def _tile(symbol: str, parts: List[_Part], market: MarketInputs, state: HeatmapS
 
     if state.metric == "price":
         color_pct = change
+        loading = change is None and ref_loading and price is not None and not split_issue
         for why in (split_issue, price_issue, None if split_issue else ref_issue):
             if why:
                 issues.append(why)
     else:
         color_pct = pnl_pct
+        loading = pnl_waits
         if pnl_issue:
             issues.append(pnl_issue)
         if price_issue:
@@ -889,7 +907,7 @@ def _tile(symbol: str, parts: List[_Part], market: MarketInputs, state: HeatmapS
 
     if state.size == "company":
         size_known = mcap is not None
-        if not size_known:
+        if not size_known and symbol not in market.market_caps_loading:
             issues.append(f"no market cap: {market.market_caps_missing.get(symbol, 'the provider returned none')}")
         size = mcap if size_known else 0.0
     else:
@@ -902,8 +920,9 @@ def _tile(symbol: str, parts: List[_Part], market: MarketInputs, state: HeatmapS
     experts = tuple(sorted(n for n in names if n != NO_EXPERT)) + ((NO_EXPERT,) if NO_EXPERT in names else ())
     tile = Tile(symbol=symbol, quantity=net, current_price=price, reference_close=ref, market_value=value,
                 market_cap=mcap, price_change_pct=change, pnl_amount=pnl, pnl_pct=pnl_pct, color_pct=color_pct,
-                size=size, size_known=size_known, experts=experts, labels=_symbol_labels(market.labels, symbol))
-    tile.label_text = f"{symbol}\n{_pct(color_pct)}"
+                size=size, size_known=size_known, experts=experts, labels=_symbol_labels(market.labels, symbol),
+                loading=loading)
+    tile.label_text = f"{symbol}\n{_tile_pct(tile)}"
     sources = sorted({_source_of(p, market, symbol) for p in parts})
     tile.pnl_source = " and ".join(sources) if sources else None
     return tile, list(dict.fromkeys(issues))
@@ -1021,6 +1040,11 @@ def _pct(value: Optional[float], decimals: int = 2) -> str:
     return "n/a" if value is None else f"{value:+.{decimals}f}%"
 
 
+def _tile_pct(tile: Tile) -> str:
+    """The tile's percent label: the number, :data:`LOADING` while its close is loading, else n/a."""
+    return LOADING if tile.color_pct is None and tile.loading else _pct(tile.color_pct)
+
+
 def _money(value: Optional[float]) -> str:
     if value is None:
         return "n/a"
@@ -1057,7 +1081,8 @@ def tooltip_html(tile: Tile, view: HeatmapView) -> str:
         f"Market cap: {format_big(tile.market_cap)}",
         f"My position value: {_money(tile.market_value)}",
         f"Quantity: {tile.quantity:g}" + (" (short)" if tile.quantity < 0 else ""),
-        f"Price: {_price(tile.reference_close)} (close {ref}) &rarr; {_price(tile.current_price)}",
+        f"Price: {'loading' if tile.loading and tile.reference_close is None else _price(tile.reference_close)} "
+        f"(close {ref}) &rarr; {_price(tile.current_price)}",
         f"Price change: {_pct(tile.price_change_pct)}",
         f"My P/L ({e(TIMEFRAMES[view.state.timeframe].lower())}): {pnl}"
         + (f" - from {html.escape(tile.pnl_source, quote=False)}" if tile.pnl_source else ""),
@@ -1081,7 +1106,7 @@ def chart_options(view: HeatmapView) -> Dict[str, Any]:
         if not t.size_known:
             style.update({"borderColor": UNKNOWN_SIZE_BORDER, "borderWidth": 2})
         data.append({"name": t.symbol, "value": t.size, "itemStyle": style,
-                     "lbl": "{s|" + _label_symbol(t.symbol) + "}\n{p|" + _pct(t.color_pct) + "}",
+                     "lbl": "{s|" + _label_symbol(t.symbol) + "}\n{p|" + _tile_pct(t) + "}",
                      "tip": tooltip_html(t, view)})
     return {
         "backgroundColor": "transparent",
@@ -1142,6 +1167,26 @@ def splits_note(drawn: Iterable[str], pending: Collection[str], checked_at: Mapp
     if not checking:
         return f"Splits {parts[0]}"
     return "Splits: " + "; ".join(parts)
+
+
+def loading_note(drawn: Iterable[str], closes_loading: Collection[str], caps_loading: Collection[str],
+                 split_pending: Collection[str], splits_checked_at: Mapping[str, datetime], now: datetime) -> str:
+    """ONE line about what is still loading in the background for the drawn tiles, or ``""``: how many of them wait
+    for their daily history, whether market caps are loading, and the split calendars (``splits_note``)."""
+    drawn = list(dict.fromkeys(drawn))
+    parts = []
+    waiting = sum(1 for s in drawn if s in closes_loading)
+    if waiting:
+        parts.append(f"loading daily history: {waiting} of {len(drawn)} symbol{'s' if len(drawn) != 1 else ''}")
+    if any(s in caps_loading for s in drawn):
+        parts.append("loading market caps")
+    splits = splits_note(drawn, split_pending, splits_checked_at, now)
+    if splits:
+        parts.append(splits[0].lower() + splits[1:])
+    if not parts:
+        return ""
+    line = "; ".join(parts)
+    return line[0].upper() + line[1:]
 
 
 def split_picture(splits: Mapping[str, Sequence[date]], missing: Mapping[str, str]) -> Tuple[Dict, frozenset]:

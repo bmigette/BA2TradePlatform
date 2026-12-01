@@ -1,8 +1,10 @@
 """Overview "Heatmap" tab: the loader (open transactions -> lots, the account's prices, history, market caps, splits,
 the broker's quantities).
 
-DB rows go through the in-memory test DB (conftest); brokers, the history source and FMP are fakes. Nothing here
-reaches a network."""
+DB rows go through the in-memory test DB (conftest); brokers, the history provider and FMP are fakes, the cache folder
+is a temporary one. The reference closes and market caps a load does not find in the stores are fetched by the REAL
+background loader (``services.heatmap_loader``) from those fakes; ``_settled`` waits for it and redraws the data from
+the stores, as the tab does. Nothing here reaches a network."""
 import threading
 import time
 from datetime import date, datetime, timedelta, timezone
@@ -12,9 +14,10 @@ import pytest
 from ba2_trade_platform.core.db import add_instance
 from ba2_trade_platform.core.models import Instrument, Transaction
 from ba2_trade_platform.core.types import AssetClass, OrderDirection, OrderStatus, OrderType, TransactionStatus
+from ba2_trade_platform.services import heatmap_loader as loader
 from ba2_trade_platform.services import position_heatmap as svc
+from ba2_trade_platform.services import reference_close_store as closes_store
 from ba2_trade_platform.services import split_calendar_store as splits_store
-from ba2_trade_platform.services.errors import PriceSourceUnreachable
 from ba2_trade_platform.ui.utils.position_heatmap import NO_EXPERT
 from tests.factories import create_account_definition, create_expert_instance, create_trading_order
 
@@ -69,6 +72,54 @@ def _open(account_id, symbol, qty=10.0, price=100.0, side=OrderDirection.BUY, ex
     return tx
 
 
+class History:
+    """The accounts' history provider: every reference close of ``level`` symbols; records ``(symbol, end_date)``;
+    ``error`` raises on every read; ``gate`` holds every read."""
+
+    def __init__(self):
+        self.level = {"AAPL": 100.0, "XOM": 55.0, "MSFT": 300.0, "AAOI": 30.0, "BRK-B": 460.0}
+        self.calls = []
+        self.error = None
+        self.gate = None
+
+    def get_ohlcv_data(self, symbol, start_date=None, end_date=None, interval="1d"):
+        import pandas as pd
+        self.calls.append((symbol, end_date))
+        if self.gate is not None:
+            assert self.gate.wait(5)
+        if self.error is not None:
+            raise self.error
+        from ba2_common.core.market_calendar import regular_session_dates
+        days = regular_session_dates(start_date.date(), end_date.date()) if symbol in self.level else []
+        return pd.DataFrame({"Date": pd.to_datetime([d.isoformat() for d in days], utc=True),
+                             "Close": [self.level[symbol]] * len(days)})
+
+
+class World(tuple):
+    """``(account one, account two, brokers, history calls)``, plus the fakes as ``.history`` / ``.quote``."""
+
+
+class Quote:
+    """FMP ``/quote``: market caps of AAPL and XOM (no ``previousClose`` unless a test adds one)."""
+
+    def __init__(self):
+        self.rows = {"AAPL": {"symbol": "AAPL", "marketCap": 3.5e12}, "XOM": {"symbol": "XOM", "marketCap": 4.5e11}}
+        self.calls = []
+        self.gate = None
+
+    def __call__(self, api_key, fmp_symbols):
+        self.calls.append(sorted(fmp_symbols))
+        if self.gate is not None:
+            assert self.gate.wait(5)
+        return [self.rows[s] for s in fmp_symbols if s in self.rows]
+
+
+def _settled(data, now=NOW):
+    """What the tab shows once the background loader is done: the data redrawn from the stores."""
+    assert loader.wait_until_idle(10)
+    return svc.refresh_market(data, now)
+
+
 def _seed_split_store(folder, symbols):
     """Write the split-calendar store file in ``folder`` (the cache folder) with ``{symbol: entry}``."""
     import json
@@ -88,6 +139,8 @@ def world(monkeypatch, tmp_path):
     monkeypatch.setattr(config, "CACHE_FOLDER", str(tmp_path))
     monkeypatch.setattr(fmp_common, "_LIVE_BULK_CACHES", {})
     splits_store.reset_state()
+    closes_store.reset_state()
+    loader.reset_state()
     _seed_split_store(tmp_path, {"AAPL": {"splits": ["2026-11-02"], "checked_at": (
         datetime.now(timezone.utc) - timedelta(hours=1)).isoformat()}})
     queued = []
@@ -100,24 +153,26 @@ def world(monkeypatch, tmp_path):
                                "asset_class": "us_option"}], feed={"MSFT": 305.0}),
                a2.id: Broker([{"symbol": "XOM", "current_price": 50.0, "qty": 7.0}])}
     monkeypatch.setattr(svc, "get_account_instance_from_id", lambda i: brokers.get(i))
-    monkeypatch.setattr(svc, "_history_source", lambda account_id: "fmp")
-    history_calls = []
-
-    def fake_closes(by_account, start, *, deadline_s=None, errors=None, end=None):
-        history_calls.append((dict(by_account), start))
-        level = {"AAPL": 100.0, "XOM": 55.0, "MSFT": 300.0}       # every reference close a timeframe needs
-        known = {s: {d.isoformat(): px for d in _reference_sessions()} for s, px in level.items()}
-        out = svc.price_history.Closes({s: known[s] for syms in by_account.values() for s in syms if s in known})
-        out.unfetched = []
-        return out
-
-    monkeypatch.setattr(svc.price_history, "fetch_closes", fake_closes)
-    caps = {"AAPL": 3.5e12, "XOM": 4.5e11}
-    monkeypatch.setattr(svc, "fetch_market_caps", lambda symbols, **kw: (
-        {s: caps[s] for s in symbols if s in caps}, {s: "FMP returned no market cap" for s in symbols if s not in caps}))
-    yield a1, a2, brokers, history_calls
+    monkeypatch.setattr(svc, "_history_source", lambda account_id: "fmp:test")
+    history = History()
+    monkeypatch.setattr(svc.price_history, "history_provider", lambda account_id: history)
+    quote = Quote()
+    monkeypatch.setattr(loader, "_quote_rows", quote)
+    monkeypatch.setattr(loader, "get_app_setting", lambda key: "k")
+    monkeypatch.setattr(loader, "RETRY_DELAYS_S", (0.02, 0.04, 0.06))
+    clock = {"now": NOW}                                    # the loader's reads happen at the load's moment
+    monkeypatch.setattr(loader, "_utcnow", lambda: clock["now"])
+    w = World((a1, a2, brokers, history.calls))
+    w.history, w.quote, w.clock = history, quote, clock
+    yield w
+    for gate in (history.gate, quote.gate):
+        if gate is not None:
+            gate.set()
+    assert loader.wait_until_idle(10)
     assert splits_store.wait_until_idle(5)
     splits_store.reset_state()
+    closes_store.reset_state()
+    loader.reset_state()
 
 
 def test_open_equity_transactions_become_lots_with_their_expert_and_account(world):
@@ -192,19 +247,20 @@ def test_positions_read_raising_falls_back_to_the_feed(world):
 
 def test_one_failing_history_account_leaves_the_other_accounts_closes(world, monkeypatch):
     a1, a2, _b, _h = world
+
+    def provider(account_id):
+        if account_id == a1.id:
+            raise ValueError("ohlcv_history_source 'alpaca' needs Alpaca market-data keys")
+        return world.history
+
+    monkeypatch.setattr(svc, "_history_source", lambda account_id: f"src{account_id}:x")
+    monkeypatch.setattr(svc.price_history, "history_provider", provider)
     _open(a1.id, "AAPL")
     _open(a2.id, "XOM")
-    real = svc.price_history.fetch_closes
-
-    def picky(by_account, start, **kw):
-        if a1.id in by_account:
-            raise ValueError("ohlcv_history_source 'alpaca' needs Alpaca market-data keys")
-        return real(by_account, start, **kw)
-
-    monkeypatch.setattr(svc.price_history, "fetch_closes", picky)
-    data = svc.load_heatmap_data(None, NOW)
+    data = _settled(svc.load_heatmap_data(None, NOW))
     assert "XOM" in data.market.closes
     assert "AAPL" not in data.market.closes and "Alpaca market-data keys" in data.market.closes_missing["AAPL"]
+    assert data.market.closes_loading == frozenset()
 
 
 def test_a_history_source_that_cannot_be_resolved_marks_only_that_account(world, monkeypatch):
@@ -219,7 +275,9 @@ def test_a_history_source_that_cannot_be_resolved_marks_only_that_account(world,
 
     monkeypatch.setattr(svc, "_history_source", source)
     data = svc.load_heatmap_data(None, NOW)
-    assert "XOM" in data.market.closes and "unknown history source" in data.market.closes_missing["AAPL"]
+    assert "unknown history source" in data.market.closes_missing["AAPL"]       # at once: nothing to wait for
+    assert "AAPL" not in data.market.closes_loading
+    assert "XOM" in _settled(data).market.closes
 
 
 def test_a_hung_broker_times_out_only_its_own_symbols(world, monkeypatch):
@@ -239,46 +297,147 @@ def test_a_hung_broker_times_out_only_its_own_symbols(world, monkeypatch):
     assert "timed out" in data.market.price_missing["AAPL"]
 
 
-def test_the_history_source_down_marks_its_symbols_with_the_reason(world, monkeypatch):
+def test_the_history_source_down_is_retried_then_names_its_symbols_with_the_reason(world):
+    a1, _a2, _b, history_calls = world
+    _open(a1.id, "AAPL")
+    world.history.error = ConnectionError("GET https://x/api?apikey=SECRET7 failed")
+    world.history.gate = threading.Event()
+    data = svc.load_heatmap_data(a1.id, NOW)
+    assert data.market.closes_missing == {} and "AAPL" in data.market.closes_loading     # still trying
+    world.history.gate.set()
+    data = _settled(data)
+    assert data.market.closes == {} and data.market.closes_loading == frozenset()
+    why = data.market.closes_missing["AAPL"]
+    assert "ConnectionError" in why and "SECRET7" not in why
+    assert len([c for c in history_calls if c[0] == "AAPL"]) == 1 + len(loader.RETRY_DELAYS_S)
+
+
+# ---- the stores: the page draws at once from what is known ---------------------------------------------------------
+
+def test_a_first_load_with_empty_stores_draws_at_once_with_loading_tiles_and_no_issues(world):
+    from ba2_trade_platform.ui.utils import position_heatmap as hm
     a1, *_ = world
     _open(a1.id, "AAPL")
-
-    def down(*a, **k):
-        raise PriceSourceUnreachable("The price source failed for every symbol", {})
-
-    monkeypatch.setattr(svc.price_history, "fetch_closes", down)
+    _open(a1.id, "MSFT")
+    world.history.gate = threading.Event()                  # every vendor call hangs ...
+    world.quote.gate = threading.Event()
+    began = time.monotonic()
     data = svc.load_heatmap_data(a1.id, NOW)
-    assert data.market.closes == {}
-    assert "failed for every symbol" in data.market.closes_missing["AAPL"]
+    assert time.monotonic() - began < 3                      # ... and the load does not wait for any of them
+    assert data.market.closes == {} and data.market.closes_missing == {}
+    assert data.market.closes_loading == frozenset({"AAPL", "MSFT"})
+    assert data.market.market_caps_loading == frozenset({"AAPL", "MSFT"})
+    view = hm.build_view(data.lots, data.market, hm.HeatmapState(), NOW)
+    assert [t.symbol for t in view.tiles if t.loading] == ["AAPL"]       # MSFT: open on the platform, not held
+    assert not [i for i in view.issues if "close" in i[1] or "market cap" in i[1]]
+    world.history.gate.set()
+    world.quote.gate.set()
+    data = _settled(data)
+    assert set(data.market.closes) == {"AAPL", "MSFT"} and data.market.closes_loading == frozenset()
+    assert data.market.market_caps == {"AAPL": 3.5e12}
+    assert data.market.market_caps_missing == {"MSFT": "FMP returned no market cap"}
 
 
-# ---- I1: the closes cache ------------------------------------------------------------------------------------
-
-def test_reference_closes_are_cached_between_loads(world):
+def test_a_cold_load_asks_fmp_once_for_every_market_cap_and_the_newest_close(world):
     a1, _a2, _b, history_calls = world
     _open(a1.id, "AAPL")
-    svc.load_heatmap_data(a1.id, NOW)
+    _open(a1.id, "MSFT")
+    newest = _reference_sessions()[-1]
+    stamp = int(NOW.timestamp())                            # inside the 24 Nov session: previousClose = 23 Nov's
+    world.quote.rows = {"AAPL": {"symbol": "AAPL", "marketCap": 3.5e12, "previousClose": 101.0, "timestamp": stamp},
+                        "MSFT": {"symbol": "MSFT", "marketCap": 3e12, "previousClose": 301.0, "timestamp": stamp}}
+    data = _settled(svc.load_heatmap_data(a1.id, NOW))
+    assert world.quote.calls == [["AAPL", "MSFT"]]
+    assert data.market.closes["AAPL"][newest.isoformat()] == 101.0
+    # the older reference sessions come from the history provider's own files, pinned before the newest session
+    assert history_calls and all(end.date() < newest for _sym, end in history_calls)
+
+
+def test_a_stored_close_is_used_after_a_restart_with_no_read(world):
+    a1, _a2, _b, history_calls = world
+    _open(a1.id, "AAPL")
+    _settled(svc.load_heatmap_data(a1.id, NOW))
+    reads = len(history_calls)
+    svc.clear_caches()                                      # "a new process": only the files remain
+    closes_store.reset_state()
+    loader.reset_state()
+    splits_store.reset_state()
     data = svc.load_heatmap_data(a1.id, NOW)
-    assert len(history_calls) == 1
+    assert data.market.closes_loading == frozenset() and data.market.closes_missing == {}
     assert data.market.closes["AAPL"]["2026-11-23"] == 100.0
-    assert data.calls["history_symbols"] == 0
+    assert data.calls["closes_stored"] == 1 and data.calls["closes_queued"] == 0
+    assert loader.wait_until_idle(10)
+    assert len(history_calls) == reads
 
 
-def test_cached_closes_expire_when_a_session_closes(world):
+def test_reloading_rereads_nothing_that_is_stored_and_wipes_no_store(world, tmp_path):
     a1, _a2, _b, history_calls = world
     _open(a1.id, "AAPL")
-    svc.load_heatmap_data(a1.id, NOW)
-    svc.load_heatmap_data(a1.id, datetime(2026, 11, 24, 21, 30, tzinfo=timezone.utc))   # after the 16:00 ET close
-    assert len(history_calls) == 2
+    _settled(svc.load_heatmap_data(a1.id, NOW))
+    reads, quotes = len(history_calls), len(world.quote.calls)
+    data = svc.load_heatmap_data(a1.id, NOW)                # the Refresh button: a new load
+    assert loader.wait_until_idle(10)
+    assert len(history_calls) == reads and len(world.quote.calls) == quotes
+    assert data.market.closes["AAPL"] and data.market.market_caps == {"AAPL": 3.5e12}
+    assert (tmp_path / "heatmap" / "reference_closes.json").is_file()
 
 
-def test_history_is_fetched_from_the_earliest_reference_close(world):
+def test_a_later_day_asks_only_for_its_new_reference_close(world):
     a1, _a2, _b, history_calls = world
     _open(a1.id, "AAPL")
-    svc.load_heatmap_data(a1.id, NOW)
-    by_account, start = history_calls[0]
-    assert start == date(2025, 12, 31)
-    assert by_account == {a1.id: ["AAPL"]}
+    _settled(svc.load_heatmap_data(a1.id, NOW))
+    before = len(history_calls)
+    wednesday = datetime(2026, 11, 25, 15, 0, tzinfo=timezone.utc)
+    world.clock["now"] = wednesday
+    data = _settled(svc.load_heatmap_data(a1.id, wednesday), wednesday)
+    asked = history_calls[before:]
+    assert [(s, end.date()) for s, end in asked] == [("AAPL", date(2026, 11, 24))]
+    assert "2026-11-24" in data.market.closes["AAPL"]
+
+
+def test_a_tab_left_open_across_a_session_asks_for_the_new_reference_close_on_its_next_poll(world):
+    a1, _a2, _b, history_calls = world
+    _open(a1.id, "AAPL")
+    data = _settled(svc.load_heatmap_data(a1.id, NOW))
+    before = len(history_calls)
+    wednesday = datetime(2026, 11, 25, 15, 0, tzinfo=timezone.utc)
+    world.clock["now"] = wednesday
+    polled = svc.refresh_market(data, wednesday)               # the tab's poll, no new load
+    assert date(2026, 11, 24) in polled.needed
+    assert "AAPL" in polled.market.closes_loading
+    settled = _settled(polled, wednesday)
+    assert [(s, end.date()) for s, end in history_calls[before:]] == [("AAPL", date(2026, 11, 24))]
+    assert "2026-11-24" in settled.market.closes["AAPL"]
+
+
+def test_a_split_after_a_stored_close_hides_it_and_reads_it_again(world, tmp_path):
+    a1, _a2, _b, history_calls = world
+    _open(a1.id, "AAPL")
+    read_before = datetime(2026, 11, 19, 23, 0, tzinfo=timezone.utc)          # before the split took effect
+    closes_store.put("fmp:test", {"AAPL": {d: 200.0 for d in _reference_sessions() if d < date(2026, 11, 20)}},
+                     fetched_at=read_before, origin="history")
+    _seed_split_store(tmp_path, {"AAPL": {"splits": ["2026-11-20"], "checked_at": datetime.now(
+        timezone.utc).isoformat()}})
+    data = svc.load_heatmap_data(a1.id, NOW)
+    assert 200.0 not in data.market.closes.get("AAPL", {}).values()  # the old-basis closes are not used
+    assert "AAPL" in data.market.closes_loading
+    data = _settled(data)
+    assert set(data.market.closes["AAPL"].values()) == {100.0}      # read again after the split
+    assert history_calls
+
+
+def test_two_tabs_on_overlapping_scopes_share_the_background_reads(world):
+    a1, a2, _b, history_calls = world
+    _open(a1.id, "AAPL")
+    _open(a2.id, "XOM")
+    world.history.gate = threading.Event()
+    one = svc.load_heatmap_data(a1.id, NOW)
+    both = svc.load_heatmap_data(None, NOW)
+    assert "AAPL" in one.market.closes_loading and {"AAPL", "XOM"} <= set(both.market.closes_loading)
+    world.history.gate.set()
+    one, both = _settled(one), _settled(both)
+    assert sorted(s for s, _end in history_calls) == ["AAPL", "XOM"]
+    assert one.market.closes["AAPL"] == both.market.closes["AAPL"]
 
 
 # ---- I5: transactions without an order ----------------------------------------------------------------------
@@ -342,7 +501,8 @@ def test_option_transactions_are_lots_marked_as_options_and_not_priced(world):
     _open(a1.id, "AAPL", asset_class=AssetClass.OPTION, qty=1.0, price=2.5)
     data = svc.load_heatmap_data(a1.id, NOW)
     assert [l.is_option for l in data.lots] == [True]
-    assert history_calls == []
+    assert loader.wait_until_idle(10)
+    assert history_calls == [] and world.quote.calls == []
 
 
 def test_labels_splits_and_market_caps_are_passed_through(world):
@@ -350,7 +510,7 @@ def test_labels_splits_and_market_caps_are_passed_through(world):
     add_instance(Instrument(name="AAPL", labels=["tech", "core"]))
     _open(a1.id, "AAPL")
     _open(a1.id, "MSFT")
-    data = svc.load_heatmap_data(a1.id, NOW)
+    data = _settled(svc.load_heatmap_data(a1.id, NOW))
     assert sorted(data.market.labels["AAPL"]) == ["core", "tech"]
     assert data.market.splits == {"AAPL": [date(2026, 11, 2)]}
     assert data.market.market_caps == {"AAPL": 3.5e12}
@@ -363,7 +523,7 @@ def test_load_reports_what_it_cost(world):
     _open(a1.id, "MSFT")
     data = svc.load_heatmap_data(a1.id, NOW)
     assert data.calls["positions"] == 1 and data.calls["feed_price_calls"] == 1
-    assert data.calls["history_symbols"] == 2
+    assert data.calls["closes_queued"] == 2 and data.calls["market_caps_queued"] == 2
 
 
 # ---- I6: one load per scope at a time ---------------------------------------------------------------------------
@@ -391,52 +551,7 @@ def test_concurrent_loads_of_the_same_scope_share_one_load(world, monkeypatch):
     assert runs == [a1.id] and results == ["the data", "the data"]
 
 
-# ---- market caps (FMP /quote, batched, cached a day) ---------------------------------------------------------
-
-@pytest.fixture
-def fresh_fmp_cache(monkeypatch):
-    from ba2_providers import fmp_common
-    monkeypatch.setattr(fmp_common, "_LIVE_BULK_CACHES", {})
-    monkeypatch.setattr(svc, "get_app_setting", lambda key: "k")
-    yield
-
-
-def test_market_caps_are_batched_and_cached_for_a_day(fresh_fmp_cache):
-    calls = []
-
-    def quote(api_key, symbols):
-        calls.append(list(symbols))
-        return [{"symbol": s, "marketCap": 1e9 * (i + 1)} for i, s in enumerate(symbols)]
-
-    caps, missing = svc.fetch_market_caps(["AAPL", "BRK.B"], quote_fn=quote)
-    assert caps == {"AAPL": 1e9, "BRK.B": 2e9} and missing == {}
-    assert calls == [["AAPL", "BRK-B"]]
-    caps2, _ = svc.fetch_market_caps(["AAPL", "BRK.B", "MSFT"], quote_fn=quote)
-    assert calls[1] == ["MSFT"]
-    assert caps2["AAPL"] == 1e9
-
-
-def test_market_cap_zero_absent_or_non_finite_is_missing_not_a_number(fresh_fmp_cache):
-    caps, missing = svc.fetch_market_caps(
-        ["SPY", "GONE", "INF"], quote_fn=lambda k, s: [{"symbol": "SPY", "marketCap": 0},
-                                                       {"symbol": "INF", "marketCap": float("inf")}])
-    assert caps == {}
-    assert set(missing) == {"SPY", "GONE", "INF"}
-
-
-def test_market_cap_chunk_failure_is_reported_per_symbol(fresh_fmp_cache):
-    def boom(api_key, symbols):
-        raise ConnectionError("down")
-
-    caps, missing = svc.fetch_market_caps(["AAPL"], quote_fn=boom)
-    assert caps == {} and "ConnectionError" in missing["AAPL"]
-
-
-def test_market_caps_without_an_fmp_key_say_so(monkeypatch):
-    monkeypatch.setattr(svc, "get_app_setting", lambda key: None)
-    caps, missing = svc.fetch_market_caps(["AAPL"], quote_fn=lambda k, s: pytest.fail("must not call"))
-    assert caps == {} and "FMP_API_KEY" in missing["AAPL"]
-
+# ---- FMP /quote (the background loader's market caps and newest close) ---------------------------------------
 
 def test_the_fmp_quote_helpers_used_here_are_public():
     from ba2_providers.fmp_common import FMPError
@@ -495,42 +610,20 @@ def test_a_symbol_whose_only_checks_failed_is_missing_with_the_reason(world, tmp
     assert "MSFT" not in data.market.splits
 
 
-def test_the_split_step_runs_after_the_history_step(world, monkeypatch):
-    a1, *_ = world
-    _open(a1.id, "AAPL")
-    order = []
-    real_closes = svc.price_history.fetch_closes
-
-    def closes(*a, **k):
-        time.sleep(0.3)                    # a history read takes a moment: a split read in parallel would land first
-        got = real_closes(*a, **k)
-        order.append("history")
-        return got
-
-    monkeypatch.setattr(svc.price_history, "fetch_closes", closes)
-    monkeypatch.setattr(splits_store, "queue_due", lambda symbols: order.append("splits") or 0)
-    svc.load_heatmap_data(a1.id, NOW)
-    assert order == ["history", "splits"]
-
-
 def test_the_timing_line_carries_each_steps_real_time_and_counts(world, monkeypatch):
-    import re
     from ba2_trade_platform.services.load_timing import LoadBreakdown
     a1, *_ = world
     _open(a1.id, "AAPL")
     _open(a1.id, "MSFT")
-
-    def slow_caps(symbols, **kw):
-        time.sleep(0.3)
-        return {}, {s: "FMP returned no market cap" for s in symbols}
-
-    monkeypatch.setattr(svc, "fetch_market_caps", slow_caps)
+    world.history.gate = threading.Event()                 # the background holds: the counts are the load's own
+    world.quote.gate = threading.Event()
     timing = LoadBreakdown("Heatmap", "account=1")
     svc.load_heatmap_data(a1.id, NOW, timing=timing)
+    world.history.gate.set()
+    world.quote.gate.set()
     line = timing.summary()
-    caps_ms = int(re.search(r"market caps \(parallel\) (\d+)ms", line).group(1))
-    assert caps_ms >= 250, line
-    for piece in ("broker ", "history ", "splits ", "2 symbols", "positions read", "cache hits", "stored"):
+    for piece in ("broker ", "splits ", "2 symbols", "positions read", "stored", "closes ",
+                  "0 stored, 2 queued for the background", "market caps ", "0 cached, 2 queued"):
         assert piece in line, (piece, line)
 
 
@@ -541,53 +634,8 @@ def test_progress_names_each_step_and_counts_symbols(world):
     seen = []
     svc.load_heatmap_data(a1.id, NOW, progress=seen.append)
     text = " | ".join(seen)
-    for piece in ("broker", "history", "split", "of 2 symbols"):
+    for piece in ("broker", "split", "closes"):
         assert piece in text, (piece, text)
-
-
-# ---- the history read: from disk first ---------------------------------------------------------------------------
-
-def test_fetch_closes_can_read_up_to_a_pinned_end(monkeypatch):
-    import pandas as pd
-    asked = []
-
-    class Provider:
-        def get_ohlcv_data(self, symbol, start_date=None, end_date=None, interval="1d"):
-            asked.append(end_date)
-            return pd.DataFrame({"Date": pd.to_datetime(["2026-11-20"], utc=True), "Close": [10.0]})
-
-    monkeypatch.setattr(svc.price_history, "_provider", lambda account_id: Provider())
-    pinned = datetime(2026, 11, 23, 23, 59)
-    got = svc.price_history.fetch_closes({1: ["AAPL"]}, date(2026, 11, 1), end=pinned)
-    assert asked == [pinned] and got == {"AAPL": {"2026-11-20": 10.0}}
-    svc.price_history.fetch_closes({1: ["AAPL"]}, date(2026, 11, 1))
-    assert asked[1] > pinned                       # no end: "now", as before
-
-
-def test_history_is_read_up_to_the_newest_reference_close_and_topped_up_only_where_one_is_missing(world, monkeypatch):
-    a1, *_ = world
-    _open(a1.id, "AAPL")
-    _open(a1.id, "MSFT")
-    needed = _reference_sessions()
-    asked = []
-
-    def closes(by_account, start, *, deadline_s=None, errors=None, end=None):
-        syms = [s for v in by_account.values() for s in v]
-        asked.append((syms, end))
-
-        def dates(s):                              # MSFT's file on disk ends before the newest reference session
-            return needed[:-1] if (end is not None and s == "MSFT") else needed
-
-        out = svc.price_history.Closes({s: {d.isoformat(): 1.0 for d in dates(s)} for s in syms})
-        out.unfetched = []
-        return out
-
-    monkeypatch.setattr(svc.price_history, "fetch_closes", closes)
-    data = svc.load_heatmap_data(a1.id, NOW)
-    assert asked == [(["AAPL", "MSFT"], datetime(2026, 11, 23, 23, 59)),   # pinned: the provider reads its disk
-                     (["MSFT"], None)]                                     # only MSFT lacked a reference close
-    assert set(data.market.closes["MSFT"]) == {d.isoformat() for d in needed}
-    assert data.calls["history_topped_up"] == 1
 
 
 # ---- the broker's book is the truth (data layer) ----------------------------------------------------------------
@@ -595,7 +643,7 @@ def test_history_is_read_up_to_the_newest_reference_close_and_topped_up_only_whe
 def test_a_symbol_the_broker_holds_without_any_transaction_is_read_priced_and_has_history(world):
     a1, a2, brokers, history_calls = world
     _open(a1.id, "AAPL")
-    data = svc.load_heatmap_data(None, NOW)
+    data = _settled(svc.load_heatmap_data(None, NOW))
     assert data.market.broker_qty[a2.id] == {"XOM": 7.0}           # a2 has no platform rows at all
     assert data.market.prices["XOM"] == 50.0
     assert "XOM" in data.market.closes
@@ -677,11 +725,11 @@ def test_a_class_share_is_one_symbol_for_the_broker_the_platform_and_the_history
     a1, _a2, brokers, history_calls = world
     brokers[a1.id].positions = [{"symbol": "BRK.B", "current_price": 470.0, "qty": 3.0, "asset_class": "us_equity"}]
     _open(a1.id, "brk-b")
-    data = svc.load_heatmap_data(a1.id, NOW)
+    data = _settled(svc.load_heatmap_data(a1.id, NOW))
     assert [l.symbol for l in data.lots] == ["BRK-B"]
     assert data.market.broker_qty == {a1.id: {"BRK-B": 3.0}}
     assert data.market.prices["BRK-B"] == 470.0
-    assert history_calls[0][0] == {a1.id: ["BRK-B"]}
+    assert {s for s, _end in history_calls} == {"BRK-B"} and "BRK-B" in data.market.closes
     from ba2_trade_platform.ui.utils import position_heatmap as hm
     view = hm.build_view(data.lots, data.market, hm.HeatmapState(), NOW)
     assert [t.symbol for t in view.tiles] == ["BRK-B"]
@@ -694,42 +742,6 @@ def test_a_slash_class_share_from_the_broker_is_the_same_symbol(world):
     _open(a1.id, "BRK.B")
     data = svc.load_heatmap_data(a1.id, NOW)
     assert data.market.broker_qty == {a1.id: {"BRK-B": 3.0}} and [l.symbol for l in data.lots] == ["BRK-B"]
-
-
-# ---- a busy history source ------------------------------------------------------------------------------------
-
-def test_a_busy_history_source_is_retried_within_the_budget(world, monkeypatch):
-    a1, *_ = world
-    _open(a1.id, "AAPL")
-    real = svc.price_history.fetch_closes
-    tries = []
-
-    def busy_then_free(*a, **k):
-        tries.append(1)
-        if len(tries) < 3:
-            raise PriceSourceUnreachable("The price source is busy: every download slot is in use", {"busy": True})
-        return real(*a, **k)
-
-    monkeypatch.setattr(svc.price_history, "fetch_closes", busy_then_free)
-    monkeypatch.setattr(svc, "HISTORY_BUSY_RETRY_S", 0.05)
-    data = svc.load_heatmap_data(a1.id, NOW)
-    assert "AAPL" in data.market.closes and len(tries) == 3
-
-
-def test_a_history_source_busy_for_the_whole_budget_says_reload_and_the_tab_still_draws(world, monkeypatch):
-    a1, a2, _b, _h = world
-    _open(a1.id, "AAPL")
-
-    def busy(*a, **k):
-        raise PriceSourceUnreachable("The price source is busy: every download slot is in use", {"busy": True})
-
-    monkeypatch.setattr(svc.price_history, "fetch_closes", busy)
-    monkeypatch.setattr(svc, "HISTORY_BUSY_RETRY_S", 0.05)
-    monkeypatch.setattr(svc, "HISTORY_BUDGET_S", 0.5)
-    data = svc.load_heatmap_data(None, NOW)
-    assert data.market.closes_missing["AAPL"] == "history busy, reload"
-    assert data.market.closes_missing["XOM"] == "history busy, reload"
-    assert data.market.prices["AAPL"] == 110.0                   # the rest of the load is intact
 
 
 # ---- TastyTrade: the stored broker transaction history -----------------------------------------------------------
@@ -894,7 +906,7 @@ def test_a_failure_in_the_history_path_leaves_every_tile_standing(world, monkeyp
     data = svc.load_heatmap_data(a1.id, NOW)
     assert data.market.broker_qty == {a1.id: {"AAOI": 10.6809}}
     assert data.market.prices["AAOI"] == 38.0
-    assert history_calls and "AAOI" in history_calls[0][0][a1.id]          # the closes were read
+    assert "AAOI" in data.market.closes_loading or "AAOI" in data.market.closes   # the closes were asked for
     assert "AAOI" in data.split_symbols                                    # and the split calendar
     assert data.market.broker_history[a1.id].failure
 
@@ -903,17 +915,13 @@ def test_a_failure_in_the_history_path_leaves_every_tile_standing(world, monkeyp
 def test_the_history_is_read_while_the_tile_inputs_are_read(world, monkeypatch):
     a1, _a2, _b, _h = world
     _tasty(monkeypatch, a1.id, rows=[_row()], delay=1.5)
-    real = svc.price_history.fetch_closes
+    real_labels = svc._labels
 
-    slept = []
+    def slow_labels(*a, **k):                # a slow tile-input step: the history read runs beside it
+        time.sleep(1.5)
+        return real_labels(*a, **k)
 
-    def slow_closes(*a, **k):                # the first closes read is slow (a top-up read follows it)
-        if not slept:
-            slept.append(1)
-            time.sleep(1.5)
-        return real(*a, **k)
-
-    monkeypatch.setattr(svc.price_history, "fetch_closes", slow_closes)
+    monkeypatch.setattr(svc, "_labels", slow_labels)
     began = time.monotonic()
     data = svc.load_heatmap_data(a1.id, NOW)
     assert time.monotonic() - began < 2.6                       # side by side (1.5 s), not one after the other (3 s)

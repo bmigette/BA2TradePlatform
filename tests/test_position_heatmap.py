@@ -35,14 +35,15 @@ def lot(symbol="AAPL", qty=10.0, direction="long", expert="Alpha-1", fills=(), t
 
 def market(prices=None, closes=None, caps=None, labels=None, price_missing=None, closes_missing=None,
            caps_missing=None, splits=None, splits_missing=None, broker_qty=None, broker_failed=None,
-           broker_option_rows=None, broker_history=None, platform_orders=None):
+           broker_option_rows=None, broker_history=None, platform_orders=None, closes_loading=(), caps_loading=()):
     return MarketInputs(prices=prices or {}, price_missing=price_missing or {},
                         closes=closes or {}, closes_missing=closes_missing or {},
                         market_caps=caps or {}, market_caps_missing=caps_missing or {},
                         labels=labels or {}, splits=splits or {}, splits_missing=splits_missing or {},
                         broker_qty=broker_qty or {}, broker_failed=broker_failed or {},
                         broker_option_rows=broker_option_rows or {},
-                        broker_history=broker_history or {}, platform_orders=platform_orders or {})
+                        broker_history=broker_history or {}, platform_orders=platform_orders or {},
+                        closes_loading=frozenset(closes_loading), market_caps_loading=frozenset(caps_loading))
 
 
 def state(timeframe="today", metric="price", size="exposure", experts=(), labels=()):
@@ -139,6 +140,76 @@ def test_history_failure_reason_is_carried_into_the_issue():
     view = hm.build_view([lot()], market(prices={"AAPL": 1.0}, closes_missing={"AAPL": "ConnectionError: x"}),
                          state(), THANKSGIVING)
     assert any("ConnectionError: x" in why for sym, why in view.issues if sym == "AAPL")
+
+
+# ---- still loading in the background ----------------------------------------------------------------------------
+
+def test_a_reference_close_still_loading_is_a_loading_tile_not_an_issue():
+    view = hm.build_view([lot()], market(prices={"AAPL": 110.0}, closes_loading={"AAPL"}), state(), THANKSGIVING)
+    t = tile_of(view, "AAPL")
+    assert t.color_pct is None and t.loading is True
+    assert t.label_text == f"AAPL\n{hm.LOADING}"
+    assert view.issues == []
+
+
+def test_a_loading_tile_shows_the_loading_mark_in_the_chart_and_its_tooltip():
+    view = hm.build_view([lot()], market(prices={"AAPL": 110.0}, closes_loading={"AAPL"}), state(), THANKSGIVING)
+    node = hm.chart_options(view)["series"][0]["data"][0]
+    assert node["lbl"] == "{s|AAPL}\n{p|" + hm.LOADING + "}"
+    assert "loading" in node["tip"]
+    assert node["itemStyle"]["color"] == hm.NA_COLOR
+
+
+def test_a_loading_close_does_not_hide_another_reason():
+    view = hm.build_view([lot()], market(price_missing={"AAPL": "broker down"}, closes_loading={"AAPL"}), state(),
+                         THANKSGIVING)
+    t = tile_of(view, "AAPL")
+    assert t.loading is False and t.label_text.endswith("n/a")
+    assert ("AAPL", "no current price: broker down") in view.issues
+
+
+def test_a_loading_close_does_not_hide_a_split_inside_the_period():
+    view = hm.build_view([lot()], market(prices={"AAPL": 110.0}, closes_loading={"AAPL"},
+                                         splits={"AAPL": [date(2026, 11, 25)]}), state(), THANKSGIVING)
+    assert tile_of(view, "AAPL").loading is False
+    assert any("split on 2026-11-25" in why for _s, why in view.issues)
+
+
+def test_my_pnl_that_needs_a_loading_close_is_loading_not_an_issue():
+    old = fill("BUY", 10.0, 90.0, date(2026, 10, 1))
+    m = market(prices={"AAPL": 110.0}, closes_loading={"AAPL"})
+    view = hm.build_view([lot(fills=[old])], m, state("week", "pnl"), THANKSGIVING)
+    t = tile_of(view, "AAPL")
+    assert t.color_pct is None and t.loading is True and view.issues == []
+
+
+def test_my_pnl_that_needs_no_reference_close_is_computed_while_it_loads():
+    buy = fill("BUY", 10.0, 100.0, date(2026, 11, 24))
+    m = market(prices={"AAPL": 110.0}, closes_loading={"AAPL"})
+    t = tile_of(hm.build_view([lot(fills=[buy])], m, state("week", "pnl"), THANKSGIVING), "AAPL")
+    assert t.pnl_pct == pytest.approx(10.0) and t.label_text == "AAPL\n+10.00%"
+
+
+def test_a_market_cap_still_loading_is_a_small_tile_but_not_listed():
+    m = market(prices={"AAPL": 110.0, "SPY": 500.0}, closes={"AAPL": {"2026-11-24": 100.0},
+                                                           "SPY": {"2026-11-24": 500.0}},
+               caps={"AAPL": 1e12}, caps_loading={"SPY"})
+    view = hm.build_view([lot(), lot("SPY", qty=1.0, tx=2)], m, state(size="company"), THANKSGIVING)
+    assert tile_of(view, "SPY").size_known is False
+    assert view.issues == []
+
+
+def test_the_loading_note_counts_what_is_still_loading_for_the_drawn_tiles_in_one_line():
+    now = datetime(2026, 12, 1, 15, 0, tzinfo=timezone.utc)
+    drawn = ["A", "B", "C", "D"]
+    assert hm.loading_note(drawn, closes_loading={"A", "B", "X"}, caps_loading=set(), split_pending=set(),
+                           splits_checked_at={s: now for s in drawn}, now=now) ==         "Loading daily history: 2 of 4 symbols"
+    assert hm.loading_note(drawn, closes_loading={"A"}, caps_loading={"C"}, split_pending={"D"},
+                           splits_checked_at={}, now=now) ==         "Loading daily history: 1 of 4 symbols; loading market caps; splits: checking 1 symbol in the background"
+    assert hm.loading_note(drawn, closes_loading=set(), caps_loading=set(), split_pending=set(),
+                           splits_checked_at={s: now for s in drawn}, now=now) == ""
+    assert hm.loading_note(drawn, closes_loading=set(), caps_loading={"X"}, split_pending=set(),
+                           splits_checked_at={s: now for s in drawn}, now=now) == ""
 
 
 # ---- my P/L -------------------------------------------------------------------------------------------------

@@ -317,7 +317,6 @@ def test_a_calendar_already_in_the_fmp_memo_costs_no_request(store, monkeypatch)
 
 
 def test_background_checks_never_exceed_the_shared_download_cap(store, monkeypatch):
-    from contextlib import ExitStack
     from ba2_trade_platform.services import price_history
     lock = threading.Lock()
     state = {"now": 0, "max": 0}
@@ -333,12 +332,15 @@ def test_background_checks_never_exceed_the_shared_download_cap(store, monkeypat
 
     monkeypatch.setattr(_symbol_info, "fetch_splits", tracked)
     symbols = [f"S{i:02d}" for i in range(24)]
-    with ExitStack() as held:                              # another page is downloading with two of the shared slots
-        for _ in range(2):
-            assert held.enter_context(price_history.download_slot(1.0))
+    for _ in range(3):                                     # another page is downloading with three of the shared slots
+        assert price_history._SLOTS.acquire(timeout=1.0)
+    try:
         _check(store, symbols)
+    finally:
+        for _ in range(3):
+            price_history._SLOTS.release()
     assert len(store.split_inputs(symbols, reload=False).checked_at) == 24
-    assert 1 <= state["max"] <= price_history.MAX_CONCURRENT - 2
+    assert state["max"] == 1                               # the one slot left: waited for, never refused
 
 
 def test_background_checks_leave_half_the_download_slots_to_interactive_reads(store, monkeypatch):

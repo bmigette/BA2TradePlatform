@@ -22,17 +22,22 @@ WORKERS = 4
 _SLOTS = threading.BoundedSemaphore(MAX_CONCURRENT)
 
 
+#: Of the ``MAX_CONCURRENT`` slots, BACKGROUND work -- the Overview heatmap's loader (``services.heatmap_loader``) and
+#: its split checks (``services.split_calendar_store``) -- holds at most this many TOGETHER, so the interactive readers
+#: (``fetch_closes``: Account Growth, label growth, the overview, the API), which are refused at once when no slot is
+#: free, always find the rest. A background call rate-limited by FMP holds its slot through ``fmp_http_get``'s backoff.
+BACKGROUND_SLOTS = 2
+_BACKGROUND = threading.BoundedSemaphore(BACKGROUND_SLOTS)
+
+
 @contextmanager
-def download_slot(timeout_s: float):
-    """Hold ONE of the ``MAX_CONCURRENT`` process-wide download slots for a provider call that is not a
-    ``fetch_closes`` (the Overview heatmap's split-calendar reads use the same FMP key): yields True once a slot is
-    held, False when none freed within ``timeout_s`` (the caller then makes no call)."""
-    held = _SLOTS.acquire(timeout=max(0.0, timeout_s))
-    try:
-        yield held
-    finally:
-        if held:
-            _SLOTS.release()
+def background_slot():
+    """Hold ONE of the shared download slots for ONE background provider call (not a ``fetch_closes``), WAITING with
+    no deadline -- never refused: first for one of the ``BACKGROUND_SLOTS`` background turns, then for a free shared
+    slot. A thread that is still waiting holds no shared slot. Daemon / worker threads only."""
+    with _BACKGROUND:
+        with _SLOTS:
+            yield
 
 #: yfinance-style ``period`` names the page's cache ranks by, as the number of calendar days each covers.
 _PERIOD_DAYS = {'6mo': 190, '1y': 370, '3y': 3 * 370}
@@ -115,9 +120,7 @@ class Closes(dict):
 
 
 def fetch_closes(by_account: Dict[int, List[str]], start: date, *,
-                 deadline_s: Optional[float] = None,
-                 errors: Optional[Dict[str, str]] = None,
-                 end: Optional[datetime] = None) -> Closes:
+                 errors: Optional[Dict[str, str]] = None) -> Closes:
     """``{symbol: {date: close}}`` from ``start`` through today, each account's symbols from that account's history
     source.
 
@@ -135,18 +138,17 @@ def fetch_closes(by_account: Dict[int, List[str]], start: date, *,
     symbol whose provider call raised (before the deadline) is recorded in it as ``{symbol: "<Type>: <message>"}``,
     credentials redacted. The returned ``Closes`` is identical either way, so a caller passing nothing sees no change.
 
-    ``end``: OPT-IN, the last day to read (naive, like ``datetime.now()``). Omitted = now, a LATEST read that tops the
-    provider's daily cache up. A past ``end`` is a pinned read the provider serves from its cache without a vendor
-    call (the Overview heatmap needs finished sessions only; it re-reads LATEST what that misses)."""
-    deadline = PRICE_DEADLINE_S if deadline_s is None else deadline_s
+    (The Overview heatmap does not use this: its background loader, ``services.heatmap_loader``, reads one symbol per
+    ``background_slot`` through :func:`daily_closes`.)"""
+    deadline = PRICE_DEADLINE_S
     jobs = [(aid, sym) for aid, syms in by_account.items() for sym in syms]
     out = Closes()
     out.unfetched = []
     if not jobs:
         return out
     providers = {aid: _provider(aid) for aid in by_account}     # a bad source setting is a ValueError (Unmeasurable)
-    now = end or datetime.now()
-    slots =sum(1 for _ in range(min(WORKERS, len(jobs))) if _SLOTS.acquire(blocking=False))
+    now = datetime.now()
+    slots = sum(1 for _ in range(min(WORKERS, len(jobs))) if _SLOTS.acquire(blocking=False))
     if slots == 0:
         raise PriceSourceUnreachable("The price source is busy: every download slot is in use",
                                      {"busy": True, "slots": MAX_CONCURRENT})

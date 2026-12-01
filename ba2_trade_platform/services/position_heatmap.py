@@ -11,54 +11,51 @@ WHERE EACH NUMBER COMES FROM (the same sources the other Overview views use):
     ``share_positions()`` (a second load within 15 s reuses it) wrapped in ``broker_read``; the broker's position
     price for what it holds, the account price feed for the rest (``position_prices.held_position_prices``). A failed
     or raised positions read is NOT retried: every symbol goes to the price feed;
-  * reference closes -- ``price_history.fetch_closes`` (each account's own history provider, FMP daily by default),
-    ONE call PER ACCOUNT, so a source that fails (no keys, unreachable) marks only that account's symbols;
+  * reference closes -- the STORED closes (``services.reference_close_store``: a finished session's close, kept on
+    disk with no TTL) of each account's own history source (``_history_source``); what is not stored yet is fetched by
+    the process-wide background loader (``services.heatmap_loader``), never by the load;
   * fills -- the transaction's own ``TradingOrder`` rows, counted by ``Transaction.get_current_open_qty``'s rule,
     priced at the order's ``open_price``, timed by when the order was PLACED (``created_at``; no fill time is stored
     anywhere) plus, for the entry, ``Transaction.open_date`` (set when the platform first saw the entry filled);
-  * market cap -- FMP ``/quote`` (``marketCap``), 100 symbols per call (``core.fmp_live_price.fetch_fmp_quote_rows``),
-    cached per symbol for a day in the shared ``fmp_common`` live cache;
+  * market cap -- FMP ``/quote`` (``marketCap``), cached per symbol for a day in the shared ``fmp_common`` live cache;
+    the load reads that cache only, the background loader fetches what is missing (one request per 100 symbols, which
+    also brings the newest reference close of an FMP-sourced account);
   * splits -- the STORED split calendars (``services.split_calendar_store``: FMP's per-symbol calendar, kept on disk
     and re-read in the background at most once a day per symbol). The load only reads the store: a symbol never
     checked is drawn assuming no split; the tab redraws when a background check changes the picture;
   * labels -- ``Instrument.labels`` (``core.utils.get_labels_by_symbol``), the portfolio allocator's labels.
 
 BOUNDS. Each account's broker work runs in its own thread under ``BROKER_DEADLINE_S`` (a hung IBKR Gateway or
-TastyTrade session marks that account "timed out"); the history reads share ``HISTORY_BUDGET_S``; the market caps
-run in their own thread WHILE the history is read (``MARKET_DATA_DEADLINE_S``); the split calendars are a store read
-with no network call, and the symbols due a check are queued for the background AFTER the history (whose refresh fills
-FMP's split memo: those checks then cost no request). The broker's transaction history (TastyTrade) and the
-platform's filled orders it is cross-checked with run in their own thread from the end of the positions reads, WHILE
-the tile inputs are read, and are joined last with what is left of ``broker_share_history.WAIT_S`` (never extending
-the load); anything failing there makes only that account's "My P/L" n/a. The tab adds an overall bound on top.
+TastyTrade session marks that account "timed out"). The reference closes, market caps and split calendars are STORE
+reads with no network call: no step of the load waits for FMP. What they lack is queued for the background (closes and
+market caps: ``heatmap_loader``; split calendars: ``split_calendar_store``) and marked LOADING
+(``MarketInputs.closes_loading`` / ``market_caps_loading``), not missing; ``refresh_market`` redraws the held data from
+the stores as results arrive (the tab polls ``background_marker``). The broker's transaction history (TastyTrade) and
+the platform's filled orders it is cross-checked with run in their own thread from the end of the positions reads,
+WHILE the tile inputs are read, and are joined last with what is left of ``broker_share_history.WAIT_S`` (never
+extending the load); anything failing there makes only that account's "My P/L" n/a. The tab adds an overall bound on
+top.
 
-TIMING. One ``[PERF:page:load] Heatmap(...)`` line per load: every step with its own wall time (the parallel market
-caps included) and counts -- symbols read / cache or memo hits / failed / timed out -- so one line explains a slow
-load. ``progress(text)`` reports the running step to the tab's status line.
+TIMING. One ``[PERF:page:load] Heatmap(...)`` line per load: every step with its own wall time and counts -- stored /
+cached / queued for the background -- so one line explains a slow load. ``progress(text)`` reports the running step to
+the tab's status line. Concurrent loads of the same scope (two browser tabs) share ONE in-flight load.
 
-CACHES. Reference closes are kept per (history source, symbol) for ``CLOSES_TTL_S`` and never across a regular
-session close (the next session's reference close would be missing). Concurrent loads of the same scope (two browser
-tabs) share ONE in-flight load.
-
-No value is defaulted: a symbol whose price, close or market cap could not be had is absent from that map and its
-reason is in the matching ``*_missing`` map. A symbol with no stored split calendar is absent from ``splits``; it is in
-``splits_missing`` only when its background checks have failed (until then "no split" is assumed, and the tab says the
-check is running)."""
+No value is defaulted: a symbol whose price, close or market cap could not be had is absent from that map and either
+LOADING (the background loader is still on it) or its reason is in the matching ``*_missing`` map (the loader gave up
+after its retries, or the source answered without it). A symbol with no stored split calendar is absent from
+``splits``; it is in ``splits_missing`` only when its background checks have failed (until then "no split" is assumed,
+and the tab says the check is running)."""
 import hashlib
 import math
 import threading
 import time
 from collections import defaultdict
 from concurrent.futures import Future
-from concurrent.futures import TimeoutError as FutureTimeout
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timedelta, timezone
-from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, FrozenSet, Iterable, List, Optional, Sequence, Set, Tuple
 
 from sqlmodel import and_, or_, select
-
-from ba2_common.config import get_app_setting
-from ba2_common.core.market_calendar import NY_TZ, nyse_regular_sessions
 
 from ..core.db import get_db
 from ..core.models import ExpertInstance, TradingOrder, Transaction
@@ -69,10 +66,11 @@ from ..ui.utils.position_heatmap import (NO_EXPERT, ORDER_LOOKBACK_S, TIMEFRAMES
                                         MarketInputs, PlatformOrder, reference_session,
                                         regular_session_close_utc, warm_calendar)
 from . import broker_share_history as bsh
+from . import heatmap_loader
 from . import price_history
+from . import reference_close_store
 from . import split_calendar_store
-from .errors import PriceSourceUnreachable
-from ._positions_cache import POSITIONS_TTL_S, read_positions, share_positions
+from ._positions_cache import read_positions, share_positions
 from .account_scope import account_transaction_ids
 from .account_fanout import BROKER_DEADLINE_S, FAILED as FANOUT_FAILED, OK as FANOUT_OK, accounts_in_scope, fan_out
 from .accounts import broker_read
@@ -80,33 +78,29 @@ from .open_pnl import PRICED_STATUSES, _account_of
 from .position_prices import broker_position_prices_from, held_position_prices
 
 # BROKER_DEADLINE_S (account_fanout): one account's positions read + price-feed call.
-#: Every account's history reads together.
-HISTORY_BUDGET_S = 45.0
-#: The market caps.
-MARKET_DATA_DEADLINE_S = 20.0
-#: How long to wait before asking a BUSY history source again (every shared download slot in use).
-HISTORY_BUSY_RETRY_S = 1.0
-HISTORY_BUSY = "history busy, reload"
-#: A history read is not started with less time than this left in the budget.
-MIN_HISTORY_READ_S = 0.2
-#: How long a symbol's fetched closes are reused (and never across a regular session close).
-CLOSES_TTL_S = 4 * 3600.0
-#: Market caps change slowly; one day is fresh enough (one FMP call per 100 uncached symbols per day).
-MARKET_CAP_TTL_S = 24 * 3600.0
-_CAP_KEY = "overview_heatmap:market_cap:{}"
+#: A symbol neither stored, nor loading, nor failed: the store and the loader moved between two reads (defensive).
+NOT_LOADED = "not loaded yet, use Refresh"
 
 
 @dataclass
 class HeatmapData:
     lots: List[Lot]
     market: MarketInputs
-    #: what the load cost: positions reads, feed price calls, history symbols read (one provider read each; cache
-    #: hits are not counted), FMP quote calls
+    #: what the load cost: positions reads, feed price calls, closes / market caps found in the stores or queued for the
+    #: background loader, broker history syncs
     calls: Dict[str, int] = field(default_factory=dict)
-    #: the symbols whose split calendars were read (and, when due, queued for the background check)
+    #: every tile symbol: whose split calendars, reference closes and market caps were read (and, when due, queued)
     split_symbols: Tuple[str, ...] = ()
     #: the last successful split-calendar read of each symbol that has a stored calendar
     splits_checked_at: Dict[str, datetime] = field(default_factory=dict)
+    #: the symbols with a split check queued or running in the background
+    splits_pending: FrozenSet[str] = frozenset()
+    #: symbol -> (account id, history source key) its reference closes come from
+    history_keys: Dict[str, Tuple[int, str]] = field(default_factory=dict)
+    #: symbol -> why no account's history source could be resolved for it
+    history_unresolved: Dict[str, str] = field(default_factory=dict)
+    #: the reference sessions every timeframe needs at the load's moment
+    needed: Tuple[date, ...] = ()
 
 
 def _canonical(raw) -> str:
@@ -219,77 +213,10 @@ def _read_rows(account_id: Optional[int]):
 
 
 # --------------------------------------------------------------------------------------------------------------
-# market caps
+# reference closes, market caps and split calendars: the stores (no network call)
 # --------------------------------------------------------------------------------------------------------------
-
-def fetch_market_caps(symbols: Iterable[str], *, quote_fn: Optional[Callable] = None,
-                      calls: Optional[Dict[str, int]] = None) -> Tuple[Dict[str, float], Dict[str, str]]:
-    """``({symbol: market cap}, {symbol: why missing})`` from FMP ``/quote``, cached per symbol for a day.
-
-    Only uncached symbols are requested, 100 per call. A row without a finite positive ``marketCap`` (an ETF often
-    has none) is missing, never a 0; a failed call marks its chunk. Only real values are cached, so a missing one is
-    asked again on the next load. ``calls`` (when given) must carry ``fmp_quote_calls`` and
-    ``market_cap_cache_hits``."""
-    from ba2_providers.fmp_common import FMP_LIVE_CACHE_MISS, fmp_live_cache_get, fmp_live_cache_put, redact
-    from ..core.fmp_live_price import FMP_QUOTE_BATCH, fetch_fmp_quote_rows, to_fmp_symbol
-
-    caps: Dict[str, float] = {}
-    missing: Dict[str, str] = {}
-    to_ask: Dict[str, List[str]] = {}
-    for s in dict.fromkeys(symbols):
-        hit = fmp_live_cache_get(_CAP_KEY.format(to_fmp_symbol(s)), MARKET_CAP_TTL_S)
-        if hit is not FMP_LIVE_CACHE_MISS:
-            caps[s] = hit
-            if calls is not None:
-                calls["market_cap_cache_hits"] += 1
-        else:
-            to_ask.setdefault(to_fmp_symbol(s), []).append(s)
-    if not to_ask:
-        return caps, missing
-    api_key = get_app_setting("FMP_API_KEY")
-    if not api_key:
-        return caps, {s: "FMP_API_KEY is not configured" for spellings in to_ask.values() for s in spellings}
-    fmp_syms = list(to_ask)
-    for i in range(0, len(fmp_syms), FMP_QUOTE_BATCH):
-        chunk = fmp_syms[i:i + FMP_QUOTE_BATCH]
-        if calls is not None:
-            calls["fmp_quote_calls"] += 1
-        try:
-            rows = fetch_fmp_quote_rows(api_key, chunk, quote_fn=quote_fn)
-        except Exception as e:  # noqa: BLE001 -- deliberate: a failed chunk marks ITS symbols, the chart still draws
-            reason = f"the FMP quote call failed ({type(e).__name__}: {redact(str(e))})"
-            logger.warning(f"Heatmap market caps: {reason} for {len(chunk)} symbols")
-            missing.update({s: reason for f in chunk for s in to_ask[f]})
-            continue
-        got: Dict[str, float] = {}
-        for row in rows:
-            if not isinstance(row, dict):
-                continue
-            sym = str(row.get("symbol") or "").upper()
-            cap = _positive(row.get("marketCap"))
-            if sym in to_ask and cap is not None:
-                got[sym] = cap
-        for f in chunk:
-            if f in got:
-                fmp_live_cache_put(_CAP_KEY.format(f), got[f], MARKET_CAP_TTL_S)
-                caps.update({s: got[f] for s in to_ask[f]})
-            else:
-                missing.update({s: "FMP returned no market cap" for s in to_ask[f]})
-    return caps, missing
-
-
-# --------------------------------------------------------------------------------------------------------------
-# reference closes (cached)
-# --------------------------------------------------------------------------------------------------------------
-
-_CLOSES_LOCK = threading.Lock()
-#: (history source key, symbol) -> (fetched at, first date asked, {date: close})
-_CLOSES: Dict[Tuple[str, str], Tuple[datetime, date, Dict[str, float]]] = {}
-
 
 def clear_caches() -> None:
-    with _CLOSES_LOCK:
-        _CLOSES.clear()
     with _INFLIGHT_LOCK:
         _INFLIGHT.clear()
     bsh.clear()
@@ -304,154 +231,126 @@ def _history_source(account_id: int) -> str:
     return f"{name}:{hashlib.sha256(repr(plain).encode()).hexdigest()[:16]}"
 
 
-def _session_closed_between(earlier: datetime, later: datetime) -> bool:
-    sessions = nyse_regular_sessions(earlier.date() - timedelta(days=1), later.date() + timedelta(days=1))
-    return any(earlier < close <= later for _open, close in sessions)
-
-
-def _cached_closes(source: str, symbol: str, start: date, now: datetime) -> Optional[Dict[str, float]]:
-    with _CLOSES_LOCK:
-        hit = _CLOSES.get((source, symbol))
-    if hit is None:
-        return None
-    fetched_at, first, closes = hit
-    if first > start or (now - fetched_at).total_seconds() >= CLOSES_TTL_S or now < fetched_at \
-            or _session_closed_between(fetched_at, now):
-        return None
-    return closes
-
-
-def _read_history(account_id: int, symbols: List[str], start: date, end: Optional[datetime], budget_ends: float):
-    """``(closes, {symbol: why missing}, None)`` from ``fetch_closes``, or ``(None, None, reason)`` when the
-    account's source failed as a whole. A BUSY source (every shared download slot in use) is asked again every
-    ``HISTORY_BUSY_RETRY_S`` until ``budget_ends``; still busy then = ``HISTORY_BUSY``, not a failure."""
-    errors: Dict[str, str] = {}
-    while True:
-        try:
-            got = price_history.fetch_closes({account_id: symbols}, start, deadline_s=budget_ends - time.monotonic(),
-                                             errors=errors, end=end)
-            break
-        except PriceSourceUnreachable as e:
-            if not e.detail.get("busy"):
-                reason = price_history.redact_message(f"{type(e).__name__}: {e}")
-                logger.warning(f"Heatmap: daily history of account {account_id} unavailable: {reason}")
-                return None, None, reason
-            if budget_ends - time.monotonic() <= HISTORY_BUSY_RETRY_S:
-                logger.warning(f"Heatmap: daily history of account {account_id}: every download slot stayed busy")
-                return None, None, HISTORY_BUSY
-            time.sleep(HISTORY_BUSY_RETRY_S)
-        except Exception as e:  # noqa: BLE001 -- deliberate: this account's source down = its symbols n/a, with why
-            reason = price_history.redact_message(f"{type(e).__name__}: {e}")
-            logger.warning(f"Heatmap: daily history of account {account_id} unavailable: {reason}")
-            return None, None, reason
-    why: Dict[str, str] = {}
-    for s in symbols:
-        if s in got:
-            continue
-        if s in errors:
-            why[s] = errors[s]
-        elif s in (got.unfetched or []):
-            why[s] = "the history source did not answer in time"
-        else:
-            why[s] = "the history source has no daily closes for it"
-    return dict(got), why, None
-
-
-def _closes(symbols_by_account: Dict[int, List[str]], needed: Sequence[date], now: datetime, calls: Dict[str, int],
-            progress: Optional[Callable[[str], None]] = None
-            ) -> Tuple[Dict[str, Dict[str, float]], Dict[str, str]]:
-    """The daily closes of the ``needed`` reference sessions, per account (one source failing marks only its
-    symbols), cache first, within ``HISTORY_BUDGET_S``.
-
-    FROM DISK FIRST. The first read is PINNED to the newest reference session (a past end date): the history provider
-    serves it from its own daily cache, with no vendor call. Only a symbol whose answer lacks one of the ``needed``
-    closes (its cache file ends before it, or there is none) is read again as a LATEST read, which tops the provider's
-    cache up exactly as before. A LATEST read of every symbol was what made the first load slow: a daily file older
-    than a day, or ANY file while a session is open or settling (once per 10 minutes per symbol), is re-fetched from
-    the vendor, with its split check, even though the heatmap never needs the forming bar.
-
-    Progress is reported per account (``price_history.fetch_closes`` reads one account's symbols in one call)."""
-    out: Dict[str, Dict[str, float]] = {}
-    missing: Dict[str, str] = {}
-    start = min(needed)
-    wanted_days = {d.isoformat() for d in needed}
-    newest = max(needed)
-    pinned_end = datetime(newest.year, newest.month, newest.day, 23, 59)      # naive, like price_history's now
-    budget_ends = time.monotonic() + HISTORY_BUDGET_S
-    busy_seen = False
-    total = len({s for v in symbols_by_account.values() for s in v})
-
-    def report():
-        if progress is not None:
-            progress(f"Reading daily history: {len(out) + len(missing)} of {total} symbols")
-
-    def complete(closes) -> bool:
-        return closes is not None and wanted_days <= set(closes)
-
+def _history_keys(symbols_by_account: Dict[int, List[str]]) -> Tuple[Dict[str, Tuple[int, str]], Dict[str, str]]:
+    """``({symbol: (account, source key)}, {symbol: why unresolved})``: each symbol is read from the lowest-numbered
+    account holding it whose history source resolves (a bad source setting marks only that account's symbols)."""
+    keys: Dict[str, Tuple[int, str]] = {}
+    unresolved: Dict[str, str] = {}
     for account_id in sorted(symbols_by_account):
-        report()
-        symbols = [s for s in symbols_by_account[account_id] if s not in out]
-        if not symbols:
+        todo = [s for s in symbols_by_account[account_id] if s not in keys]
+        if not todo:
             continue
         try:
             source = _history_source(account_id)
         except Exception as e:  # noqa: BLE001 -- deliberate: a bad source setting marks this account's symbols only
             reason = price_history.redact_message(f"account {account_id}'s history source: {type(e).__name__}: {e}")
-            missing.update({s: reason for s in symbols})
+            for s in todo:
+                unresolved.setdefault(s, reason)
             continue
-        todo = []
-        for s in symbols:
-            hit = _cached_closes(source, s, start, now)
-            if hit is not None:
-                out[s] = hit
-                missing.pop(s, None)
-                calls["history_cache_hits"] += 1
-            else:
-                todo.append(s)
-        if not todo:
-            continue
-        if budget_ends - time.monotonic() <= MIN_HISTORY_READ_S:
-            out_of_time = HISTORY_BUSY if busy_seen else "the history reads ran out of time"
-            missing.update({s: out_of_time for s in todo})
-            continue
-        calls["history_symbols"] += len(todo)
-        got, why, failure = _read_history(account_id, todo, start, pinned_end, budget_ends)
-        if failure is not None:
-            busy_seen = busy_seen or failure == HISTORY_BUSY
-            missing.update({s: failure for s in todo})
-            continue
-        short = [s for s in todo if not complete(got.get(s))]
-        if short and budget_ends - time.monotonic() > MIN_HISTORY_READ_S:
-            calls["history_topped_up"] += len(short)
-            latest, why_latest, failure = _read_history(account_id, short, start, None, budget_ends)
-            for s in short:
-                if failure is not None:
-                    why[s] = failure
-                elif s in latest:
-                    got[s] = latest[s]
-                    why.pop(s, None)
-                else:
-                    why[s] = why_latest[s]
-        elif short:
-            why.update({s: "the history reads ran out of time" for s in short if s not in got})
         for s in todo:
-            if s in got:
-                out[s] = got[s]
-                if complete(got[s]):
-                    missing.pop(s, None)
-                    with _CLOSES_LOCK:
-                        _CLOSES[(source, s)] = (now, start, got[s])
-                elif s in why:
-                    missing[s] = why[s]         # partial closes: the reason a reference close is missing
-            else:
-                missing[s] = why[s]
-                if why[s] == "the history source did not answer in time":
-                    calls["history_timed_out"] += 1
-    calls["history_busy"] = len([s for s, why in missing.items() if why == HISTORY_BUSY])
-    calls["history_failed"] = (len([s for s in missing if s not in out]) - calls["history_timed_out"]
-                               - calls["history_busy"])
-    report()
-    return out, missing
+            keys[s] = (account_id, source)
+            unresolved.pop(s, None)
+    return keys, unresolved
+
+
+@dataclass
+class _Known:
+    """What the stores hold for a set of symbols, and what the background is still loading."""
+    closes: Dict[str, Dict[str, float]]
+    closes_missing: Dict[str, str]
+    closes_loading: FrozenSet[str]
+    caps: Dict[str, float]
+    caps_missing: Dict[str, str]
+    caps_loading: FrozenSet[str]
+    splits: Any                                   # split_calendar_store.SplitInputs
+    splits_pending: FrozenSet[str]
+    closes_complete: int = 0
+    closes_queued: int = 0
+    caps_cached: int = 0
+    caps_queued: int = 0
+
+
+def _known(symbols: Sequence[str], keys: Dict[str, Tuple[int, str]], unresolved: Dict[str, str],
+           needed: Sequence[date], now: datetime, *, reload: bool) -> _Known:
+    """Read the stores for ``symbols`` (``reload``: merge the files first -- a worker thread; otherwise memory only,
+    safe on the event loop) and queue what they lack for the background (already pending / cooling down = not
+    queued again). Never asks a vendor."""
+    splits = split_calendar_store.split_inputs(symbols, reload=reload)
+    by_source: Dict[str, List[str]] = defaultdict(list)
+    for s in symbols:
+        if s in keys:
+            by_source[keys[s][1]].append(s)
+    closes: Dict[str, Dict[str, float]] = {}
+    lacking: Dict[Tuple[str, str], List[date]] = {}
+    for source, syms in by_source.items():
+        stored = reference_close_store.read(source, syms, splits.splits, now, reload=reload)
+        for s in syms:
+            have = stored.get(s, {})
+            if have:
+                closes[s] = have
+            days = [d for d in needed if d.isoformat() not in have]
+            if days:
+                lacking[(source, s)] = days
+    caps = heatmap_loader.cached_market_caps(symbols)
+    closes_queued, caps_queued = heatmap_loader.request(
+        closes=[(keys[s][0], source, s, days) for (source, s), days in lacking.items()],
+        market_caps=[s for s in symbols if s not in caps])
+    pending = heatmap_loader.pending_closes(lacking)
+    failed = heatmap_loader.close_failures(lacking)
+    closes_missing = {s: why for s, why in unresolved.items() if s in set(symbols)}
+    loading: Set[str] = set()
+    for (source, s), days in lacking.items():
+        if (source, s) in pending:
+            loading.add(s)
+            continue
+        again = reference_close_store.read(source, [s], splits.splits, now, reload=False).get(s, {})
+        if again:                             # stored between the two reads
+            closes[s] = again
+        if any(d.isoformat() not in again for d in days):
+            closes_missing[s] = failed.get((source, s), NOT_LOADED)
+    caps_lacking = [s for s in symbols if s not in caps]
+    caps_pending = heatmap_loader.pending_market_caps(caps_lacking)
+    caps_failed = heatmap_loader.market_cap_failures(caps_lacking)
+    caps_missing: Dict[str, str] = {}
+    late = heatmap_loader.cached_market_caps([s for s in caps_lacking if s not in caps_pending])
+    caps.update(late)
+    for s in caps_lacking:
+        if s not in caps_pending and s not in late:
+            caps_missing[s] = caps_failed.get(s, NOT_LOADED)
+    return _Known(closes=closes, closes_missing=closes_missing, closes_loading=frozenset(loading), caps=caps,
+                  caps_missing=caps_missing, caps_loading=frozenset(caps_pending), splits=splits,
+                  splits_pending=frozenset(split_calendar_store.pending(symbols)),
+                  closes_complete=len([s for s in symbols if s in keys and (keys[s][1], s) not in lacking]),
+                  closes_queued=closes_queued, caps_cached=len(caps) - len(late), caps_queued=caps_queued)
+
+
+def _with_known(data: "HeatmapData", known: _Known) -> "HeatmapData":
+    """A NEW ``HeatmapData`` with the store-backed inputs swapped in (a load's data can be shared with another browser
+    tab: it is never changed in place)."""
+    market = replace(data.market, closes=known.closes, closes_missing=known.closes_missing,
+                     closes_loading=known.closes_loading, market_caps=known.caps,
+                     market_caps_missing=known.caps_missing, market_caps_loading=known.caps_loading,
+                     splits=known.splits.splits, splits_missing=known.splits.missing)
+    return replace(data, market=market, splits_checked_at=known.splits.checked_at,
+                   splits_pending=known.splits_pending)
+
+
+def refresh_market(data: "HeatmapData", now: datetime) -> "HeatmapData":
+    """``data`` redrawn from the stores' MEMORY (no file read, no vendor call: safe on the event loop), with what is
+    still due queued again for the background. The reference sessions are those needed at ``now`` (a tab left open
+    across a session close asks for the new "Today" reference); the broker's numbers are kept as loaded."""
+    needed = tuple(sorted({reference_session(tf, now) for tf in TIMEFRAMES}))
+    return replace(_with_known(data, _known(data.split_symbols, data.history_keys, data.history_unresolved, needed,
+                                            now, reload=False)), needed=needed)
+
+
+def background_marker(data: "HeatmapData") -> Tuple:
+    """Memory only: changes when a background result arrived or a pending set changed for ``data``'s symbols."""
+    keys = [(source, s) for s, (_aid, source) in data.history_keys.items()]
+    return (split_calendar_store.generation(), heatmap_loader.generation(),
+            frozenset(split_calendar_store.pending(data.split_symbols)),
+            frozenset(heatmap_loader.pending_closes(keys)),
+            frozenset(heatmap_loader.pending_market_caps(data.split_symbols)))
 
 
 # --------------------------------------------------------------------------------------------------------------
@@ -747,45 +646,11 @@ def _step(timing, name, note=None):
 # the load
 # --------------------------------------------------------------------------------------------------------------
 
-def _market_caps_in_background(symbols: List[str], calls: Dict[str, int]):
-    """Start the market-cap read in its own thread (it runs while the history is read). Returns ``finish()``:
-    ``((caps, missing), wall seconds, note)``, waiting at most ``MARKET_DATA_DEADLINE_S`` from the start."""
-    box: Dict[str, object] = {}
-    began = time.monotonic()
-
-    def run():
-        try:
-            box["value"] = fetch_market_caps(symbols, calls=calls)
-        except Exception as e:  # noqa: BLE001 -- deliberate: no market caps = small bordered tiles, with why
-            box["error"] = e
-        box["seconds"] = time.monotonic() - began
-
-    t = threading.Thread(target=run, daemon=True, name="heatmap-market-caps")
-    t.start()
-
-    def finish():
-        t.join(max(0.0, began + MARKET_DATA_DEADLINE_S - time.monotonic()))
-        if t.is_alive():
-            return ({}, {s: f"the market cap fetch did not answer within {MARKET_DATA_DEADLINE_S:.0f}s"
-                         for s in symbols}), time.monotonic() - began, f"{len(symbols)} symbols: TIMED OUT"
-        if "error" in box:
-            e = box["error"]
-            why = price_history.redact_message(f"the market cap fetch failed ({type(e).__name__}: {e})")
-            return ({}, {s: why for s in symbols}), box["seconds"], f"{len(symbols)} symbols: FAILED"
-        caps, missing = box["value"]
-        note = (f"{len(symbols)} symbols: {calls['market_cap_cache_hits']} cache hits, "
-                f"{calls['fmp_quote_calls']} FMP calls, {len(missing)} missing")
-        return (caps, missing), box["seconds"], note
-
-    return finish
-
-
 def _load(account_id: Optional[int], now: datetime, timing,
           progress: Optional[Callable[[str], None]] = None) -> HeatmapData:
     say = progress or (lambda text: None)
-    calls: Dict[str, int] = {"positions": 0, "feed_price_calls": 0, "history_symbols": 0, "history_cache_hits": 0,
-                             "history_failed": 0, "history_timed_out": 0, "history_topped_up": 0, "fmp_quote_calls": 0,
-                             "market_cap_cache_hits": 0, "history_busy": 0, "history_syncs": 0}
+    calls: Dict[str, int] = {"positions": 0, "feed_price_calls": 0, "history_syncs": 0, "closes_stored": 0,
+                             "closes_queued": 0, "market_caps_cached": 0, "market_caps_queued": 0}
     say("Reading open positions...")
     with _step(timing, "calendar"):
         warm_calendar(now)                     # the session tables are built here, never on the event loop
@@ -804,32 +669,32 @@ def _load(account_id: Optional[int], now: datetime, timing,
     read = _brokers(equity, accounts, raw_by_account, calls, timing)
     since = regular_session_close_utc(first_day) - timedelta(seconds=ORDER_LOOKBACK_S)
     finish_histories = _histories_in_background(read, first_day, since, calls) if read.share_accounts else None
-    symbols_by_account = read.symbols_by_account
     # every symbol a broker holds, and every one the platform has open (a failed broker read keeps the platform's)
     symbols = sorted({l.symbol for l in equity} | {s for book in read.broker_qty.values() for s in book})
+    needed = tuple(sorted({reference_session(tf, now) for tf in TIMEFRAMES}))
 
-    finish_caps = _market_caps_in_background(symbols, calls) if symbols else None
-    with _step(timing, "history") as entry:
-        needed = sorted({reference_session(tf, now) for tf in TIMEFRAMES})
-        closes, closes_missing = _closes(symbols_by_account, needed, now, calls, say)
-        entry.note = (f"{len(symbols)} symbols: {calls['history_cache_hits']} cache hits, "
-                      f"{calls['history_symbols']} read from disk, {calls['history_topped_up']} topped up, "
-                      f"{calls['history_failed']} failed, {calls['history_timed_out']} timed out")
-    # The stored calendars, no network call. The checks due are queued AFTER the history: the FMP history provider's
-    # refresh has just put many split calendars in FMP's memo, where the background check reads them for free.
-    say("Reading the stored split calendars...")
+    # The stores, no network call: what they lack is queued for the background and drawn as loading.
+    say("Reading the stored closes, market caps and split calendars...")
+    with _step(timing, "sources") as entry:
+        keys, unresolved = _history_keys(read.symbols_by_account)
+        entry.note = f"{len({k[1] for k in keys.values()})} history sources, {len(unresolved)} symbols unresolved"
     with _step(timing, "splits") as entry:
-        stored = split_calendar_store.split_inputs(symbols)
+        stored_splits = split_calendar_store.split_inputs(symbols)
         split_calendar_store.queue_due(symbols)
         waiting = split_calendar_store.pending(symbols)
-        entry.note = (f"{len(symbols)} symbols: {len(stored.splits)} stored, {len(stored.never_checked)} never "
-                      f"checked, {len(waiting)} queued for the background check")
-    if finish_caps is not None:
-        say("Reading market caps...")
-        (caps, caps_missing), seconds, note = finish_caps()
-        _add(timing, "market caps (parallel)", seconds, note)
-    else:
-        caps, caps_missing = {}, {}
+        entry.note = (f"{len(symbols)} symbols: {len(stored_splits.splits)} stored, "
+                      f"{len(stored_splits.never_checked)} never checked, {len(waiting)} queued for the background "
+                      f"check")
+    with _step(timing, "closes and market caps") as entry:
+        known = _known(symbols, keys, unresolved, needed, now, reload=True)
+        calls["closes_stored"] = known.closes_complete
+        calls["closes_queued"] = known.closes_queued
+        calls["market_caps_cached"] = known.caps_cached
+        calls["market_caps_queued"] = known.caps_queued
+        entry.note = (f"{len(symbols)} symbols; closes: {known.closes_complete} stored, {known.closes_queued} queued "
+                      f"for the background, {len(known.closes_loading)} loading, {len(known.closes_missing)} missing; "
+                      f"market caps: {known.caps_cached} cached, {known.caps_queued} queued, "
+                      f"{len(known.caps_loading)} loading, {len(known.caps_missing)} missing")
     with _step(timing, "labels"):
         labels = _labels(symbols, {s for spellings in raw_by_account.values() for s in spellings})
     if finish_histories is not None:
@@ -839,12 +704,13 @@ def _load(account_id: Optional[int], now: datetime, timing,
     else:
         histories, orders = {}, {}
     say("Drawing...")
-    market = MarketInputs(prices=read.prices, price_missing=read.missing, closes=closes, closes_missing=closes_missing,
-                          market_caps=caps, market_caps_missing=caps_missing, labels=labels, splits=stored.splits,
-                          splits_missing=stored.missing, broker_qty=read.broker_qty, broker_failed=read.broker_failed,
-                          broker_option_rows=read.option_rows, broker_history=histories, platform_orders=orders)
-    return HeatmapData(lots=lots, market=market, calls=calls, split_symbols=tuple(symbols),
-                       splits_checked_at=stored.checked_at)
+    market = MarketInputs(prices=read.prices, price_missing=read.missing, closes={}, closes_missing={},
+                          market_caps={}, market_caps_missing={}, labels=labels, broker_qty=read.broker_qty,
+                          broker_failed=read.broker_failed, broker_option_rows=read.option_rows,
+                          broker_history=histories, platform_orders=orders)
+    data = HeatmapData(lots=lots, market=market, calls=calls, split_symbols=tuple(symbols), history_keys=keys,
+                       history_unresolved=unresolved, needed=needed)
+    return _with_known(data, known)
 
 
 def _labels(symbols: List[str], spellings: Iterable[str]) -> Dict[str, List[str]]:
@@ -873,8 +739,9 @@ def load_heatmap_data(account_id: Optional[int], now: datetime, *, timing=None,
                       progress: Optional[Callable[[str], None]] = None) -> HeatmapData:
     """Everything one heatmap load needs, for the header's account (``None`` = all accounts), at ``now`` (tz-aware).
     Worker thread only. A load of a scope that is already loading (another browser tab) waits for that one.
-    ``progress(text)`` is called from worker threads with what the load is doing ("Reading daily history: 40 of 125
-    symbols"); it must only store the text."""
+    ``progress(text)`` is called from worker threads with what the load is doing ("Reading the broker positions (1
+    account)..."); it must only store the text. Returns without waiting for any vendor: what the stores lack is LOADING
+    (see ``refresh_market``)."""
     with _INFLIGHT_LOCK:
         running = _INFLIGHT.get(account_id)
         owner = running is None
