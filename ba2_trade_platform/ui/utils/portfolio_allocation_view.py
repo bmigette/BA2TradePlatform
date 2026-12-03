@@ -4052,6 +4052,25 @@ def summary_figures(*, managed_value: Optional[float],
     ]
 
 
+def managed_symbol_count(views) -> Tuple[int, int]:
+    """``(distinct symbols across the managed labels, how many of them are excluded)``.
+
+    A symbol carrying two labels is ONE holding, so it is counted once; an excluded symbol
+    is still a member (its row is drawn), so it is in the total and counted apart too."""
+    rows = {}
+    for view in views:
+        for row in view.rows:
+            rows.setdefault(row.symbol, row)
+    return len(rows), sum(1 for r in rows.values() if r.excluded)
+
+
+def managed_symbol_count_text(views) -> str:
+    """The Managed-labels card's symbol line: ``"98 symbols · 3 excluded"``."""
+    total, excluded = managed_symbol_count(views)
+    text = f"{total} symbol{'' if total == 1 else 's'}"
+    return f"{text} · {excluded} excluded" if excluded else text
+
+
 def missing_quote_symbols(views) -> List[str]:
     """Symbols that are HELD but have no quote, sorted and de-duplicated.
 

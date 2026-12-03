@@ -5350,3 +5350,24 @@ def test_market_mode_is_unchanged_by_the_cost_mode_branch():
     d = symbol_delta(weight_pct=38.34, pct_of_label=38.34, target_value=184.83,
                      current_value=529.30, quantity=5, price=105.86)
     assert d.quantity == pytest.approx(184.83 / 105.86 - 5)
+
+
+# --- Managed-labels card: how many SYMBOLS the labels cover (owner 2026-12-03) ---------------------
+from ba2_trade_platform.ui.utils.portfolio_allocation_view import (  # noqa: E402
+    LabelView, SymbolRow, managed_symbol_count, managed_symbol_count_text)
+
+
+def test_a_symbol_in_two_labels_is_counted_once_and_exclusions_are_counted_apart():
+    views = [
+        LabelView(label="Tech", rows=[SymbolRow(symbol="NVDA"), SymbolRow(symbol="SCHG"),
+                                      SymbolRow(symbol="MU", excluded=True)]),
+        LabelView(label="Income", rows=[SymbolRow(symbol="SCHG"), SymbolRow(symbol="QQQI")]),
+        LabelView(label="Empty", rows=[]),
+    ]
+    assert managed_symbol_count(views) == (4, 1)
+    assert managed_symbol_count_text(views) == "4 symbols · 1 excluded"
+
+
+def test_the_symbol_line_reads_naturally_for_one_and_for_none():
+    assert managed_symbol_count_text([LabelView(label="A", rows=[SymbolRow(symbol="X")])]) == "1 symbol"
+    assert managed_symbol_count_text([]) == "0 symbols"

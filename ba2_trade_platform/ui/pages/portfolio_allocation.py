@@ -198,7 +198,7 @@ from ..utils.portfolio_allocation_view import (
     label_total_readout,
     load_current_symbol_shares, load_last_symbol_shares, managed_total_value,
     important_color_style,
-    SUBMIT_FAILED_FMT, format_pnl_caption_parts, missing_quote_symbols,
+    SUBMIT_FAILED_FMT, format_pnl_caption_parts, missing_quote_symbols, managed_symbol_count_text,
     picker_options, pnl_classes,
     pnl_color, pnl_div_classes, pnl_div_color, pnl_div_delta_color,
     submit_summary_line,
@@ -4333,6 +4333,8 @@ def _render_labels(account_id: int, payload: Dict[str, Any], refresh, *, on_labe
         with ui.column().classes(card_classes) as labels_card:
             ui.label('Managed labels').classes('text-xs text-secondary-custom')
             ui.label(str(len(views))).classes('text-lg font-bold')
+            # How many symbols those labels cover (a symbol in two labels counts once).
+            ui.label(managed_symbol_count_text(views)).classes('text-xs text-secondary-custom')
             # WHAT THE BAR IS. The card is titled "Managed labels" and shows a
             # COUNT, so a bar under it with no name is a rectangle to be guessed
             # at -- the same objection the reserve card's legend answers.
