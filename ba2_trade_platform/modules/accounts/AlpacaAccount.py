@@ -2752,7 +2752,18 @@ class AlpacaAccount(CoverProtectionMixin, AccountInterface, OptionsAccountInterf
         ``quantity``: the first closing fills after the entry are the ones that closed it, and
         partial fills of one order arrive as separate activities. None when they never cover
         the quantity, or when the activities cannot be read (logged at ERROR); a partly matched
-        close is not a price."""
+        close is not a price.
+
+        No fill at all may mean the position was BOUGHT OUT, not sold: a cash merger
+        (``_cash_merger_close``) is the second source."""
+        found, fills_read = self._closing_fill_from_fills(symbol, side, quantity, since)
+        if found is not None or not fills_read:
+            return found
+        return self._cash_merger_close(symbol, side, quantity, since)
+
+    def _closing_fill_from_fills(self, symbol: str, side, quantity: float,
+                                 since: Optional[datetime]):
+        """``(get_closing_fill's answer from FILL activities, whether they could be read)``."""
         from ba2_common.core.types import OrderDirection
         sides = {"sell", "sell_short"} if side == OrderDirection.SELL else {"buy"}
         params: Dict[str, Any] = {"direction": "asc", "page_size": 100}
@@ -2766,7 +2777,7 @@ class AlpacaAccount(CoverProtectionMixin, AccountInterface, OptionsAccountInterf
             except Exception as e:  # noqa: BLE001 -- the REST client raises its own types
                 logger.error(f"[Account {self.id}] Could not read FILL activities for "
                              f"{symbol}: {e}", exc_info=True)
-                return None
+                return None, False
             page = page if isinstance(page, list) else ([page] if page else [])
             for act in page:
                 if act.get("symbol") != symbol or act.get("side") not in sides:
@@ -2778,12 +2789,53 @@ class AlpacaAccount(CoverProtectionMixin, AccountInterface, OptionsAccountInterf
                 last_time = datetime.fromisoformat(
                     str(act["transaction_time"]).replace("Z", "+00:00"))
                 if qty >= quantity - 1e-9:
-                    return value / qty, last_time
+                    return (value / qty, last_time), True
             if len(page) < params["page_size"]:
-                return None
+                return None, True
             params["page_token"] = page[-1]["id"]
         logger.error(f"[Account {self.id}] Closing fill for {symbol} not found within "
                      f"{self.CLOSING_FILL_MAX_PAGES} pages of FILL activities after {since}")
+        return None, True
+
+    def _cash_merger_close(self, symbol: str, side, quantity: float,
+                           since: Optional[datetime]) -> Optional[Tuple[float, datetime]]:
+        """``(cash paid per share, date)`` when ``symbol`` left the account in an all-CASH
+        merger after ``since``, else None.
+
+        Alpaca books a buyout as MA activities on one date (prod DSGR, 2026-12-02, "Cash Merger
+        $35 per share"): a SHARE leg (``qty`` -4 for a long; its ``price`` is the position's
+        COST BASIS, not the payout) and a CASH leg (``net_amount`` 140, no qty). The close price
+        is cash / shares. Refused (None) unless the share leg covers ``quantity`` exactly and
+        nothing on that date hands shares back -- in a stock or cash-and-stock deal the cash
+        alone is not what the position was worth."""
+        from ba2_common.core.types import OrderDirection
+        params: Dict[str, Any] = {"direction": "asc", "page_size": 100}
+        if since is not None:
+            params["after"] = since.astimezone(timezone.utc).isoformat()
+        acts = self._fetch_activities("MA", params)
+        # Shares LEAVE the account: negative qty for a long (closed by a SELL), positive for a short.
+        leaving = -1.0 if side == OrderDirection.SELL else 1.0
+        for share_leg in acts:
+            if share_leg.get("symbol") != symbol or share_leg.get("qty") in (None, ""):
+                continue
+            moved = float(share_leg["qty"])
+            if moved * leaving <= 0 or abs(abs(moved) - quantity) > 1e-9:
+                continue
+            day, desc = share_leg.get("date"), share_leg.get("description")
+            same_event = [a for a in acts if a is not share_leg and a.get("date") == day
+                          and (a.get("symbol") == symbol or a.get("description") == desc)]
+            if any(a.get("qty") not in (None, "") and float(a["qty"]) != 0 for a in same_event):
+                logger.error(f"[Account {self.id}] {symbol} left the account in a merger on {day} "
+                             f"({desc!r}) that also delivered shares: no cash price")
+                return None
+            cash = sum(float(a.get("net_amount") or 0) for a in same_event
+                       if a.get("symbol") == symbol)
+            if cash * leaving >= 0:      # a long is PAID (cash > 0), a short PAYS
+                continue
+            price = abs(cash) / quantity
+            logger.info(f"[Account {self.id}] {symbol}: closed by a cash merger on {day} "
+                        f"({desc!r}): {abs(cash)} for {quantity} shares = {price}")
+            return price, datetime.fromisoformat(str(day)).replace(tzinfo=timezone.utc)
         return None
 
     def get_cash_transfers(self, start_date=None, end_date=None) -> List[CashTransfer]:
@@ -4682,7 +4734,26 @@ class AlpacaAccount(CoverProtectionMixin, AccountInterface, OptionsAccountInterf
                     elif valid_tpsl_orders:
                         target_type, want_tp, want_sl, _ = target_spec
                         orders_match = True
+                        container_ids = {o.id for o in valid_tpsl_orders
+                                         if o.order_type == target_type
+                                         and target_type in (CoreOrderType.OCO, CoreOrderType.OTO)}
                         for order in valid_tpsl_orders:
+                            if order.parent_order_id is not None and order.parent_order_id in container_ids:
+                                # A LEG of the bracket being kept (Alpaca's OCO stop leg is a
+                                # SELL_STOP child row, typically HELD): not a second exit order of
+                                # the wrong type. Measured on the side it carries only -- the
+                                # container holds the other price and the size. Before this, every
+                                # unchanged pass on an OCO position cancelled and re-placed it
+                                # (prod 2026-12-03, MSM/TTMI "Adjusted SL $97.97 -> $97.97").
+                                is_stop_leg = order.order_type in (CoreOrderType.SELL_STOP, CoreOrderType.BUY_STOP)
+                                leg_want = want_sl if is_stop_leg else want_tp
+                                leg_price = order.stop_price if is_stop_leg else order.limit_price
+                                if leg_want is not None and (leg_price is None or abs(leg_price - leg_want) >= 0.01):
+                                    logger.debug(f"Exit leg {order.id} of {order.parent_order_id} is at "
+                                                 f"{leg_price}, expected ${leg_want:.2f}")
+                                    orders_match = False
+                                    break
+                                continue
                             if order.order_type != target_type:
                                 logger.debug(f"Exit order {order.id} is {order.order_type}, target structure is {target_type}")
                                 orders_match = False
