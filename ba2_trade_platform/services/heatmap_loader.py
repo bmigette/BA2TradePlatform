@@ -8,7 +8,8 @@ account asking for it shares the one result. Results go into the persistent stor
 (``services.reference_close_store`` for closes; the shared ``fmp_common`` live cache, a day, for market caps).
 
 ONE FMP REQUEST FOR THE COMMON CASE. FMP ``/quote`` (100 symbols per request,
-``core.fmp_live_price.fetch_fmp_quote_rows``) answers ``marketCap`` AND ``previousClose`` with a ``timestamp``. For
+``core.fmp_live_price.fetch_fmp_quote_rows``) answers ``marketCap`` AND ``previousClose`` with a ``timestamp`` (and the
+company ``name``, kept beside the market cap for the tooltip: never a request of its own). For
 an account whose history source is FMP (a source key ``fmp:...``) the quote's ``previousClose`` is taken as the close of
 session D only when the quote's ``timestamp`` AND the moment it was read both lie inside the regular hours of ONE
 session S, before S's close, and D is the session before S (``previous_close_session``): a read in the next day's
@@ -71,6 +72,8 @@ QUOTE_TOLERANCE = 0.005
 FLUSH_EVERY_S = 5.0
 NO_MARKET_CAP = "FMP returned no market cap"
 _CAP_KEY = "overview_heatmap:market_cap:{}"
+#: The company / fund name the same ``/quote`` row carries (``name``): kept as long as the market cap, shown in the tooltip.
+_NAME_KEY = "overview_heatmap:name:{}"
 _FMP_SOURCE = "fmp:"
 
 Key = Tuple[str, str]                           # (history source key, symbol)
@@ -176,6 +179,18 @@ def cached_market_caps(symbols: Iterable[str]) -> Dict[str, float]:
     out: Dict[str, float] = {}
     for s in dict.fromkeys(symbols):
         hit = fmp_live_cache_get(_CAP_KEY.format(_fmp(s)), MARKET_CAP_TTL_S)
+        if hit is not FMP_LIVE_CACHE_MISS:
+            out[s] = hit
+    return out
+
+
+def cached_names(symbols: Iterable[str]) -> Dict[str, str]:
+    """``{symbol: company name}`` the quote rounds already stored (memory only, no request). A name rides on the
+    market-cap request: no call is ever made for a name alone."""
+    from ba2_providers.fmp_common import FMP_LIVE_CACHE_MISS, fmp_live_cache_get
+    out: Dict[str, str] = {}
+    for s in dict.fromkeys(symbols):
+        hit = fmp_live_cache_get(_NAME_KEY.format(_fmp(s)), MARKET_CAP_TTL_S)
         if hit is not FMP_LIVE_CACHE_MISS:
             out[s] = hit
     return out
@@ -461,6 +476,9 @@ def _quote_round(caps: List[str], keys: List[Key]) -> None:
         if cap is not None:
             got_caps[fmp] = cap
             fmp_live_cache_put(_CAP_KEY.format(fmp), cap, MARKET_CAP_TTL_S)
+        name = row.get("name")
+        if fmp and isinstance(name, str) and name.strip():
+            fmp_live_cache_put(_NAME_KEY.format(fmp), name.strip(), MARKET_CAP_TTL_S)
         proven = previous_close_session(row, fetched_at)
         if proven is not None:
             got_close[fmp] = proven

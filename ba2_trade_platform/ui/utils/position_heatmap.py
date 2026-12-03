@@ -232,6 +232,8 @@ class MarketInputs:
     #: symbols whose reference closes / market cap the background loader is still fetching (not issues yet)
     closes_loading: Collection[str] = frozenset()
     market_caps_loading: Collection[str] = frozenset()
+    #: symbol -> company / fund name (tooltip only; an absent name is simply not shown)
+    names: Mapping[str, str] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -265,6 +267,8 @@ class Tile:
     pnl_source: Optional[str] = None
     #: the colour waits for a reference close still loading in the background (drawn as :data:`LOADING`)
     loading: bool = False
+    #: the company / fund name (tooltip), None when unknown
+    name: Optional[str] = None
 
 
 @dataclass
@@ -921,7 +925,7 @@ def _tile(symbol: str, parts: List[_Part], market: MarketInputs, state: HeatmapS
     tile = Tile(symbol=symbol, quantity=net, current_price=price, reference_close=ref, market_value=value,
                 market_cap=mcap, price_change_pct=change, pnl_amount=pnl, pnl_pct=pnl_pct, color_pct=color_pct,
                 size=size, size_known=size_known, experts=experts, labels=_symbol_labels(market.labels, symbol),
-                loading=loading)
+                loading=loading, name=market.names.get(symbol))
     tile.label_text = f"{symbol}\n{_tile_pct(tile)}"
     sources = sorted({_source_of(p, market, symbol) for p in parts})
     tile.pnl_source = " and ".join(sources) if sources else None
@@ -1077,7 +1081,7 @@ def tooltip_html(tile: Tile, view: HeatmapView) -> str:
     ref = view.reference_session.isoformat()
     pnl = "n/a" if tile.pnl_amount is None else f"{_signed_money(tile.pnl_amount)} ({_pct(tile.pnl_pct)})"
     rows = [
-        f"<b>{e(tile.symbol)}</b>",
+        f"<b>{e(tile.symbol)}</b>" + (f" &middot; {e(tile.name)}" if tile.name else ""),
         f"Market cap: {format_big(tile.market_cap)}",
         f"My position value: {_money(tile.market_value)}",
         f"Quantity: {tile.quantity:g}" + (" (short)" if tile.quantity < 0 else ""),

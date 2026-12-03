@@ -264,6 +264,7 @@ class _Known:
     caps_loading: FrozenSet[str]
     splits: Any                                   # split_calendar_store.SplitInputs
     splits_pending: FrozenSet[str]
+    names: Dict[str, str] = field(default_factory=dict)     # company names from the quote rounds (tooltip)
     closes_complete: int = 0
     closes_queued: int = 0
     caps_cached: int = 0
@@ -320,6 +321,7 @@ def _known(symbols: Sequence[str], keys: Dict[str, Tuple[int, str]], unresolved:
     return _Known(closes=closes, closes_missing=closes_missing, closes_loading=frozenset(loading), caps=caps,
                   caps_missing=caps_missing, caps_loading=frozenset(caps_pending), splits=splits,
                   splits_pending=frozenset(split_calendar_store.pending(symbols)),
+                  names=heatmap_loader.cached_names(symbols),
                   closes_complete=len([s for s in symbols if s in keys and (keys[s][1], s) not in lacking]),
                   closes_queued=closes_queued, caps_cached=len(caps) - len(late), caps_queued=caps_queued)
 
@@ -330,7 +332,8 @@ def _with_known(data: "HeatmapData", known: _Known) -> "HeatmapData":
     market = replace(data.market, closes=known.closes, closes_missing=known.closes_missing,
                      closes_loading=known.closes_loading, market_caps=known.caps,
                      market_caps_missing=known.caps_missing, market_caps_loading=known.caps_loading,
-                     splits=known.splits.splits, splits_missing=known.splits.missing)
+                     splits=known.splits.splits, splits_missing=known.splits.missing,
+                     names={**data.market.names, **known.names})       # the quote's name over the Instrument's
     return replace(data, market=market, splits_checked_at=known.splits.checked_at,
                    splits_pending=known.splits_pending)
 
@@ -696,7 +699,9 @@ def _load(account_id: Optional[int], now: datetime, timing,
                       f"market caps: {known.caps_cached} cached, {known.caps_queued} queued, "
                       f"{len(known.caps_loading)} loading, {len(known.caps_missing)} missing")
     with _step(timing, "labels"):
-        labels = _labels(symbols, {s for spellings in raw_by_account.values() for s in spellings})
+        spellings = {s for stored in raw_by_account.values() for s in stored}
+        labels = _labels(symbols, spellings)
+        instrument_names = _instrument_names(symbols, spellings)
     if finish_histories is not None:
         say("Reading the broker's transaction history...")
         histories, orders, seconds, note = finish_histories()
@@ -707,7 +712,7 @@ def _load(account_id: Optional[int], now: datetime, timing,
     market = MarketInputs(prices=read.prices, price_missing=read.missing, closes={}, closes_missing={},
                           market_caps={}, market_caps_missing={}, labels=labels, broker_qty=read.broker_qty,
                           broker_failed=read.broker_failed, broker_option_rows=read.option_rows,
-                          broker_history=histories, platform_orders=orders)
+                          broker_history=histories, platform_orders=orders, names=instrument_names)
     data = HeatmapData(lots=lots, market=market, calls=calls, split_symbols=tuple(symbols), history_keys=keys,
                        history_unresolved=unresolved, needed=needed)
     return _with_known(data, known)
@@ -723,6 +728,22 @@ def _labels(symbols: List[str], spellings: Iterable[str]) -> Dict[str, List[str]
     for spelled, names in found.items():
         c = _canonical(spelled)
         out[c] = sorted(set(out.get(c, [])) | set(names))
+    return out
+
+
+def _instrument_names(symbols: List[str], spellings: Iterable[str]) -> Dict[str, str]:
+    """``Instrument.company_name`` by CANONICAL symbol (every spelling looked up, like :func:`_labels`): the tooltip's
+    name until the FMP quote's arrives. Rows without a name are left out."""
+    if not symbols:
+        return {}
+    from ..core.models import Instrument
+    wanted = sorted({s.strip().upper() for s in set(symbols) | set(spellings) if isinstance(s, str) and s.strip()})
+    out: Dict[str, str] = {}
+    with get_db() as session:
+        for name, company in session.exec(select(Instrument.name, Instrument.company_name)
+                                          .where(Instrument.name.in_(wanted))).all():
+            if isinstance(company, str) and company.strip():
+                out.setdefault(_canonical(name), company.strip())
     return out
 
 

@@ -517,6 +517,19 @@ def test_labels_splits_and_market_caps_are_passed_through(world):
     assert data.market.market_caps_missing["MSFT"] == "FMP returned no market cap"
 
 
+def test_company_names_come_from_the_quote_with_the_instrument_name_until_then(world):
+    a1, *_ = world
+    world.quote.rows["AAPL"] = {**world.quote.rows["AAPL"], "name": "Apple Inc."}
+    add_instance(Instrument(name="AAPL", company_name="Apple (stored)"))
+    add_instance(Instrument(name="MSFT", company_name="Microsoft Corporation"))
+    add_instance(Instrument(name="XOM", company_name="  "))
+    for s in ("AAPL", "MSFT", "XOM"):
+        _open(a1.id, s)
+    data = _settled(svc.load_heatmap_data(a1.id, NOW))
+    # the quote's name over the stored one; the stored one where the quote has none; a blank name is no name
+    assert data.market.names == {"AAPL": "Apple Inc.", "MSFT": "Microsoft Corporation"}
+
+
 def test_load_reports_what_it_cost(world):
     a1, *_ = world
     _open(a1.id, "AAPL")

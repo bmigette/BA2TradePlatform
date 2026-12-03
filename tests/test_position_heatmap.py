@@ -502,6 +502,15 @@ def test_chart_options_are_a_treemap_with_label_and_tooltip_per_tile():
     assert node["itemStyle"]["color"] == hm.GREEN
 
 
+def test_the_tooltip_names_the_company_beside_the_symbol_and_escapes_it():
+    from dataclasses import replace
+    m = replace(market(prices={"AAPL": 1.0, "SPY": 1.0}), names={"AAPL": "Apple <Inc.>"})
+    view = hm.build_view([lot(), lot("SPY", tx=2)], m, state(), THANKSGIVING)
+    tips = {n["name"]: n["tip"] for n in hm.chart_options(view)["series"][0]["data"]}
+    assert tips["AAPL"].startswith("<b>AAPL</b> &middot; Apple &lt;Inc.&gt;<br>")
+    assert tips["SPY"].startswith("<b>SPY</b><br>")               # no name known: the symbol alone
+
+
 def test_tooltip_escapes_html_in_names():
     m = market(prices={"AAPL": 1.0}, labels={"AAPL": ["<b>x</b>"]})
     view = hm.build_view([lot(expert="<script>")], m, state(), THANKSGIVING)

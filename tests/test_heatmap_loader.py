@@ -440,6 +440,18 @@ def test_a_cached_market_cap_is_not_asked_again(world):
     assert len(quote.calls) == 1
 
 
+def test_the_quote_round_keeps_the_company_name_beside_the_market_cap(world):
+    _provider, quote, _log = world
+    quote.rows = {"SLVO": {**_row("SLVO", cap=1.4e8), "name": "  Credit Suisse X-Links Silver ETN "},
+                  "BRK-B": {**_row("BRK-B", cap=1e12), "name": "Berkshire Hathaway Inc."},
+                  "NONAME": {**_row("NONAME"), "name": "   "}, "NULL": {**_row("NULL"), "name": None}}
+    ld.request_market_caps(["SLVO", "BRK.B", "NONAME", "NULL", "GONE"])
+    _idle()
+    assert len(quote.calls) == 1                                  # no request of its own
+    assert ld.cached_names(["SLVO", "BRK.B", "NONAME", "NULL", "GONE"]) == {
+        "SLVO": "Credit Suisse X-Links Silver ETN", "BRK.B": "Berkshire Hathaway Inc."}
+
+
 # ---- the history read ---------------------------------------------------------------------------------------------
 
 def test_a_pinned_read_is_topped_up_by_a_latest_read_only_when_it_lacks_a_close(world):
