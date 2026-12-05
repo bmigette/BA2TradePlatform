@@ -39,6 +39,106 @@ from ba2_providers.fmp_common import (
 # cache stops being poisoned by whoever got there first.
 STATEMENT_HISTORY_DEPTH = 20
 
+#: statement kind -> (disk-cache namespace prefix, fmpsdk function name, endpoint label). ONE table for every reader of
+#: the raw statement history (``get_balance_sheet`` / ``get_income_statement`` / ``get_cashflow_statement`` and the
+#: screener's quality filter), so they read the SAME cached payload.
+STATEMENT_SOURCES = {
+    "balance": ("balance_sheet", "balance_sheet_statement", "balance_sheet_statement"),
+    "income": ("income_statement", "income_statement", "income_statement"),
+    "cashflow": ("cashflow_statement", "cash_flow_statement", "cash_flow_statement"),
+}
+
+
+def statement_history(symbol: str, statement: str, frequency: str, api_key: Optional[str]) -> Any:
+    """The RAW FMP statement rows of ``symbol`` (FMP's own field names, ``fillingDate`` / ``acceptedDate`` included,
+    newest fiscal period first), full cached depth (``STATEMENT_HISTORY_DEPTH``), never filtered.
+
+    BACKTEST-ONLY disk cache keyed by symbol AND period so annual vs quarterly histories never collide on one cache
+    file (``fmp_history_disk_cached``: a straight passthrough to the API live, the hermetic disk read in a backtest);
+    ``fmp_list_call`` adds the rate gate. ``api_key`` is only used when the payload is actually fetched. The fmpsdk
+    function is resolved at call time."""
+    prefix, fn_name, endpoint = STATEMENT_SOURCES[statement]
+    period = "annual" if frequency == "annual" else "quarter"
+    return fmp_history_disk_cached(
+        f"{prefix}_{period}", symbol,
+        lambda: fmp_list_call(
+            lambda: getattr(fmpsdk, fn_name)(
+                apikey=api_key,
+                symbol=symbol,
+                period=period,
+                limit=STATEMENT_HISTORY_DEPTH,  # cache depth: caller-independent
+            ),
+            symbol=symbol,
+            endpoint=endpoint,
+        ),
+    )
+
+
+def filter_statements_by_date(statements: list, end_date: datetime, start_date: Optional[datetime],
+                              lookback_periods: Optional[int], as_of: Optional[datetime] = None) -> list:
+    """Filter statements by date range or period count -- THE point-in-time statement filter.
+
+    When ``as_of`` is set (LOOKAHEAD BUG FIX), statements are first restricted to
+    those whose SEC effective date (``fillingDate``/``filingDate``/``acceptedDate``,
+    or ``fiscalDateEnding`` + reporting-lag fallback) is on or before ``as_of`` —
+    a statement is only knowable once it has been filed/accepted, not on its fiscal
+    period-end date. When ``as_of`` is ``None`` (live) this pre-pass is skipped and
+    the original ``fiscalDateEnding`` slicing applies byte-for-byte.
+
+    Module-level so the screener's quality filter (``ba2_providers.screener.wheel_filters``) applies the SAME rule
+    as every ``get_*`` statement method (and through them DeterministicScorer / FactorRanker).
+    """
+    if not statements:
+        return []
+
+    # No-lookahead anchor: drop statements not yet filed as of `as_of`. Compare both
+    # sides tz-naive: statement_effective_date may return an aware datetime while the
+    # caller's as_of is naive (backtest/screener), which otherwise raises
+    # "can't compare offset-naive and offset-aware datetimes".
+    if as_of is not None:
+        as_of_cmp = as_of.replace(tzinfo=None) if as_of.tzinfo is not None else as_of
+        kept = []
+        for r in statements:
+            eff = statement_effective_date(r)
+            if eff is None:
+                continue
+            eff_cmp = eff.replace(tzinfo=None) if eff.tzinfo is not None else eff
+            if eff_cmp <= as_of_cmp:
+                kept.append(r)
+        statements = kept
+        if not statements:
+            return []
+
+    # If lookback_periods is specified, just take that many
+    if lookback_periods:
+        return statements[:lookback_periods]
+
+    # Otherwise filter by date
+    if start_date:
+        # validate_date_range returns tuple (start_date, end_date)
+        actual_start_date, actual_end_date = validate_date_range(start_date, end_date, lookback_periods)
+        # Use validated end_date if provided
+        if actual_end_date:
+            end_date = actual_end_date
+    else:
+        actual_start_date = None
+
+    if not actual_start_date:
+        return statements
+
+    filtered = []
+    for stmt in statements:
+        stmt_date_str = stmt.get("date", "")
+        if stmt_date_str:
+            try:
+                stmt_date = datetime.fromisoformat(stmt_date_str.split("T")[0])
+                if actual_start_date <= stmt_date <= end_date:
+                    filtered.append(stmt)
+            except (ValueError, AttributeError):
+                continue
+
+    return filtered
+
 # Earnings-history fetch limit (fmpsdk.historical_earning_calendar defaults to only 10 periods).
 # Large enough to cover full per-symbol history (e.g. AAPL = 164 rows back to 1985) so the as-of /
 # lookback_periods filtering in get_past_earnings works for arbitrarily old backtest windows.
@@ -281,20 +381,7 @@ class FMPCompanyDetailsProvider(CompanyFundamentalsDetailsInterface):
             # history; the filing-date <= as_of filtering below is unchanged and as_of-independent).
             # BACKTEST-ONLY disk cache keyed by symbol AND period so annual vs quarterly histories
             # never collide on one cache file; fmp_list_call adds the rate gate.
-            period = "annual" if frequency == "annual" else "quarter"
-            balance_data = fmp_history_disk_cached(
-                f"balance_sheet_{period}", symbol,
-                lambda: fmp_list_call(
-                    lambda: fmpsdk.balance_sheet_statement(
-                        apikey=self.api_key,
-                        symbol=symbol,
-                        period=period,
-                        limit=STATEMENT_HISTORY_DEPTH,  # cache depth: caller-independent
-                    ),
-                    symbol=symbol,
-                    endpoint="balance_sheet_statement",
-                ),
-            )
+            balance_data = statement_history(symbol, "balance", frequency, self.api_key)
             
             if not balance_data:
                 logger.warning(f"No balance sheet data returned from FMP for {symbol}")
@@ -394,20 +481,7 @@ class FMPCompanyDetailsProvider(CompanyFundamentalsDetailsInterface):
             # the filing-date <= as_of filtering below is unchanged and as_of-independent).
             # BACKTEST-ONLY disk cache keyed by symbol AND period so annual vs quarterly histories
             # never collide on one cache file; fmp_list_call adds the rate gate.
-            period = "annual" if frequency == "annual" else "quarter"
-            income_data = fmp_history_disk_cached(
-                f"income_statement_{period}", symbol,
-                lambda: fmp_list_call(
-                    lambda: fmpsdk.income_statement(
-                        apikey=self.api_key,
-                        symbol=symbol,
-                        period=period,
-                        limit=STATEMENT_HISTORY_DEPTH,  # cache depth: caller-independent
-                    ),
-                    symbol=symbol,
-                    endpoint="income_statement",
-                ),
-            )
+            income_data = statement_history(symbol, "income", frequency, self.api_key)
             
             if not income_data:
                 logger.warning(f"No income statement data returned from FMP for {symbol}")
@@ -497,20 +571,7 @@ class FMPCompanyDetailsProvider(CompanyFundamentalsDetailsInterface):
             # history; the filing-date <= as_of filtering below is unchanged and as_of-independent).
             # BACKTEST-ONLY disk cache keyed by symbol AND period so annual vs quarterly histories
             # never collide on one cache file; fmp_list_call adds the rate gate.
-            period = "annual" if frequency == "annual" else "quarter"
-            cashflow_data = fmp_history_disk_cached(
-                f"cashflow_statement_{period}", symbol,
-                lambda: fmp_list_call(
-                    lambda: fmpsdk.cash_flow_statement(
-                        apikey=self.api_key,
-                        symbol=symbol,
-                        period=period,
-                        limit=STATEMENT_HISTORY_DEPTH,  # cache depth: caller-independent
-                    ),
-                    symbol=symbol,
-                    endpoint="cash_flow_statement",
-                ),
-            )
+            cashflow_data = statement_history(symbol, "cashflow", frequency, self.api_key)
             
             if not cashflow_data:
                 logger.warning(f"No cash flow data returned from FMP for {symbol}")
@@ -576,66 +637,10 @@ class FMPCompanyDetailsProvider(CompanyFundamentalsDetailsInterface):
         lookback_periods: Optional[int],
         as_of: Optional[datetime] = None
     ) -> list:
-        """Filter statements by date range or period count.
+        """Filter statements by date range or period count: the module-level
+        :func:`filter_statements_by_date` (the ONE point-in-time statement rule)."""
+        return filter_statements_by_date(statements, end_date, start_date, lookback_periods, as_of)
 
-        When ``as_of`` is set (LOOKAHEAD BUG FIX), statements are first restricted to
-        those whose SEC effective date (``fillingDate``/``filingDate``/``acceptedDate``,
-        or ``fiscalDateEnding`` + reporting-lag fallback) is on or before ``as_of`` —
-        a statement is only knowable once it has been filed/accepted, not on its fiscal
-        period-end date. When ``as_of`` is ``None`` (live) this pre-pass is skipped and
-        the original ``fiscalDateEnding`` slicing applies byte-for-byte.
-        """
-        if not statements:
-            return []
-
-        # No-lookahead anchor: drop statements not yet filed as of `as_of`. Compare both
-        # sides tz-naive: statement_effective_date may return an aware datetime while the
-        # caller's as_of is naive (backtest/screener), which otherwise raises
-        # "can't compare offset-naive and offset-aware datetimes".
-        if as_of is not None:
-            as_of_cmp = as_of.replace(tzinfo=None) if as_of.tzinfo is not None else as_of
-            kept = []
-            for r in statements:
-                eff = statement_effective_date(r)
-                if eff is None:
-                    continue
-                eff_cmp = eff.replace(tzinfo=None) if eff.tzinfo is not None else eff
-                if eff_cmp <= as_of_cmp:
-                    kept.append(r)
-            statements = kept
-            if not statements:
-                return []
-
-        # If lookback_periods is specified, just take that many
-        if lookback_periods:
-            return statements[:lookback_periods]
-        
-        # Otherwise filter by date
-        if start_date:
-            # validate_date_range returns tuple (start_date, end_date)
-            actual_start_date, actual_end_date = validate_date_range(start_date, end_date, lookback_periods)
-            # Use validated end_date if provided
-            if actual_end_date:
-                end_date = actual_end_date
-        else:
-            actual_start_date = None
-        
-        if not actual_start_date:
-            return statements
-        
-        filtered = []
-        for stmt in statements:
-            stmt_date_str = stmt.get("date", "")
-            if stmt_date_str:
-                try:
-                    stmt_date = datetime.fromisoformat(stmt_date_str.split("T")[0])
-                    if actual_start_date <= stmt_date <= end_date:
-                        filtered.append(stmt)
-                except (ValueError, AttributeError):
-                    continue
-        
-        return filtered
-    
     def _format_balance_sheet_markdown(self, symbol: str, frequency: str, statements: list) -> str:
         """Format balance sheet as markdown table."""
         if not statements:

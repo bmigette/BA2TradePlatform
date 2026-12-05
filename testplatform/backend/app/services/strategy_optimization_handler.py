@@ -3056,6 +3056,21 @@ def _build_hoisted_state(backtest_cfg: Dict[str, Any]) -> Dict[str, Any]:
         # restriction so the static run universe is kept byte-identical.
         hoisted["screener_gate_only"] = bool(screener_opt.get("gate_only"))
         hoisted["screener_declared_ranges"] = screener_opt.get("declared_ranges")
+        # GATE-ONLY wheel filters (the option matrix, ``--screener-gate-wheel-panel``): the daily panel the trend /
+        # quality genes read, refused here (before any trial) when it cannot serve the window. The keys are distinct
+        # from the panel GATE's (``panel`` / ``criteria_version``): the run stays a weekly-gate, static-universe run.
+        if screener_opt.get("wheel_panel"):
+            if not screener_opt.get("gate_only"):
+                raise ValueError("screener_opt.wheel_panel belongs to a gate-only block (--screener-gate-store)")
+            from ba2_providers.screener import live_sim as _lsw
+            _wpath = _lsw.resolve_panel_path(screener_opt["wheel_panel"])
+            _lsw.require_panel(_wpath, str(backtest_cfg["start_date"])[:10], str(backtest_cfg["end_date"])[:10],
+                               expect_fp=screener_opt["wheel_panel_fingerprint"])
+            from app.services.backtest.screener_gate import get_panel as _get_panel_w
+            _get_panel_w(_wpath, screener_opt["wheel_panel_fingerprint"],
+                         history_source=_job_history_source(backtest_cfg))   # warms the per-worker memo
+            hoisted["screener_wheel_panel"] = _wpath
+            hoisted["screener_wheel_panel_fp"] = screener_opt["wheel_panel_fingerprint"]
         # OPTION jobs: the screen is restricted to a fixed candidate list BEFORE the max_stocks cut (the panel gate's
         # valid mask); the symbols are on the run config, so every trial, re-run and worker applies the same list.
         _restr = screener_opt.get("universe_restriction")
@@ -3407,6 +3422,9 @@ def _build_daily_trial_config(
             "excluded_symbols": excluded_instruments,
             **({"universe_restriction": hoisted["screener_universe_restriction"]}
                if hoisted.get("screener_universe_restriction") else {}),
+            **({"wheel_panel": hoisted["screener_wheel_panel"],
+                "wheel_panel_fingerprint": hoisted["screener_wheel_panel_fp"]}
+               if hoisted.get("screener_wheel_panel") else {}),
         }
         # CANDIDATE BOUND (non-bypass): restrict the loaded universe to the symbols THIS trial's
         # screen can EVER select over the run's VISIBLE scans (``screened_symbol_union_visible`` with

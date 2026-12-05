@@ -43,6 +43,8 @@ class TestUnprefixedKeysAreCanonicalised:
         "float_min", "float_max", "price_min", "price_max",
         "relative_volume_min", "price_drop_pct", "price_drop_days",
         "max_stocks", "sort_metric", "weinstein_stage2_only",
+        # the wheel/CSP screen (2026-12): fixed base values of a grid (unprefixed) must reach live too
+        "avg_volume_min", "avg_volume_days", "trend_filter", "quality_filter",
     ])
     def test_every_bare_screener_name_maps(self, bare):
         """market_cap_max is the one that bit; the others are the same shape and would bite

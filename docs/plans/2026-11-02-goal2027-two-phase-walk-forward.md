@@ -456,17 +456,67 @@ every gene (the `optsel` selection weights included) moves it, and the persisted
 carries the whole genome. A mutation that strips the `optsel` genes on that path fails two of the
 tests. The legacy `rerun_handler` path (UI Re-run) is not used by the walk-forward.
 
-**Launch (dry run first; same flags for phase A and B apart from `--wf-data-end`):**
+**Launch (dry run first; same flags for phase A and B apart from `--wf-data-end` and, in phase B, the 2026
+panel). The next rerun launches the matrix with the wheel trend / quality genes, the DEFAULT (see below); a
+walk-forward REQUIRES an explicit `--wheel-panel` (the panel the style cells use, `SCREENER_PANEL` of the style
+job script), or `--no-wheel-genes`:**
 
 ```bash
 python tools/run_options_matrix.py --profile discovery --experts DeterministicScorer --strategies O_BULLCS \
   --screener-gate-store <store> --max-stock-price 0 --estimates-source fmp \
-  [--option-history-source alphavantage] [--fitness option_car_target_soft30] [--workers <name>] \
+  --wheel-panel <cache>/screener/daily_panel/<fingerprint> \
+  [--ohlcv-history-source alpaca] [--option-history-source alphavantage] \
+  [--fitness option_car_target_soft30] [--workers <name>] \
   --walk-forward --wf-defer-last-test --wf-data-end 2025-12-31 \
   --wf-top-n 3 --wf-report-dir reports/option_wf \
   --pass-min-oos-return 0 --pass-max-dd-mult 2.5 --pass-max-oos-dd 35 --pass-min-folds 2 \
   --dry-run
 ```
+
+**Wheel trend / quality genes in the matrix: the DEFAULT (owner 2026-12-04, "option A").** Every matrix job
+with `--screener-gate-store` now also searches `screener_trend_filter` and `screener_quality_filter` {0,1}
+(launcher `--screener-gate-wheel-panel <daily panel>`), and nothing else changes:
+- The weekly gate stays exactly as it was. The universe is the static list (97 names by default, every name a
+  candidate every day, no top-N cut). No other screener gene is searched. Each structure's own price cap
+  (`_OPTION_STRATS[...].screener_gate_base`) is still read at the WEEKLY SCAN's price. **No price-cap
+  semantics change.**
+- The two filters then drop, AT THE DECISION, the names the gate selected that fail them
+  (`screener_gate.WheelGate` via `live_sim.wheel_stage_mask`: the same stages, and the same `wheel_filters`
+  functions, as the daily-panel gate and the live `StockScreener`). Trend uses the finished bars of the screened
+  morning. Quality uses the annual statements filed by the decision instant. No volatility ordering: there is
+  no cut to rank for (refused on this path).
+- The run block stays gate-only (`screener_opt.gate_only`) and gains `wheel_panel` + `wheel_panel_fingerprint`
+  (keys distinct from the panel GATE's, so the run is never mistaken for a daily-panel screen), the two declared
+  ranges and `gene_profile: wheel-gate`. The launch refuses a universe name the panel cannot judge.
+- The panel: `--wheel-panel DIR` on `run_options_matrix.py`.
+  - **Walk-forward: REQUIRED** (refused without it, unless `--no-wheel-genes`). Every fold and resume of a cell
+    must read the same panel, and a machine's newest panel can change between them.
+  - A PLAIN run may omit it: this machine's newest panel is resolved once and printed with its fingerprint.
+  - In both cases the panel is stated on every command (part of the job identity), and **validated at the matrix
+    launch, `--dry-run` included**. It must have the criteria version, be built from the jobs' OHLCV history
+    (`--ohlcv-history-source`, unstated = fmp), and pass the launcher's own panel checks over the run's span (the
+    plain `--start..--end`; a walk-forward's first train start .. its data end, else its last test end). It also
+    needs 200 finished sessions before the start (the trend filter's warm-up). A failure refuses the launch, not a
+    fold mid-chain.
+  - It is masked in walk-forward cell names under `--wf-defer-last-test`, so it is PINNED per phase in the cell's
+    data identity record (name + fingerprint, `guard_data_identity(pinned=, data_end=)`). A different panel under
+    the same data end refuses; phase B (no `--wf-data-end`) may name a new one, recorded with a WARNING and
+    pinned again.
+  - Phase B re-points the stored block at the command's panel (`_data_rebase_from_optimize_args` /
+    `_rebase_run_data`), and re-checks that panel's coverage of the universe (reviewed exclusions count as
+    missing). A test command WITHOUT a panel for a cell trained with one refuses (never a silent keep).
+- A fixed `trend_filter` / `quality_filter` in `--screener-base-json` of a gate-only run is refused, and the
+  message names this route (the genes via `--screener-gate-wheel-panel`).
+- Deploy parity: the export carries the two genes inside `universe.screener_settings` (base + decoded
+  `screener:*` genes), and `live_settings_from_universe` maps them to `screener_trend_filter` /
+  `screener_quality_filter`. A winner with them on deploys with them on.
+- Opt-out: `--no-wheel-genes` restores the command and job names of before 2026-12-04, byte for byte (a dry run
+  compared with origin/dev's driver: identical). Without `--screener-gate-store` the genes cannot ride on a gate:
+  the driver says so and runs without them.
+- Known, unchanged by this: a gate-only run deploys as a live SCREENER over the whole market with the run's
+  settings (the backtest's static 97-name list is not a live setting). That is the deploy gap of every gate-only
+  run, not new here.
+Tests: `tests/test_option_matrix_wheel_gate.py`.
 
 `--start`, `--end` and `--generations` are refused with `--walk-forward` (the chain sets them per
 job); every other option of the driver (profile, store, gates, market conditions, fitness, capital)
@@ -537,8 +587,41 @@ bash tools/option_style_job.sh long s2C none --fitness option_long --estimates-s
   --pass-min-oos-return 0 --pass-max-dd-mult 2.5 --pass-max-oos-dd 35 --pass-min-folds 2
 ```
 
+**Wheel screener genes: ON by default for every style cell (owner 2026-12-04).** Unless told otherwise,
+`tools/option_style_job.sh` (and therefore `tools/grid_option_small_accounts.sh`) adds `--screener-wheel-genes`
+to the optimize command and tags the name `-whl`. The genes are `screener_trend_filter` {0,1},
+`screener_quality_filter` {0,1}, and `volatility_1m` as the last choice of the sort gene, on top of the default
+screener genes of the large band. The flag rides in the recipe, so it is in the cell digest: a cell with the
+genes (`optwf-...-<suffix>-whl-d<digest>`) never resumes one without them.
+- `WHEEL_GENES=0` is the opt-out: the command of before, byte for byte (pinned against the imported reference
+  script); its cell names are the old ones.
+- A fixed screen (`--screen-preset`, in `SCREEN` or the extra args; the chain's jobs 6-7) has no screener genes.
+  Under the default they are SKIPPED for that job, said on stderr (`WHEEL GENES SKIPPED for this job ...`), and the
+  job runs exactly as before. An explicit `WHEEL_GENES=1` with a preset is REFUSED (exit 2), as is any value other
+  than 0/1.
+- Under `--wf-defer-last-test` nothing extra is masked: the switch is search configuration, not data.
+
+Phase A (the next rerun, queued on remote227 after goal2027):
+
+```bash
+bash tools/option_style_job.sh long s2C none --fitness option_long --estimates-source fmp \
+  --walk-forward --wf-defer-last-test --wf-data-end 2025-12-31 \
+  --wf-top-n 3 --wf-report-dir $BA2_HOME/reports/option_style_wf \
+  --pass-min-oos-return 0 --pass-max-dd-mult 2.5 --pass-max-oos-dd 35 --pass-min-folds 2
+```
+
+and the small-accounts chain (jobs 1-5 as cells; jobs 6-7 are skipped in walk-forward mode as before):
+
+```bash
+WF_ARGS="--walk-forward --wf-defer-last-test --wf-data-end 2025-12-31 --wf-top-n 3 --wf-report-dir /home/debian/ba2-grid/option_style_wf --pass-min-oos-return 0 --pass-max-dd-mult 2.5 --pass-max-oos-dd 35 --pass-min-folds 2" \
+  bash tools/grid_option_small_accounts.sh
+```
+
+(Prefix `WHEEL_GENES=0` for the pre-2026-12-04 commands. The matrix gets the trend and quality genes by default
+too; see "Wheel trend / quality genes in the matrix" above.)
+
 Phase B (January 2027, after `_OPTION_HOLDOUT_START` has moved as a reviewed change and the 2026 data
-exists): the same command without `--wf-data-end 2025-12-31`, with the 2026 panel, store and manifests
+exists): the same command (the wheel genes stay on by default) without `--wf-data-end 2025-12-31`, with the 2026 panel, store and manifests
 in the environment (`SCREENER_PANEL`, `SCREENER_STORE`, `MC_OHLCV`, `MC_TA`); keep
 `--wf-defer-last-test`. A walk-forward cell skips the job script's fixed 2020-2025 DGS3MO check; the
 driver checks the cell's real span (through 2026 in phase B). Expect a WARNING naming the new

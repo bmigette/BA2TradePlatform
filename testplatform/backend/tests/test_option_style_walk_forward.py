@@ -657,8 +657,10 @@ def _job_script():
     (["wheel50k_ndx", "s3N50", "/g/b.json", "--seed-check-only"], {"SCREEN": "--screen-preset ndx30"}),
 ])
 def test_plain_style_jobs_emit_byte_identical_commands(tmp_path, args, env_extra):
+    # WHEEL_GENES=0: the wheel screener genes are ON by default since 2026-12-04 (tests/test_option_style_wheel_genes.py);
+    # their opt-out is the command of the imported reference script, byte for byte
     old = _run_script(tmp_path, _original("tools/option_style_job.sh"), args, env_extra, "old.sh")
-    new = _run_script(tmp_path, _job_script(), args, env_extra, "new.sh")
+    new = _run_script(tmp_path, _job_script(), args, {**env_extra, "WHEEL_GENES": "0"}, "new.sh")
     assert new == old and len(new) == 1
     assert new[0][:2] == ["testplatform/ba2test_launcher.py", "optimize"]
 
@@ -682,8 +684,9 @@ def test_walk_forward_mode_hands_a_real_bundle_on_so_the_driver_refuses_it(tmp_p
 
 
 def test_the_recipe_copy_matches_the_style_job_script(tmp_path):
-    """The hand-written ``recipe()`` above is the script's exec line (same flags, same order)."""
-    got = _run_script(tmp_path, _job_script(), ["long10k", "s3L10", "/g/b.json"], {}, "r.sh")[0]
+    """The hand-written ``recipe()`` above is the script's exec line (same flags, same order), with the wheel genes
+    off (WHEEL_GENES=0; their default-on form is pinned in tests/test_option_style_wheel_genes.py)."""
+    got = _run_script(tmp_path, _job_script(), ["long10k", "s3L10", "/g/b.json"], {"WHEEL_GENES": "0"}, "r.sh")[0]
     mine = recipe(bundle="/g/b.json")[1:]
     assert [t for t in got if t.startswith("--")] == [t for t in mine if t.startswith("--")]
 

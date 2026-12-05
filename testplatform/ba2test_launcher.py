@@ -2477,9 +2477,18 @@ def _screener_launch_inputs(args):
     keys, NO genes, no cap band. Refuses (exit) the preset together with a searched cap band or a base JSON (they would
     state the same keys twice), without ``--screener``, and a preset the live simulation could not serve."""
     preset = getattr(args, "screen_preset", None)
+    wheel = bool(getattr(args, "screener_wheel_genes", False))
+    if wheel and not getattr(args, "screener", False):
+        sys.exit("optimize: --screener-wheel-genes needs --screener")
     if not preset:
+        # --screener-wheel-genes: the OPT-IN wheel profile on top of the canonical gene set (a NEW dict; without the
+        # flag the canonical _SCREENER_OPT object itself, i.e. the search space every existing job has).
         return (json.load(open(args.screener_base_json)) if args.screener_base_json else {},
-                _SCREENER_OPT, getattr(args, "screener_cap_band", None))
+                _us.screener_opt_with_wheel_genes(_SCREENER_OPT) if wheel else _SCREENER_OPT,
+                getattr(args, "screener_cap_band", None))
+    if wheel:
+        sys.exit(f"optimize: --screen-preset {preset} has no screener genes; --screener-wheel-genes cannot add any "
+                 f"(put the wheel filters in a base JSON of a searched job, or drop the preset)")
     if preset not in _SCREEN_PRESETS:
         sys.exit(f"optimize: unknown --screen-preset {preset!r}; have {sorted(_SCREEN_PRESETS)}")
     if not getattr(args, "screener", False):
@@ -5233,7 +5242,11 @@ def _screener_gate_opt_block(args, strategy_key: str) -> "dict | None":
     screener_gate_base > --screener-base-json > the --max-stock-price default block.
     """
     store = getattr(args, "screener_gate_store", None)
+    wheel_panel = getattr(args, "screener_gate_wheel_panel", None)
     if not store:
+        if wheel_panel:
+            sys.exit("optimize: --screener-gate-wheel-panel needs --screener-gate-store (the wheel trend / quality "
+                     "genes ride on the gate-only screener)")
         return None
     if getattr(args, "screener", False):
         sys.exit("optimize: --screener-gate-store cannot be combined with --screener "
@@ -5252,6 +5265,14 @@ def _screener_gate_opt_block(args, strategy_key: str) -> "dict | None":
         with open(args.screener_base_json) as _f:
             base.update(json.load(_f))
     base.update(_screener_gate_base_for_strategy(strategy_key))
+    from ba2_providers.screener import metric_store as _msg
+    try:
+        # the weekly store gate cannot apply the wheel filters (2026-12): refuse at launch, not in every trial
+        _msg.refuse_unsupported_store_settings(_msg.normalize_screener_settings(base))
+    except _msg.MetricStoreUnsupportedSetting as _e:
+        sys.exit(f"optimize: --screener-gate-store: {_e}. On a gate-only run the trend / quality filters are searched "
+                 f"GENES read from a daily panel: pass --screener-gate-wheel-panel <panel> (tools/run_options_matrix.py "
+                 f"does by default) instead of fixed values in --screener-base-json")
     if (strategy_key == _STYLE_KEY and "price_max" in base
             and _style_active(strategy_key).get("price_cap_policy") == "none"):
         # ``none`` promises NO price gate (Q3); the blanket --max-stock-price (or a base json)
@@ -5260,13 +5281,75 @@ def _screener_gate_opt_block(args, strategy_key: str) -> "dict | None":
                  f"price gate), but the gate would still cap price at {base['price_max']} from "
                  f"--max-stock-price / --screener-base-json; pass --max-stock-price 0 (and no "
                  f"price_max in the base json), or set price_cap_policy 'group_min'.")
-    return {
+    block = {
         "store": store,
         "base_settings": base,
         "cadence_days": int(args.screener_cadence_days),
         "apply_to_expert_settings": False,
         "gate_only": True,
     }
+    if wheel_panel:
+        try:
+            block.update(_gate_wheel_panel_stamp(wheel_panel))
+        except ValueError as e:
+            sys.exit(f"optimize: {e}")
+    return block
+
+
+#: The genes a gate-only run searches with ``--screener-gate-wheel-panel`` (the option matrix, owner 2026-12-04):
+#: the trend and quality filters only. No ordering (the gate has no cut), no other screener gene (the universe stays
+#: the static list, the price cap the structure's own).
+_GATE_WHEEL_GENES = ("screener_trend_filter", "screener_quality_filter")
+
+
+def _gate_wheel_panel_stamp(panel: str) -> dict:
+    """The block keys of a gate-only run's wheel panel: the path relative to the cache root, its fingerprint (a job
+    never switches panel), the declared {0,1} ranges of the two genes and the provenance tag. Keys distinct from the
+    panel GATE's (``panel`` / ``criteria_version``), so the run stays a weekly-gate, static-universe run."""
+    from ba2_common.config import CACHE_FOLDER
+    from ba2_providers.screener import live_sim as _ls
+    path = os.path.abspath(panel) if os.path.isabs(panel) or os.path.isdir(panel) \
+        else _ls.resolve_panel_path(panel, CACHE_FOLDER)
+    man = _ls.read_manifest(path)
+    if man is None:
+        raise ValueError(f"--screener-gate-wheel-panel {panel!r}: no daily panel manifest at {path}")
+    if man.get("criteria_version") != _ls.CRITERIA_VERSION:
+        raise ValueError(f"--screener-gate-wheel-panel {panel!r} was built with criteria "
+                         f"{man.get('criteria_version')!r}, not {_ls.CRITERIA_VERSION!r}")
+    return {"wheel_panel": _ls.panel_rel(CACHE_FOLDER, path), "wheel_panel_fingerprint": man["panel_fingerprint"],
+            "declared_ranges": {g[len("screener_"):]: {"min": 0, "max": 1} for g in _GATE_WHEEL_GENES},
+            "gene_profile": "wheel-gate"}
+
+
+def _gate_wheel_genes(block: "dict | None") -> dict:
+    """``{screener:<gene>: range}`` the GA searches for a gate-only block with a wheel panel ({} otherwise)."""
+    if not (block and block.get("wheel_panel")):
+        return {}
+    from ba2_providers.screener import universe_superset as _usg
+    return {f"screener:{g}": dict(_usg.WHEEL_SCREENER_GENES[g]) for g in _GATE_WHEEL_GENES}
+
+
+def _gate_wheel_uncovered(block: "dict | None", universe, history_source: str) -> list:
+    """The static-universe names the block's wheel panel cannot judge: not in it, or on its reviewed exclusion list
+    (``excluded_unusable``; ``screener_gate.WheelGate`` refuses both alike). [] without a wheel panel."""
+    if not (block and block.get("wheel_panel")):
+        return []
+    from app.services.backtest import screener_gate as _sgw
+    from ba2_providers.screener import live_sim as _ls
+    pan = _sgw.get_panel(_ls.resolve_panel_path(block["wheel_panel"]), block["wheel_panel_fingerprint"],
+                         history_source=history_source)
+    have = {str(s).upper() for s in pan.symbols} - _sgw.panel_excluded(pan)
+    return [s for s in universe if str(s).upper() not in have]
+
+
+def _check_gate_wheel_coverage(block: "dict | None", universe, history_source: str) -> None:
+    """REFUSE a launch whose static universe holds names the wheel panel cannot judge: with a filter on, every trial
+    would refuse them mid-run (screener_gate.WheelGate)."""
+    missing = _gate_wheel_uncovered(block, universe, history_source)
+    if missing:
+        sys.exit(f"optimize: --screener-gate-wheel-panel: {len(missing)} universe symbols cannot be judged by the "
+                 f"wheel panel (not in it, or on its reviewed exclusion list): {', '.join(missing[:30])}. Rebuild the "
+                 f"panel for them, or --exclude-symbols them.")
 
 
 # DEBIT structures (long premium): OS1/OS4 and their members. The TP band differs by payoff
@@ -7434,6 +7517,10 @@ def _data_rebase_from_optimize_args(tokens) -> dict:
     # grid's) is unchanged.
     if screener and value("--screener-panel"):
         spec["screener_panel"] = value("--screener-panel")
+    # ``gate_wheel_panel``: the daily panel of a GATE-ONLY run's wheel genes (``--screener-gate-wheel-panel``, the option
+    # matrix). Present only when stated, so every other command's spec is unchanged.
+    if not screener and value("--screener-gate-store") and value("--screener-gate-wheel-panel"):
+        spec["gate_wheel_panel"] = value("--screener-gate-wheel-panel")
     return spec
 
 
@@ -7483,6 +7570,31 @@ def _rebase_run_data(backtest_block: dict, spec: dict, command: str = "walk-forw
         if not spec.get("static_universe"):
             raise ValueError(f"{command}: a static-universe run needs the current --universe to be tested on")
         universe = list(spec["static_universe"])
+        # A gate-only block's WHEEL panel (the option matrix's trend / quality genes): the current command's panel, as a
+        # daily-panel screen takes its --screener-panel (phase B tests 2026 on the panel that covers it). The gate store
+        # itself is kept as stored (see above). Without one in the command the stored panel is kept.
+        so = block.get("screener_opt")
+        stored_wheel = isinstance(so, dict) and bool(so.get("wheel_panel"))
+        if spec.get("gate_wheel_panel"):
+            if not stored_wheel:
+                raise ValueError(f"{command}: --screener-gate-wheel-panel given for a run trained without the wheel "
+                                 f"genes")
+            stamp = _gate_wheel_panel_stamp(spec["gate_wheel_panel"])
+            block["screener_opt"] = {**so, "wheel_panel": stamp["wheel_panel"],
+                                     "wheel_panel_fingerprint": stamp["wheel_panel_fingerprint"]}
+        elif stored_wheel:
+            # never a silent keep: the test window (2026 in phase B) may lie outside the stored panel, and the command
+            # is the place that states which data the test reads
+            raise ValueError(f"{command}: the run was trained with the wheel genes on the daily panel "
+                             f"{so['wheel_panel']}; the test command states no --screener-gate-wheel-panel (pass the "
+                             f"panel that covers the test window)")
+        if stored_wheel:
+            from ba2_common.core.ohlcv_history import resolve_job_history_source as _rjhs
+            uncovered = _gate_wheel_uncovered(block["screener_opt"], universe, _rjhs(block))
+            if uncovered:
+                raise ValueError(f"{command}: {len(uncovered)} universe symbols cannot be judged by the wheel panel "
+                                 f"{block['screener_opt']['wheel_panel']} (not in it, or on its reviewed exclusion "
+                                 f"list): {', '.join(uncovered[:30])}")
     # UNION with the stored list, never a replacement: the per-bar screener gate and FactorRanker read
     # ``excluded_instruments`` directly, so dropping a stored exclusion could readmit a symbol.
     excluded = list(block.get("excluded_instruments") or [])
@@ -10783,6 +10895,8 @@ def _cmd_optimize(args) -> int:
             backtest_block["screener_opt"] = _launch.screener_opt
             if getattr(args, "screen_preset", None):
                 backtest_block["screener_opt"]["screen_preset"] = args.screen_preset     # provenance on the run
+            if getattr(args, "screener_wheel_genes", False):
+                backtest_block["screener_opt"]["gene_profile"] = _us.WHEEL_GENE_PROFILE   # provenance on the run
             backtest_block["enabled_instruments"] = _launch.enabled_instruments
             backtest_block["screener_universe_rule"] = _launch.universe_rule
             _uncached_exclusions = list(_launch.uncached_exclusions)
@@ -10812,6 +10926,14 @@ def _cmd_optimize(args) -> int:
                       f"{len(_static) - len(_uncovered)}/{len(_static)} universe symbols; the "
                       f"uncovered {len(_uncovered)} can NEVER enter — rebuild/extend the store "
                       f"(ba2-test build-screener-metrics) for this universe.")
+            # --screener-gate-wheel-panel: the trend / quality genes (the option matrix's default, 2026-12-04)
+            _check_gate_wheel_coverage(_gate_opt, _static, history_source)
+            _wheel_g = _gate_wheel_genes(_gate_opt)
+            if _wheel_g:
+                screener_genes.update(_wheel_g)
+                print(f"optimize: gate-only wheel genes ON: {sorted(_wheel_g)} searched {{0,1}}, read from the daily "
+                      f"panel {_gate_opt['wheel_panel']} ({_gate_opt['wheel_panel_fingerprint']}); the weekly gate's "
+                      f"price cap and the static universe are unchanged")
 
         # Target-anchored variant (S4): the TP-on-target anchoring lives on the Strategy row itself
         # (strat.entry_actions, seeded by _build_strategy_S4 with reference_value=
@@ -13262,12 +13384,28 @@ def main(argv: "list | None" = None) -> int:
     op.add_argument("--screener-universe-allow-uncovered", action="store_true",
                     help="--screener-universe-file: accept (and record) restriction symbols the panel cannot select instead "
                          "of refusing the launch.")
+    op.add_argument("--screener-wheel-genes", action="store_true",
+                    help="--screener: OPT IN to the wheel / cash-secured-put screener genes (2026-12): "
+                         "screener_trend_filter {0,1} (close > SMA50 > SMA200, 126-session return > 0), "
+                         "screener_quality_filter {0,1} (point-in-time annual FCF > 0, revenue growth > 5%%, net margin "
+                         "> 5%%, debt/equity < 1, ROE > 10%%) and 'volatility_1m' as an extra (last) choice of the "
+                         "screener_sort_metric gene. Without it the screener search space is unchanged. A fixed "
+                         "N-session average-volume floor goes in --screener-base-json "
+                         "({\"avg_volume_min\": 2000000, \"avg_volume_days\": 30}). Not with --screen-preset (no genes) "
+                         "nor a bypass expert (its weekly store gate cannot apply them).")
     op.add_argument("--screener-gate-store", default=None,
                     help="GATE-ONLY screener mode: path to the parquet metric store used PURELY "
                          "as a per-bar entry gate — the run universe stays the static "
                          "--universe and no screener:* genes enter the search. Pairs with "
                          "--max-stock-price so the options grid skips underlyings a $20k "
                          "account cannot structure. Cannot be combined with --screener.")
+    op.add_argument("--screener-gate-wheel-panel", default=None,
+                    help="With --screener-gate-store: ALSO search the wheel screener genes screener_trend_filter and "
+                         "screener_quality_filter {0,1} (2026-12; the option matrix's default), read from this DAILY "
+                         "panel (a directory, absolute or under <cache>/screener/daily_panel). The gate's own "
+                         "selection (static universe, each structure's price cap at the weekly scan) is unchanged; "
+                         "the filters drop, at the decision, the names that fail them (live's functions). Stamped on "
+                         "the run (screener_opt.wheel_panel + fingerprint).")
     op.add_argument("--max-stock-price", type=float, default=_MAX_STOCK_PRICE_DEFAULT,
                     help="Max UNDERLYING price admitted by the gate-only screener entry gate "
                          "(default 100 — the $20k-account cap for the options grid). "

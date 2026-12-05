@@ -1350,8 +1350,39 @@ class MarketExpertInterface(ExtendableSettingsInterface):
                 "screener_sort_metric": {
                     "type": "str", "required": False, "default": "market_cap",
                     "description": "Ranking metric for stock selection",
-                    "valid_values": ["market_cap", "volume", "float_shares", "relative_volume", "composite", "price_drop_pct"],
-                    "tooltip": "How to rank and select stocks when more match than the limit. 'composite' uses market_cap * volume * float_shares. 'price_drop_pct' ranks by largest recent price drop first (requires price drop filter or fetches history for all candidates)."
+                    "valid_values": ["market_cap", "volume", "float_shares", "relative_volume", "composite", "price_drop_pct",
+                                     "volatility_1m"],
+                    "tooltip": "How to rank and select stocks when more match than the limit. 'composite' uses market_cap * volume * float_shares. 'price_drop_pct' ranks by largest recent price drop first (requires price drop filter or fetches history for all candidates). 'volatility_1m' ranks by the annualised standard deviation of the last 21 daily returns, highest first (a name with less history ranks last)."
+                },
+                # --- Wheel / cash-secured-put screen (2026-12, ba2_providers.screener.wheel_filters). All OFF by
+                # default: an instance without them screens exactly as before.
+                "screener_avg_volume_min": {
+                    "type": "float", "required": False, "default": 0,
+                    "description": "Min average volume over N days (0 = disabled)",
+                    "tooltip": "Minimum mean daily volume over the last 'Average volume days' FINISHED trading sessions "
+                               "(daily bars). A symbol with fewer finished sessions is dropped. Independent of 'Min avg "
+                               "volume' (20 sessions). Set to 0 to disable."
+                },
+                "screener_avg_volume_days": {
+                    "type": "int", "required": False, "default": 30,
+                    "description": "Average volume days (N)",
+                    "tooltip": "Number of finished trading sessions the 'Min average volume over N days' filter "
+                               "averages (1-250). Only read when that filter is on."
+                },
+                "screener_trend_filter": {
+                    "type": "bool", "required": False, "default": False,
+                    "description": "Keep only uptrends (close > SMA50 > SMA200, 6-month return > 0)",
+                    "tooltip": "When enabled, keeps only stocks whose last finished close is above its 50- and 200-day "
+                               "simple moving averages, whose SMA50 is above its SMA200, and whose 126-session return is "
+                               "positive. Needs 200 finished sessions of history (fewer = dropped)."
+                },
+                "screener_quality_filter": {
+                    "type": "bool", "required": False, "default": False,
+                    "description": "Keep only quality companies (FCF, growth, margin, leverage, ROE)",
+                    "tooltip": "When enabled, keeps only stocks whose latest FILED annual statements show free cash flow "
+                               "> 0, revenue growth > 5% vs the prior year, net margin > 5%, total debt / equity < 1 "
+                               "(negative equity fails) and ROE > 10%. A stock without usable statements is dropped. "
+                               "Reads three statements per candidate from the data vendor."
                 },
                 "screener_weinstein_stage2_only": {
                     "type": "bool", "required": False, "default": False,

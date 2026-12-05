@@ -297,8 +297,8 @@ def test_without_defer_new_manifests_mean_a_new_cell(env):
 def test_under_defer_a_new_gate_store_is_a_new_cell(env):
     """The test re-run does NOT rebase the gate store (it would read the train job's), so its path
     stays in the name even under --wf-defer-last-test."""
-    one = _cell(env, *PHASE_A, "--screener-gate-store", "STORE-A", "--max-stock-price", "0").name
-    two = _cell(env, *PHASE_A, "--screener-gate-store", "STORE-B", "--max-stock-price", "0").name
+    one = _cell(env, *PHASE_A, "--screener-gate-store", "STORE-A", "--no-wheel-genes", "--max-stock-price", "0").name
+    two = _cell(env, *PHASE_A, "--screener-gate-store", "STORE-B", "--no-wheel-genes", "--max-stock-price", "0").name
     assert one != two
 
 
@@ -311,7 +311,7 @@ def test_plain_job_names_are_unchanged_by_the_refactor(env):
     """planned_jobs (plain mode) still yields optm- names; discovery names still digest."""
     ap = M.build_parser()
     M.add_estimates_source_flag(ap)
-    a = M.resolve_args(ap, ["--profile", "discovery", "--screener-gate-store", "S", "--max-stock-price", "0",
+    a = M.resolve_args(ap, ["--profile", "discovery", "--screener-gate-store", "S", "--no-wheel-genes", "--max-stock-price", "0",
                             "--strategies", "O_IC", "--experts", "FMPRating",
                             "--neutral-entry-modes", "hold,low_confidence"])
     names = [n for n, *_ in M.planned_jobs(a, "ba2-test", ["FMPRating"], ["O_IC"], "AAPL")]

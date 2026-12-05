@@ -20,7 +20,7 @@ from ba2_common.core.backtest_context import BacktestContext, ProviderBundle
 from ba2_common.core.models import AnalysisOutput, MarketAnalysis
 from ba2_common.core.knowability import scan_cutoff_date
 from ba2_providers.StockScreener import ScreenerDataError, StockScreener
-from ba2_providers.screener.metric_store import MetricStoreStaleError
+from ba2_providers.screener.metric_store import MetricStoreStaleError, MetricStoreUnsupportedSetting
 from ba2_providers.fmp_common import FMPHermeticViolation
 from ba2_common.core.types import MarketAnalysisStatus, OrderRecommendation, Recommendation
 from ba2_common.logger import get_expert_logger
@@ -489,8 +489,10 @@ class FactorRanker(ExpertDataExportInterface, MarketExpertInterface):
                     f"(store={store}, as_of={day})"
                 )
                 return syms
-            except MetricStoreStaleError:
-                raise  # a window past the store's end must fail loudly, never fall back silently
+            except (MetricStoreStaleError, MetricStoreUnsupportedSetting):
+                # a window past the store's end, or a screener setting the store gate cannot apply (the wheel
+                # filters, 2026-12), must fail loudly, never fall back silently
+                raise
             except Exception as e:
                 self.logger.warning(
                     f"FactorRanker: metric_store universe resolution failed ({e}); "

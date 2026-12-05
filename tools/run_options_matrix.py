@@ -312,8 +312,10 @@ def _gate_passthrough(args) -> list:
     """Extra optimize CLI tokens for the gate-only screener entry gate ([] when unset)."""
     if not args.screener_gate_store:
         return []
+    # the wheel trend / quality genes ride on the gate (resolve_args: default ON, --no-wheel-genes = off)
+    wheel = ["--screener-gate-wheel-panel", args.wheel_panel] if getattr(args, "wheel_panel", None) else []
     return ["--screener-gate-store", args.screener_gate_store,
-            "--max-stock-price", str(args.max_stock_price)]
+            "--max-stock-price", str(args.max_stock_price), *wheel]
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -525,6 +527,15 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--max-stock-price", type=float, default=100.0,
                     help="Max underlying price for the gate-only entry gate (default 100 — the "
                          "$20k-account cap). 0 disables the price filter.")
+    ap.add_argument("--wheel-panel", default=None, metavar="DIR",
+                    help="DEFAULT ON with --screener-gate-store (owner 2026-12-04): every job ALSO searches the wheel "
+                         "screener genes screener_trend_filter and screener_quality_filter {0,1}, read from this daily "
+                         "panel (launcher --screener-gate-wheel-panel). Default: this machine's newest panel under "
+                         "<cache>/screener/daily_panel (resolved once, stated on every command, so part of the job "
+                         "identity; the launcher refuses one built from another OHLCV history). The static universe, "
+                         "the structure's price cap at the weekly scan and every other gene are unchanged.")
+    ap.add_argument("--no-wheel-genes", action="store_true",
+                    help="Opt out of the wheel genes: the exact command (and job names) of before 2026-12-04.")
     add_walk_forward_flags(ap)
     return ap
 
@@ -715,6 +726,80 @@ def _explicit_flags(ap, argv, dests) -> list:
     return ["--" + d.replace("_", "-") for d in dests if getattr(probe, d) is not None]
 
 
+def _resolve_wheel_panel(ap, args) -> None:
+    """``args.wheel_panel``: the daily panel every job's wheel trend / quality genes read (DEFAULT ON, owner 2026-12-04),
+    or None = off. Off with --no-wheel-genes (today's exact command), and off -- SAID, never silently -- without
+    --screener-gate-store (the genes ride on the gate-only screener). On without --wheel-panel: this machine's newest
+    panel, resolved once here so every command states the same one."""
+    if args.no_wheel_genes:
+        if args.wheel_panel:
+            ap.error("--wheel-panel and --no-wheel-genes contradict each other")
+        args.wheel_panel = None
+        return
+    if not args.screener_gate_store:
+        print("run_options_matrix: wheel genes OFF: no --screener-gate-store (the trend / quality genes ride on the "
+              "gate-only screener); the jobs run without them", flush=True)
+        args.wheel_panel = None
+        return
+    import ba2_common.config as _cfg
+    from ba2_providers.screener import live_sim as _ls
+    if not args.wheel_panel:
+        if args.walk_forward:
+            # A cell's name masks the panel (--wf-defer-last-test) and its folds launch / resume over days: the newest
+            # panel of the machine could change between them (a rebuild, another host). One explicit panel per phase.
+            ap.error("--walk-forward with the wheel genes (the default) needs an EXPLICIT --wheel-panel DIR: every fold "
+                     "and resume of a cell must read the same panel, and this machine's newest panel can change "
+                     "between them. Name the panel (the one the style cells use), or pass --no-wheel-genes")
+        args.wheel_panel = _ls.latest_panel(_cfg.CACHE_FOLDER)
+        if not args.wheel_panel:
+            ap.error(f"the wheel genes (default ON) need a daily panel and none exists under "
+                     f"{_ls.panel_root(_cfg.CACHE_FOLDER)}: pass --wheel-panel DIR, or --no-wheel-genes")
+    args.wheel_panel_fingerprint = _validate_wheel_panel(ap, args)
+    print(f"run_options_matrix: wheel genes ON (screener_trend_filter, screener_quality_filter {{0,1}}) from the "
+          f"daily panel {args.wheel_panel} (fingerprint {args.wheel_panel_fingerprint}); --no-wheel-genes for the "
+          f"pre-2026-12 command", flush=True)
+
+
+def _validate_wheel_panel(ap, args) -> str:
+    """REFUSE at the matrix launch (and in --dry-run) a wheel panel no job of this run could use: no manifest, another
+    criteria version, built from another OHLCV history than the jobs run on, or not covering the run's span (the plain
+    --start..--end; a walk-forward's first train start .. its data end, else its last test end) with the launcher's own
+    panel checks (``live_sim.panel_problems``) plus the trend filter's warm-up of 200 finished sessions before the
+    start. Returns the panel's fingerprint."""
+    from datetime import date as _date
+
+    import ba2_common.config as _cfg
+    from ba2_common.core.ohlcv_history_stamp import stored_history_source
+    from ba2_providers.screener import live_sim as _ls
+    from ba2_providers.screener import wheel_filters as _wf
+    panel = args.wheel_panel
+    path = panel if os.path.isdir(panel) else _ls.panel_dir_for(_cfg.CACHE_FOLDER, panel)
+    man = _ls.read_manifest(path)
+    if man is None:
+        ap.error(f"--wheel-panel {panel}: no daily panel manifest at {path}")
+    problems = []
+    if man.get("criteria_version") != _ls.CRITERIA_VERSION:
+        problems.append(f"criteria_version {man.get('criteria_version')!r} != {_ls.CRITERIA_VERSION!r}")
+    job_hist = args.ohlcv_history_source or "fmp"            # the launcher's: an unstated history is the legacy fmp
+    if stored_history_source(man) != job_hist:
+        problems.append(f"built from the {stored_history_source(man)!r} OHLCV history, the jobs run on {job_hist!r} "
+                        f"(--ohlcv-history-source)")
+    if args.walk_forward:
+        start = args.wf_folds[0].train_start
+        end = args.wf_data_end_d or args.wf_folds[-1].test_end
+    else:
+        start, end = _date.fromisoformat(args.start), _date.fromisoformat(args.end)
+    problems += _ls.panel_problems(path, start.isoformat(), end.isoformat())
+    sessions = _ls._sessions_of(path)
+    before = sum(1 for s in sessions if s < start.isoformat())
+    if before < _wf.TREND_MIN_CLOSES:
+        problems.append(f"only {before} panel sessions before the start {start}: the trend filter needs "
+                        f"{_wf.TREND_MIN_CLOSES} finished sessions of warm-up (200-session SMA)")
+    if problems:
+        ap.error(f"--wheel-panel {panel} cannot serve this run ({start}..{end}):\n  - " + "\n  - ".join(problems))
+    return man["panel_fingerprint"]
+
+
 def resolve_args(ap, argv=None):
     args = ap.parse_args(argv)
     # --walk-forward refuses an explicit job window / budget (the chain sets them per job).
@@ -787,6 +872,7 @@ def resolve_args(ap, argv=None):
         ap.error("--start and --end must be ISO dates (YYYY-MM-DD)")
     if start > end:
         ap.error("--start must not be after --end")
+    _resolve_wheel_panel(ap, args)
     # Scope to this option-grid driver, including the equity-entry overlays/control.
     # Do not extend the backend's pure-option rail into unrelated equity optimizations.
     # (Walk-forward: args.end is the chain's span, not a search window; every job of the chain is
@@ -987,7 +1073,9 @@ def _identity_config(tokens: list) -> dict:
 #: precisely these two for a static-universe run). NOT --screener-gate-store: the rebase does not
 #: replace it, so a test would silently read the TRAIN job's gate store; a new gate-store path is
 #: therefore a new cell (refresh the store in place to keep the names).
-_WF_DEFER_MASKED_FLAGS = ("--market-condition-manifest", "--universe")
+#: --screener-gate-wheel-panel (the wheel genes' daily panel, 2026-12) IS masked: the rebase replaces it with the
+#: current command's (``_rebase_run_data``), and panels are fingerprint-named directories (no refresh in place).
+_WF_DEFER_MASKED_FLAGS = ("--market-condition-manifest", "--universe", "--screener-gate-wheel-panel")
 
 
 def wf_spec_tokens(args) -> list:
@@ -1123,9 +1211,11 @@ def _run_walk_forward(ap, args, launcher, experts, strategies, universe) -> int:
           f"{'ON (launcher default)' if args.robust_fitness else 'OFF (--no-robust-fitness)'}"
           " -- scores are NOT comparable across the robustness setting.")
     strict, evolving = matrix_data_identity(args, universe)
+    pinned = matrix_pinned_identity(args)
     for spec in specs:
         guard_data_identity(args.wf_report_dir, spec.name, strict, evolving, write=not args.dry_run,
-                            rename_hint="use a new --name-suffix for a different universe or option source")
+                            rename_hint="use a new --name-suffix for a different universe or option source",
+                            pinned=pinned, data_end=str(args.wf_data_end or "none"))
     if args.dry_run:
         print_wf_dry_run(specs, done)
         return 0
@@ -1188,7 +1278,8 @@ DATA_IDENTITY_FILE = "data_identity.json"
 
 
 def guard_data_identity(report_dir: str, cell: str, strict: dict, evolving: dict, *, write: bool,
-                        rename_hint: str, log=print) -> dict:
+                        rename_hint: str, log=print, pinned: Optional[dict] = None,
+                        data_end: Optional[str] = None) -> dict:
     """Compare this run's data identity with the cell's record; write the record on the first run.
 
     ``strict``: inputs that define the experiment (universe content, market-condition profiles,
@@ -1196,13 +1287,21 @@ def guard_data_identity(report_dir: str, cell: str, strict: dict, evolving: dict
     naming each change. ``evolving``: inputs that legitimately move in phase B (manifests, panel,
     store extended to 2026): a difference from the latest run is a WARNING naming it, and both the
     first-run and the current values are kept (``first``, ``latest``, ``changes``). ``write=False``
-    (dry run) compares without writing. Returns the record."""
+    (dry run) compares without writing. Returns the record.
+
+    ``pinned`` (with ``data_end``, the run's --wf-data-end or "none"): inputs fixed for a PHASE (the matrix wheel
+    genes' daily panel, 2026-12): a difference under the same data end is REFUSED, like ``strict``; once the data end
+    moved (phase B) the new values are recorded with it (a WARNING) and pinned again. Only stored when given, so
+    every record without them is unchanged."""
     import datetime as _dt
     path = os.path.join(report_dir, cell, DATA_IDENTITY_FILE)
     now = _dt.datetime.now(_dt.timezone.utc).isoformat(timespec="seconds")
+    phase = {"data_end": str(data_end), "values": dict(pinned)} if pinned else None
     if not os.path.exists(path):
         doc = {"schema": 1, "first_run": now, "strict": strict, "first": evolving, "latest": evolving,
                "changes": []}
+        if phase:
+            doc["pinned"] = phase
         if write:
             WF, _C = _wf_import()
             WF.atomic_write_text(path, json.dumps(doc, indent=2, sort_keys=True))
@@ -1223,8 +1322,36 @@ def guard_data_identity(report_dir: str, cell: str, strict: dict, evolving: dict
                          f"first run ({doc.get('first_run')}): {shown}. Its name does not carry these values "
                          f"(masked under --wf-defer-last-test), so running on would reuse another experiment's "
                          f"folds; {rename_hint}")
+    stored_phase = doc.get("pinned")
+    pin_write = False
+    if phase or stored_phase:
+        if not (phase and stored_phase):
+            raise SystemExit(f"--walk-forward {cell}: REFUSED: the cell's pinned inputs "
+                             f"{(stored_phase or {}).get('values')!r} vs this run's {(phase or {}).get('values')!r}: one "
+                             f"side has none (a cell run with the wheel genes resumed without them, or the reverse); "
+                             f"{rename_hint}")
+        moved = stored_phase.get("data_end") != phase["data_end"]
+        pdiff = {k: (stored_phase["values"].get(k), phase["values"].get(k))
+                 for k in sorted(set(stored_phase["values"]) | set(phase["values"]))
+                 if stored_phase["values"].get(k) != phase["values"].get(k)}
+        if pdiff and not moved:
+            shown = "; ".join(f"{k}: {a!r} -> {b!r}" for k, (a, b) in pdiff.items())
+            raise SystemExit(f"--walk-forward {cell}: REFUSED: {shown} changed under the same data end "
+                             f"({phase['data_end']}). The cell's folds of one phase must read ONE panel (its name masks "
+                             f"it); pass the panel the cell started with (--wheel-panel), or {rename_hint}")
+        if pdiff or moved:
+            log(f"WARNING [{cell}] pinned inputs re-pinned for data end {phase['data_end']} (was "
+                f"{stored_phase.get('data_end')}): {phase['values']} (phase B reads the new panel; the trained folds "
+                f"keep the one they ran on)." + ("" if write else " Not written (dry run)."))
+            doc["changes"] = list(doc.get("changes") or []) + [
+                {"at": now, "pinned": {"from": stored_phase, "to": phase}}]
+            doc["pinned"] = phase
+            pin_write = True
     changed = {k: (latest.get(k), evolving.get(k)) for k in sorted(set(latest) | set(evolving))
                if latest.get(k) != evolving.get(k)}
+    if pin_write and not changed and write:
+        WF, _C = _wf_import()
+        WF.atomic_write_text(path, json.dumps(doc, indent=2, sort_keys=True))
     if changed:
         shown = "; ".join(f"{k}: {a!r} -> {b!r}" for k, (a, b) in changed.items())
         log(f"WARNING [{cell}] data changed since the cell's last run: {shown}. Expected in phase B (the data "
@@ -1268,6 +1395,17 @@ def matrix_data_identity(args, universe: str) -> tuple:
               "env:BACKTEST_OPTIONS_STORE": os.environ.get("BACKTEST_OPTIONS_STORE")}
     evolving = {"market_condition_manifest": getattr(args, "market_condition_manifest", None)}
     return strict, evolving
+
+
+def matrix_pinned_identity(args) -> dict:
+    """The wheel genes' daily panel (name + fingerprint), PINNED per phase in the cell's data identity record
+    (``guard_data_identity(pinned=, data_end=)``): masked in the cell name under --wf-defer-last-test, so a change
+    under the same data end (a panel rebuilt mid-phase, another host) must refuse; phase B (the data end moved) may
+    read a new one. {} without the genes (every older cell's record is unchanged)."""
+    if not getattr(args, "wheel_panel", None):
+        return {}
+    return {"wheel_panel": os.path.basename(os.path.normpath(args.wheel_panel)),
+            "wheel_panel_fingerprint": args.wheel_panel_fingerprint}
 
 
 def main(argv=None) -> int:

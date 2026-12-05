@@ -11,7 +11,7 @@ import pytest
 _ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", ".."))
 _DRIVER = os.path.join(_ROOT, "tools", "run_options_matrix.py")
 _GRID_ARGV = ["--profile", "discovery", "--start", "2020-01-01", "--end", "2025-12-31",
-              "--screener-gate-store", "/x/metric_store", "--max-stock-price", "0",
+              "--screener-gate-store", "/x/metric_store", "--no-wheel-genes", "--max-stock-price", "0",
               "--early-stop", "8"]
 
 

@@ -278,7 +278,9 @@ def test_ranked_ties_keep_the_vendor_order_like_live_stable_sort():
 
 def test_sort_metric_choices_are_exactly_the_simulated_ones():
     from ba2_providers.screener import universe_superset as us
-    assert tuple(us.SORT_METRIC_CHOICES) == ls.SIMULATED_SORT_METRICS
+    # the default gene (index contract) + the wheel profile's opt-in choice, appended last = everything simulated
+    assert tuple(us.SORT_METRIC_CHOICES) + tuple(us.OPT_IN_SORT_METRIC_CHOICES) == ls.SIMULATED_SORT_METRICS
+    assert us.ALLOWED_SORT_METRIC_CHOICES == ls.SIMULATED_SORT_METRICS
     assert us.SCREENER_OPT["screener_sort_metric"]["choices"] == list(us.SORT_METRIC_CHOICES)
     assert us.SCREENER_OPT["screener_sort_metric"]["choices"][0] == "market_cap"
 

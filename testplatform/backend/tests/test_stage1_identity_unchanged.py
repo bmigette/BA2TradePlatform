@@ -33,7 +33,10 @@ _ARGV = ["--profile", "discovery",
          "--option-size-within-fill-volume", "--experts", "DeterministicScorer",
          "--market-condition-profile", "ohlcv-v1,ta-structure-v1",
          "--market-condition-manifest", "ohlcv-v1=aaaa,ta-structure-v1=bbbb",
-         "--fitness", "option_car_target_soft30", "--name-suffix=-st1fix"]
+         "--fitness", "option_car_target_soft30", "--name-suffix=-st1fix",
+         # the wheel trend / quality genes are the matrix DEFAULT since 2026-12-04: their opt-out must reproduce the
+         # stage-1 names and commands pinned below byte for byte (the default: tests/test_option_matrix_wheel_gate.py)
+         "--no-wheel-genes"]
 
 #: Filled ONCE from the baseline commit and never edited afterwards.
 PINNED: dict = {

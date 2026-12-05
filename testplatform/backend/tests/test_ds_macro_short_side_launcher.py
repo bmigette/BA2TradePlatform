@@ -202,7 +202,7 @@ def _driver():
 
 def _discovery_args(M):
     return M.resolve_args(M.build_parser(), ["--profile", "discovery", "--screener-gate-store",
-                                             "test-store", "--max-stock-price", "0"])
+                                             "test-store", "--no-wheel-genes", "--max-stock-price", "0"])
 
 
 def test_the_driver_reads_the_same_rule_the_launcher_applies():

@@ -44,6 +44,13 @@
 #   SCREEN        the screen (default "--screener-cap-band large": searched screener genes on the large band);
 #                 job 6 passes "--screen-preset ndx30" (a FIXED screen: the 30 largest by market cap, no genes)
 #                 and job 7 "--screen-preset cheap50" (FIXED: the 50 largest priced $10..$50 at each scan)
+#   WHEEL_GENES   unset (DEFAULT, owner 2026-12-04) or 1 = also search the wheel / cash-secured-put screener genes
+#                 (`optimize --screener-wheel-genes`: screener_trend_filter {0,1}, screener_quality_filter {0,1},
+#                 volatility_1m as the last sort choice) and tag the job name -whl; 0 = the command of before
+#                 2026-12-04, byte for byte. A fixed screen (--screen-preset in SCREEN or the extra args) has no genes:
+#                 unset -> the genes are SKIPPED for that job, said on stderr; 1 -> REFUSED (exit 2). Walk-forward: the
+#                 flag rides in the recipe, so it is part of the cell's digest (a cell with the genes never resumes
+#                 one without them)
 # The FMP key is read from the master's test DB (appsetting FMP_API_KEY) into the environment of the job; it is
 # never written to a file, an argument or a log. Needs `refresh_fred_cache.py --check-rate-window` to pass
 # (DGS3MO cached for the window) or the job does not start.
@@ -67,6 +74,26 @@ set -u
 STYLE="$1"; SUFFIX="$2"; BUNDLE="$3"; shift 3
 WF=0                                   # --walk-forward among the extra args: a walk-forward cell (see above)
 for a in "$@"; do [ "$a" = "--walk-forward" ] && { WF=1; break; }; done
+SCREEN="${SCREEN:---screener-cap-band large}"
+WHEEL_ARGS=(); WHEEL_NAME_TAG=""
+PRESET=0
+case " $SCREEN $* " in *" --screen-preset "*|*" --screen-preset="*) PRESET=1 ;; esac
+case "${WHEEL_GENES-default}" in
+  0) ;;
+  1) if [ "$PRESET" = 1 ]; then
+       echo "WHEEL_GENES=1 refused: a fixed screen (--screen-preset) has no screener genes to add the wheel genes" \
+            "to; drop the preset or WHEEL_GENES" >&2; exit 2
+     fi
+     WHEEL_ARGS=(--screener-wheel-genes); WHEEL_NAME_TAG="-whl" ;;
+  default)                             # unset: ON (owner 2026-12-04), except a fixed screen, which has none to search
+     if [ "$PRESET" = 1 ]; then
+       echo "option_style_job.sh: WHEEL GENES SKIPPED for this job: its screen is FIXED (--screen-preset), so there are" \
+            "no screener genes to add them to; the job runs exactly as before (set WHEEL_GENES=0 to silence this)" >&2
+     else
+       WHEEL_ARGS=(--screener-wheel-genes); WHEEL_NAME_TAG="-whl"
+     fi ;;
+  *) echo "WHEEL_GENES must be 0 or 1 (or unset = on), got '${WHEEL_GENES}'" >&2; exit 2 ;;
+esac
 REPO="${REPO:-/home/debian/ba2-grid/repo}"
 cd "$REPO" || exit 1
 PY="${PY:-/opt/ba2worker/ba2-venvs/test/bin/python}"
@@ -97,7 +124,6 @@ MC_OHLCV="${MC_OHLCV:-f0fe573aa4c92ca0f3a6cb88553c085f43b6dfe93b4994ab6c0a8d21e5
 MC_TA="${MC_TA:-e2ff85f617671c4b5ff8fde1e0375ecf7a4424b13ed9a12918c69df7624d1be4}"
 SCREENER_STORE="${SCREENER_STORE:-metric_store_alpaca_20261022}"
 SCREENER_PANEL="${SCREENER_PANEL:-03d21a4a2f176c69}"
-SCREEN="${SCREEN:---screener-cap-band large}"
 UNIVERSE=$(tr -d '\r' < "$UFILE" | sed 's/#.*//; s/[[:space:]]//g' | grep -v '^$' | paste -sd, -)
 # Walk-forward: the driver goes in front of the very command below, the extra args move in front of its '--', and
 # the seed bundle is dropped only when it is the word none (a real bundle reaches the driver, which refuses it).
@@ -113,7 +139,7 @@ exec ${WFRUN[@]+"${WFRUN[@]}"} $PY testplatform/ba2test_launcher.py optimize --e
   --style-config $REPO/tools/option_styles.stage2.json --style "$STYLE" \
   --start 2020-01-02 --end 2025-12-31 --interval 1d \
   --population 200 --generations 30 --initial-capital 20000.0 --run-schedule daily \
-  --name "optm-DeterministicScorer-O_STYLE-$STYLE-$SUFFIX$OPT_NAME_TAG" \
+  --name "optm-DeterministicScorer-O_STYLE-$STYLE-$SUFFIX$OPT_NAME_TAG$WHEEL_NAME_TAG" \
   --parallel 0 --worker "$WORKER" --seed 42 --elitism-percent 10.0 \
   $OPT_STORE_ARGS --option-spread-model pow-2026-09-22 \
   --fitness option_car_target_soft30 --early-stop 5 --early-stop-min-rel 0.01 --mutation-prob 0.3 \
@@ -122,6 +148,6 @@ exec ${WFRUN[@]+"${WFRUN[@]}"} $PY testplatform/ba2test_launcher.py optimize --e
   --market-condition-profile ohlcv-v1,ta-structure-v1 \
   --market-condition-manifest "ohlcv-v1=$MC_OHLCV,ta-structure-v1=$MC_TA" \
   --screener --screener-store $CACHE/screener/$SCREENER_STORE \
-  --screener-panel $CACHE/screener/daily_panel/$SCREENER_PANEL $SCREEN \
+  --screener-panel $CACHE/screener/daily_panel/$SCREENER_PANEL $SCREEN ${WHEEL_ARGS[@]+"${WHEEL_ARGS[@]}"} \
   --screener-universe-file "$UFILE" --screener-cadence-days 7 \
   ${SEED[@]+"${SEED[@]}"} "$@"

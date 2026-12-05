@@ -53,6 +53,7 @@ def _cell_spec(M, store, monkeypatch, universe="AAPL,MSFT"):
     args = M.resolve_args(ap, [
         "--strategies", KIND, "--experts", "DeterministicScorer", "--estimates-source", "fmp",
         "--launcher", LAUNCHER, "--screener-gate-store", store, "--max-stock-price", "0",
+        "--no-wheel-genes",       # a cell trained without the (default, 2026-12-04) wheel genes: its block has no panel
         "--walk-forward", "--wf-defer-last-test", "--wf-report-dir", "unused", "--wf-top-n", "1",
         "--pass-min-oos-return", "0", "--pass-max-dd-mult", "2.5", "--pass-min-folds", "2"])
     return M.wf_cell_specs(args, LAUNCHER, ["DeterministicScorer"], [KIND], universe, SEL)[0]

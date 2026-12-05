@@ -31,7 +31,10 @@ _STRATS = ["O_BULLPS", "O_CSP", "O_LC", "O_IC", "O_WHEEL", "O_STRD"]
 _NAMED = ["O_BULLPS", "O_CSP"]
 _GRID_ARGV = ["--profile", "discovery", "--start", "2020-01-01", "--end", "2025-12-31",
               "--screener-gate-store", "/x/metric_store", "--max-stock-price", "0",
-              "--early-stop", "8"]
+              "--early-stop", "8",
+              # the wheel trend / quality genes are the matrix DEFAULT since 2026-12-04; their opt-out must reproduce
+              # every pinned job of before byte for byte (tests/test_option_matrix_wheel_gate.py pins the default)
+              "--no-wheel-genes"]
 
 
 def _load(name, path):

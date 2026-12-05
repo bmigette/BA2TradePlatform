@@ -99,7 +99,8 @@ class ScreenerDataError(FMPError):
         candidates have none after one re-fetch;
       * the price-drop or Weinstein stage finds no price history for any candidate.
     So an empty list from a live screen means "the filters matched nothing", not "FMP failed".
-    Never raised on the as_of (backtest) path.
+    Not raised on the as_of (backtest) path, with ONE exception: the wheel quality filter raises it on both paths when
+    more than ``SCREENER_DATA_FAILURE_MAX_FRACTION`` of its candidates' statements could not be FETCHED (2026-12).
     """
 
 
@@ -112,6 +113,7 @@ SYMBOL_UNIVERSE_KEY = "screener_symbol_universe"
 
 
 from ba2_providers.screener.symbol_universe import canonical_symbol, parse_symbol_universe  # noqa: E402,F401
+from ba2_providers.screener import wheel_filters as wf  # noqa: E402
 
 
 class StockScreener:
@@ -132,7 +134,11 @@ class StockScreener:
         screener_price_drop_pct    float 15.0 (0 = disabled)
         screener_price_drop_days   int   1
         screener_max_stocks        int   10
-        screener_sort_metric       str   "market_cap"
+        screener_sort_metric       str   "market_cap"  (+ "volatility_1m")
+        screener_avg_volume_min    float 0  (0 = disabled; mean volume of the last N finished sessions)
+        screener_avg_volume_days   int   30 (N, 1-250)
+        screener_trend_filter      0/1   0  (close > SMA50 > SMA200, close > SMA200, 126-session return > 0)
+        screener_quality_filter    0/1   0  (point-in-time annual FCF / growth / margin / debt-equity / ROE)
     """
 
     # Default values for every setting key
@@ -158,7 +164,21 @@ class StockScreener:
         # 'broad' = available-traded UNION delisted, 'sp500' / 'nasdaq' = dated
         # index constituents. Ignored entirely on the live (as_of=None) path.
         "universe_mode": "broad",
+        # The wheel / cash-secured-put screen (2026-12, ``screener.wheel_filters``). ALL OFF: these values ARE
+        # ``deploy_parity.SCREENER_OPTIONAL_OFF_VALUES`` (pinned by a test), so an instance without the keys screens
+        # exactly as before. avg volume over N finished sessions; trend (close > SMA50 > SMA200, 126d return > 0);
+        # point-in-time quality (FCF, revenue growth, net margin, debt/equity, ROE).
+        "screener_avg_volume_min": 0.0,
+        "screener_avg_volume_days": 30,
+        "screener_trend_filter": 0,
+        "screener_quality_filter": 0,
     }
+
+    #: on/off settings read through ``coerce_bool`` (a stored "true"/"1"/True all mean on; garbage raises)
+    _FLAG_KEYS = ("screener_trend_filter", "screener_quality_filter")
+    #: numeric wheel settings read through the ONE strict reader the simulation uses (``wheel_filters``)
+    _STRICT_PARSERS = {"screener_avg_volume_min": wf.parse_avg_volume_min,
+                       "screener_avg_volume_days": wf.parse_avg_volume_days}
 
     # Metrics that can be used for ranking
     _VALID_SORT_METRICS = {
@@ -168,6 +188,7 @@ class StockScreener:
         "relative_volume",
         "composite",
         "price_drop_pct",
+        wf.VOLATILITY_SORT_METRIC,
     }
 
     def __init__(
@@ -208,6 +229,13 @@ class StockScreener:
             raw = settings.get(key)
             if raw is None:
                 self._settings[key] = default
+            elif key in self._FLAG_KEYS:
+                # Strict: an unreadable flag must not silently read as OFF (ValueError names it).
+                self._settings[key] = int(wf._flag(raw, key))
+            elif key in self._STRICT_PARSERS:
+                # Strict, through the backtest's own reader: "2M" or 60.5 must not silently become OFF / 30 days
+                # live while the simulation reads (or refuses) the value. ValueError names the key.
+                self._settings[key] = self._STRICT_PARSERS[key](raw)
             else:
                 # Coerce to the same type as the default
                 try:
@@ -228,6 +256,14 @@ class StockScreener:
                 f"falling back to 'market_cap'"
             )
             self._settings["screener_sort_metric"] = "market_cap"
+        # The wheel criteria (raises ValueError on an impossible avg_volume_days / flag: never a silent default).
+        self._wheel = wf.wheel_settings(self._settings, sort_metric=self._settings["screener_sort_metric"])
+
+    def _identity_filters(self) -> Dict[str, Any]:
+        """The settings that identify a screen for the replay recorder: the wheel keys only when they differ from OFF,
+        so a screen with them off records the SAME identity as before they existed."""
+        off = {f"screener_{k}": v for k, v in wf.WHEEL_OFF_VALUES.items()}
+        return {k: v for k, v in self._settings.items() if not (k in off and v == off[k])}
 
     # ------------------------------------------------------------------
     # Public API
@@ -245,7 +281,7 @@ class StockScreener:
         "screener", "screen",
         identity=lambda a: {
             "as_of": a["self"]._as_of,
-            "filters": a["self"]._settings,
+            "filters": a["self"]._identity_filters(),
         },
     )
     def screen(self) -> Dict[str, Any]:
@@ -410,6 +446,26 @@ class StockScreener:
                 self._report_progress("No candidates in Weinstein Stage 2.", 1.0)
                 return {"results": [], "stats": stats}
 
+        # --- Stage 2.6: N-session average volume / trend filters + the volatility_1m rank key (optional) ---
+        # The SAME functions as the backtest's panel (``screener.wheel_filters``); finished sessions only.
+        ws = self._wheel
+        if ws.bar_stage_runs:
+            self._report_progress(f"Checking trend / average volume for {len(candidates)} candidates...", 0.6)
+            candidates, b_stats = self._apply_wheel_bar_stage(candidates)
+            stats.update(b_stats)
+            if not candidates:
+                self._report_progress("No candidates after the trend / average-volume filters.", 1.0)
+                return {"results": [], "stats": stats}
+
+        # --- Stage 2.7: point-in-time quality filter (optional) ---
+        if ws.quality:
+            self._report_progress(f"Checking fundamentals for {len(candidates)} candidates...", 0.65)
+            candidates, q_stats = self._apply_quality_stage(candidates)
+            stats.update(q_stats)
+            if not candidates:
+                self._report_progress("No candidates after the quality filter.", 1.0)
+                return {"results": [], "stats": stats}
+
         metric = self._settings["screener_sort_metric"]
         max_stocks = self._settings["screener_max_stocks"]
         drop_pct = self._settings["screener_price_drop_pct"]
@@ -554,7 +610,7 @@ class StockScreener:
 
         stages = d["stages"]
         order = ("provider", "float", "relative_volume", "volume_filters", "weinstein",
-                 "price_drop", "final")
+                 "wheel_bars", "quality", "price_drop", "final")
         parts = " -> ".join(f"{k}={stages[k]}" for k in order if k in stages)
         f = d["fmp"]
         logger.info(
@@ -650,6 +706,12 @@ class StockScreener:
             f"drop>={g('screener_price_drop_pct')}/{g('screener_price_drop_days')}d "
             f"max={g('screener_max_stocks')}] -> {picked}"
         )
+        if self._wheel.active:
+            # A SEPARATE line: the LIVE SELECTION line's format is parsed by screener.live_parity (unchanged).
+            ws = self._wheel
+            logger.info(
+                f"StockScreener LIVE WHEEL FILTERS: avg_volume>={ws.avg_volume_min:g}/{ws.avg_volume_days}d "
+                f"trend={int(ws.trend)} quality={int(ws.quality)} sort={g('screener_sort_metric')}")
 
     # ------------------------------------------------------------------
     # Static helpers
@@ -1407,6 +1469,86 @@ class StockScreener:
         return passed, {"weinstein_checked": checked, "weinstein_dropped": dropped,
                         "weinstein_stage2": len(passed)}
 
+    def _apply_wheel_bar_stage(self, candidates: List[Dict[str, Any]]) -> tuple:
+        """The N-session average-volume floor and the trend filter, and the ``volatility_1m`` rank key, from the
+        finished daily bars of the last ``WHEEL_LOOKBACK_DAYS`` calendar days (``wheel_filters``: the functions the
+        backtest panel calls). Annotates every candidate it keeps with ``avg_volume_n`` / ``trend_ok`` /
+        ``volatility_1m`` (None = not asked / not computable).
+
+        LIVE: a total history failure raises (``_require_any_history``); more than
+        ``SCREENER_DATA_FAILURE_MAX_FRACTION`` of the candidates without a single bar in the window raises
+        ``ScreenerDataError`` (never a silently smaller list)."""
+        ws = self._wheel
+        live = self._as_of is None
+        symbols = [(c.get("symbol") or "").upper() for c in candidates]
+        history = self._fetch_history_bulk(symbols, wf.WHEEL_LOOKBACK_DAYS)
+        self._require_any_history(history, symbols, "trend / average-volume")
+        anchor_date = (self._as_of or datetime.now(timezone.utc)).strftime("%Y-%m-%d")
+        crit = []
+        for sym in symbols:
+            closes, vols = wf.bars_window(history.get(sym) or [], anchor_date)
+            crit.append(wf.bar_criteria(closes, vols, ws))
+        keep, st = wf.bar_filter_decisions(crit, ws)
+        if live and symbols and st["wheel_no_bars"] / len(symbols) > SCREENER_DATA_FAILURE_MAX_FRACTION:
+            raise ScreenerDataError(
+                f"StockScreener: no finished daily bar in the {wf.WHEEL_LOOKBACK_DAYS}-day window for "
+                f"{st['wheel_no_bars']}/{len(symbols)} candidates (limit {SCREENER_DATA_FAILURE_MAX_FRACTION:.0%}); "
+                f"FMP history likely failed; refusing to return a silently smaller list.")
+        out = []
+        for c, cr, k in zip(candidates, crit, keep):
+            if not k:
+                continue
+            c["avg_volume_n"] = cr.avg_volume
+            c["trend_ok"] = cr.trend
+            c["volatility_1m"] = cr.volatility
+            out.append(c)
+        self._record_stage("wheel_bars", out)
+        logger.info(
+            f"StockScreener: trend / average-volume stage (avg>={ws.avg_volume_min:g} over {ws.avg_volume_days}d, "
+            f"trend={ws.trend}, volatility rank={ws.sort_volatility}) kept {len(out)}/{len(candidates)}: {st}")
+        return out, st
+
+    def _apply_quality_stage(self, candidates: List[Dict[str, Any]]) -> tuple:
+        """The point-in-time quality filter (``wheel_filters.quality_at`` on the vendor's annual statements visible at
+        the screen instant). A candidate without usable statements is dropped under ``dropped_quality_unavailable``.
+        LIVE: more than ``SCREENER_DATA_FAILURE_MAX_FRACTION`` of the candidates whose statements could not be FETCHED
+        raises ``ScreenerDataError`` -- on the ``as_of`` path TOO (a failed vendor call is never "no fundamentals"). A
+        fetch failure is counted under ``dropped_quality_fetch_failed``, apart from missing statements."""
+        from concurrent.futures import ThreadPoolExecutor
+        t = self._as_of or datetime.now(timezone.utc)
+        symbols = [(c.get("symbol") or "").upper() for c in candidates]
+        fetch_failed: List[str] = []
+
+        def one(sym: str):
+            try:
+                return wf.quality_at(wf.load_statement_rows(sym), t)
+            except FMPError as e:
+                logger.warning(f"StockScreener: statements of {sym} could not be fetched: {redact(e)}")
+                fetch_failed.append(sym)
+                return wf.QualityState("unavailable", wf.FETCH_FAILED)
+
+        with ThreadPoolExecutor(max_workers=4) as executor:
+            futures = [capture_aware_submit(executor, one, s) for s in symbols]
+            states = [f.result() for f in futures]
+        if symbols and len(fetch_failed) / len(symbols) > SCREENER_DATA_FAILURE_MAX_FRACTION:
+            raise ScreenerDataError(
+                f"StockScreener: the statements of {len(fetch_failed)}/{len(symbols)} candidates could not be fetched "
+                f"(limit {SCREENER_DATA_FAILURE_MAX_FRACTION:.0%}); first 8: {fetch_failed[:8]}; refusing to return a "
+                f"silently smaller list.")
+        keep, st = wf.quality_decisions(states)
+        out = [c for c, k in zip(candidates, keep) if k]
+        for c, s in zip(candidates, states):
+            if s.status == "pass":
+                c["quality"] = dict(s.metrics)
+        reasons: Dict[str, int] = {}
+        for s in states:
+            if s.status != "pass":
+                reasons[s.reason] = reasons.get(s.reason, 0) + 1
+        self._record_stage("quality", out)
+        logger.info(f"StockScreener: quality stage kept {len(out)}/{len(candidates)} (as of {t}): {st}; "
+                    f"reasons {dict(sorted(reasons.items()))}")
+        return out, st
+
     def _rank(
         self, candidates: List[Dict[str, Any]]
     ) -> List[Dict[str, Any]]:
@@ -1434,6 +1576,10 @@ class StockScreener:
         elif metric == "price_drop_pct":
             def sort_key(c: Dict[str, Any]) -> float:
                 return c.get("price_drop_pct") or 0
+        elif metric == wf.VOLATILITY_SORT_METRIC:
+            def sort_key(c: Dict[str, Any]) -> float:
+                # written by the bar stage on every survivor; a name without 22 closes ranks last
+                return wf.volatility_sort_key(c["volatility_1m"])
         else:
             def sort_key(c: Dict[str, Any]) -> float:
                 val = c.get(metric)

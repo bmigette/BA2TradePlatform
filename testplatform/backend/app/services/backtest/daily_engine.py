@@ -231,7 +231,7 @@ class _BacktestProviderBundle(LiveProviderBundle):
 def _screened_symbols_for_bar(
     screener_runtime: Optional[Dict[str, Any]], as_of_dt: datetime,
     cache: Optional[Dict[str, List[str]]],
-    *, intraday: bool, gate: Optional[Any] = None,
+    *, intraday: bool, gate: Optional[Any] = None, wheel: Optional[Any] = None,
 ) -> Optional[List[str]]:
     """The dynamic per-day universe of symbols ALLOWED TO ENTER on this bar.
 
@@ -283,13 +283,20 @@ def _screened_symbols_for_bar(
         return []
     # SAME read-side staleness rule as every other store reader (one helper, no divergence).
     ms.check_scan_freshness(as_of_dt.strftime("%Y-%m-%d"), days[-1], days)
+    settings = screener_runtime["settings"]
+    if wheel is not None:
+        # GATE-ONLY + wheel panel (the option matrix): the store gate selects on everything BUT the wheel keys (its
+        # own selection unchanged), then ``wheel`` (screener_gate.WheelGate) drops the names failing the filters at
+        # the decision. Without a wheel gate the keys stay in and the store gate REFUSES them (never ignores them).
+        from ba2_providers.screener.wheel_filters import WHEEL_KEYS
+        settings = {k: v for k, v in settings.items() if k not in WHEEL_KEYS}
     if cache is not None and day in cache:
-        return cache[day]
-    syms = ms.screen_universe_for_day(df, day, screener_runtime["settings"],
-                                      screener_runtime.get("excluded_symbols"))
-    if cache is not None:
-        cache[day] = syms
-    return syms
+        syms = cache[day]
+    else:
+        syms = ms.screen_universe_for_day(df, day, settings, screener_runtime.get("excluded_symbols"))
+        if cache is not None:
+            cache[day] = syms
+    return wheel.filter(syms, as_of_dt) if wheel is not None else syms
 
 
 def _to_dt(d: Any) -> datetime:
@@ -594,6 +601,12 @@ class DailyBacktestEngine:
             from app.services.backtest.screener_gate import PanelGate
             self._screen_gate = PanelGate(self._screener_runtime, price_source, intraday=price_source.is_intraday,
                                           history_source=resolve_job_history_source(config))
+        # GATE-ONLY wheel filters (the option matrix): built once per run when the runtime carries a wheel panel.
+        self._wheel_gate = None
+        if self._screener_runtime and self._screener_runtime.get("wheel_panel"):
+            from app.services.backtest.screener_gate import WheelGate
+            self._wheel_gate = WheelGate(self._screener_runtime, intraday=price_source.is_intraday,
+                                         history_source=resolve_job_history_source(config))
         if self._screener_runtime and self._screener_runtime.get("store"):
             # the legacy weekly gate, the ATR cache and the bypass experts read the metric store: it must come
             # from the job's OHLCV history (also under the panel gate, which still carries a store)
@@ -1175,7 +1188,8 @@ class DailyBacktestEngine:
         if self._screener_runtime:
             allowed = _screened_symbols_for_bar(
                 self._screener_runtime, as_of_dt, self._screened_cache,
-                intraday=self.price.is_intraday, gate=getattr(self, "_screen_gate", None))
+                intraday=self.price.is_intraday, gate=getattr(self, "_screen_gate", None),
+                wheel=getattr(self, "_wheel_gate", None))
             if allowed is not None:
                 if self._su_mode:
                     self._note_screener_selection(allowed, as_of_dt)
