@@ -7,10 +7,11 @@ each fold's picks through the same path as every walk-forward: ``run_walk_forwar
 member's entry/exit genes (its toggle and structure share included), the shared option-selection
 weights (``optsel``), the market-condition gates of BOTH stage-2 profiles and the SPY regime gates
 (``cond:`` genes the launcher adds when ``--market-condition-profile`` / ``--benchmark-regime-gates``
-are on), and the run-level screener genes. Re-runs have dropped genes before (the ``optsel`` weights
+are on; with the iv-v1 profile of an Alpha Vantage style job too, tools/option_style_job.sh IV_GATES), and the
+run-level screener genes. Re-runs have dropped genes before (the ``optsel`` weights
 until 2026-10-13, stored row pins over the genome), so this pins, for the stage-2 style ``long10k``
-built by the launcher with both market-condition profiles and the SPY gates on, and EVERY searched gene
-off its default:
+built by the launcher with both market-condition profiles (and again with iv-v1 added) and the SPY gates on,
+and EVERY searched gene off its default:
 
 * the out-of-sample trial config is the one the GA builds for that genome on the test window;
 * every searched gene moves that trial config (none is dropped on the way);
@@ -39,6 +40,8 @@ if _TOOLS not in sys.path:
 STYLES = os.path.join(_TOOLS, "option_styles.stage2.json")
 STYLE = "long10k"
 PROFILES = ["ohlcv-v1", "ta-structure-v1"]
+#: an Alpha Vantage style job's profiles (option_style_job.sh, IV gates on: owner 2026-11-15)
+PROFILES_IV = PROFILES + ["iv-v1"]
 TRAIN = ("2020-01-02", "2023-12-29")
 TEST = (D("2024-01-01"), D("2024-06-28"))
 _RANDOM_KEYS = ("backtest_id", "name", "persist_trading_db", "ga_fitness")
@@ -57,8 +60,9 @@ def _alt(spec, value):
     return spec["min"] if value != spec["min"] else spec["max"]
 
 
-@pytest.fixture
-def world(monkeypatch):
+@pytest.fixture(params=[PROFILES, PROFILES_IV], ids=["mc", "mc+iv"])
+def world(monkeypatch, request):
+    profiles = list(request.param)
     import app.models  # noqa: F401
     from app.models.database import Base, SessionLocal, engine
     from app.models.strategy_optimization import StrategyOptimization
@@ -74,7 +78,7 @@ def world(monkeypatch):
     L = runner.launcher_module()            # the launcher the driver really uses
     # what --style-config/--style, --market-condition-profile and --benchmark-regime-gates set at launch
     monkeypatch.setattr(L, "_STYLE_ACTIVE", L._load_style_spec(STYLES, STYLE))
-    monkeypatch.setattr(L, "_MARKET_CONDITION_PROFILES", list(PROFILES))
+    monkeypatch.setattr(L, "_MARKET_CONDITION_PROFILES", list(profiles))
     monkeypatch.setattr(L, "_BENCHMARK_REGIME_GATES", True)
     monkeypatch.setattr(sync_client, "push_backtest", lambda bt, db: None)
     seen, built_with = [], []
@@ -111,7 +115,7 @@ def world(monkeypatch):
     block = dict(_backtest_cfg(built, "DeterministicScorer"), start_date=TRAIN[0], end_date=TRAIN[1],
                  labels=["optwf-style-test"], estimates_source="fmp",
                  screener_opt={"store": "S", "base_settings": {"market_cap_min": 1e10}},
-                 market_condition_profiles=list(PROFILES))
+                 market_condition_profiles=list(profiles))
     name = f"optwf-test-O_STYLE-{STYLE}-{uuid.uuid4().hex[:8]}-wf1"     # one row per name: the DB is shared
     db = SessionLocal()
     try:
@@ -127,7 +131,7 @@ def world(monkeypatch):
         opt_id = opt.id
     finally:
         db.close()
-    return SimpleNamespace(L=L, runner=runner, seen=seen, built_with=built_with, genome=genome, space=space,
+    return SimpleNamespace(profiles=profiles, L=L, runner=runner, seen=seen, built_with=built_with, genome=genome, space=space,
                            screener=screener, block=block, name=name, opt_id=opt_id, hoisted=hoisted,
                            real_build=real_build)
 
@@ -159,6 +163,8 @@ def test_the_style_genome_is_wide_and_off_default(world):
     assert len({k.split(":")[1].split("-")[0] for k in g if k.startswith("entry:")}) > 1   # several members
     assert sum(1 for k in g if k.startswith("cond:")) > 100                            # + MC and SPY gates
     assert set(world.screener) <= set(g)
+    iv = [k for k in g if "-market-ivrv:" in k or "-market-ivterm:" in k]
+    assert bool(iv) == ("iv-v1" in world.profiles)                                     # the IV gates, when on
     assert _strip(_ga_trial(world, g)) != _strip(_ga_trial(world, {}))
 
 

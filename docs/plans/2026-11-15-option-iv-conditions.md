@@ -568,3 +568,9 @@ lists them in. Profile `none` and the two existing profiles emit exactly what th
 contract and was not extended. A job that uses the gene together with iv leaves is refused. Jobs
 without iv leaves are unaffected, because the coverage guard now checks only the profiles a strategy
 reads.
+
+**Option style jobs** (`tools/option_style_job.sh`, 2026-12): an `OPTION_HISTORY_SOURCE=alphavantage` job runs
+`--market-condition-profile ohlcv-v1,ta-structure-v1,iv-v1` with the iv-v1 digest pinned in the script per universe
+file (`IV_MANIFEST` overrides it) and the name tag `-iv`; `IV_GATES=0` is the command of before. While a pin is the
+placeholder `PENDING_IV_V1_BUILD` the job refuses (exit 2). ThetaData jobs are unchanged. The build, verify and
+prepare-host commands for the two chain universes are in the header of `tools/grid_option_small_accounts.sh`.

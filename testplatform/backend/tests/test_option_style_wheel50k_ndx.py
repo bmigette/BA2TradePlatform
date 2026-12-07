@@ -339,14 +339,18 @@ def test_every_chain_job_reads_the_av_store_and_names_it(tmp_path):
     for n, (env, argv) in enumerate(jobs):
         env = {k: repl.get(v, v) for k, v in env.items()}
         argv = [a.replace("$B/", "") for a in argv]
-        rc, got, store, err = _run_job_script(tmp_path / str(n), argv, {"OPTION_HISTORY_SOURCE": "alphavantage", **env})
+        rc, got, store, err = _run_job_script(tmp_path / str(n), argv, {"OPTION_HISTORY_SOURCE": "alphavantage",
+                                                                         "IV_MANIFEST": "c" * 64, **env})
         assert rc == 0, (argv[:2], err)
         assert store == "alphavantage", argv[:2]
         assert [t for t in got if "thetadata" in t] == [], argv[:2]
         assert _last(got, "--options-store") == "alphavantage" and _last(got, "--option-history-source") == "alphavantage"
         whl = "" if "--screen-preset" in env.get("SCREEN", "") else "-whl"
-        assert _last(got, "--name") == f"optm-DeterministicScorer-O_STYLE-{argv[0]}-{argv[1]}-optalphavantage{whl}"
+        assert _last(got, "--name") == f"optm-DeterministicScorer-O_STYLE-{argv[0]}-{argv[1]}-optalphavantage{whl}-iv"
         assert ("--screener-wheel-genes" in got) == (whl == "-whl"), argv[:2]
+        # the AV store's iv-v1 gates (tests/test_option_style_iv_gates.py), on in every chain job
+        assert _last(got, "--market-condition-profile") == "ohlcv-v1,ta-structure-v1,iv-v1", argv[:2]
+        assert _last(got, "--market-condition-manifest").endswith(",iv-v1=" + "c" * 64), argv[:2]
         assert _last(got, "--option-spread-model") == "pow-2026-09-22"
 
 

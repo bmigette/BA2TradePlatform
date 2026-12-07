@@ -9,7 +9,8 @@
 #   seed 42, fitness option_car_target_soft30, the ThetaData options store (OPTION_HISTORY_SOURCE below) with the
 #   pow-2026-09-22 spread model,
 #   Alpaca OHLCV history, SPY regime gates, the screener's LARGE band restricted (backtest only) to the
-#   tools/options_universe_stage2.txt names, both market-condition profiles on the pinned digests below,
+#   tools/options_universe_stage2.txt names, both market-condition profiles on the pinned digests below (and, on the
+#   Alpha Vantage store, the iv-v1 profile too: IV_GATES below),
 #   trials on one remote worker (--parallel 0), generation 0 seeded from <seed bundle>.
 # Extra args go LAST, so they override the defaults above (argparse keeps the last value):
 #   --fitness option_long --estimates-source fmp                 job C (style long)
@@ -51,6 +52,19 @@
 #                 unset -> the genes are SKIPPED for that job, said on stderr; 1 -> REFUSED (exit 2). Walk-forward: the
 #                 flag rides in the recipe, so it is part of the cell's digest (a cell with the genes never resumes
 #                 one without them)
+#   IV_GATES      the implied-volatility gates (profile iv-v1, docs/plans/2026-11-15-option-iv-conditions.md; owner
+#                 2026-11-15: IV30/RV20 and IV30/IV60 searchable in the option reruns, which read the Alpha Vantage
+#                 store). Unset (DEFAULT) or 1 on an OPTION_HISTORY_SOURCE=alphavantage job = the market-condition
+#                 profiles become ohlcv-v1,ta-structure-v1,iv-v1 with the iv-v1 manifest pinned next to the other two
+#                 and the name tagged -iv; 0 = the command of before, byte for byte. A thetadata job has no AV-built
+#                 snapshot: unset -> nothing changes; 1 -> REFUSED (exit 2). Walk-forward: the profile and the manifest
+#                 ride in the recipe into every fold and out-of-sample re-run (the profile is part of the cell digest;
+#                 the manifest is masked under --wf-defer-last-test, so phase B passes its 2026 build like MC_OHLCV).
+#   IV_MANIFEST   the iv-v1 manifest digest (64 hex). Default: the digest pinned below for the universe file
+#                 (options_universe_stage2.txt or options_universe_nasdaq.txt; any other UFILE must set it). While a
+#                 pinned digest is still the placeholder PENDING_IV_V1_BUILD (the AV iv-v1 snapshot is not built yet;
+#                 build/verify/prepare-host commands: tools/grid_option_small_accounts.sh, "IV GATES"), an
+#                 alphavantage job with IV gates on is REFUSED (exit 2) rather than launched without them.
 # The FMP key is read from the master's test DB (appsetting FMP_API_KEY) into the environment of the job; it is
 # never written to a file, an argument or a log. Needs `refresh_fred_cache.py --check-rate-window` to pass
 # (DGS3MO cached for the window) or the job does not start.
@@ -124,6 +138,44 @@ MC_OHLCV="${MC_OHLCV:-f0fe573aa4c92ca0f3a6cb88553c085f43b6dfe93b4994ab6c0a8d21e5
 MC_TA="${MC_TA:-e2ff85f617671c4b5ff8fde1e0375ecf7a4424b13ed9a12918c69df7624d1be4}"
 SCREENER_STORE="${SCREENER_STORE:-metric_store_alpaca_20261022}"
 SCREENER_PANEL="${SCREENER_PANEL:-03d21a4a2f176c69}"
+# The iv-v1 snapshot per universe file, built on the Alpha Vantage store over 2020-01-02..2025-12-31 (see IV_GATES).
+IV_PENDING=PENDING_IV_V1_BUILD
+case "$(basename "$UFILE")" in
+  options_universe_stage2.txt) IV_PINNED=PENDING_IV_V1_BUILD ;;
+  options_universe_nasdaq.txt) IV_PINNED=PENDING_IV_V1_BUILD ;;
+  *)                           IV_PINNED="" ;;
+esac
+IV_PROFILE=""; IV_MANIFEST_ARG=""; IV_NAME_TAG=""
+case "${IV_GATES-default}" in
+  0) ;;
+  1|default)
+     if [ "$OPTION_HISTORY_SOURCE" = alphavantage ]; then
+       IV_MANIFEST="${IV_MANIFEST:-$IV_PINNED}"
+       if [ -z "$IV_MANIFEST" ]; then
+         echo "option_style_job.sh: IV GATES REFUSED: no iv-v1 manifest is pinned for the universe file $UFILE;" \
+              "set IV_MANIFEST=<digest> (built on the Alpha Vantage store over this list), or IV_GATES=0 for the" \
+              "job without IV gates" >&2; exit 2
+       fi
+       if [ "$IV_MANIFEST" = "$IV_PENDING" ]; then
+         echo "option_style_job.sh: IV GATES REFUSED: the iv-v1 manifest for $(basename "$UFILE") is not built yet" \
+              "($IV_PENDING): build it on the Alpha Vantage store (tools/grid_option_small_accounts.sh, IV GATES)," \
+              "then pin its digest here or pass IV_MANIFEST=<digest>; IV_GATES=0 runs the job without IV gates" >&2
+         exit 2
+       fi
+       case "$IV_MANIFEST" in
+         *[!0-9a-f]*) echo "option_style_job.sh: IV GATES REFUSED: IV_MANIFEST must be a 64-hex digest, got" \
+                           "'$IV_MANIFEST'" >&2; exit 2 ;;
+       esac
+       [ "${#IV_MANIFEST}" = 64 ] || { echo "option_style_job.sh: IV GATES REFUSED: IV_MANIFEST must be a 64-hex" \
+                                            "digest, got '$IV_MANIFEST'" >&2; exit 2; }
+       IV_PROFILE=",iv-v1"; IV_MANIFEST_ARG=",iv-v1=$IV_MANIFEST"; IV_NAME_TAG="-iv"
+     elif [ "${IV_GATES-default}" = 1 ]; then
+       echo "IV_GATES=1 refused: the iv-v1 gates are built on the Alpha Vantage store (owner 2026-11-15), and this" \
+            "job reads OPTION_HISTORY_SOURCE=$OPTION_HISTORY_SOURCE; set OPTION_HISTORY_SOURCE=alphavantage or drop" \
+            "IV_GATES" >&2; exit 2
+     fi ;;
+  *) echo "IV_GATES must be 0 or 1 (or unset = on for an alphavantage job), got '${IV_GATES}'" >&2; exit 2 ;;
+esac
 UNIVERSE=$(tr -d '\r' < "$UFILE" | sed 's/#.*//; s/[[:space:]]//g' | grep -v '^$' | paste -sd, -)
 # Walk-forward: the driver goes in front of the very command below, the extra args move in front of its '--', and
 # the seed bundle is dropped only when it is the word none (a real bundle reaches the driver, which refuses it).
@@ -139,14 +191,14 @@ exec ${WFRUN[@]+"${WFRUN[@]}"} $PY testplatform/ba2test_launcher.py optimize --e
   --style-config $REPO/tools/option_styles.stage2.json --style "$STYLE" \
   --start 2020-01-02 --end 2025-12-31 --interval 1d \
   --population 200 --generations 30 --initial-capital 20000.0 --run-schedule daily \
-  --name "optm-DeterministicScorer-O_STYLE-$STYLE-$SUFFIX$OPT_NAME_TAG$WHEEL_NAME_TAG" \
+  --name "optm-DeterministicScorer-O_STYLE-$STYLE-$SUFFIX$OPT_NAME_TAG$WHEEL_NAME_TAG$IV_NAME_TAG" \
   --parallel 0 --worker "$WORKER" --seed 42 --elitism-percent 10.0 \
   $OPT_STORE_ARGS --option-spread-model pow-2026-09-22 \
   --fitness option_car_target_soft30 --early-stop 5 --early-stop-min-rel 0.01 --mutation-prob 0.3 \
   --ohlcv-history-source alpaca --profit-cap-pct 2000.0 --profit-share-cap-pct 25.0 \
   --option-size-within-fill-volume --equity-cap 20000 --benchmark-regime-gates \
-  --market-condition-profile ohlcv-v1,ta-structure-v1 \
-  --market-condition-manifest "ohlcv-v1=$MC_OHLCV,ta-structure-v1=$MC_TA" \
+  --market-condition-profile ohlcv-v1,ta-structure-v1$IV_PROFILE \
+  --market-condition-manifest "ohlcv-v1=$MC_OHLCV,ta-structure-v1=$MC_TA$IV_MANIFEST_ARG" \
   --screener --screener-store $CACHE/screener/$SCREENER_STORE \
   --screener-panel $CACHE/screener/daily_panel/$SCREENER_PANEL $SCREEN ${WHEEL_ARGS[@]+"${WHEEL_ARGS[@]}"} \
   --screener-universe-file "$UFILE" --screener-cadence-days 7 \

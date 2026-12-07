@@ -261,7 +261,7 @@ def test_the_job_script_emits_the_job7_command(tmp_path):
     rc, argv, store, err = _run_job_script(
         tmp_path, ["cheap10k", "s3W10", "b.json", "--estimates-source", "fmp", "--initial-capital", "10000",
                    "--equity-cap", "10000"],
-        {"SCREEN": "--screen-preset cheap50", "OPTION_HISTORY_SOURCE": "alphavantage"})
+        {"SCREEN": "--screen-preset cheap50", "OPTION_HISTORY_SOURCE": "alphavantage", "IV_MANIFEST": "c" * 64})
     assert rc == 0, err
     assert _last(argv, "--screen-preset") == "cheap50" and "--screener-cap-band" not in argv
     assert _last(argv, "--screener-universe-file").endswith("tools/options_universe_stage2.txt")
@@ -270,7 +270,9 @@ def test_the_job_script_emits_the_job7_command(tmp_path):
     assert _last(argv, "--fitness") == "option_car_target_soft30" and _last(argv, "--estimates-source") == "fmp"
     assert _last(argv, "--style") == "cheap10k" and _last(argv, "--seed-population") == "b.json"
     assert store == "alphavantage" and _last(argv, "--options-store") == "alphavantage"
-    assert _last(argv, "--name") == "optm-DeterministicScorer-O_STYLE-cheap10k-s3W10-optalphavantage"
+    # the AV store's iv-v1 gates are on by default (tests/test_option_style_iv_gates.py); a fixed screen: no -whl
+    assert _last(argv, "--name") == "optm-DeterministicScorer-O_STYLE-cheap10k-s3W10-optalphavantage-iv"
+    assert _last(argv, "--market-condition-profile") == "ohlcv-v1,ta-structure-v1,iv-v1"
 
 
 # ------------------------------------------------------------ the seed policy

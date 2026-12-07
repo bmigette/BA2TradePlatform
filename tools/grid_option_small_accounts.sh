@@ -105,6 +105,40 @@
 # AV_END=2026-12-31 so the Alpha Vantage completeness check covers the 2026 test year, and the 2026 panel and
 # manifests in the job environment (SCREENER_PANEL, MC_OHLCV, MC_TA, SCREENER_STORE).
 # Without WF_ARGS the chain is exactly the plain one (same commands, byte for byte).
+#
+# IV GATES (owner 2026-11-15; docs/plans/2026-11-15-option-iv-conditions.md): every job of this chain reads the AV
+# store, so option_style_job.sh adds the iv-v1 profile (IV30/RV20 and IV30/IV60 gates, searched per member) with the
+# iv-v1 manifest pinned there per universe file, and tags the names -iv. Until those pins are real digests (the
+# placeholder PENDING_IV_V1_BUILD) EVERY job REFUSES (exit 2; in walk-forward mode its preflight records the refusal),
+# rather than running without the gates. IV_GATES=0 in the chain's environment runs the chain as before, byte for
+# byte. IV_MANIFEST=<digest> in the chain's environment overrides the pin of EVERY job (job 6's NASDAQ list
+# included): use it only where all launched jobs read one list (the walk-forward chain: jobs 1-5, the stage-2 list).
+# Build the snapshot on the machine holding the COMPLETE AV store (checklist 3), from the repo root with the test venv,
+# per universe (the plan reads the AV tree read-only; iv-v1 refuses --gap-fill; ~1.5-2 h per 800 names, one builder):
+#   python tools/warm_market_conditions.py plan --profile iv-v1 --option-source alphavantage \
+#       --universe-file tools/options_universe_stage2.txt --start 2020-01-02 --end 2025-12-31 \
+#       --ohlcv-history-source alpaca --out iv_plan_stage2.json
+#   python tools/warm_market_conditions.py build --plan iv_plan_stage2.json --cache-only --concurrency 1 \
+#       --ohlcv-history-source alpaca --print-digest                      (stdout: the digest; the report on stderr)
+#   python tools/warm_market_conditions.py verify --manifest <stage2 digest> --ohlcv-history-source alpaca
+#   python tools/warm_market_conditions.py plan --profile iv-v1 --option-source alphavantage \
+#       --universe-file tools/options_universe_nasdaq.txt --start 2020-01-02 --end 2025-12-31 \
+#       --ohlcv-history-source alpaca --out iv_plan_nasdaq.json
+#   python tools/warm_market_conditions.py build --plan iv_plan_nasdaq.json --cache-only --concurrency 1 \
+#       --ohlcv-history-source alpaca --print-digest
+#   python tools/warm_market_conditions.py verify --manifest <nasdaq digest> --ohlcv-history-source alpaca
+# (verify also judges chain quality: a symbol whose IV30/IV60 is unknown > 20 sessions running or > 40% of its
+# trading sessions refuses, overridable only by name with --iv-accept-symbols; a name with no chain at all blocks the
+# build unless --allow-exclusions records it. Each such name is an owner decision, not a default.)
+# Pin the two digests in tools/option_style_job.sh (the IV_PINNED lines), commit, then copy the store to the grid host
+# (`ba2-test sync-cache --worker remote227 ...`, checklist 4) and on the grid host's master AND every worker:
+#   python tools/warm_market_conditions.py prepare-host --manifest <stage2 digest> --jobs 4 --ohlcv-history-source alpaca
+#   python tools/warm_market_conditions.py prepare-host --manifest <nasdaq digest> --jobs 4 --ohlcv-history-source alpaca
+# Phase B (walk-forward, 2026 test year): the deferred tests read the CURRENT command's manifests, so build the
+# stage-2 snapshot again with --end 2026-12-31 once the AV store holds every 2026 session (the local store stops
+# around 2026-05-14: download through 2026-12-31 first, AV_END=2026-12-31 checks it) and pass it as IV_MANIFEST next
+# to the 2026 MC_OHLCV / MC_TA. Under --wf-defer-last-test the manifest is masked in the cell name, so phase B
+# resumes phase A's cells; the profile list is not masked (a cell with the gates never resumes one without them).
 REPO="${REPO:-/home/debian/ba2-grid/repo}"
 GRID_DIR="${GRID_DIR:-/home/debian/ba2-grid}"
 JOB="$REPO/tools/option_style_job.sh"

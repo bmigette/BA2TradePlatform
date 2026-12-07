@@ -71,8 +71,13 @@ def test_on_appends_the_flag_and_tags_the_name(tmp_path):
 
 
 def test_on_keeps_the_vendor_tag_before_the_wheel_tag(tmp_path):
-    on = _run_script(tmp_path, _job_script(), ARGS, {"OPTION_HISTORY_SOURCE": "alphavantage"}, "c.sh")[0]
-    assert _name(on).endswith("-optalphavantage-whl")
+    # an AV job also carries the iv-v1 gates by default (tests/test_option_style_iv_gates.py): their tag comes last
+    on = _run_script(tmp_path, _job_script(), ARGS, {"OPTION_HISTORY_SOURCE": "alphavantage", "IV_MANIFEST": "c" * 64},
+                     "c.sh")[0]
+    assert _name(on).endswith("-optalphavantage-whl-iv")
+    off = _run_script(tmp_path, _job_script(), ARGS, {"OPTION_HISTORY_SOURCE": "alphavantage", "IV_GATES": "0"},
+                      "d.sh")[0]
+    assert _name(off).endswith("-optalphavantage-whl")
 
 
 @pytest.mark.parametrize("extra_env,args", [

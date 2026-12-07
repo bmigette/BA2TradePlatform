@@ -727,7 +727,8 @@ def test_plain_style_jobs_emit_byte_identical_commands(tmp_path, args, env_extra
     # WHEEL_GENES=0: the wheel screener genes are ON by default since 2026-12-04 (tests/test_option_style_wheel_genes.py);
     # their opt-out is the command of the imported reference script, byte for byte
     old = _run_script(tmp_path, _original("tools/option_style_job.sh"), args, env_extra, "old.sh")
-    new = _run_script(tmp_path, _job_script(), args, {**env_extra, "WHEEL_GENES": "0"}, "new.sh")
+    # IV_GATES=0: an alphavantage job carries the iv-v1 gates by default (tests/test_option_style_iv_gates.py)
+    new = _run_script(tmp_path, _job_script(), args, {**env_extra, "WHEEL_GENES": "0", "IV_GATES": "0"}, "new.sh")
     assert new == old and len(new) == 1
     assert new[0][:2] == ["testplatform/ba2test_launcher.py", "optimize"]
 
