@@ -75,7 +75,13 @@
 #            --ohlcv-provider AlpacaHistoryOHLCVProvider --interval 1d --start 2020-01-02 --end 2025-12-31 --jobs 4
 #   5. The seed bundles are in $GRID_DIR: build them from the test DB with tools/build_style_seed_bundle.py
 #      (docs/REPRODUCE-BACKTESTS.md 5.7) and upload them (jobL10 jobPstop jobAshare jobC jobBurst jobNdx jobCheap).
-#   6. Every job passes its seed check first (writes nothing), with the chain's environment:
+#   6. Every job passes its seed check first (writes nothing), with the chain's environment -- IV gates ON, as the job
+#      will run (the check assembles the seeds against the job's real gene space, iv-v1 genes included, and reads the
+#      pinned manifests): so run it only AFTER the iv-v1 digests are pinned and prepare-host ran on this host (IV GATES
+#      below). While a pin is PENDING_IV_V1_BUILD the check exits 2 (IV GATES REFUSED), as the job would; IV_GATES=0
+#      checks a different gene space (no iv genes), so it does not stand in for it. The bundles (built from stage-1
+#      sources, which carry no iv gene) need NO rebuild: a seeded member's iv gate starts OFF at its authored threshold
+#      (the policy's own cond:*-market-* fill for jobL10/jobC/jobBurst, the launcher's iv-v1 seed fill for the others).
 #        OPTION_HISTORY_SOURCE=alphavantage bash tools/option_style_job.sh <style> <suffix> <bundle> [the job's extra args] \
 #            --seed-check-only
 #      (job 6 also with its UFILE / SCREEN environment as below; its `--print-universe` dry run with the same arguments
@@ -104,7 +110,9 @@
 # Phase B (January 2027, after _OPTION_HOLDOUT_START moved): the same WF_ARGS without --wf-data-end, with
 # AV_END=2026-12-31 so the Alpha Vantage completeness check covers the 2026 test year, and the 2026 panel and
 # manifests in the job environment (SCREENER_PANEL, MC_OHLCV, MC_TA, SCREENER_STORE).
-# Without WF_ARGS the chain is exactly the plain one (same commands, byte for byte).
+# Without WF_ARGS the chain launches the same job-script commands as the plain chain before WF_ARGS existed (byte for
+# byte); what each job then runs also follows option_style_job.sh's default-on switches (WHEEL_GENES, and IV_GATES on
+# this AV chain): WHEEL_GENES=0 IV_GATES=0 give the optimize commands of before 2026-12-04, byte for byte.
 #
 # IV GATES (owner 2026-11-15; docs/plans/2026-11-15-option-iv-conditions.md): every job of this chain reads the AV
 # store, so option_style_job.sh adds the iv-v1 profile (IV30/RV20 and IV30/IV60 gates, searched per member) with the
@@ -130,6 +138,12 @@
 # (verify also judges chain quality: a symbol whose IV30/IV60 is unknown > 20 sessions running or > 40% of its
 # trading sessions refuses, overridable only by name with --iv-accept-symbols; a name with no chain at all blocks the
 # build unless --allow-exclusions records it. Each such name is an owner decision, not a default.)
+# An acceptance at verify does NOT carry to the jobs: the launcher re-judges chain quality over each run's own window
+# (every walk-forward fold's training window, each deferred test) and refuses unless the optimize command accepts the
+# symbol. Pass the accepted names as IV_QUALITY_ACCEPT=SYM[,SYM...] in the chain's environment (option_style_job.sh ->
+# --iv-quality-accept, carried into every fold and deferred test). A fold window can breach where the whole 2020-2025
+# window passed verify (a run concentrated in fewer sessions), and the walk-forward PREFLIGHT (--dry-run) does not read
+# the snapshot, so it cannot catch that: such a cell stops at that fold's launch with the symbol named.
 # Pin the two digests in tools/option_style_job.sh (the IV_PINNED lines), commit, then copy the store to the grid host
 # (`ba2-test sync-cache --worker remote227 ...`, checklist 4) and on the grid host's master AND every worker:
 #   python tools/warm_market_conditions.py prepare-host --manifest <stage2 digest> --jobs 4 --ohlcv-history-source alpaca

@@ -53,7 +53,7 @@ generation budget; --parallel/--worker(s)/--labels excluded), the CONTENT of the
 (``spec_sha256``, not the --style-config path) and of the --screener-universe-file, the store
 environment, the launcher, the option-only fixed settings and the walk-forward spec. Under
 ``--wf-defer-last-test`` the data values and locations are masked (manifests, universe, screener
-store, daily panel, universe file, BA2_HOME, launcher path): phase B (January, new data) rebuilds
+store, daily panel, universe file, the iv-v1 chain-quality acceptances, BA2_HOME, launcher path): phase B (January, new data) rebuilds
 phase A's names, and its deferred tests read the CURRENT command's manifests, store and panel
 (``ba2test_launcher._rebase_run_data``). The universe restriction stays the train job's recorded one.
 
@@ -90,8 +90,10 @@ SEED_REFUSAL = ("walk-forward style cells are UNSEEDED (owner 2026-11-15): fold 
 #: Values not part of a cell's identity (where it runs or how it is labelled, not what it searches).
 _NOT_IDENTITY = ("--name", "--parallel", "--workers", "--worker", "--labels")
 #: Under --wf-defer-last-test: flags whose value says WHICH data a cell reads (masked in the name).
+#: ``--iv-quality-accept`` names the symbols whose iv-v1 chain-quality breach the data forces the operator to accept
+#: (``option_style_job.sh IV_QUALITY_ACCEPT``): phase B's 2026 snapshot may need another list, like its manifests.
 DEFER_MASKED = ROM._WF_DEFER_MASKED_FLAGS + ("--screener-store", "--screener-panel",
-                                             "--screener-universe-file")
+                                             "--screener-universe-file", "--iv-quality-accept")
 _FAILED: list = []
 
 

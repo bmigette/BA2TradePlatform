@@ -10465,6 +10465,37 @@ def _screener_seed_fill(space: dict, bundle_fill: "dict | None" = None) -> "tupl
     return {**bundle_fill, **seed}, notes
 
 
+def _iv_seed_fill(space: dict, fill: dict) -> dict:
+    """``fill`` + ``{<iv gate gene>: gate OFF / authored threshold}`` for every iv-v1 gate gene of the space that no
+    ``fill`` pattern covers (``from_fill`` takes the first match, so the bundle's own patterns win).
+
+    Needed because no stage-1 seed carries an iv-v1 gene (the profile came later and the sources ran on ThetaData), and
+    ``assemble_individual`` refuses a SEEDED member's gene that neither its contribution nor a fill pattern answers: an
+    ``iv-v1`` style job (``option_style_job.sh``, Alpha Vantage store) would refuse every bundle whose policy has no
+    ``cond:*-market-*`` fill (jobPstop, jobAshare, jobNdx, jobCheap). OFF is exactly the gate the source genome was
+    selected without; the GA moves from there. A space without iv-v1 genes gets ``fill`` back unchanged."""
+    from fnmatch import fnmatch
+
+    from app.services.style_seeding import FILL_AUTHORED
+    from ba2_common.core.market_conditions import PROFILES
+
+    shorts = [f.short for f in PROFILES["iv-v1"].fields if f.searched]
+    added: dict = {}
+    for key, cfg in space.items():
+        if not key.startswith("cond:") or not any(f"-market-{s}:" in key for s in shorts):
+            continue
+        if any(fnmatch(key, pat) for pat in fill):
+            continue
+        if key.endswith(":mode"):
+            if not isinstance(cfg, dict) or "off" not in (cfg.get("choices") or ()):
+                raise SystemExit(f"optimize: seed bundle refused: iv-v1 gene {key!r} has no 'off' choice to seed; "
+                                 f"state it in the bundle's fill")
+            added[key] = "off"
+        else:
+            added[key] = FILL_AUTHORED
+    return {**fill, **added}
+
+
 
 def _assemble_genome_seeds(path: str, strat, space: dict, anchor: str, population: int,
                            expert: str) -> "tuple[list, list]":
@@ -10584,6 +10615,11 @@ def _assemble_seed_population(bundle: dict, strat, space: dict, anchor: str, pop
     opt = GeneticOptimizer(param_ranges=space, population_size=population, n_generations=1,
                            lattice_anchor=anchor)
     seed_fill, fill_notes = _screener_seed_fill(space, bundle.get("fill"))
+    n_fill = len(seed_fill)
+    seed_fill = _iv_seed_fill(space, seed_fill)
+    if len(seed_fill) > n_fill:
+        print(f"optimize: seed iv-v1 fill: {len(seed_fill) - n_fill} iv gate gene(s) the seeds do not carry start OFF "
+              f"(mode) at their authored threshold (value)", flush=True)
     if any(k.startswith("screener:") for k in space):
         print("optimize: seed screener fill (loosest screen of the declared ranges, for genes the seeds do not carry): "
               + json.dumps({k: v for k, v in seed_fill.items() if k.startswith("screener:") and k not in (bundle.get("fill") or {})},

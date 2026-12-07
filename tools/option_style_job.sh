@@ -45,7 +45,7 @@
 #   SCREEN        the screen (default "--screener-cap-band large": searched screener genes on the large band);
 #                 job 6 passes "--screen-preset ndx30" (a FIXED screen: the 30 largest by market cap, no genes)
 #                 and job 7 "--screen-preset cheap50" (FIXED: the 50 largest priced $10..$50 at each scan)
-#   WHEEL_GENES   unset (DEFAULT, owner 2026-12-04) or 1 = also search the wheel / cash-secured-put screener genes
+#   WHEEL_GENES   unset or empty (DEFAULT, owner 2026-12-04) or 1 = also search the wheel / cash-secured-put screener genes
 #                 (`optimize --screener-wheel-genes`: screener_trend_filter {0,1}, screener_quality_filter {0,1},
 #                 volatility_1m as the last sort choice) and tag the job name -whl; 0 = the command of before
 #                 2026-12-04, byte for byte. A fixed screen (--screen-preset in SCREEN or the extra args) has no genes:
@@ -54,17 +54,24 @@
 #                 one without them)
 #   IV_GATES      the implied-volatility gates (profile iv-v1, docs/plans/2026-11-15-option-iv-conditions.md; owner
 #                 2026-11-15: IV30/RV20 and IV30/IV60 searchable in the option reruns, which read the Alpha Vantage
-#                 store). Unset (DEFAULT) or 1 on an OPTION_HISTORY_SOURCE=alphavantage job = the market-condition
+#                 store). Unset or empty (DEFAULT) or 1 on an OPTION_HISTORY_SOURCE=alphavantage job = the market-condition
 #                 profiles become ohlcv-v1,ta-structure-v1,iv-v1 with the iv-v1 manifest pinned next to the other two
 #                 and the name tagged -iv; 0 = the command of before, byte for byte. A thetadata job has no AV-built
 #                 snapshot: unset -> nothing changes; 1 -> REFUSED (exit 2). Walk-forward: the profile and the manifest
 #                 ride in the recipe into every fold and out-of-sample re-run (the profile is part of the cell digest;
 #                 the manifest is masked under --wf-defer-last-test, so phase B passes its 2026 build like MC_OHLCV).
 #   IV_MANIFEST   the iv-v1 manifest digest (64 hex). Default: the digest pinned below for the universe file
-#                 (options_universe_stage2.txt or options_universe_nasdaq.txt; any other UFILE must set it). While a
+#                 (options_universe_stage2.txt, options_universe_nasdaq.txt or options_universe_top100.txt; any other
+#                 UFILE must set it). While a
 #                 pinned digest is still the placeholder PENDING_IV_V1_BUILD (the AV iv-v1 snapshot is not built yet;
 #                 build/verify/prepare-host commands: tools/grid_option_small_accounts.sh, "IV GATES"), an
 #                 alphavantage job with IV gates on is REFUSED (exit 2) rather than launched without them.
+#   IV_QUALITY_ACCEPT  SYM[,SYM...]: symbols whose iv-v1 CHAIN-QUALITY breach the job accepts (`optimize
+#                 --iv-quality-accept`). The launcher re-judges chain quality over EACH run's own window (every
+#                 walk-forward fold's training window and, through the current command, every deferred test), so a
+#                 `warm_market_conditions.py verify --iv-accept-symbols` acceptance does NOT carry over: name the
+#                 same symbols here. Part of the recipe (folds, deferred tests); under --wf-defer-last-test its value
+#                 is masked in the cell name like the manifests. Refused when the job has no iv-v1 gates.
 # The FMP key is read from the master's test DB (appsetting FMP_API_KEY) into the environment of the job; it is
 # never written to a file, an argument or a log. Needs `refresh_fred_cache.py --check-rate-window` to pass
 # (DGS3MO cached for the window) or the job does not start.
@@ -92,7 +99,7 @@ SCREEN="${SCREEN:---screener-cap-band large}"
 WHEEL_ARGS=(); WHEEL_NAME_TAG=""
 PRESET=0
 case " $SCREEN $* " in *" --screen-preset "*|*" --screen-preset="*) PRESET=1 ;; esac
-case "${WHEEL_GENES-default}" in
+case "${WHEEL_GENES:-default}" in
   0) ;;
   1) if [ "$PRESET" = 1 ]; then
        echo "WHEEL_GENES=1 refused: a fixed screen (--screen-preset) has no screener genes to add the wheel genes" \
@@ -143,10 +150,11 @@ IV_PENDING=PENDING_IV_V1_BUILD
 case "$(basename "$UFILE")" in
   options_universe_stage2.txt) IV_PINNED=PENDING_IV_V1_BUILD ;;
   options_universe_nasdaq.txt) IV_PINNED=PENDING_IV_V1_BUILD ;;
+  options_universe_top100.txt) IV_PINNED=PENDING_IV_V1_BUILD ;;
   *)                           IV_PINNED="" ;;
 esac
-IV_PROFILE=""; IV_MANIFEST_ARG=""; IV_NAME_TAG=""
-case "${IV_GATES-default}" in
+IV_PROFILE=""; IV_MANIFEST_ARG=""; IV_NAME_TAG=""; IV_ACCEPT_ARGS=()
+case "${IV_GATES:-default}" in
   0) ;;
   1|default)
      if [ "$OPTION_HISTORY_SOURCE" = alphavantage ]; then
@@ -169,13 +177,22 @@ case "${IV_GATES-default}" in
        [ "${#IV_MANIFEST}" = 64 ] || { echo "option_style_job.sh: IV GATES REFUSED: IV_MANIFEST must be a 64-hex" \
                                             "digest, got '$IV_MANIFEST'" >&2; exit 2; }
        IV_PROFILE=",iv-v1"; IV_MANIFEST_ARG=",iv-v1=$IV_MANIFEST"; IV_NAME_TAG="-iv"
-     elif [ "${IV_GATES-default}" = 1 ]; then
+       if [ -n "${IV_QUALITY_ACCEPT:-}" ]; then
+         case "$IV_QUALITY_ACCEPT" in
+           *[!A-Z0-9.,/-]*|,*|*,|*,,*) echo "option_style_job.sh: IV GATES REFUSED: IV_QUALITY_ACCEPT must be"                 "SYM[,SYM...] (upper case, no spaces), got '$IV_QUALITY_ACCEPT'" >&2; exit 2 ;;
+         esac
+         IV_ACCEPT_ARGS=(--iv-quality-accept "$IV_QUALITY_ACCEPT")
+       fi
+     elif [ "${IV_GATES:-default}" = 1 ]; then
        echo "IV_GATES=1 refused: the iv-v1 gates are built on the Alpha Vantage store (owner 2026-11-15), and this" \
             "job reads OPTION_HISTORY_SOURCE=$OPTION_HISTORY_SOURCE; set OPTION_HISTORY_SOURCE=alphavantage or drop" \
             "IV_GATES" >&2; exit 2
      fi ;;
-  *) echo "IV_GATES must be 0 or 1 (or unset = on for an alphavantage job), got '${IV_GATES}'" >&2; exit 2 ;;
+  *) echo "IV_GATES must be 0 or 1 (or unset/empty = on for an alphavantage job), got '${IV_GATES}'" >&2; exit 2 ;;
 esac
+if [ -n "${IV_QUALITY_ACCEPT:-}" ] && [ -z "$IV_PROFILE" ]; then
+  echo "option_style_job.sh: IV_QUALITY_ACCEPT refused: this job runs without the iv-v1 gates (IV_GATES=0 or a"        "thetadata job), so there is no chain quality to accept; drop IV_QUALITY_ACCEPT" >&2; exit 2
+fi
 UNIVERSE=$(tr -d '\r' < "$UFILE" | sed 's/#.*//; s/[[:space:]]//g' | grep -v '^$' | paste -sd, -)
 # Walk-forward: the driver goes in front of the very command below, the extra args move in front of its '--', and
 # the seed bundle is dropped only when it is the word none (a real bundle reaches the driver, which refuses it).
@@ -198,7 +215,7 @@ exec ${WFRUN[@]+"${WFRUN[@]}"} $PY testplatform/ba2test_launcher.py optimize --e
   --ohlcv-history-source alpaca --profit-cap-pct 2000.0 --profit-share-cap-pct 25.0 \
   --option-size-within-fill-volume --equity-cap 20000 --benchmark-regime-gates \
   --market-condition-profile ohlcv-v1,ta-structure-v1$IV_PROFILE \
-  --market-condition-manifest "ohlcv-v1=$MC_OHLCV,ta-structure-v1=$MC_TA$IV_MANIFEST_ARG" \
+  --market-condition-manifest "ohlcv-v1=$MC_OHLCV,ta-structure-v1=$MC_TA$IV_MANIFEST_ARG"   ${IV_ACCEPT_ARGS[@]+"${IV_ACCEPT_ARGS[@]}"} \
   --screener --screener-store $CACHE/screener/$SCREENER_STORE \
   --screener-panel $CACHE/screener/daily_panel/$SCREENER_PANEL $SCREEN ${WHEEL_ARGS[@]+"${WHEEL_ARGS[@]}"} \
   --screener-universe-file "$UFILE" --screener-cadence-days 7 \
