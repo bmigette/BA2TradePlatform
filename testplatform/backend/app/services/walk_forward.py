@@ -524,6 +524,41 @@ def fold_set_stats(fold: Fold, genomes: Sequence[GenomeFold]) -> Dict[str, Any]:
             "window_years": fold.test_years, "full_year": full, "annual_return": annual}
 
 
+#: The named fail reason of a set-score fold whose tested genomes barely traded (``trade_floor_failures``).
+OOS_TRADES_BELOW_FLOOR = "oos_trades_below_floor"
+
+
+def trade_floor_failures(fold_stats: Sequence[Dict[str, Any]], per_year: float) -> List[str]:
+    """The set-score verdict's minimum-trade rule, ONE per test fold, mirroring the fitness's per-calendar-year
+    floor (``strategy_fitness._year_gate``: structures opened in a year / (floor x the fraction of a year the
+    bucket covers)): a fold fails when the MEDIAN out-of-sample trade count of its tested genomes is below
+    ``per_year`` x its window (1.0 for a whole calendar year, else ``window_years``). The fitness applies it as a
+    soft factor per genome; here it is a hard rule per fold, because a set whose genomes barely trade scores a
+    near-zero drawdown, which the drawdown guard would pay up to 2x for. Stamps ``min_oos_trades`` and
+    ``below_trade_floor`` on each fold's statistics and returns one named reason per failing fold."""
+    out = []
+    for s in fold_stats:
+        need = per_year * (1.0 if s["full_year"] else float(s["window_years"]))
+        s["min_oos_trades"] = need
+        s["below_trade_floor"] = s["oos_trades_median"] < need
+        if s["below_trade_floor"]:
+            out.append(f"{OOS_TRADES_BELOW_FLOOR}: fold {s['fold']} ({s['test'][0]}..{s['test'][1]}) median OOS "
+                       f"trades {s['oos_trades_median']:g} < {need:.2f} ({per_year:g}/yr x "
+                       f"{need / per_year:.2f} yr)")
+    return out
+
+
+def _check_trade_floor(verdict_mode: str, per_year: Any) -> None:
+    if per_year is None:
+        return
+    if verdict_mode != "set-score":
+        raise WalkForwardError("--pass-min-oos-trades-per-year is the set-score verdict's trade floor; it needs "
+                               "--wf-verdict set-score")
+    if isinstance(per_year, bool) or not isinstance(per_year, (int, float)) or not math.isfinite(per_year) \
+            or per_year <= 0:
+        raise WalkForwardError(f"--pass-min-oos-trades-per-year must be a finite number > 0, got {per_year!r}")
+
+
 def set_score(fold_stats: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
     """The cell's out-of-sample score, shaped like ``strategy_fitness._consistent_annual_return``:
     ``base x dd_guard x consistency`` over the annual series of the folds' MEDIAN OOS returns.
@@ -533,7 +568,8 @@ def set_score(fold_stats: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
       mean <= 0), so a losing year drives it to the 0.25 floor instead of blocking the cell;
     * dd_guard: min(20 / max(worst fold-median |max DD|, 1), 2.0);
     * a base <= 0 is the score unfactored (a factor < 1 would improve a loss).
-    The fitness's trade gate and year gate are not part of it."""
+    The fitness's trade gate and year gate are not factors of it; the verdict applies a per-fold trade floor
+    instead (``trade_floor_failures``, ``aggregate``'s ``min_oos_trades_per_year``)."""
     if not fold_stats:
         raise WalkForwardError("no fold to score")
     annual = [float(s["annual_return"]) for s in fold_stats]
@@ -567,6 +603,8 @@ class WalkForwardResult:
     verdict_mode: str = "winner"        # VERDICT_MODES
     min_oos_score: Optional[float] = None   # set-score: the score must be ABOVE this
     set_score: Optional[Dict[str, Any]] = None  # set-score: per-fold stats, factors, score
+    min_oos_trades_per_year: Optional[float] = None   # set-score: per-fold trade floor (None: none applied)
+    settings: Dict[str, Any] = field(default_factory=dict)   # other non-default plan settings, for the report
 
     def fold_winner(self, k: int) -> GenomeFold:
         return next(g for g in self.genomes if g.fold == k and g.rank == 1)
@@ -576,11 +614,15 @@ def aggregate(prefix: str, folds: Sequence[Fold], planned_folds: int, top_n: int
               genomes: Sequence[GenomeFold], th: Thresholds,
               selection: Optional[Dict[str, Any]] = None,
               require_test_years: Sequence[int] = (), exclusive_return: bool = False,
-              verdict_mode: str = "winner", min_oos_score: Optional[float] = None
-              ) -> WalkForwardResult:
+              verdict_mode: str = "winner", min_oos_score: Optional[float] = None,
+              min_oos_trades_per_year: Optional[float] = None,
+              settings: Optional[Dict[str, Any]] = None) -> WalkForwardResult:
     """``verdict_mode`` ``set-score``: ``overall_passed`` is ``set_score > min_oos_score`` over every
-    tested genome of the folds run; the rank-1 rule (``winners_passed``, ``required_failed``) is still
-    computed and reported, but it does not decide."""
+    tested genome of the folds run AND no fold under the trade floor ``min_oos_trades_per_year``
+    (``trade_floor_failures``; None = no floor, recorded as such); the reasons are ``set_score["fail_reasons"]``.
+    The rank-1 rule (``winners_passed``, ``required_failed``) is still computed and reported, but it does
+    not decide. ``settings``: non-default plan settings recorded on the report (tools/run_walk_forward.py)."""
+    _check_trade_floor(verdict_mode, min_oos_trades_per_year)
     by_fold = {f.index: f for f in folds}
     notes: List[str] = []
     ranks = sorted({g.rank for g in genomes})
@@ -607,9 +649,14 @@ def aggregate(prefix: str, folds: Sequence[Fold], planned_folds: int, top_n: int
         if min_oos_score is None:
             raise WalkForwardError("--wf-verdict set-score needs --pass-min-oos-score")
         stats = [fold_set_stats(f, [g for g in genomes if g.fold == f.index]) for f in folds]
+        reasons = ([] if min_oos_trades_per_year is None
+                   else trade_floor_failures(stats, float(min_oos_trades_per_year)))
         scored = {**set_score(stats), "folds": stats, "min_oos_score": min_oos_score,
-                  "complete": complete}
-        overall = (scored["score"] > min_oos_score) if complete else None
+                  "min_oos_trades_per_year": min_oos_trades_per_year, "complete": complete}
+        if not scored["score"] > min_oos_score:
+            reasons.insert(0, f"set score {scored['score']:.2f} not above {min_oos_score:g}")
+        scored["fail_reasons"] = reasons
+        overall = (not reasons) if complete else None
         scored["passed"] = overall
     elif verdict_mode != "winner":
         raise WalkForwardError(f"--wf-verdict {verdict_mode!r}: one of {', '.join(VERDICT_MODES)}")
@@ -620,7 +667,8 @@ def aggregate(prefix: str, folds: Sequence[Fold], planned_folds: int, top_n: int
         overall_passed=overall,
         notes=notes, require_test_years=tuple(sorted(set(require_test_years))),
         required_failed=required_failed if complete else [], exclusive_return=exclusive_return,
-        verdict_mode=verdict_mode, min_oos_score=min_oos_score, set_score=scored)
+        verdict_mode=verdict_mode, min_oos_score=min_oos_score, set_score=scored,
+        min_oos_trades_per_year=min_oos_trades_per_year, settings=dict(settings or {}))
 
 
 # --------------------------------------------------------------------------------- runner
@@ -659,6 +707,7 @@ class Plan:
     restarts: int = 1                   # independent searches per fold; the best training fitness wins
     verdict_mode: str = "winner"        # VERDICT_MODES
     min_oos_score: Optional[float] = None   # set-score: the cell's score must be ABOVE this
+    min_oos_trades_per_year: Optional[float] = None   # set-score: per-fold trade floor (trade_floor_failures)
 
     def previous_fold(self, fold: Fold) -> Optional[Fold]:
         before = [f for f in self.folds if f.index < fold.index]
@@ -688,7 +737,8 @@ def make_plan(prefix: str, folds: Sequence[Fold], optimize_args: Sequence[str], 
               seed_chain: bool = False, fold_extra_args: Optional[Dict[int, List[str]]] = None,
               require_test_years: Sequence[int] = (), exclusive_return: bool = False,
               rebase_test_data: bool = False, restarts: int = 1, verdict_mode: str = "winner",
-              min_oos_score: Optional[float] = None) -> Plan:
+              min_oos_score: Optional[float] = None,
+              min_oos_trades_per_year: Optional[float] = None) -> Plan:
     """Validate everything BEFORE any run: a refusal here costs nothing.
 
     RESTARTS x CHAIN SEEDING is refused: which restart of fold k would seed fold k+1 is a choice the
@@ -721,6 +771,7 @@ def make_plan(prefix: str, folds: Sequence[Fold], optimize_args: Sequence[str], 
     elif min_oos_score is not None:
         raise WalkForwardError("--pass-min-oos-score is the set-score verdict's minimum; it needs "
                                "--wf-verdict set-score")
+    _check_trade_floor(verdict_mode, min_oos_trades_per_year)
     validate_folds(folds, embargo_days)
     thresholds.validate(len(folds))
     have = sorted({f.test_start.year for f in folds})
@@ -732,7 +783,8 @@ def make_plan(prefix: str, folds: Sequence[Fold], optimize_args: Sequence[str], 
                 test_parallel, skip_train, only_fold, embargo_days, dict(selection),
                 seed_chain, {k: list(v) for k, v in (fold_extra_args or {}).items()},
                 tuple(sorted(set(require_test_years))), exclusive_return, rebase_test_data,
-                restarts, verdict_mode, None if min_oos_score is None else float(min_oos_score))
+                restarts, verdict_mode, None if min_oos_score is None else float(min_oos_score),
+                None if min_oos_trades_per_year is None else float(min_oos_trades_per_year))
     plan.selected_folds()          # refuses an unknown --only-fold
     return plan
 
@@ -749,8 +801,10 @@ def render_dry_run(plan: Plan) -> str:
                 if plan.require_test_years else "")]
     if plan.verdict_mode == "set-score":
         lines.append(f"verdict: SET SCORE (every tested genome; base x dd_guard x consistency over the "
-                     f"folds' median OOS returns) must be > {plan.min_oos_score:g}; the thresholds "
-                     f"above only label the genome rows")
+                     f"folds' median OOS returns) must be > {plan.min_oos_score:g}"
+                     + (f", and every fold's median OOS trades >= {plan.min_oos_trades_per_year:g}/yr x its "
+                        f"window" if plan.min_oos_trades_per_year is not None else ", NO trade floor")
+                     + "; the thresholds above only label the genome rows")
     if plan.restarts > 1:
         lines.append(f"restarts: {plan.restarts} independent searches per fold; the best training "
                      f"fitness is selected and tested")
@@ -894,8 +948,9 @@ def run_fold(plan: Plan, runner: Runner, f: Fold, log: Callable[[str], None] = p
     return out
 
 
-def run_walk_forward(plan: Plan, runner: Runner, log: Callable[[str], None] = print
-                     ) -> WalkForwardResult:
+def run_walk_forward(plan: Plan, runner: Runner, log: Callable[[str], None] = print,
+                     settings: Optional[Dict[str, Any]] = None) -> WalkForwardResult:
+    """``settings``: non-default plan settings to record on the report (``WalkForwardResult.settings``)."""
     folds = plan.selected_folds()
     genomes: List[GenomeFold] = []
     for f in folds:
@@ -903,7 +958,8 @@ def run_walk_forward(plan: Plan, runner: Runner, log: Callable[[str], None] = pr
     return aggregate(plan.prefix, folds, len(plan.folds), plan.top_n, genomes, plan.thresholds,
                      plan.selection, require_test_years=plan.require_test_years,
                      exclusive_return=plan.exclusive_return, verdict_mode=plan.verdict_mode,
-                     min_oos_score=plan.min_oos_score)
+                     min_oos_score=plan.min_oos_score,
+                     min_oos_trades_per_year=plan.min_oos_trades_per_year, settings=settings)
 
 
 # --------------------------------------------------------------------------------- report
@@ -921,7 +977,9 @@ def result_to_json(res: WalkForwardResult) -> Dict[str, Any]:
     out = _result_to_json(res)
     if res.verdict_mode != "winner":     # a winner-rule report keeps exactly its old keys
         out.update({"verdict_mode": res.verdict_mode, "min_oos_score": res.min_oos_score,
-                    "set_score": res.set_score})
+                    "min_oos_trades_per_year": res.min_oos_trades_per_year, "set_score": res.set_score})
+    if res.settings:
+        out["settings"] = dict(res.settings)
     return out
 
 
@@ -957,9 +1015,18 @@ def render_markdown(res: WalkForwardResult) -> str:
     head = (f"**Overall verdict: {verdict}** -- {res.winners_passed} of {len(res.folds)} fold "
             f"winner(s) passed (need {th.min_folds}).") if ss is None else (
             f"**Overall verdict ({res.verdict_mode}): {verdict}** -- set score {ss['score']:.2f} "
-            f"(must be > {res.min_oos_score:g}); for information {res.winners_passed} of "
+            f"(must be > {res.min_oos_score:g}"
+            + (f"; every fold's median OOS trades >= {res.min_oos_trades_per_year:g}/yr x its window"
+               if res.min_oos_trades_per_year is not None else "; NO trade floor applied")
+            + f"); for information {res.winners_passed} of "
             f"{len(res.folds)} fold winner(s) pass the per-genome thresholds below.")
     out = [f"# Walk-forward report: {res.prefix}", "", head, "",
+           # a decided FAIL names its reasons; an incomplete run (no verdict) lists them as not decisive yet
+           *([f"- {'FAIL' if res.overall_passed is False else 'so far (no verdict)'}: {r}"
+              for r in ss.get("fail_reasons", [])] + [""]
+             if ss is not None and ss.get("fail_reasons") else []),
+           *(["- settings: " + ", ".join(f"{k}={v}" for k, v in res.settings.items()), ""]
+             if res.settings else []),
            *(_set_score_lines(ss) if ss is not None else []),
            "## Thresholds used", "",
            f"- `--pass-min-oos-return{'-exclusive' if res.exclusive_return else ''}` {th.min_oos_return:g}% (per-fold TOTAL OOS return over that "
@@ -1023,7 +1090,14 @@ def _set_score_lines(ss: Dict[str, Any]) -> List[str]:
             f"|maxDD| {ss['worst_fold_median_dd']:.2f}%) x consistency {ss['consistency']:.3f} = "
             f"**{ss['score']:.2f}**" + ("" if ss["factored"] else " (base <= 0: unfactored)"),
             "- shaped like the consistent_annual_return fitness (same constants); its trade and "
-            "year gates are not applied", ""]
+            "year gates are not factors of it",
+            (f"- trade floor (`--pass-min-oos-trades-per-year`): {ss['min_oos_trades_per_year']:g}/yr x each "
+             f"fold's window (whole calendar year 1.0), on the fold's median OOS trades; the per-calendar-year "
+             f"floor of the fitness (year gate), applied as a hard rule per fold: "
+             + ", ".join(f"fold {s['fold']} needs {s['min_oos_trades']:.2f}"
+                         + (" (BELOW)" if s["below_trade_floor"] else "") for s in ss["folds"])
+             if ss.get("min_oos_trades_per_year") is not None
+             else "- NO trade floor applied (`--pass-min-oos-trades-per-year` not given)"), ""]
     return out
 
 

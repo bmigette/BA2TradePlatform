@@ -60,9 +60,9 @@ def _windows(env):
 _N = iter(range(1, 10_000))
 
 
-def _launch_fixed_screen(env, monkeypatch, preset):
+def _launch_fixed_screen(env, monkeypatch, preset, *extra):
     """The train job as the launcher stores it, on the TRAIN window; returns (opt_id, stored backtest block,
-    parameter_ranges as the optimization handler computes them for this job)."""
+    parameter_ranges as the optimization handler computes them for this job). ``extra``: more optimize args."""
     name = f"xl-like-{next(_N)}-wf1"        # one test DB per session: a launch never reuses a stored job's name
     from app.models.database import SessionLocal
     from app.models.strategy import Strategy
@@ -74,7 +74,8 @@ def _launch_fixed_screen(env, monkeypatch, preset):
     argv = ["optimize", "--expert", "FMPRating", "--strategy", "S1", "--universe", "AAPL", "--start", tr_start,
             "--end", tr_end, "--interval", "1d", "--screener", "--screener-store", env["store"],
             "--screen-preset", preset, "--name", name, "--submit", "--run-schedule", "daily", "--population", "4",
-            "--generations", "1", "--seed", "7", "--ohlcv-history-source", "fmp", "--screener-exclude-uncached"]
+            "--generations", "1", "--seed", "7", "--ohlcv-history-source", "fmp", "--screener-exclude-uncached",
+            *extra]
     assert L.main(argv) == 0
     db = SessionLocal()
     try:
@@ -91,14 +92,16 @@ def _launch_fixed_screen(env, monkeypatch, preset):
         db.close()
 
 
-def _fresh_launch_universe(env, preset, start, end):
-    """The static universe a NEW launch of the same preset on [start, end] computes (the launch's own function)."""
+def _fresh_launch_universe(env, preset, start, end, restriction=None):
+    """The static universe a NEW launch of the same preset on [start, end] computes (the launch's own function),
+    optionally restricted to ``restriction`` (``--screener-universe-file``)."""
     from types import SimpleNamespace
     base, scr_opt, cap = L._screener_launch_inputs(SimpleNamespace(screen_preset=preset, screener=True,
                                                                    screener_cap_band=None, screener_base_json=None))
     req = sl.ScreenerLaunchRequest(store=env["store"], start=start, end=end, interval="1d", history_source="fmp",
                                    base_settings=base, scr_opt=scr_opt, cadence_days=7, bypass=False,
-                                   panel=env["panel"], exclude_uncached=True, cap_band=cap)
+                                   panel=env["panel"], exclude_uncached=True, cap_band=cap,
+                                   universe_restriction=restriction)
     return [x for x in sl.prepare_screener_launch(req, emit=lambda m: None).enabled if x != S.UNCACHED]
 
 
@@ -123,6 +126,25 @@ def test_test_window_universe_is_the_preset_on_the_test_window(env, monkeypatch,
     assert out["screener_universe_rule"] == us.RULE_ID
     assert out["screener_opt"]["base_settings"] == blk["screener_opt"]["base_settings"]   # the criteria are the run's
     assert "recomputed for the test window" in capsys.readouterr().out
+
+
+def test_a_fixed_screen_with_a_universe_restriction_recomputes_inside_it(env, monkeypatch, preset, tmp_path):
+    """What tools/run_option_style_wf.py launches for the small-account fixed-screen jobs: ``--screen-preset`` WITH a
+    ``--screener-universe-file`` restriction on the daily panel. The test window's universe is the preset on the TEST
+    window inside the stored restriction, as a fresh launch with the same restriction computes it."""
+    (tr_start, tr_end), (te_start, te_end) = _windows(env)
+    union = sorted(set(_fresh_launch_universe(env, preset, tr_start, tr_end))
+                   | set(_fresh_launch_universe(env, preset, te_start, te_end)))
+    keep = union[::2]
+    ufile = tmp_path / "restriction.txt"
+    ufile.write_text("".join(f"{x}\n" for x in keep), encoding="utf-8")
+    opt_id, blk, ranges = _launch_fixed_screen(env, monkeypatch, preset, "--screener-universe-file", str(ufile))
+    so = blk["screener_opt"]
+    assert so["declared_ranges"] == {} and so["criteria_version"] and so["universe_restriction"]["symbols"]
+    out = L._test_window_static_universe({**blk, "start_date": te_start, "end_date": te_end}, ranges, opt_id,
+                                         "WF1-OOS-R")
+    fresh = _fresh_launch_universe(env, preset, te_start, te_end, restriction=keep)
+    assert out["enabled_instruments"] == fresh and fresh and set(fresh) <= set(keep)
 
 
 def _persist_capturing(L, monkeypatch, opt_id, window, data_rebase=None):

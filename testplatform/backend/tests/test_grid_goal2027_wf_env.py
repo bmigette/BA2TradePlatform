@@ -48,13 +48,14 @@ def test_stating_the_defaults_explicitly_changes_nothing(tmp_path):
 def test_the_owner_redesign_settings_reach_the_driver(tmp_path):
     env = {"WF_TEST_YEARS": "2022,2023,2024,2025,2026", "WF_TOP_N": "30", "WF_RESTARTS": "2",
            "WF_CHAIN_SEED": "0", "WF_VERDICT": "set-score", "PASS_MIN_OOS_SCORE": "0",
-           "WF_MIN_TRAIN_YEARS": "2", "WF_NEXT_GENERATIONS": "30"}
+           "PASS_MIN_OOS_TRADES_PER_YEAR": "12", "WF_MIN_TRAIN_YEARS": "2", "WF_NEXT_GENERATIONS": "30"}
     rc, argv, err = run_step(str(tmp_path), "ds-large", env)
     assert rc == 0, err
     assert _flag(argv, "--wf-test-years") == "2022,2023,2024,2025,2026"
     assert _flag(argv, "--wf-top-n") == "30" and _flag(argv, "--wf-next-generations") == "30"
     assert _flag(argv, "--wf-restarts") == "2" and "--wf-no-chain-seed" in argv
     assert _flag(argv, "--wf-verdict") == "set-score" and _flag(argv, "--pass-min-oos-score") == "0"
+    assert _flag(argv, "--pass-min-oos-trades-per-year") == "12"
     assert _flag(argv, "--wf-min-train-years") == "2"
     assert "--wf-defer-last-test" in argv and _flag(argv, "--wf-data-end") == "2025-12-31"   # phase A
     assert _all(argv, "--pass-require-fold") == ["2026"]
@@ -63,7 +64,8 @@ def test_the_owner_redesign_settings_reach_the_driver(tmp_path):
     while k < len(argv):
         if argv[k] == "--wf-no-chain-seed":
             k += 1
-        elif argv[k] in ("--wf-restarts", "--wf-verdict", "--pass-min-oos-score", "--wf-min-train-years"):
+        elif argv[k] in ("--wf-restarts", "--wf-verdict", "--pass-min-oos-score", "--pass-min-oos-trades-per-year",
+                         "--wf-min-train-years"):
             k += 2
         else:
             rest.append(argv[k])
@@ -88,8 +90,12 @@ def test_required_folds_are_a_list_or_none(tmp_path):
     ({"WF_RESTARTS": "0", "WF_CHAIN_SEED": "0"}, "WF_RESTARTS"),
     ({"WF_RESTARTS": "two", "WF_CHAIN_SEED": "0"}, "WF_RESTARTS"),
     ({"WF_CHAIN_SEED": "no"}, "WF_CHAIN_SEED"),
-    ({"WF_VERDICT": "set-score"}, "PASS_MIN_OOS_SCORE"),
+    ({"WF_VERDICT": "set-score", "PASS_MIN_OOS_TRADES_PER_YEAR": "12"}, "PASS_MIN_OOS_SCORE"),
     ({"PASS_MIN_OOS_SCORE": "0"}, "WF_VERDICT=set-score"),
+    ({"WF_VERDICT": "set-score", "PASS_MIN_OOS_SCORE": "0"}, "PASS_MIN_OOS_TRADES_PER_YEAR"),
+    ({"PASS_MIN_OOS_TRADES_PER_YEAR": "12"}, "WF_VERDICT=set-score"),
+    ({"WF_VERDICT": "set-score", "PASS_MIN_OOS_SCORE": "0", "PASS_MIN_OOS_TRADES_PER_YEAR": "twelve"},
+     "PASS_MIN_OOS_TRADES_PER_YEAR"),
     ({"WF_VERDICT": "best"}, "WF_VERDICT"),
     ({"PASS_REQUIRE_FOLD": "last"}, "PASS_REQUIRE_FOLD"),
     ({"PASS_MIN_FOLDS": "x"}, "PASS_MIN_FOLDS"),
@@ -108,7 +114,7 @@ def test_the_settings_travel_to_the_systemd_unit():
         line = next(ln for ln in fh.read().splitlines() if "for v in PHASE ESTIMATES_SOURCE" in ln)
     names = set(line.split("for v in", 1)[1].split(";")[0].split())
     assert {"WF_TEST_YEARS", "PASS_MIN_FOLDS", "PASS_REQUIRE_FOLD", "WF_RESTARTS", "WF_CHAIN_SEED",
-            "WF_VERDICT", "PASS_MIN_OOS_SCORE", "WF_MIN_TRAIN_YEARS", "WF_TOP_N",
+            "WF_VERDICT", "PASS_MIN_OOS_SCORE", "PASS_MIN_OOS_TRADES_PER_YEAR", "WF_MIN_TRAIN_YEARS", "WF_TOP_N",
             "WF_FIRST_GENERATIONS", "WF_NEXT_GENERATIONS", "WF_TEST_PARALLEL"} <= names
 
 

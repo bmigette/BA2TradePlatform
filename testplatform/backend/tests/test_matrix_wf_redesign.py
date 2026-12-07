@@ -46,6 +46,8 @@ def _cell(env):
 
 
 NEW = ["--wf-no-chain-seed"]
+#: The set-score verdict with its two required settings: the minimum score and the per-fold trade floor.
+SS = ["--wf-verdict", "set-score", "--pass-min-oos-score", "0", "--pass-min-oos-trades-per-year", "5"]
 
 
 def test_no_chain_seed_runs_every_job_cold_on_the_first_budget(fit, monkeypatch):
@@ -86,9 +88,33 @@ def test_set_score_needs_its_minimum_and_the_minimum_needs_set_score(fit, monkey
     assert "--wf-verdict set-score" in capsys.readouterr().err
 
 
+def test_set_score_needs_its_trade_floor_and_the_floor_needs_set_score(fit, monkeypatch, capsys):
+    with pytest.raises(SystemExit):
+        _run(fit, monkeypatch, "--wf-verdict", "set-score", "--pass-min-oos-score", "0")
+    assert "--pass-min-oos-trades-per-year" in capsys.readouterr().err
+    with pytest.raises(SystemExit):
+        _run(fit, monkeypatch, "--pass-min-oos-trades-per-year", "12")
+    assert "--wf-verdict set-score" in capsys.readouterr().err
+    for bad in ("0", "-3", "nan"):
+        with pytest.raises(SystemExit):
+            _run(fit, monkeypatch, *SS[:4], "--pass-min-oos-trades-per-year", bad)
+        assert "--pass-min-oos-trades-per-year" in capsys.readouterr().err
+
+
+def test_the_trade_floor_fails_a_thin_cell_and_is_not_part_of_the_cell_name(fit, monkeypatch):
+    assert _run(fit, monkeypatch, *SS) == 0
+    base = _cell(fit)
+    assert _run(fit, monkeypatch, *SS[:4], "--pass-min-oos-trades-per-year", "12") == 0   # GOOD: 10 trades
+    assert _cell(fit) == base                                 # same cell, same jobs: only the verdict moves
+    summ = json.loads(open(os.path.join(fit.report, "summary.json"), encoding="utf-8").read())
+    c = summ["cells"][0]
+    assert c["verdict"] == "FAIL" and c["min_oos_trades_per_year"] == 12.0
+    assert c["set_score"]["fail_reasons"][0].startswith("oos_trades_below_floor")
+
+
 def test_set_score_runs_every_fold_and_judges_on_the_score(fit, monkeypatch):
     fit.fake.oos_by_fold = (BAD, BAD, GOOD)          # the winner rule would eliminate after fold 2
-    assert _run(fit, monkeypatch, "--wf-verdict", "set-score", "--pass-min-oos-score", "-5") == 0
+    assert _run(fit, monkeypatch, *SS[:2], "--pass-min-oos-score", "-5", *SS[4:]) == 0
     assert [t[1] for t in fit.fake.tested] == [1, 2, 3]
     summ = json.loads(open(os.path.join(fit.report, "summary.json"), encoding="utf-8").read())
     c = summ["cells"][0]
@@ -114,9 +140,8 @@ def test_min_train_years_leaving_no_fold_is_refused(fit, monkeypatch):
 
 
 @pytest.mark.parametrize("flags", [
-    ["--wf-no-chain-seed"], ["--wf-restarts", "2", "--wf-verdict", "set-score", "--pass-min-oos-score", "0"],
-    ["--wf-verdict", "set-score", "--pass-min-oos-score", "0"], ["--wf-min-train-years", "2"],
-    ["--pass-min-oos-score", "0"], ["--wf-restarts", "1"],
+    ["--wf-no-chain-seed"], ["--wf-restarts", "2", *SS], SS, ["--wf-min-train-years", "2"],
+    ["--pass-min-oos-score", "0"], ["--wf-restarts", "1"], ["--pass-min-oos-trades-per-year", "12"],
 ])
 def test_the_new_flags_need_walk_forward(env, monkeypatch, flags, capsys):
     argv = _argv(env, experts=("DeterministicScorer",))
@@ -134,8 +159,8 @@ def test_the_cell_name_changes_only_with_a_non_default_setting(fit, monkeypatch)
     assert _run(fit, monkeypatch, "--wf-restarts", "1", "--wf-verdict", "winner") == 0
     assert _cell(fit) == base
     names = set()
-    for flags in (NEW, NEW + ["--wf-restarts", "2"], ["--wf-verdict", "set-score", "--pass-min-oos-score", "0"],
-                  ["--wf-verdict", "set-score", "--pass-min-oos-score", "1"], ["--wf-min-train-years", "2"]):
+    for flags in (NEW, NEW + ["--wf-restarts", "2"], SS,
+                  ["--wf-verdict", "set-score", "--pass-min-oos-score", "1", *SS[4:]], ["--wf-min-train-years", "2"]):
         assert _run(fit, monkeypatch, *flags) == 0
         names.add(_cell(fit))
         assert _cell(fit) != base, flags
@@ -150,7 +175,7 @@ def test_the_owner_example_runs(fit, monkeypatch):
     fit.fake.oos_by_fold = (GOOD,) * 5
     rc = _run(fit, monkeypatch, "--wf-test-years", "2022,2023,2024,2025,2026", "--wf-defer-last-test",
               "--wf-data-end", "2025-12-31", "--wf-restarts", "2", "--wf-no-chain-seed",
-              "--wf-verdict", "set-score", "--pass-min-oos-score", "0", "--wf-min-train-years", "2")
+              *SS, "--wf-min-train-years", "2")
     assert rc == 0
     cell = _cell(fit)
     assert [n[len(cell):] for n in fit.fake.order] == [

@@ -255,6 +255,10 @@ SKIP_NO_SESSION_BAR = "no_bar_on_decision_session"
 #: it: the symbol missed sessions (thin trading, a long halt, or a hole in the data). Its indicators
 #: cannot be computed for this decision; SPY, read on the same decision, covers the whole window.
 SKIP_HISTORY_GAP = "history_gap"
+#: No decision-time price for the symbol (live: the account returned no quote; an intraday backtest: no
+#: bar of it has ended). The stored price is never a bar close standing in for it. DeterministicScorer's
+#: reason for the same case, so the live pass summary (``pass_price_health``) counts it alike.
+SKIP_NO_PRICE = "no_price"
 
 
 def _utc_now() -> datetime:
@@ -418,7 +422,10 @@ class PullbackReversion(MarketExpertInterface):
     Skips (DeterministicScorer's fields, logged at WARNING since the backtest drops them):
     ``insufficient_history`` for a recent listing, ``history_gap`` for a short history that is
     not a listing, ``symbol_stopped_trading`` for a stale symbol while SPY is current,
-    ``no_bar_on_decision_session`` under the SPY gate. Every other data problem aborts."""
+    ``no_bar_on_decision_session`` under the SPY gate, ``no_price`` when the decision-time price
+    (``_decision_price``: live the account quote, a backtest the engine's) is unavailable. Every other
+    data problem aborts. The stored ``current_price`` is that decision-time price; the signal reads the
+    completed daily bars only."""
 
     BACKTEST_WARMUP_BARS = BACKTEST_WARMUP_BARS
     #: Daily histories every decision reads besides the symbol's own (the gap/listing/stale
@@ -605,6 +612,20 @@ class PullbackReversion(MarketExpertInterface):
                 f"{SPY_SYMBOL} on one session",
                 close, raw_first, last, reference)
         result = pullback_signal(bars, settings, spy_bars)  # validates every setting it reads
+        # The STORED price is the decision-time price (owner decision Q-PB), through the one seam every
+        # expert uses: live the ACCOUNT quote, a backtest the engine's decision price. The signal above
+        # stays on the completed daily bars. Live passes the wall clock as ``as_of`` for the SESSION rule;
+        # the seam reads any non-None as_of as a backtest (a daily close), so live hands it None.
+        price = self._decision_price(providers, symbol, as_of if backtest else None)
+        if price is None:
+            if not backtest:  # the live pass-level ERROR for a broker outage (WorkerQueue summary)
+                from ba2_common.core import pass_price_health
+                pass_price_health.record_no_price(getattr(self, "id", None), symbol)
+            return self._skip(
+                symbol, SKIP_NO_PRICE,
+                f"{symbol}: no decision price at {as_of} (live: the account returned no quote; "
+                "backtest: no bar of it has ended); not analysed",
+                None, raw_first, last, reference)
         long = settings["direction"] == "long"
         action = result["action"]
         if action == "entry":
@@ -621,7 +642,7 @@ class PullbackReversion(MarketExpertInterface):
         else:
             raise ValueError(f"Unknown pullback_signal action {action!r}")
         return Recommendation(
-            signal=signal, confidence=confidence, current_price=close,
+            signal=signal, confidence=confidence, current_price=price,  # not float(): a DecisionPrice keeps its stamp
             expected_profit_percent=0.0,  # no price target or return forecast
             details=f"{symbol} {settings['direction']} pullback on session {last}: "
                     f"{result['reason']}. Confidence denotes a satisfied rule, not a "

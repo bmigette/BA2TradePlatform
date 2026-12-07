@@ -7,6 +7,7 @@ from __future__ import annotations
 import json
 import logging
 import math
+import re
 
 import pytest
 
@@ -293,6 +294,96 @@ def test_set_score_reports(tmp_path):
     assert "set-score" in md and "consistency" in md and "dd_guard" in md
 
 
+# ------------------------------------------------------------------ the set score: minimum OOS trades per fold
+
+
+def _thin(trades_by_fold, rets=(10.0, 5.0, 15.0), floor=12.0, folds=FOLDS, x=0.0):
+    genomes = [_genome(f.index, r, ret, trades=t) for f, trades in zip(folds, trades_by_fold)
+               for r, (ret, t) in enumerate(zip(rets, trades), start=1)]
+    return WF.aggregate("p", folds, len(folds), 3, genomes, TH, verdict_mode="set-score",
+                        min_oos_score=x, min_oos_trades_per_year=floor)
+
+
+def test_a_fold_whose_median_oos_trades_are_under_the_floor_fails_the_cell():
+    # the score alone passes (medians 10 / 10 / 10, score 20 > 0); fold 2's median is 4 trades < 12
+    res = _thin([[20, 30, 40], [3, 4, 50], [12, 12, 12]])
+    ss = res.set_score
+    assert ss["score"] == pytest.approx(20.0) and res.overall_passed is False and ss["passed"] is False
+    assert ss["min_oos_trades_per_year"] == 12.0
+    assert len(ss["fail_reasons"]) == 1 and ss["fail_reasons"][0].startswith("oos_trades_below_floor: fold 2")
+    assert [s["below_trade_floor"] for s in ss["folds"]] == [False, True, False]
+    assert [s["min_oos_trades"] for s in ss["folds"]] == [12.0, 12.0, 12.0]      # whole calendar years
+
+
+def test_a_fold_at_the_floor_passes():
+    res = _thin([[12, 12, 12]] * 3)
+    assert res.overall_passed is True and res.set_score["fail_reasons"] == []
+
+
+def test_a_partial_test_window_pro_rates_the_trade_floor():
+    """As the fitness's per-year gate pro-rates a partial bucket: 180 days = 0.4928 years -> 5.91 trades."""
+    half = [WF.Fold(1, D("2020-01-01"), D("2024-12-31"), D("2025-01-01"), D("2025-12-31")),
+            WF.Fold(2, D("2020-01-01"), D("2025-12-31"), D("2026-01-01"), D("2026-06-30"))]
+    ok = _thin([[12, 12, 12], [6, 6, 6]], folds=half)
+    assert ok.overall_passed is True
+    assert ok.set_score["folds"][1]["min_oos_trades"] == pytest.approx(12.0 * 180 / 365.25)
+    thin = _thin([[12, 12, 12], [5, 5, 5]], folds=half)
+    assert thin.overall_passed is False and "fold 2" in thin.set_score["fail_reasons"][0]
+
+
+@pytest.mark.parametrize("trades,passed", [([11, 13], True), ([10, 13], False), ([5, 12, 40], True)],
+                         ids=["even-median-at-floor", "even-median-below", "odd-median-exactly-at-floor"])
+def test_the_floor_reads_the_median_trade_count(trades, passed):
+    rets = (10.0, 5.0, 15.0)[:len(trades)]
+    res = _thin([[20] * len(trades), trades, [20] * len(trades)], rets=rets)
+    assert res.set_score["folds"][1]["oos_trades_median"] == {(11, 13): 12.0, (10, 13): 11.5, (5, 12, 40): 12}[
+        tuple(trades)]
+    assert res.overall_passed is passed and res.set_score["folds"][1]["below_trade_floor"] is (not passed)
+
+
+def test_a_fold_whose_genomes_never_traded_fails_the_floor():
+    res = _thin([[20, 20, 20], [0, 0, 0], [20, 20, 20]], rets=(0.0, 0.0, 0.0))
+    assert res.overall_passed is False
+    assert any(r.startswith("oos_trades_below_floor: fold 2") and "median OOS trades 0 <" in r
+               for r in res.set_score["fail_reasons"])
+
+
+def test_an_incomplete_run_reports_no_fail_lines(tmp_path):
+    res = WF.aggregate("p", FOLDS[:2], 3, 3, [_genome(f.index, r, 5.0, trades=1) for f in FOLDS[:2] for r in (1, 2)],
+                       TH, verdict_mode="set-score", min_oos_score=0.0, min_oos_trades_per_year=12.0)
+    assert res.overall_passed is None and res.set_score["fail_reasons"]        # recorded, not a verdict
+    md = WF.render_markdown(res)
+    assert "- FAIL:" not in md and "INCOMPLETE" in md and "oos_trades_below_floor" in md
+
+
+def test_without_a_trade_floor_the_set_score_says_none_was_applied():
+    res = _set_result([[10.0, 5.0, 15.0]] * 3, 0.0)
+    assert res.overall_passed is True
+    assert res.set_score["min_oos_trades_per_year"] is None and res.set_score["fail_reasons"] == []
+    assert "below_trade_floor" not in res.set_score["folds"][0]
+
+
+@pytest.mark.parametrize("kw,match", [
+    (dict(min_oos_trades_per_year=12.0), "--wf-verdict set-score"),
+    (dict(verdict_mode="set-score", min_oos_score=0.0, min_oos_trades_per_year=0.0), "> 0"),
+    (dict(verdict_mode="set-score", min_oos_score=0.0, min_oos_trades_per_year=float("nan")), "> 0"),
+    (dict(verdict_mode="set-score", min_oos_score=0.0, min_oos_trades_per_year=True), "> 0"),
+])
+def test_a_bad_trade_floor_is_refused_up_front(kw, match):
+    with pytest.raises(WF.WalkForwardError, match="--pass-min-oos-trades-per-year.*" + re.escape(match)):
+        _plan(**kw)
+
+
+def test_the_trade_floor_failure_shows_in_the_reports(tmp_path):
+    res = _thin([[20, 30, 40], [3, 4, 50], [12, 12, 12]])
+    jp, mp = WF.write_report(res, str(tmp_path))
+    data = json.loads(open(jp, encoding="utf-8").read())
+    assert data["set_score"]["fail_reasons"][0].startswith("oos_trades_below_floor")
+    assert data["min_oos_trades_per_year"] == 12.0
+    md = open(mp, encoding="utf-8").read()
+    assert "FAIL" in md and "oos_trades_below_floor" in md and "12/yr" in md
+
+
 def test_the_winner_report_has_no_set_keys(tmp_path):
     genomes = [WF.evaluate_genome(f, _pick(1), GOOD, TH) for f in FOLDS]
     jp, _ = WF.write_report(WF.aggregate("p", FOLDS, 3, 1, genomes, TH), str(tmp_path))
@@ -443,6 +534,86 @@ def test_a_set_score_cell_with_one_losing_year_can_pass_and_refits(tmp_path):
     assert res.verdict == "PASS" and res.refit_job == "cell-refit"
 
 
+def test_a_thin_set_score_cell_fails_on_the_trade_floor_and_does_not_refit(tmp_path):
+    r = SearchRunner(oos_by_fold=(GOOD, _oos(5.0, -1.0, trades=3), GOOD), restarts=1)
+    res = C.run_cell(_spec(chain_seed=False, verdict_mode="set-score", min_oos_score=0.0,
+                           min_oos_trades_per_year=8.0), r, str(tmp_path), log=lambda *_: None)
+    assert res.verdict == "FAIL" and res.refit_job is None
+    cell = _read(tmp_path, "cell", "cell.json")
+    assert cell["min_oos_trades_per_year"] == 8.0
+    assert cell["set_score"]["score"] > 0 and cell["set_score"]["fail_reasons"][0].startswith(
+        "oos_trades_below_floor: fold 2")
+    assert cell["folds"][1]["set"]["below_trade_floor"] is True
+
+
+def test_a_finished_cell_is_rejudged_on_the_trade_floor_from_its_stored_folds(tmp_path):
+    """The floor is a pure function of the stored fold reports: a rerun with it reuses every fold (no
+    backtest runs), keeps the cell name and job names, and only the verdict changes."""
+    thin = (GOOD, _oos(5.0, -1.0, trades=3), GOOD)
+    first = SearchRunner(oos_by_fold=thin, restarts=1)
+    old = C.run_cell(_spec(chain_seed=False, verdict_mode="set-score", min_oos_score=0.0), first,
+                     str(tmp_path), log=lambda *_: None)
+    assert old.verdict == "PASS" and old.report["set_score"]["min_oos_trades_per_year"] is None
+    again = SearchRunner(oos_by_fold=thin, restarts=1, completed={n for n, _ in first.trained})
+    new = C.run_cell(_spec(chain_seed=False, verdict_mode="set-score", min_oos_score=0.0,
+                           min_oos_trades_per_year=8.0), again, str(tmp_path), log=lambda *_: None)
+    assert again.events == []                              # nothing trained or tested
+    assert new.verdict == "FAIL" and new.report["set_score"]["fail_reasons"]
+
+
+def test_a_chain_stored_by_the_old_code_is_rejudged_with_the_floor_without_running_anything(tmp_path):
+    """goal2027: a set-score cell stored before the floor existed (its stored spec has no floor key, its folds are
+    fold<k>.json files, it PASSED and trained its refit) is run again with --pass-min-oos-trades-per-year."""
+    import dataclasses
+    thin = (GOOD, _oos(5.0, -1.0, trades=3), GOOD)
+    old_spec = _spec(chain_seed=False, verdict_mode="set-score", min_oos_score=0.0)
+    stored = S.spec_to_json(old_spec)
+    assert "min_oos_trades_per_year" not in stored                         # what the old code stored
+    first = SearchRunner(oos_by_fold=thin, restarts=1)
+    old = C.run_cell(old_spec, first, str(tmp_path), log=lambda *_: None)
+    assert old.verdict == "PASS" and old.refit_job == "cell-refit"
+    files = {k: (tmp_path / "cell" / f"fold{k}.json").read_bytes() for k in (1, 2, 3)}
+    new_spec = dataclasses.replace(S.spec_from_json({**stored, "name": "cell"}, "ba2-test"),
+                                   min_oos_trades_per_year=8.0)
+    again = SearchRunner(oos_by_fold=thin, restarts=1, completed={n for n, _ in first.trained})
+    new = C.run_cell(new_spec, again, str(tmp_path), log=lambda *_: None)
+    assert again.events == [] and again.trained == [] and again.tested == []   # no run_train, no run_oos
+    assert new_spec.name == old_spec.name == new.report["cell"] == "cell"
+    old_plan, new_plan = C.make_cell_plan(old_spec)[0], C.make_cell_plan(new_spec)[0]
+    assert [old_plan.restart_names(f) for f in old_plan.folds] == [new_plan.restart_names(f) for f in new_plan.folds]
+    assert C.refit_command(old_spec, old_plan.folds) == C.refit_command(new_spec, new_plan.folds)
+    assert {k: (tmp_path / "cell" / f"fold{k}.json").read_bytes() for k in (1, 2, 3)} == files   # reused as stored
+    assert new.verdict == "FAIL" and new.report["set_score"]["fail_reasons"][0].startswith(
+        "oos_trades_below_floor: fold 2")
+    assert "cell-refit" in again.completed and new.refit_job is None             # kept in the DB, not retrained
+
+
+def test_a_deferred_last_fold_leaves_the_cell_pending_and_phase_b_applies_the_floor(tmp_path):
+    thin = (GOOD, _oos(5.0, -1.0, trades=3), GOOD)
+    spec_a = _spec(chain_seed=False, verdict_mode="set-score", min_oos_score=0.0, min_oos_trades_per_year=8.0,
+                   data_end=D("2025-12-31"), defer_last_test=True)
+    r = SearchRunner(oos_by_fold=thin, restarts=1)
+    res = C.run_cell(spec_a, r, str(tmp_path), log=lambda *_: None)
+    assert res.verdict == "PENDING"
+    ss = res.report["set_score"]
+    assert ss["passed"] is None and [s["fold"] for s in ss["folds"]] == [1, 2]   # the deferred fold is not judged
+    assert ss["fail_reasons"][0].startswith("oos_trades_below_floor: fold 2")
+    jan = SearchRunner(oos_by_fold=thin, restarts=1, completed={n for n, _ in r.trained})
+    res_b = C.run_cell(_spec(chain_seed=False, verdict_mode="set-score", min_oos_score=0.0,
+                             min_oos_trades_per_year=8.0, defer_last_test=True), jan, str(tmp_path),
+                       log=lambda *_: None)
+    assert res_b.verdict == "FAIL" and [e for e in jan.events if e[0] == "oos"] == [("oos", "cell-wf3")]
+
+
+def test_the_grid_summary_names_the_trade_floor_failure(tmp_path):
+    def make(sp):
+        return SearchRunner(oos_by_fold=(GOOD, _oos(5.0, -1.0, trades=3), GOOD), restarts=1, prefix=sp.name)
+    C.run_cells([_spec(name="s", chain_seed=False, verdict_mode="set-score", min_oos_score=0.0,
+                       min_oos_trades_per_year=8.0)], make, str(tmp_path), log=lambda *_: None)
+    md = (tmp_path / "summary.md").read_text(encoding="utf-8")
+    assert "| s | FAIL" in md and "oos_trades_below_floor" in md
+
+
 def test_the_grid_summary_carries_the_set_score(tmp_path):
     def make(sp):
         return SearchRunner(oos_by_fold=(GOOD, GOOD, GOOD), restarts=1, prefix=sp.name)
@@ -526,9 +697,28 @@ def test_spec_json_round_trips_the_new_settings_and_omits_them_at_defaults():
     assert (back.chain_seed, back.restarts, back.verdict_mode, back.min_oos_score,
             back.min_train_years) == (False, 3, "set-score", 1.5, 2.0)
     plain = S.spec_to_json(_spec())
-    assert not {"chain_seed", "restarts", "verdict_mode", "min_oos_score", "min_train_years"} & set(plain)
+    assert not {"chain_seed", "restarts", "verdict_mode", "min_oos_score", "min_train_years",
+                "min_oos_trades_per_year"} & set(plain)
     old = S.spec_from_json({**plain, "name": "cell"}, "ba2-test")
     assert (old.chain_seed, old.restarts, old.verdict_mode, old.min_train_years) == (True, 1, "winner", None)
+    assert old.min_oos_trades_per_year is None
+
+
+def test_the_trade_floor_is_stored_only_when_given_and_round_trips():
+    scored = _spec(chain_seed=False, verdict_mode="set-score", min_oos_score=0.0)
+    assert "min_oos_trades_per_year" not in S.spec_to_json(scored)     # a set-score row stored before it
+    assert S.spec_from_json({**S.spec_to_json(scored), "name": "cell"}, "x").min_oos_trades_per_year is None
+    floored = _spec(chain_seed=False, verdict_mode="set-score", min_oos_score=0.0, min_oos_trades_per_year=12.0)
+    js = S.spec_to_json(floored)
+    assert js["min_oos_trades_per_year"] == 12.0
+    assert S.spec_from_json({**js, "name": "cell"}, "x").min_oos_trades_per_year == 12.0
+
+
+def test_the_trade_floor_does_not_enter_a_stored_folds_key():
+    a = C.make_cell_plan(_spec(chain_seed=False, verdict_mode="set-score", min_oos_score=0.0))[0]
+    b = C.make_cell_plan(_spec(chain_seed=False, verdict_mode="set-score", min_oos_score=0.0,
+                               min_oos_trades_per_year=12.0))[0]
+    assert C._fold_key(a, FOLDS[0]) == C._fold_key(b, FOLDS[0])
 
 
 def test_the_imported_db_report_carries_restarts_and_the_set_score(tmp_path):

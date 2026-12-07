@@ -404,6 +404,64 @@ def test_dry_run_runs_nothing():
     assert r.trained == [] and r.tested == []
 
 
+def _rwf(*extra, years="2024,2025"):
+    return ["--prefix", "wfr", "--train-start", "2020-01-01", "--test-years", years, "--top-n", "2",
+            "--pass-min-oos-return", "0", "--pass-max-dd-mult", "1.5", "--pass-min-folds", "1",
+            "--launcher", "ba2-test", *extra, "--", "--expert", "FMPRating", "--strategy", "S2"]
+
+
+class _FitRunner(FakeRunner):
+    def train_best_fitness(self, name):
+        return 2.0 if name.endswith("-r2") else 1.0
+
+
+def test_run_walk_forward_takes_the_redesign_flags_and_records_them(tmp_path):
+    tool = _tool()
+    names = [f"wfr-wf{k}{r}" for k in (1, 2) for r in ("", "-r2")]
+    r = _FitRunner(is_picks={n: [_pick(1), _pick(2)] for n in names},
+                   oos={(k, rk): _oos(5.0, -10.0, trades=4) for k in (1, 2) for rk in (1, 2)})
+    rc = tool.main(_rwf("--wf-no-chain-seed", "--wf-restarts", "2", "--wf-verdict", "set-score",
+                        "--pass-min-oos-score", "0", "--pass-min-oos-trades-per-year", "6",
+                        "--out-dir", str(tmp_path)), runner=r)
+    assert rc == 3                                              # FAIL: 4 OOS trades a year < 6
+    assert [n for n, _ in r.trained] == names
+    assert all("--chain-seed-from" not in c for _, c in r.trained)
+    assert [t[0] for t in r.tested] == ["wfr-wf1-r2", "wfr-wf2-r2"]
+    data = json.loads((tmp_path / "report.json").read_text(encoding="utf-8"))
+    assert data["verdict_mode"] == "set-score" and data["min_oos_trades_per_year"] == 6.0
+    assert data["settings"] == {"restarts": 2}
+    assert data["set_score"]["fail_reasons"][0].startswith("oos_trades_below_floor")
+
+
+def test_run_walk_forward_drops_folds_with_too_little_training(capsys, tmp_path):
+    tool = _tool()
+    rc = tool.main(_rwf("--wf-min-train-years", "5", "--dry-run", years="2024,2025,2026"), runner=FakeRunner())
+    out = capsys.readouterr().out
+    assert rc == 0 and "2024" in out and "dropped" in out
+    assert "--end 2024-12-31 --name wfr-wf1" in out and "--end 2025-12-31 --name wfr-wf2" in out
+    assert "wfr-wf3" not in out
+
+
+@pytest.mark.parametrize("flags,match", [
+    (["--chain-seed", "--wf-no-chain-seed"], "--wf-no-chain-seed"),
+    (["--chain-seed", "--wf-restarts", "2"], "--wf-no-chain-seed"),
+    (["--wf-verdict", "set-score", "--pass-min-oos-score", "0"], "--pass-min-oos-trades-per-year"),
+    (["--pass-min-oos-trades-per-year", "6"], "--wf-verdict set-score"),
+])
+def test_run_walk_forward_refuses_an_inconsistent_redesign_setting(capsys, flags, match):
+    with pytest.raises(SystemExit):
+        _tool().main(_rwf(*flags, "--dry-run"), runner=FakeRunner())
+    assert match in capsys.readouterr().err
+
+
+def test_run_walk_forward_refuses_min_train_years_with_explicit_folds(capsys):
+    argv = ["--prefix", "wfr", "--fold", "2020-01-01:2023-12-31:2024-01-01:2024-12-31", "--top-n", "1",
+            "--pass-min-oos-return", "0", "--pass-max-dd-mult", "1", "--pass-min-folds", "1",
+            "--wf-min-train-years", "2", "--dry-run", "--", "--expert", "X"]
+    assert _tool().main(argv, runner=FakeRunner()) == 2
+    assert "--wf-min-train-years" in capsys.readouterr().err
+
+
 def test_seed_hook_is_none_without_a_chain_and_never_renders_a_seed_flag():
     """Seeding is implemented (tests/test_wf_chain_engine.py); a plan that does not chain must
     still render no seed flag, and fold 1 has no predecessor to seed from."""

@@ -55,7 +55,14 @@ INTERRUPTIBLE_STATUSES = ("running", "pending")
 #: slot count (``parallelIndividuals``: execution only, like the worker list, not in the config).
 #: ``seededFrom`` is still compared against the new launch's chain-seed source (identity_differences).
 EXEMPT_CONFIG_PATHS = {("seededFrom",), ("resumedFrom",), ("discardedCheckpoints",),
-                       ("resumeRowKey",), ("backtest", "backtest_id"), ("parallelIndividuals",)}
+                       ("resumeRowKey",), ("backtest", "backtest_id"), ("parallelIndividuals",),
+                       ("topnPersist",)}
+
+#: ``optimization_config`` key recording the end-of-job TOP-N persist's outcome when it was NOT complete
+#: (``ba2test_launcher._finish_topn_persist``): ``missing_after_persist`` (ranks the first persist left unsaved),
+#: then after the ONE retry ``retried``, ``incomplete_after_retry`` and ``retry_error``. Written by the launcher
+#: after the job completed, like ``seededFrom``; not part of the job's identity (EXEMPT_CONFIG_PATHS).
+TOPN_RECORD_KEY = "topnPersist"
 
 #: ``optimization_config`` key holding the row's random identity; the runner record stores the same
 #: value (``row_key``). SQLite reuses a deleted max-id row's id, never this key.
@@ -280,7 +287,8 @@ def mark_runner_ended(db, opt_id: int, token: str, paused: bool = False) -> None
 
 
 def mark_topn_done(db, opt_id: int) -> bool:
-    """The launcher's end-of-job TOP-N persist ran to its end (whatever it persisted). False when
+    """The launcher's end-of-job TOP-N persist saved every rank it owed (``ba2test_launcher._finish_topn_persist``:
+    a persist that left a rank unsaved is NOT stamped, so a resume re-runs that rank). False when
     the row has no runner record (a handler that did not register one): nothing is tracked for it,
     and ``assess`` already reads such a completed row as ``done``."""
     run = runner_of(db, opt_id)

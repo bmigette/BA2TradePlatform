@@ -130,7 +130,8 @@ def validate_prior_session_snapshot(snap: OptionChainQuoteSnapshot, session: dat
        ``MIN_ON_SESSION_SHARE`` of them must be quotes OF S: ``summary_date == S``, ``updated_at``
        between S's close and the next open, bid and ask present (not null/NaN). Otherwise REFUSED:
        the snapshot was flushed, nulled or reset (or is still from an earlier session).
-    3. The underlying's own close must be filed under S (the band is centred on it).
+    3. The underlying's own close must be filed under S (the band is centred on it); a close with no
+       session date is REFUSED.
 
     Accepted: ``kept`` holds every contract that is a quote of S; a contract that is not (an old
     quote, a null) is treated exactly like a contract with no quote. Zero bids far from the money are
@@ -167,7 +168,12 @@ def validate_prior_session_snapshot(snap: OptionChainQuoteSnapshot, session: dat
         return refuse("snapshot_after_session", f"today's session has started quoting -- {why}")
     if not _finite(snap.spot) or float(snap.spot) <= 0:
         return refuse("no_spot", "the underlying's close is missing")
-    if snap.spot_summary_date is not None and snap.spot_summary_date != session:
+    if snap.spot_summary_date is None:
+        # The only producer (TastyTrade's ``summary-date``) leaves it None only when the field is missing
+        # or unreadable: unknown is not evidence that the close is S's.
+        return refuse("spot_not_session", "the underlying's close carries no session date (the broker sent "
+                                          f"no readable summary-date), so it is not shown to be filed under {session}")
+    if snap.spot_summary_date != session:
         return refuse("spot_not_session", f"the underlying's close is filed under {snap.spot_summary_date}")
 
     lo, hi = fetch_expiry_window(session)

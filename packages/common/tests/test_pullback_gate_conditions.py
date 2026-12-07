@@ -193,3 +193,62 @@ def test_the_pullback_rsi_template_has_one_field_leaf_and_validates_its_choices(
                 {"mode_optimize": None, "mode_choices": None}):
         with pytest.raises(ValueError):
             ConditionLeaf.model_validate({**leaves[0], **bad})
+
+
+def _entry_rule_with(leaf):
+    return [{"id": "e", "conditions": {"operator": "AND", "conditions": [
+        {"id": "conf", "field": "confidence", "op": ">", "value": 70.0}, leaf]},
+        "actions": [{"action_type": "buy"}]}]
+
+
+def _exit_rule_with(leaf):
+    return [{"id": "x", "conditions": {"operator": "AND", "conditions": [leaf]},
+             "actions": [{"action_type": "close"}]}]
+
+
+def _undecoded_templates():
+    """Every optimizer template a launcher can author on a field that is NOT a market-condition
+    field: the three pullback entry gates, the RSI exit leaf (field gene on a fixed leaf) and the
+    option rec_direction mode leaf."""
+    from ba2_common.core.market_condition_templates import independent_exit_rules, pullback_gate_leaves
+    from ba2_common.core.rule_models import NUMERIC_MODE_CHOICES
+
+    out = [("entry", leaf) for leaf in pullback_gate_leaves("s2")]
+    (rsi_exit,) = independent_exit_rules("s2", "long", ("rsi",))
+    out.append(("exit", rsi_exit["conditions"]["conditions"][0]))
+    out.append(("entry", {"id": "o_lc-signal", "field": "rec_direction", "field_type": "numeric",
+                          "op": ">", "value": 0.0, "optimize": False, "value_min": 0.0,
+                          "value_max": 0.0, "value_step": 1.0, "mode_optimize": True,
+                          "mode_choices": list(NUMERIC_MODE_CHOICES)}))
+    return out
+
+
+@pytest.mark.parametrize("side,leaf", _undecoded_templates(), ids=lambda v: v if isinstance(v, str) else v["id"])
+def test_an_undecoded_template_on_a_non_market_field_is_refused_at_export_and_deploy(side, leaf):
+    """The resolved check used to look only at market-condition fields, so these templates passed it
+    and the deploy converter exported the authored seed (e.g. ``pullback_rsi_2 < 25``) as the rule."""
+    from ba2_common.core.market_condition_rules import assert_market_conditions_resolved
+    from ba2_common.core.rules_convert import trade_rules_to_live_export
+
+    rules = _entry_rule_with(leaf) if side == "entry" else _exit_rule_with(leaf)
+    with pytest.raises(ValueError, match=leaf["id"]):
+        assert_market_conditions_resolved(rules, f"{side} rules")
+    with pytest.raises(ValueError, match="optimizer template"):
+        if side == "entry":
+            trade_rules_to_live_export(rules, [])
+        else:
+            trade_rules_to_live_export([], rules)
+
+
+def test_a_decoded_pullback_leaf_still_exports_as_the_same_trigger():
+    """The decode removes the template keys; what is left must pass and convert unchanged."""
+    from ba2_common.core.market_condition_rules import assert_market_conditions_resolved
+    from ba2_common.core.rules_convert import trade_rules_to_live_export
+
+    decoded = {"id": "s2-pb-rsi", "field": "pullback_rsi_3", "field_type": "numeric", "op": "<",
+               "comparison": "<", "mode": "below", "value": 15.0, "optimize": True,
+               "value_min": 5.0, "value_max": 50.0, "value_step": 5.0}
+    rules = _entry_rule_with(decoded)
+    assert_market_conditions_resolved(rules, "entry rules")
+    (rs,) = trade_rules_to_live_export(rules, [])["rulesets"]
+    assert {"event_type": "pullback_rsi_3", "operator": "<", "value": 15.0} in rs["rules"][0]["triggers"].values()

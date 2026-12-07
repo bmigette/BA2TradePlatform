@@ -51,7 +51,8 @@ def decoded(trend="above_200", vol="off"):
     finally:
         launcher._BENCHMARK_REGIME_GATES = saved
     space = collect_param_space(strategy)
-    flat = {TREND_GENE: trend, VOL_GENE: vol}
+    # plus the signal leaf's mode gene at its authored (bullish) direction: a decode leaves no template
+    flat = {TREND_GENE: trend, VOL_GENE: vol, "cond:o_csp-signal:mode": "above"}
     assert not [g for g in flat if g not in space], "the launcher no longer emits the spy genes"
     out = decode_params(strategy, flat)
     return out["entry_rules"], out["exit_rules"]

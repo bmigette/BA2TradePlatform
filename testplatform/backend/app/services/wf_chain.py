@@ -23,7 +23,8 @@ Redesign 2026-11-17 (``CellSpec`` defaults = the chain above, files and names un
 ``chain_seed=False`` starts every fold and the refit cold on ``first_generations``; ``restarts=K``
 trains K searches per fold and per refit (``<job>``, ``<job>-r2``, ...) and tests the one with the
 best training fitness (needs ``chain_seed=False``); ``verdict_mode="set-score"`` judges the cell on
-every tested genome (``walk_forward.set_score`` > ``min_oos_score``; every fold runs);
+every tested genome (``walk_forward.set_score`` > ``min_oos_score``, and with ``min_oos_trades_per_year``
+no fold whose median OOS trades are under that floor x its window; every fold runs);
 ``min_train_years`` drops folds whose training is shorter (``short_train_folds``).
 """
 from __future__ import annotations
@@ -187,6 +188,10 @@ class CellSpec:
     verdict_mode: str = "winner"        # "set-score": every tested genome, scored like the CAR fitness
     min_oos_score: Optional[float] = None   # set-score: the score must be ABOVE this (no default)
     min_train_years: Optional[float] = None  # drop folds training on fewer years (None: keep all)
+    # set-score: a fold whose median OOS trades are under this x its window FAILS the cell
+    # (walk_forward.trade_floor_failures). NOT part of the cell name or of a stored fold's key: the verdict is a
+    # pure function of the stored fold reports, so a finished cell is re-judged under it without re-running.
+    min_oos_trades_per_year: Optional[float] = None
 
     def non_default_settings(self) -> Dict[str, Any]:
         """The redesign settings that differ from the original chain, for the reports (only these
@@ -199,6 +204,8 @@ class CellSpec:
         if self.verdict_mode != "winner":
             out["verdict_mode"] = self.verdict_mode
             out["min_oos_score"] = self.min_oos_score
+            if self.min_oos_trades_per_year is not None:   # absent: a set-score spec stored before the floor
+                out["min_oos_trades_per_year"] = self.min_oos_trades_per_year
         if self.min_train_years is not None:
             out["min_train_years"] = self.min_train_years
         return out
@@ -236,7 +243,8 @@ def make_cell_plan(spec: CellSpec) -> Tuple[WF.Plan, List[WF.Fold]]:
         fold_extra_args=_fold_extra_args(spec, folds),
         require_test_years=spec.require_test_years, exclusive_return=spec.exclusive_return,
         rebase_test_data=spec.defer_last_test, restarts=spec.restarts,
-        verdict_mode=spec.verdict_mode, min_oos_score=spec.min_oos_score)
+        verdict_mode=spec.verdict_mode, min_oos_score=spec.min_oos_score,
+        min_oos_trades_per_year=spec.min_oos_trades_per_year)
     return plan, folds
 
 
@@ -526,7 +534,8 @@ def _run_cell(spec: CellSpec, runner: Any, report_dir: str,
     res = WF.aggregate(spec.name, ran, len(folds), spec.top_n, genomes, spec.thresholds,
                        spec.selection, require_test_years=plan.require_test_years,
                        exclusive_return=plan.exclusive_return, verdict_mode=plan.verdict_mode,
-                       min_oos_score=plan.min_oos_score)
+                       min_oos_score=plan.min_oos_score,
+                       min_oos_trades_per_year=plan.min_oos_trades_per_year)
     cell_dir = os.path.join(report_dir, spec.name)
     WF.write_report(res, cell_dir)
     pending = deferred is not None and eliminated is None
@@ -550,8 +559,8 @@ def _run_cell(spec: CellSpec, runner: Any, report_dir: str,
         refit_job, refit_block = _run_refit(spec, plan, runner, folds, store, log)
     else:
         log(f"[{spec.name}] cell FAILED -- no refit ("
-            + (f"set score {res.set_score['score']:.2f} not above {spec.min_oos_score:g}; "
-               if set_mode and res.set_score else "")
+            + ("; ".join(res.set_score["fail_reasons"]) + "; "
+               if set_mode and res.set_score and res.set_score["fail_reasons"] else "")
             + f"{res.winners_passed}/{len(ran)} folds passed"
             + (f"; required {res.required_failed} failed" if res.required_failed else "")
             + (f"; eliminated before fold {eliminated['before_fold']}" if eliminated else "") + ")")
@@ -681,15 +690,19 @@ def render_summary(cells: Sequence[Dict[str, Any]]) -> str:
         out += ["", "## Set score (every tested genome per fold)", "",
                 "Score = mean of the folds' median OOS returns (annualised for a partial year) x "
                 "dd_guard x consistency, as the consistent_annual_return fitness; PASS = above the "
-                "minimum. Per fold: median OOS return / share of genomes > 0.", "",
-                "| cell | verdict | set score | min | base | dd_guard | consistency | folds |",
-                "|---|---|---:|---:|---:|---:|---:|---|"]
+                "minimum and no fold whose median OOS trades are under the trade floor (x its window). "
+                "Per fold: median OOS return / share of genomes > 0.", "",
+                "| cell | verdict | set score | min | base | dd_guard | consistency | folds | trade floor | fails |",
+                "|---|---|---:|---:|---:|---:|---:|---|---:|---|"]
         for c in scored:
             s = c["set_score"]
             per = ", ".join(f"{_f(x['oos_return_median'])} / {x['share_positive'] * 100:.0f}%"
                             for x in s["folds"])
+            floor = s.get("min_oos_trades_per_year")        # absent in a summary written before the floor
             out.append(f"| {c['cell']} | {c['verdict']} | {s['score']:.2f} | {s['min_oos_score']:g} | "
-                       f"{s['base']:.2f} | {s['dd_guard']:.3f} | {s['consistency']:.3f} | {per} |")
+                       f"{s['base']:.2f} | {s['dd_guard']:.3f} | {s['consistency']:.3f} | {per} | "
+                       f"{'-' if floor is None else f'{floor:g}/yr'} | "
+                       f"{'; '.join(s.get('fail_reasons') or []) or '-'} |")
     return "\n".join(out) + "\n"
 
 

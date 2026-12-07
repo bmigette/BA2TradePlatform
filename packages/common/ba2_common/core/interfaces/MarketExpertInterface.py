@@ -583,8 +583,11 @@ class MarketExpertInterface(ExtendableSettingsInterface):
 
     # Settings a deploy writes with their class default when the payload omits them (deploy_parity.explicit_default_settings):
     # a deploy never deletes, so a restricted option deploy's screener list must be CLEARED by a later unrestricted one.
+    # ``downtrend_overlay_enabled``: only atr-regime-searched genomes carry it, so a redeploy of any other genome onto
+    # an instance once deployed overlay-ON would keep the overlay (and its downtrend_*_scale values, read only while
+    # it is on) scaling live size/stop/TP in a down-trend no backtest of the new genome ran with.
     # A subclass that declares its own tuple must repeat these.
-    DEPLOY_EXPLICIT_DEFAULT_SETTINGS = ("screener_symbol_universe",)
+    DEPLOY_EXPLICIT_DEFAULT_SETTINGS = ("screener_symbol_universe", "downtrend_overlay_enabled")
 
     # Set to False in subclasses that manage their own risk (e.g. LiveExpertInterface).
     # When False, the platform's risk manager settings are hidden in the UI.

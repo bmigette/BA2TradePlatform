@@ -6316,13 +6316,18 @@ _MARKET_CONDITION_MANIFESTS: dict = {}
 _IV_QUALITY: dict = {"max_run": None, "max_rate": None, "accept": ()}
 
 
+def _iv_quality_from(accept, max_run, max_rate) -> dict:
+    """The ``_IV_QUALITY`` shape from the three ``--iv-quality-*`` values (``accept``: the raw comma list)."""
+    return {"max_run": max_run, "max_rate": max_rate,
+            "accept": tuple(sorted({t.strip().upper() for t in str(accept or "").split(",") if t.strip()}))}
+
+
 def _resolve_iv_quality(args) -> dict:
     """Read ``--iv-quality-max-run/-max-rate/-accept`` into the module global; returns it."""
     global _IV_QUALITY
-    accept = tuple(sorted({t.strip().upper() for t in str(getattr(args, "iv_quality_accept", None) or "").split(",")
-                           if t.strip()}))
-    _IV_QUALITY = {"max_run": getattr(args, "iv_quality_max_run", None),
-                   "max_rate": getattr(args, "iv_quality_max_rate", None), "accept": accept}
+    _IV_QUALITY = _iv_quality_from(getattr(args, "iv_quality_accept", None),
+                                   getattr(args, "iv_quality_max_run", None),
+                                   getattr(args, "iv_quality_max_rate", None))
     return _IV_QUALITY
 
 
@@ -7316,17 +7321,20 @@ def _apply_market_conditions(command: str, backtest_block: dict, strat, kind: st
             # and different windows. Both halves run here, ONCE per (digest, universe, window) --
             # the session check memoises on exactly that key, so a batch of jobs sharing a pin
             # pays for it once and no trial repeats it.
+            # ``execution_interval``: the window check reads the run's clock (an intraday run reads the
+            # prior session's row), exactly as the per-run seam check on the real config does.
             check_config = {"enabled_instruments": universe, "start_date": str(start),
-                            "end_date": str(end), "_ga_trial": True}
+                            "end_date": str(end), "_ga_trial": True,
+                            "execution_interval": backtest_block.get("execution_interval") or "1d"}
             check_market_condition_coverage(check_config, SimpleNamespace(mapped_reader=reader))
             check_market_condition_window(check_config, SimpleNamespace(mapped_reader=reader))
+            if facts.get("option_source"):
+                _check_chain_manifest(command, profile, digest, facts, reader, backtest_block, kind,
+                                      universe, start, end)
         except ValueError as e:
             sys.exit(f"{command}: {e}")
-        if facts.get("option_source"):
-            _check_chain_manifest(command, profile, digest, facts, reader, backtest_block, kind,
-                                  universe, start, end)
-            if _IV_QUALITY["accept"]:
-                facts["iv_quality_accepted"] = list(_IV_QUALITY["accept"])
+        if facts.get("option_source") and _IV_QUALITY["accept"]:
+            facts["iv_quality_accepted"] = list(_IV_QUALITY["accept"])
         manifests[profile] = digest
         facts_by_profile[profile] = facts
         warmed[profile] = len(reader.symbols())
@@ -7386,8 +7394,9 @@ def _apply_market_conditions(command: str, backtest_block: dict, strat, kind: st
 
 
 def _check_chain_manifest(command: str, profile: str, digest: str, facts: dict, reader, backtest_block: dict,
-                          kind: str, universe: list, start, end) -> None:
-    """Launch-time refusals for a CHAIN-profile snapshot (iv-v1), review 2026-11-15.
+                          kind: str, universe: list, start, end, iv_quality: Optional[dict] = None) -> None:
+    """Refusals (``ValueError``) for a CHAIN-profile snapshot (iv-v1), review 2026-11-15; the launch turns
+    them into its exit, a deferred walk-forward test (``_check_rebased_market_conditions``) raises them.
 
     * THE OPTION SOURCE. An OPTION job must read the same chain store the snapshot was built from: a
       ThetaData-built iv snapshot gating an AlphaVantage-store job would gate on one vendor's chain
@@ -7396,36 +7405,41 @@ def _check_chain_manifest(command: str, profile: str, digest: str, facts: dict, 
       run, or for too large a share, while the stock trades is refused by name unless accepted with
       ``--iv-quality-accept`` (thresholds ``--iv-quality-max-run/-max-rate``). This is what keeps a
       broken chain from hiding behind ``insufficient_history`` / a leading ``missing_session``.
+
+    ``iv_quality``: those thresholds (the ``_IV_QUALITY`` shape); None = this command's (``_IV_QUALITY``).
     """
     from ba2_common.core.market_condition_iv_quality import (
         MAX_RATE, MAX_RUN, quality_for_window, quality_problems,
     )
 
+    iv_quality = _IV_QUALITY if iv_quality is None else iv_quality
     source = facts["option_source"]
     store = backtest_block.get("options_store")
     if kind and kind in _OPTION_STRATEGY_KEYS:
         want = _OPTIONS_STORE_FOR_OPTION_SOURCE.get(source)
         if want is None or store != want:
-            sys.exit(f"{command}: market-condition manifest {digest} ({profile}) was built from option source "
-                     f"{source!r}, which is the {want!r} store, but this option job reads options_store "
-                     f"{store!r}. A gate on one vendor's chain must not filter trades priced on another's: "
-                     f"run the job on {want!r} or build the snapshot from the job's store.")
+            raise ValueError(
+                f"market-condition manifest {digest} ({profile}) was built from option source "
+                f"{source!r}, which is the {want!r} store, but this option job reads options_store "
+                f"{store!r}. A gate on one vendor's chain must not filter trades priced on another's: "
+                f"run the job on {want!r} or build the snapshot from the job's store.")
     from app.services.backtest.price_source import _is_intraday
     quality = quality_for_window(reader, universe, start, end,
                                  intraday=_is_intraday(backtest_block.get("execution_interval") or "1d"))
-    max_run = MAX_RUN if _IV_QUALITY["max_run"] is None else int(_IV_QUALITY["max_run"])
-    max_rate = MAX_RATE if _IV_QUALITY["max_rate"] is None else float(_IV_QUALITY["max_rate"])
+    max_run = MAX_RUN if iv_quality["max_run"] is None else int(iv_quality["max_run"])
+    max_rate = MAX_RATE if iv_quality["max_rate"] is None else float(iv_quality["max_rate"])
     refused, accepted = quality_problems(quality, max_run=max_run, max_rate=max_rate,
-                                         accept=_IV_QUALITY["accept"])
+                                         accept=iv_quality["accept"])
     for line in accepted:
         print(f"{command}: ACCEPTED chain-quality breach (--iv-quality-accept): {line}")
     if refused:
         shown = " | ".join(refused[:20]) + (f" | ... and {len(refused) - 20} more" if len(refused) > 20 else "")
-        sys.exit(f"{command}: market-condition manifest {digest} ({profile}): {len(refused)} symbol(s) have "
-                 f"an unknown implied volatility for a run longer than {max_run} sessions or on more than "
-                 f"{max_rate:.0%} of this run's sessions while the stock trades -- a broken or late option "
-                 f"chain, which every iv gate would silently refuse: {shown}. Drop them from the universe, "
-                 f"repair the chain and re-warm, or accept them by name with --iv-quality-accept.")
+        raise ValueError(
+            f"market-condition manifest {digest} ({profile}): {len(refused)} symbol(s) have "
+            f"an unknown implied volatility for a run longer than {max_run} sessions or on more than "
+            f"{max_rate:.0%} of this run's sessions while the stock trades -- a broken or late option "
+            f"chain, which every iv gate would silently refuse: {shown}. Drop them from the universe, "
+            f"repair the chain and re-warm, or accept them by name with --iv-quality-accept.")
 
 
 _OPTIMIZE_PARSER = None
@@ -7537,6 +7551,11 @@ def _data_rebase_from_optimize_args(tokens) -> dict:
     # matrix). Present only when stated, so every other command's spec is unchanged.
     if not screener and value("--screener-gate-store") and value("--screener-gate-wheel-panel"):
         spec["gate_wheel_panel"] = value("--screener-gate-wheel-panel")
+    # ``iv_quality``: the chain-quality thresholds the test's iv-v1 snapshot is held to
+    # (``_check_rebased_market_conditions``). Present only when the command states an ``--iv-quality-*`` flag.
+    iv_flags = ("--iv-quality-accept", "--iv-quality-max-run", "--iv-quality-max-rate")
+    if any(f in tokens for f in iv_flags):
+        spec["iv_quality"] = _iv_quality_from(*(value(f) for f in iv_flags))
     return spec
 
 
@@ -7558,8 +7577,11 @@ def _rebase_run_data(backtest_block: dict, spec: dict, command: str = "walk-forw
       ``_screener_panel_override``); without one the stored panel is kept;
     * exclusions: the stored list PLUS the current one, removed from the universe (an exclusion is
       never lifted by a rebase);
-    * market-condition manifests: the current digest per profile, validated for coverage and window
-      like a launch. The profile SET must be the train job's (it is part of the gene space).
+    * market-condition manifests: the current digest per profile. The profile SET must be the train
+      job's (it is part of the gene space). They are validated like a launch by
+      ``_check_rebased_market_conditions``, which ``_persist_top_backtests`` runs on the FINAL block (after
+      the test-window universe recompute), not here: the universe this function leaves is not yet the
+      one a screener run tests on.
 
     Every mismatch is a ``ValueError``: a test on data the command did not state is not a test of it.
     """
@@ -7632,23 +7654,70 @@ def _rebase_run_data(backtest_block: dict, spec: dict, command: str = "walk-forw
                              f"command states none (pass --market-condition-manifest for the new data)")
         if set(current) != set(stored):
             raise ValueError(f"{command}: profile(s) {sorted(current)} differ from the train job's {sorted(stored)}")
-        from types import SimpleNamespace
-
-        from app.services.backtest import seam_wiring as _sw
-        facts_by_profile = {}
-        for profile, digest in current.items():
-            facts = dict(_market_condition_manifest_facts(digest, profile))
-            reader = facts.pop("reader")
-            check = {"enabled_instruments": kept, "start_date": str(block["start_date"]),
-                     "end_date": str(block["end_date"]), "_ga_trial": True}
-            _sw.check_market_condition_coverage(check, SimpleNamespace(mapped_reader=reader))
-            _sw.check_market_condition_window(check, SimpleNamespace(mapped_reader=reader))
-            facts_by_profile[profile] = facts
         block["market_condition_manifests"] = current
         if isinstance(block.get("market_condition"), dict):
             block["market_condition"]["manifests"] = dict(current)
-            block["market_condition"]["facts"] = facts_by_profile
     return block
+
+
+def _check_rebased_market_conditions(block: dict, spec: dict, command: str = "walk-forward test") -> dict:
+    """Validate a rebased block's market-condition snapshots like a fresh launch of the same configuration,
+    on the block AS IT WILL RUN: after ``_rebase_run_data`` and the test-window universe recompute
+    (``_test_window_static_universe``), so coverage is judged on the TEST universe, over the TEST window,
+    on the run's own clock (``execution_interval``). A chain profile (iv-v1) is also held to:
+
+    * its option source: the train job wrote it as the ``market_condition_option_source`` expert setting,
+      which the stored ``options_store`` was checked against at launch, so the new snapshot must name the
+      same source (the per-run seam check, ``seam_wiring._check_option_source_setting``, run here first);
+    * its chain quality over this universe and window, with the CURRENT command's ``--iv-quality-*``
+      thresholds (``spec["iv_quality"]``, else the defaults); an acceptance is recorded as at launch.
+
+    Returns a COPY with the facts of each new snapshot recorded. A block without manifests is returned
+    unchanged. Every refusal is a ``ValueError``."""
+    import copy as _copy
+    from types import SimpleNamespace
+
+    manifests = dict(block.get("market_condition_manifests") or {})
+    if not manifests:
+        return block
+    from app.services.backtest import seam_wiring as _sw
+    iv_quality = spec.get("iv_quality") or _iv_quality_from(None, None, None)
+    out = _copy.deepcopy(block)
+    universe = list(out.get("enabled_instruments") or [])
+    start, end = out["start_date"], out["end_date"]
+    facts_by_profile = {}
+    for profile, digest in manifests.items():
+        facts = dict(_market_condition_manifest_facts(digest, profile))
+        reader = facts.pop("reader")
+        check = {"enabled_instruments": universe, "start_date": str(start), "end_date": str(end),
+                 "_ga_trial": True, "execution_interval": out.get("execution_interval") or "1d",
+                 "experts": out.get("experts")}
+        _sw.check_market_condition_coverage(check, SimpleNamespace(mapped_reader=reader))
+        _sw.check_market_condition_window(check, SimpleNamespace(mapped_reader=reader))
+        if facts.get("option_source"):
+            _sw._check_option_source_setting(check, profile, SimpleNamespace(mapped_reader=reader))
+            # A train job from before that expert setting existed has nothing for the seam check to compare;
+            # its launch still recorded the source of the snapshot it trained on (block facts, not yet
+            # replaced: they are rewritten below).
+            trained_on = (((block.get("market_condition") or {}).get("facts") or {}).get(profile) or {}
+                          ).get("option_source")
+            if trained_on and trained_on != facts["option_source"]:
+                raise ValueError(
+                    f"{command}: market-condition manifest {digest} ({profile}) was built from option source "
+                    f"{facts['option_source']!r}, but the train job's snapshot was built from {trained_on!r}. "
+                    f"A gate trained on one vendor's chain must not be tested on another's: build the test "
+                    f"snapshot from {trained_on!r}.")
+            try:
+                _check_chain_manifest(command, profile, digest, facts, reader, out, "", universe, start, end,
+                                      iv_quality=iv_quality)
+            except ValueError as e:
+                raise ValueError(f"{command}: {e}") from e
+            if iv_quality["accept"]:
+                facts["iv_quality_accepted"] = list(iv_quality["accept"])
+        facts_by_profile[profile] = facts
+    if isinstance(out.get("market_condition"), dict):
+        out["market_condition"]["facts"] = facts_by_profile
+    return out
 
 
 def _apply_benchmark_regime(command: str, backtest_block: dict, strat, kind: str = "") -> dict:
@@ -11276,9 +11345,12 @@ def _cmd_optimize(args) -> int:
     finally:
         db.close()
     from app.services.strategy_optimization_handler import _last_gen_full_results_by_opt
+    _ids: list = []
+    _owed: list = []
     nsaved = _persist_top_backtests(opt_id, expert, n=int(args.save_top), parallel=int(args.parallel),
-                                     last_gen_full_results=_last_gen_full_results_by_opt.pop(opt_id, None))
-    _mark_topn_done(opt_id)
+                                     last_gen_full_results=_last_gen_full_results_by_opt.pop(opt_id, None),
+                                     persisted_ids=_ids, expected_ranks=_owed)
+    _finish_topn_persist(opt_id, _opt_name, _owed, _ids)
     print(f"optimize: top {nsaved} persisted as tagged, saved Backtests (optimization_id={opt_id}); "
           f"run `ba2-test runs list --group {opt_id}` or `ba2-test report`.")
     return 0
@@ -11392,7 +11464,7 @@ def _end_launcher_run(opt_id: int) -> None:
 
 
 def _mark_topn_done(opt_id: int) -> None:
-    """The end-of-job TOP-N persist ran to its end: a later --resume-interrupted leaves it alone."""
+    """The end-of-job TOP-N persist saved every rank it owed: a later --resume-interrupted leaves it alone."""
     from app.models.database import SessionLocal
     from app.services import optimization_resume as _R
     db = SessionLocal()
@@ -11400,6 +11472,77 @@ def _mark_topn_done(opt_id: int) -> None:
         _R.mark_topn_done(db, opt_id)
     finally:
         db.close()
+
+
+def _record_topn_outcome(opt_id: int, record: Dict[str, Any]) -> None:
+    """Merge ``record`` into the optimization's ``optimization_config[TOPN_RECORD_KEY]`` (an exempt key, not the
+    job's identity): the persistent note of an incomplete TOP-N persist and of its one retry."""
+    from datetime import datetime as _dt
+    from app.models.database import SessionLocal
+    from app.models.strategy_optimization import StrategyOptimization
+    from app.services import optimization_resume as _R
+    db = SessionLocal()
+    try:
+        opt = db.get(StrategyOptimization, opt_id)
+        cfg = dict(opt.optimization_config or {})
+        cfg[_R.TOPN_RECORD_KEY] = {**dict(cfg.get(_R.TOPN_RECORD_KEY) or {}), **record,
+                                   "recorded_at": _dt.now().isoformat(timespec="seconds")}
+        opt.optimization_config = cfg
+        db.commit()
+    finally:
+        db.close()
+
+
+def _finish_topn_persist(opt_id: int, name: str, expected: List[int], persisted_ids: List[tuple], *,
+                         retry: bool = False, error: Optional[str] = None) -> List[int]:
+    """Close a TOP-N persist that owed ``expected`` ranks and saved ``persisted_ids`` (``(rank, backtest_id)``);
+    returns the ranks still missing.
+
+    THE END-OF-JOB PERSIST (``retry=False``): complete -> stamped done. A rank whose re-run failed, raised or
+    timed out (``_persist_top_backtests`` prints each) leaves the job UNSTAMPED, with the ranks recorded on the
+    optimization (``optimization_config[TOPN_RECORD_KEY].missing_after_persist``) and logged at ERROR, so the next
+    ``optimize --resume-interrupted`` (the walk-forward driver's next start) retries exactly those ranks.
+
+    THE RETRY (``retry=True``, ``_complete_interrupted_topn``) happens ONCE: whatever it leaves missing, or if it
+    RAISED (``error``), the job is stamped done anyway, with ``retried`` / ``incomplete_after_retry`` /
+    ``retry_error`` recorded and an ERROR naming the ranks. No later start retries it, and the chain uses the job
+    (its selection reads all_results, not the TOP rows): one TOP row must not block a grid on every restart nor
+    cost a multi-hour export each time.
+
+    The EXIT CODE STAYS 0: the GA completed and its result (all_results, best params) is stored, and the
+    callers treat a non-zero optimize exit as a failed JOB -- tools/run_options_matrix.py stops the whole
+    campaign, the walk-forward runner ERRORs the cell and stops its chain (whose selection reads all_results,
+    not these rows) -- so a missing TOP row would cost far more than it is worth. Nothing owed (no measured
+    candidate) is a complete persist."""
+    import logging as _logging
+    saved = {int(rank) for rank, _bid in persisted_ids}
+    missing = sorted({int(r) for r in expected} - saved)
+    if retry:
+        _record_topn_outcome(opt_id, {"retried": sorted(int(r) for r in expected),
+                                      "incomplete_after_retry": missing,
+                                      **({"retry_error": error} if error else {})})
+        _mark_topn_done(opt_id)
+        if missing:
+            msg = (f"TOP-N persist of optimization #{opt_id} ({name}) incomplete after retry: ranks {missing}"
+                   + (f" (the retry raised {error})" if error else "") + ". The job is stamped done with this "
+                   f"record (optimization_config.topnPersist) and is NOT retried again; its GA result is complete "
+                   f"and stored, the missing TOP rows are not.")
+            print(f"optimize: ERROR: {msg}", flush=True)
+            _logging.getLogger("ba2test_launcher").error(msg)
+        return missing
+    if not missing:
+        _mark_topn_done(opt_id)
+        return []
+    _record_topn_outcome(opt_id, {"missing_after_persist": missing})
+    msg = (f"TOP-N persist of optimization #{opt_id} ({name}) is INCOMPLETE: rank(s) {missing} of "
+           f"{sorted(int(r) for r in expected)} were NOT saved (re-run failed, raised or timed out: see the lines "
+           f"above). The job is left UNSTAMPED: `ba2-test optimize <the same command> --resume-interrupted` "
+           f"re-runs exactly these ranks ONCE (the walk-forward driver does so on its next start); after that "
+           f"retry it is stamped done whatever the outcome. Exit code stays 0 (the GA result is complete and "
+           f"stored).")
+    print(f"optimize: ERROR: {msg}", flush=True)
+    _logging.getLogger("ba2test_launcher").error(msg)
+    return missing
 
 
 def _complete_interrupted_topn(opt_id: int, expert: str, args) -> int:
@@ -11419,7 +11562,8 @@ def _complete_interrupted_topn(opt_id: int, expert: str, args) -> int:
         opt = db.get(StrategyOptimization, opt_id)
         ranked, _skipped = _rank_measured_candidates(opt.all_results, int(args.save_top),
                                                      opt.best_params, opt.best_fitness)
-        names = {r: f"TOP{r}-{opt.name or expert}" for r in range(1, len(ranked) + 1)}
+        job = opt.name or expert
+        names = {r: f"TOP{r}-{job}" for r in range(1, len(ranked) + 1)}
         rows = (db.query(Backtest.id, Backtest.name, Backtest.status)
                 .filter(Backtest.optimization_id == opt_id, Backtest.name.in_(list(names.values())))
                 .order_by(Backtest.id).all())
@@ -11439,10 +11583,16 @@ def _complete_interrupted_topn(opt_id: int, expert: str, args) -> int:
     print(f"optimize: completing the cut-off TOP-N persist of optimization #{opt_id}: "
           f"{len(names) - len(missing)} of {len(names)} rank(s) already persisted, re-running "
           f"{missing or 'none'}", flush=True)
+    ids: list = []
+    error = None
     if missing:
-        _persist_top_backtests(opt_id, expert, n=len(missing), parallel=int(args.parallel),
-                               candidates=[ranked[r - 1] for r in missing], ranks=missing)
-    _mark_topn_done(opt_id)
+        try:
+            _persist_top_backtests(opt_id, expert, n=len(missing), parallel=int(args.parallel),
+                                   candidates=[ranked[r - 1] for r in missing], ranks=missing, persisted_ids=ids)
+        except Exception as e:  # noqa: BLE001 -- the ONE retry: recorded and stamped below, never a failed job
+            error = f"{type(e).__name__}: {e}"
+            print(f"optimize: the TOP-N retry of optimization #{opt_id} raised {error}", flush=True)
+    _finish_topn_persist(opt_id, job, missing, ids, retry=True, error=error)
     return 0
 
 
@@ -12042,7 +12192,8 @@ def _persist_top_backtests(opt_id: int, expert: str, n: int = 5, parallel: int =
                             use_remote_workers: bool = True,
                             persisted_ids: Optional[List[tuple]] = None,
                             window: Optional[tuple] = None,
-                            data_rebase: Optional[dict] = None) -> int:
+                            data_rebase: Optional[dict] = None,
+                            expected_ranks: Optional[List[int]] = None) -> int:
     """Re-run the optimization's TOP-N distinct param sets and persist each as a tagged,
     saved Backtest (best params + their metrics) so the top performers are kept for
     comparison and to warm-start future optimizations. Returns how many were persisted.
@@ -12058,6 +12209,9 @@ def _persist_top_backtests(opt_id: int, expert: str, n: int = 5, parallel: int =
       * ``use_remote_workers=False`` -- re-run on the local pool only, even when the
         optimization used remote workers;
       * ``persisted_ids`` -- a list this appends ``(rank, backtest_id)`` to per persisted row;
+      * ``expected_ranks`` -- a list this extends with EVERY rank it owes (the measured candidates' ranks):
+        with ``persisted_ids`` the caller sees which ranks a failed / raised / timed-out re-run left unsaved
+        (``_finish_topn_persist``);
       * ``window`` -- ``(start, end)`` ISO dates that REPLACE the optimization's own run window
         for every re-run (walk-forward out-of-sample tests, tools/run_walk_forward.py). Nothing
         else about the trial changes (same ``decode_params`` + ``_build_daily_trial_config``,
@@ -12069,7 +12223,9 @@ def _persist_top_backtests(opt_id: int, expert: str, n: int = 5, parallel: int =
         measurement, not a search).
       * ``data_rebase`` -- the current command's data choices (``_data_rebase_from_optimize_args``),
         applied by ``_rebase_run_data`` after ``window``: a phase-A train job tested in phase B on the
-        new data (goal2027 two-phase walk-forward). None keeps the stored data.
+        new data (goal2027 two-phase walk-forward); its market-condition snapshots are then validated
+        by ``_check_rebased_market_conditions`` on the final (test-window universe) block. None keeps
+        the stored data.
 
     The re-runs are the slow post-GA phase (~minutes each at 5min/multi-year). They are
     INDEPENDENT, so with ``parallel`` > 1 they fan out across a bounded local process pool
@@ -12107,6 +12263,9 @@ def _persist_top_backtests(opt_id: int, expert: str, n: int = 5, parallel: int =
             bt_block = _rebase_run_data(bt_block, data_rebase)
         if window is not None:
             bt_block = _test_window_static_universe(bt_block, opt.parameter_ranges, opt_id, name_prefix)
+        if data_rebase is not None:
+            # The new snapshots, checked on the block as it will run (test universe, window and clock).
+            bt_block = _check_rebased_market_conditions(bt_block, data_rebase)
         # Apply the SAME screener hoisted state the GA scored each individual with, so the persisted
         # top-N are the actual optimized SCREENER runs (universe_source=screener + the per-individual
         # screener genes) — not static-universe runs. Without this the persisted top-N silently
@@ -12138,6 +12297,8 @@ def _persist_top_backtests(opt_id: int, expert: str, n: int = 5, parallel: int =
                 opt.all_results, n, opt.best_params, opt.best_fitness)
         if ranks is not None and len(ranks) != len(ranked):
             raise ValueError(f"ranks ({len(ranks)}) must match the candidates ({len(ranked)})")
+        if expected_ranks is not None:
+            expected_ranks.extend(list(ranks) if ranks is not None else range(1, len(ranked) + 1))
         _labels = list(bt_block.get("labels") or [])
         for _lab in extra_labels or []:
             if _lab not in _labels:

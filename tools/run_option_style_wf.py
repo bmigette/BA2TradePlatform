@@ -25,6 +25,16 @@ as the stock grid and the option matrix (``app.services.wf_chain`` + ``run_walk_
     <cell>-wf3   train 2020-01-01..2025-12-31  seeded from wf2                                    test 2026
     <cell>-refit train 2020-01-01..2026-12-31  seeded from wf3, PASSING cells only
 
+That is the default chain. The stock matrix's redesign flags (``matrix_flags.add_wf_redesign_flags``, the same
+names, checks and defaults) change it and enter the cell name only when given: ``--wf-no-chain-seed`` (every fold
+and the refit cold on --wf-first-generations), ``--wf-restarts K``, ``--wf-verdict set-score`` with
+``--pass-min-oos-score`` and ``--pass-min-oos-trades-per-year`` (the floor is not part of the name),
+``--wf-min-train-years``.
+
+A FIXED screen (``--screen-preset``, small-account jobs 6 and 7) is walk-forward-tested like a searched one: the
+out-of-sample re-run recomputes its universe for the test window from the stored preset criteria inside the stored
+``--screener-universe-file`` restriction (``rerun_handler.is_fixed_screen``; tests/test_wf_fixed_screen_oos_universe.py).
+
 REFUSED, each with its reason, before anything runs:
 * any seed file (``--seed-population`` -- a style job's seed bundle other than ``none`` --,
   ``--seed-genomes``, ``--seed-check-only``, ``--warm-start-from``, ``--chain-seed-from``): walk-forward
@@ -32,10 +42,6 @@ REFUSED, each with its reason, before anything runs:
   a stage-1 seed bundle was chosen on 2020-2025, so it has seen the 2024 and 2025 test years;
 * ``--start``/``--end``/``--generations``/``--name`` among the overrides (the chain sets them per job);
 * a non-O_STYLE command, a recipe name that is not ``optm-...``;
-* ``--screen-preset`` (a FIXED screen, small-account jobs 6 and 7): it has no screener genes, and the
-  out-of-sample re-run's test-window universe recompute
-  (``rerun_handler.recompute_static_universe``) refuses a run without screener gene ranges, so every
-  cell would ERROR after training fold 1;
 * ``--print-universe`` (it prints and exits; no fold could complete);
 * a plan that trains into the option holdout (``ba2test_launcher._OPTION_HOLDOUT_START``) or could
   refit into it: phase A is ``--wf-defer-last-test --wf-data-end 2025-12-31``.
@@ -70,7 +76,7 @@ _TOOLS_DIR = os.path.dirname(os.path.abspath(__file__))
 if _TOOLS_DIR not in sys.path:
     sys.path.insert(0, _TOOLS_DIR)
 import run_options_matrix as ROM  # noqa: E402
-from matrix_flags import wf_optimize_args  # noqa: E402
+from matrix_flags import wf_optimize_args, wf_redesign_spec_kwargs  # noqa: E402
 
 STYLE_KEY = "O_STYLE"
 #: Seed sources a walk-forward style cell refuses (owner 2026-11-15: unseeded folds).
@@ -164,11 +170,9 @@ def resolve(argv: List[str]):
     if not (_value(body, "--name") or "").startswith("optm-"):
         ap.error(f"--walk-forward: the style job's --name must start with 'optm-' (the cell takes it with "
                  f"the optwf- prefix), got {_value(body, '--name')!r}")
-    if _flag_given(body, "--screen-preset"):
-        ap.error("--walk-forward: --screen-preset (a FIXED screen) cannot be walk-forward-tested yet: it has "
-                 "no screener genes, and the out-of-sample re-run's test-window universe recompute "
-                 "(rerun_handler.recompute_static_universe) refuses a run without screener gene ranges, so "
-                 "the cell would ERROR after training fold 1")
+    if _flag_given(body, "--screen-preset") and _flag_given(body, "--screener-cap-band"):
+        ap.error("--walk-forward: --screen-preset and --screener-cap-band are mutually exclusive (a fixed screen "
+                 "has no cap-band gene range; the launcher refuses the pair at fold 1): set SCREEN to one of them")
     if _flag_given(body, "--print-universe"):
         ap.error("--walk-forward: --print-universe prints the universe and exits, so no fold could "
                  "complete; run it on the plain style job")
@@ -319,7 +323,9 @@ def cell_spec(args, cmd: List[str], selection: dict):
     body = cmd[cmd.index("optimize") + 1:]
     name = style_cell_name(args, cmd)
     spec = C.CellSpec(
-        name=name, optimize_args=wf_optimize_args(cmd), launcher=cmd[:cmd.index("optimize")],
+        name=name, optimize_args=ROM.wf_restart_optimize_args(cmd[cmd.index("optimize") - 1], args.wf_restarts,
+                                                              wf_optimize_args(cmd)),
+        launcher=cmd[:cmd.index("optimize")],
         train_start=args.wf_train_start_d, test_years=args.wf_years_l, data_end=args.wf_data_end_d,
         first_generations=args.wf_first_generations, next_generations=args.wf_next_generations,
         top_n=args.wf_top_n,
@@ -329,7 +335,7 @@ def cell_spec(args, cmd: List[str], selection: dict):
         exclusive_return=args.pass_min_oos_return_exclusive, defer_last_test=args.wf_defer_last_test,
         run_all_folds=args.wf_run_all_folds, test_parallel=args.wf_test_parallel,
         selection=dict(selection), expert=_value(body, "--expert"), strategy=STYLE_KEY,
-        band=f"style/{_value(body, '--style')}", floor=None)
+        band=f"style/{_value(body, '--style')}", floor=None, **wf_redesign_spec_kwargs(args))
     try:
         C.make_cell_plan(spec)
     except WF.WalkForwardError as e:
@@ -363,6 +369,8 @@ def main(argv: Optional[List[str]] = None) -> int:
           f"{args.wf_next_generations} (seeded folds, refit); option holdout from {holdout} "
           f"(launcher rail); unseeded (no external seed population)")
     print(f"Selection: top {args.wf_top_n} behaviour-distinct genomes per fold, {selection}")
+    if spec.non_default_settings():
+        print(f"Walk-forward redesign settings: {spec.non_default_settings()}")
     strict, evolving = style_data_identity(cmd)
     ROM.guard_data_identity(args.wf_report_dir, spec.name, strict, evolving, write=not args.dry_run,
                             rename_hint="give the style job a new <name-suffix> for a different universe "

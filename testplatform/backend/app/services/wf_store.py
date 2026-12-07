@@ -69,7 +69,7 @@ def spec_to_json(spec: Any) -> Dict[str, Any]:
         "expert": spec.expert,
         "strategy": spec.strategy,
         "band": spec.band,
-        # chain_seed / restarts / verdict_mode + min_oos_score / min_train_years: only when they
+        # chain_seed / restarts / verdict_mode + min_oos_score (+ min_oos_trades_per_year) / min_train_years: only when they
         # differ from the original chain, so a default spec's stored JSON is unchanged
         **spec.non_default_settings(),
     }
@@ -78,7 +78,7 @@ def spec_to_json(spec: Any) -> Dict[str, Any]:
 #: The redesign settings a stored spec may carry. ABSENT = the original chain's value: every row
 #: written before these settings existed was run under exactly those (not a fallback default).
 _ORIGINAL_CHAIN = {"chain_seed": True, "restarts": 1, "verdict_mode": "winner", "min_oos_score": None,
-                   "min_train_years": None}
+                   "min_train_years": None, "min_oos_trades_per_year": None}
 
 
 def spec_from_json(d: Dict[str, Any], launcher: Any) -> Any:
@@ -114,7 +114,10 @@ def spec_from_json(d: Dict[str, Any], launcher: Any) -> Any:
                           else _ORIGINAL_CHAIN["verdict_mode"]),
             min_oos_score=(None if d.get("min_oos_score") is None else float(d["min_oos_score"])),
             min_train_years=(None if d.get("min_train_years") is None
-                             else float(d["min_train_years"])))
+                             else float(d["min_train_years"])),
+            # absent: a set-score row stored before the trade floor existed, judged without one
+            min_oos_trades_per_year=(None if d.get("min_oos_trades_per_year") is None
+                                     else float(d["min_oos_trades_per_year"])))
     except KeyError as e:
         raise WalkForwardError(f"stored walk-forward spec lacks {e.args[0]!r}") from e
 
@@ -233,7 +236,7 @@ def build_report(*, name: str, windows: Sequence[Dict[str, Any]], genomes: Seque
 
 #: Cell-report keys of the 2026-11-17 redesign (wf_chain.CellSpec.non_default_settings + results).
 _REDESIGN_KEYS = ("chain_seed", "restarts", "verdict_mode", "min_oos_score", "min_train_years",
-                  "skipped_folds", "set_score")
+                  "min_oos_trades_per_year", "skipped_folds", "set_score")
 
 
 def summary_columns(report: Dict[str, Any]) -> Dict[str, Any]:

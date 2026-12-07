@@ -248,19 +248,27 @@ class AlphaVantageLiveChainReader(DailyWindowMixin, ChainLiveReader):
         if frame is not None:
             return frame, "", ""
         if self.circuit_open():
-            return None, (f"Alpha Vantage failed {self.CIRCUIT_AFTER} times in a row this pass; no further "
-                          f"request this pass (chain not prefetched)"), "circuit_open"
+            return self._circuit_refusal()
         with self._fetch_lock:                         # one call at a time per reader
             frame = read_cached(self.cache_root, symbol, session)
             if frame is not None:
                 return frame, "", ""
+            # Checked again under the lock: a request queued here while the one ahead of it failed must
+            # not go out once that failure opened the circuit. The outcome is counted under the lock too,
+            # so the next request in the queue sees it.
+            if self.circuit_open():
+                return self._circuit_refusal()
             frame, failure, kind = fetch_and_cache(self.cache_root, symbol, session, api_key=self._api_key,
                                                    fetch=self._fetch, budget=self._budget_obj(), counter=self)
-        if kind == "http":
-            self.note_http_failure()
-        elif frame is not None:
-            self.note_http_success()
+            if kind == "http":
+                self.note_http_failure()
+            elif frame is not None:
+                self.note_http_success()
         return frame, failure, kind
+
+    def _circuit_refusal(self) -> Tuple[Any, str, str]:
+        return None, (f"Alpha Vantage failed {self.CIRCUIT_AFTER} times in a row this pass; no further "
+                      f"request this pass (chain not prefetched)"), "circuit_open"
 
     def _evidence(self, symbol: str, session: date) -> IvEvidence:
         frame, failure, kind = self._chain_frame(symbol, session)

@@ -146,3 +146,18 @@ def test_too_few_near_money_contracts_refuse():
     close, _ = session_close_and_next_open(s)
     assert validate_prior_session_snapshot(_snap(s, close, n=3), s).kind == "too_few_near_money"
     assert validate_prior_session_snapshot(_snap(s, close, spot=None), s).kind == "no_spot"
+
+
+def test_an_underlying_close_with_no_session_date_is_refused():
+    """Rule 3: the underlying's close must be FILED under S. TastyTrade's ``summary-date`` missing (or
+    unreadable) leaves the date unknown -- not evidence that the close is S's, so refused by name."""
+    from dataclasses import replace
+    s = date(2026, 11, 13)
+    close, _ = session_close_and_next_open(s)
+    good = _snap(s, close + timedelta(minutes=30))
+    assert validate_prior_session_snapshot(good, s).ok
+    v = validate_prior_session_snapshot(replace(good, spot_summary_date=None), s)
+    assert not v.ok and v.kind == "spot_not_session"
+    assert "no session date" in v.reason and v.facts["spot_summary_date"] is None
+    v = validate_prior_session_snapshot(replace(good, spot_summary_date=s - timedelta(days=1)), s)
+    assert not v.ok and v.kind == "spot_not_session" and "2026-11-12" in v.reason

@@ -44,9 +44,11 @@ def _decoded(genome):
 
 
 _ON = {"cond:o_bullps-market-ivrv:mode": "above", "cond:o_bullps-market-ivrv:value": 1.3,
-       "cond:o_bullps-market-ivterm:mode": "below", "cond:o_bullps-market-ivterm:value": 1.05}
+       "cond:o_bullps-market-ivterm:mode": "below", "cond:o_bullps-market-ivterm:value": 1.05,
+       "cond:o_bullps-signal:mode": "above"}   # the signal leaf's mode gene, at its authored direction
 _OFF = {"cond:o_bullps-market-ivrv:mode": "off", "cond:o_bullps-market-ivrv:value": 1.3,
-        "cond:o_bullps-market-ivterm:mode": "off", "cond:o_bullps-market-ivterm:value": 1.05}
+        "cond:o_bullps-market-ivterm:mode": "off", "cond:o_bullps-market-ivterm:value": 1.05,
+        "cond:o_bullps-signal:mode": "above"}
 
 
 def test_every_iv_field_is_strict():

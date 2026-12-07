@@ -217,6 +217,21 @@ def test_default_floor_is_persist_distinct_topns_30():
         P._parse(["--opt-id", "0"]).min_trade_rows == 30
 
 
+def test_the_redesign_flags_reach_the_style_cell_and_only_a_setting_moves_its_name(env):
+    flags = ["--wf-no-chain-seed", "--wf-verdict", "set-score", "--pass-min-oos-score", "0",
+             "--pass-min-oos-trades-per-year", "6"]
+    spec = _cell(env, *PHASE_A, *flags)
+    assert (spec.chain_seed, spec.restarts, spec.verdict_mode, spec.min_oos_score,
+            spec.min_oos_trades_per_year) == (False, 1, "set-score", 0.0, 6.0)
+    assert spec.name != _cell(env, *PHASE_A).name
+    assert _cell(env, *PHASE_A, "--wf-restarts", "1", "--wf-verdict", "winner").name == _cell(env, *PHASE_A).name
+    assert S.main(_argv(env, *PHASE_A, *flags)) == 0
+    for _name, cmd in env.fake.trained:                                 # every fold a cold start
+        assert "--chain-seed-from" not in cmd and "--persist-final-population" not in cmd
+    doc = _cells_json(env, env.fake.order[0][:-4])
+    assert (doc["chain_seed"], doc["verdict_mode"], doc["min_oos_trades_per_year"]) == (False, "set-score", 6.0)
+
+
 # ------------------------------------------------------------------ resume
 
 
@@ -264,8 +279,26 @@ def test_an_explicit_job_window_budget_or_name_is_refused(env, capsys, flag):
     assert f"{flag[0].split('=')[0]} cannot be given" in capsys.readouterr().err
 
 
+def test_a_fixed_screen_preset_is_walk_forward_tested_like_a_searched_screen(env):
+    """Small-account jobs 6/7 (``SCREEN="--screen-preset ndx30"``): the out-of-sample re-run recomputes a fixed
+    screen's universe for the test window (rerun_handler.is_fixed_screen; test_wf_fixed_screen_oos_universe), so the
+    driver builds the cell and every fold carries the preset and the universe restriction."""
+    cmd = recipe(screen=("--screen-preset", "ndx30"))
+    spec = _cell(env, *PHASE_A, cmd=cmd)
+    assert _flag(spec.optimize_args, "--screen-preset") == "ndx30"
+    assert _flag(spec.optimize_args, "--screener-cap-band") is None
+    assert spec.name != _cell(env, *PHASE_A).name                       # another screen, another cell
+    assert S.main(_argv(env, *PHASE_A, cmd=cmd)) == 0
+    cell = env.fake.order[0][:-4]
+    assert env.fake.order == [f"{cell}-wf1", f"{cell}-wf2", f"{cell}-wf3"]
+    for _name, c in env.fake.trained:
+        assert _flag(c, "--screen-preset") == "ndx30" and _flag(c, "--screener-universe-file") == UFILE
+    assert env.fake.tested == [(f"{cell}-wf1", 1), (f"{cell}-wf2", 2)]
+    assert _cells_json(env, cell)["verdict"] == "PENDING"
+
+
 @pytest.mark.parametrize("cmd,extra,why", [
-    (recipe(screen=("--screen-preset", "ndx30")), [], "--screen-preset"),
+    (recipe(), ["--screen-preset", "ndx30"], "mutually exclusive"),     # a preset on a cap-band recipe
     (recipe(), ["--print-universe"], "--print-universe"),
     (recipe(strategy="O_BULLCS"), [], "O_STYLE style jobs"),
     (recipe(name="mine-x"), [], "must start with 'optm-'"),
@@ -401,7 +434,7 @@ _REFUSED = [("--seed-population", "b.json", "UNSEEDED"), ("--seed-genomes", "g.j
             ("--seed-check-only", None, "UNSEEDED"), ("--warm-start-from", "3", "UNSEEDED"),
             ("--chain-seed-from", "x", "UNSEEDED"), ("--start", "2021-01-01", "cannot be given"),
             ("--end", "2024-12-31", "cannot be given"), ("--generations", "5", "cannot be given"),
-            ("--name", "foo", "cannot be given"), ("--screen-preset", "xl", "--screen-preset"),
+            ("--name", "foo", "cannot be given"),
             ("--print-universe", None, "--print-universe"), ("--strategy", "O_BULLCS", "O_STYLE style jobs")]
 
 

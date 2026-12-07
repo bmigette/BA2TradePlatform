@@ -114,7 +114,8 @@ from matrix_flags import (  # noqa: E402
     add_refused_decision_times_flag, cap_passthrough, refuse_decision_times_and_announce,
     add_estimates_source_flag, estimates_source_of, estimates_source_tokens, with_estimates_source_name,
     add_option_history_source_flag, option_store_tokens, with_option_history_source_name,
-    wf_optimize_args)
+    wf_optimize_args,
+    add_wf_redesign_flags, resolve_wf_redesign, wf_redesign_given, wf_redesign_name_tokens, wf_redesign_spec_kwargs)
 from ba2_common.core.option_spread_model import (  # noqa: E402
     LEGACY_PCT_MODEL, SPREAD_MODEL_VERSION, SPREAD_MODELS)
 
@@ -620,6 +621,10 @@ def add_walk_forward_flags(ap) -> None:
                     help="Fold winners that must pass for the cell to pass (REQUIRED).")
     ap.add_argument("--pass-require-fold", type=int, action="append", default=[], metavar="YEAR",
                     help="A test year whose fold winner MUST pass (repeatable).")
+    # The stock matrix's redesign flags (matrix_flags, ONE definition): --wf-no-chain-seed, --wf-restarts,
+    # --wf-verdict, --pass-min-oos-score, --pass-min-oos-trades-per-year, --wf-min-train-years. Unset = the
+    # original chained, single-search, winner-verdict chain: names and resume of existing cells unchanged.
+    add_wf_redesign_flags(ap)
 
 
 def _wf_import():
@@ -643,6 +648,7 @@ def _resolve_walk_forward(ap, args, explicit_job_window) -> None:
         stray = [("--" + k.replace("_", "-")) for k in _WF_VALUED if getattr(args, k) is not None]
         stray += [("--" + k.replace("_", "-")) for k in _WF_SWITCHES if getattr(args, k)]
         stray += ["--pass-require-fold"] if args.pass_require_fold else []
+        stray += wf_redesign_given(args)
         if stray:
             ap.error(f"{', '.join(stray)} need --walk-forward")
         return
@@ -660,6 +666,7 @@ def _resolve_walk_forward(ap, args, explicit_job_window) -> None:
             ap.error(f"--{key.replace('_', '-')} must be >= 1")
     if args.wf_min_trade_rows is not None and args.wf_min_trade_rows < 0:
         ap.error("--wf-min-trade-rows must be >= 0")
+    resolve_wf_redesign(ap, args, chained=not args.wf_no_chain_seed)
     if args.wf_train_start is None:
         args.wf_train_start = WF_DEFAULT_TRAIN_START
     if args.wf_test_years is None:
@@ -681,7 +688,8 @@ def _resolve_walk_forward(ap, args, explicit_job_window) -> None:
     WF, C = _wf_import()
     try:
         args.wf_folds = C.build_cell_folds(args.wf_train_start_d, args.wf_years_l,
-                                           args.wf_data_end_d, None, args.wf_defer_last_test)
+                                           args.wf_data_end_d, None, args.wf_defer_last_test,
+                                           args.wf_min_train_years)
     except WF.WalkForwardError as e:
         ap.error(f"--walk-forward: {e}")
     args.wf_deferred = C.deferred_fold(args.wf_folds, args.wf_data_end_d, args.wf_defer_last_test)
@@ -1090,7 +1098,9 @@ def wf_spec_tokens(args) -> list:
                 else args.wf_name_pass_max_dd_mult),
             str(args.pass_min_folds),
             ",".join(map(str, sorted(set(args.pass_require_fold)))) or "-",
-            "exclusive" if args.pass_min_oos_return_exclusive else "inclusive"]
+            "exclusive" if args.pass_min_oos_return_exclusive else "inclusive",
+            # the stock grid's redesign tokens, ONLY when not the default (existing cells keep their names)
+            *wf_redesign_name_tokens(args)]
 
 
 def wf_cell_name(args, launcher, name, expert, strat, cmd) -> str:
@@ -1158,6 +1168,27 @@ def _make_wf_runner(args, selection):
                                           force_memory=args.wf_force_memory))
 
 
+def wf_restart_optimize_args(launcher, restarts: int, optimize_args: list) -> list:
+    """A cell's base optimize args for ``restarts`` searches per fold. The engine gives restart j >= 2 its own GA
+    ``--seed`` (``walk_forward.restart_seed``) and restart 1 none, so it refuses base args that set one; the option
+    commands always state ``--seed`` (this matrix's --seed, the style recipe's 42). With restarts > 1 that ``--seed``
+    is dropped when it IS the launcher's own default (restart 1 then runs exactly as stated), and refused
+    otherwise. The cell NAME still reads the stated seed. Restarts 1: the args unchanged."""
+    if restarts <= 1:
+        return list(optimize_args)
+    at = [i for i, t in enumerate(optimize_args[:-1]) if t == "--seed"]
+    if not at:
+        return list(optimize_args)
+    default = _launcher_module(launcher)._optimize_parser()._option_string_actions["--seed"].default
+    given = sorted({optimize_args[i + 1] for i in at})
+    if given != [str(default)]:
+        raise SystemExit(f"--wf-restarts {restarts}: the job states --seed {', '.join(given)}, not the launcher's "
+                         f"default {default}; every restart gets its own GA seed (restart 1 the default), so a "
+                         f"stated seed would be overridden. Drop --seed (or give {default}).")
+    skip = {i for i in at} | {i + 1 for i in at}
+    return [t for i, t in enumerate(optimize_args) if i not in skip]
+
+
 def wf_cell_specs(args, launcher, experts, strategies, universe, selection) -> list:
     """One ``wf_chain.CellSpec`` per (expert, structure, neutral arm), built from the SAME
     ``build_cmd`` as a plain job; each spec's plan is validated here, before anything runs."""
@@ -1167,8 +1198,8 @@ def wf_cell_specs(args, launcher, experts, strategies, universe, selection) -> l
         cmd = build_cmd(args, launcher, base, expert, strat, universe, mode)
         name = wf_cell_name(args, launcher, base, expert, strat, cmd)
         spec = C.CellSpec(
-            name=name, optimize_args=wf_optimize_args(cmd), launcher=cmd[:cmd.index("optimize")],
-            train_start=args.wf_train_start_d, test_years=args.wf_years_l,
+            name=name, optimize_args=wf_restart_optimize_args(launcher, args.wf_restarts, wf_optimize_args(cmd)),
+            launcher=cmd[:cmd.index("optimize")], train_start=args.wf_train_start_d, test_years=args.wf_years_l,
             data_end=args.wf_data_end_d, first_generations=args.wf_first_generations,
             next_generations=args.wf_next_generations, top_n=args.wf_top_n,
             thresholds=WF.Thresholds(args.pass_min_oos_return, args.pass_max_dd_mult,
@@ -1178,7 +1209,7 @@ def wf_cell_specs(args, launcher, experts, strategies, universe, selection) -> l
             defer_last_test=args.wf_defer_last_test, run_all_folds=args.wf_run_all_folds,
             test_parallel=args.wf_test_parallel, selection=dict(selection),
             expert=expert, strategy=strat, band="options" if mode == "legacy" else f"options/{mode}",
-            floor=None)
+            floor=None, **wf_redesign_spec_kwargs(args))
         try:
             C.make_cell_plan(spec)
         except WF.WalkForwardError as e:
@@ -1207,6 +1238,8 @@ def _run_walk_forward(ap, args, launcher, experts, strategies, universe) -> int:
           f"(seeded folds, refit); population={args.population}, patience={args.early_stop}, "
           f"seed={args.seed}; option holdout from {holdout} (launcher rail)")
     print(f"Selection: top {args.wf_top_n} behaviour-distinct genomes per fold, {selection}")
+    if specs and specs[0].non_default_settings():
+        print(f"Walk-forward redesign settings: {specs[0].non_default_settings()}")
     print(f"Objective: fitness={args.fitness or 'per-job default'}, robust_fitness="
           f"{'ON (launcher default)' if args.robust_fitness else 'OFF (--no-robust-fitness)'}"
           " -- scores are NOT comparable across the robustness setting.")

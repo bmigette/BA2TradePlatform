@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 from typing import Any, List
 
 
@@ -314,6 +315,109 @@ def wf_optimize_args(cmd: list) -> list:
             continue
         out.append(tok)
     return out
+
+
+# --------------------------------------------------------------------------------------------------
+# Walk-forward REDESIGN flags (2026-11-17), ONE definition for every walk-forward driver: the stock matrix
+# (run_screener_capband_matrix.py), the option matrix (run_options_matrix.py) and through it the option style
+# driver (run_option_style_wf.py), and tools/run_walk_forward.py. Defaults = the original chain: unset, a
+# driver builds exactly the cells (names, commands, stored specs) it built before these flags existed.
+# --------------------------------------------------------------------------------------------------
+#: Valued redesign flags (argparse dest names): None = not given.
+WF_REDESIGN_VALUED = ("wf_restarts", "wf_verdict", "pass_min_oos_score", "pass_min_oos_trades_per_year",
+                      "wf_min_train_years")
+
+
+def add_wf_redesign_flags(ap: Any, no_chain_seed_help: str = "") -> None:
+    """``--wf-no-chain-seed``, ``--wf-restarts``, ``--wf-verdict``, ``--pass-min-oos-score``,
+    ``--pass-min-oos-trades-per-year``, ``--wf-min-train-years``. ``no_chain_seed_help`` replaces the
+    ``--wf-no-chain-seed`` help for a driver whose default differs (run_walk_forward.py does not chain)."""
+    ap.add_argument("--wf-no-chain-seed", action="store_true",
+                    help=no_chain_seed_help or (
+                        "Do not seed fold k+1 (or the refit) from fold k's final population: every fold "
+                        "and the refit start cold on --wf-first-generations."))
+    ap.add_argument("--wf-restarts", type=int, default=None, metavar="K",
+                    help="K >= 1 independent searches per fold and per refit (default 1): restart 1 is "
+                         "<cell>-wf<k>, restart j <cell>-wf<k>-r<j> with its own GA --seed. All run (one "
+                         "at a time, each resumable); the best TRAINING fitness is selected and tested "
+                         "(ties: the lowest restart). K > 1 needs --wf-no-chain-seed.")
+    ap.add_argument("--wf-verdict", choices=["winner", "set-score"], default=None,
+                    help="winner (default): the rank-1 genome of each fold against the --pass-* rule. "
+                         "set-score: every tested genome of every fold; score = mean of the folds' median "
+                         "OOS returns (annualised for a partial year) x dd_guard x consistency, as the "
+                         "consistent_annual_return fitness; PASS iff score > --pass-min-oos-score AND no "
+                         "fold under --pass-min-oos-trades-per-year. Every fold runs (no early "
+                         "elimination). --pass-min-oos-return / --pass-max-dd-mult / --pass-max-oos-dd / "
+                         "--pass-min-folds stay REQUIRED: they label each genome row and the rank-1 tally, "
+                         "which is reported but does not decide.")
+    ap.add_argument("--pass-min-oos-score", type=float, default=None, metavar="X",
+                    help="--wf-verdict set-score only (REQUIRED there, refused otherwise): the cell "
+                         "passes when its set score is strictly above X.")
+    ap.add_argument("--pass-min-oos-trades-per-year", type=float, default=None, metavar="N",
+                    help="--wf-verdict set-score only (REQUIRED there, refused otherwise; no default): a "
+                         "test fold whose MEDIAN out-of-sample trade count over its tested genomes is below "
+                         "N x the fold's window in years (1.0 for a whole calendar year) FAILS the cell "
+                         "(reason oos_trades_below_floor). State the per-calendar-year floor the jobs' "
+                         "fitness used (strategy_fitness._CAR_MIN_TRADES_EACH_YEAR, 12, unless the run or "
+                         "its expert overrides car_min_trades_each_year). Not part of the cell names: "
+                         "stored fold reports are re-judged under it.")
+    ap.add_argument("--wf-min-train-years", type=float, default=None, metavar="Y",
+                    help="Drop a fold whose training window (from the expert's floor) is shorter than Y "
+                         "calendar years (logged; 'skipped_folds' in the cell report). The remaining "
+                         "folds are numbered 1..n as for the reduced year list. A cell with no fold left "
+                         "is refused. Default: keep every fold.")
+
+
+def wf_redesign_given(args: Any) -> List[str]:
+    """The redesign flags given on the command line (a driver refuses them without --walk-forward)."""
+    out = ["--wf-no-chain-seed"] if args.wf_no_chain_seed else []
+    return out + [("--" + k.replace("_", "-")) for k in WF_REDESIGN_VALUED if getattr(args, k) is not None]
+
+
+def resolve_wf_redesign(ap: Any, args: Any, chained: bool) -> None:
+    """Fill the defaults (restarts 1, verdict winner) and refuse (``ap.error``) an inconsistent setting.
+    ``chained``: whether the driver's plan seeds fold k+1 from fold k (restarts need it off)."""
+    args.wf_restarts = 1 if args.wf_restarts is None else args.wf_restarts
+    args.wf_verdict = args.wf_verdict or "winner"
+    if args.wf_restarts < 1:
+        ap.error(f"--wf-restarts must be >= 1, got {args.wf_restarts}")
+    if args.wf_restarts > 1 and chained:
+        ap.error(f"--wf-restarts {args.wf_restarts} needs --wf-no-chain-seed (with chain seeding, "
+                 f"which restart of a fold would seed the next one is undefined)")
+    if args.wf_verdict == "set-score" and args.pass_min_oos_score is None:
+        ap.error("--wf-verdict set-score requires --pass-min-oos-score (no default)")
+    if args.wf_verdict != "set-score" and args.pass_min_oos_score is not None:
+        ap.error("--pass-min-oos-score needs --wf-verdict set-score (it is that verdict's minimum)")
+    if args.pass_min_oos_score is not None and not math.isfinite(args.pass_min_oos_score):
+        ap.error(f"--pass-min-oos-score must be finite, got {args.pass_min_oos_score}")
+    floor = args.pass_min_oos_trades_per_year
+    if args.wf_verdict == "set-score" and floor is None:
+        ap.error("--wf-verdict set-score requires --pass-min-oos-trades-per-year (no default): the per-fold "
+                 "trade floor, the per-calendar-year floor the jobs' fitness used (12 unless overridden)")
+    if args.wf_verdict != "set-score" and floor is not None:
+        ap.error("--pass-min-oos-trades-per-year needs --wf-verdict set-score (it is that verdict's trade floor)")
+    if floor is not None and not (math.isfinite(floor) and floor > 0):
+        ap.error(f"--pass-min-oos-trades-per-year must be a finite number > 0, got {floor}")
+    if args.wf_min_train_years is not None and not (math.isfinite(args.wf_min_train_years)
+                                                    and args.wf_min_train_years > 0):
+        ap.error(f"--wf-min-train-years must be > 0, got {args.wf_min_train_years}")
+
+
+def wf_redesign_name_tokens(args: Any) -> List[str]:
+    """The cell-name tokens of the redesign settings: one ONLY per non-default setting, so a cell launched
+    without them keeps its name and completed jobs. The trade floor is NOT one (it decides no job)."""
+    return [*(["no-chain-seed"] if args.wf_no_chain_seed else []),
+            *([f"restarts={args.wf_restarts}"] if args.wf_restarts != 1 else []),
+            *([f"verdict=set-score>{args.pass_min_oos_score}"] if args.wf_verdict == "set-score" else []),
+            *([f"min-train-years={args.wf_min_train_years}"] if args.wf_min_train_years is not None else [])]
+
+
+def wf_redesign_spec_kwargs(args: Any) -> dict:
+    """The ``wf_chain.CellSpec`` keywords of the redesign settings (after ``resolve_wf_redesign``)."""
+    return {"chain_seed": not args.wf_no_chain_seed, "restarts": args.wf_restarts,
+            "verdict_mode": args.wf_verdict, "min_oos_score": args.pass_min_oos_score,
+            "min_oos_trades_per_year": args.pass_min_oos_trades_per_year,
+            "min_train_years": args.wf_min_train_years}
 
 
 # --------------------------------------------------------------------------------------------------

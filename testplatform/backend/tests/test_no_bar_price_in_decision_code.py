@@ -129,8 +129,9 @@ SITES = {
         "LIVE-ONLY expert: its own live 1m-bar price (never runs in a backtest; not in the backtest expert list)",
     ("packages/experts/ba2_experts/PullbackReversion.py", "last-row",
      'close = float(bars["Close"].iloc[-1]) if len(bars) else None'):
-        "last COMPLETED daily close of the decision session = the signal input by design (RSI/SMA gates) and the stored "
-        "rec price; the order anchor comes from the account -- OWNER QUESTION Q-PB (stored price_at_date is prior close)",
+        "last COMPLETED daily close of the decision session: history only (signal-side input; the RSI/SMA gates read "
+        "the same completed bars), carried solely by the skip recommendations, which are never persisted or staged. "
+        "NOT the stored rec price: that is _decision_price (owner decision Q-PB, resolved)",
     ("packages/experts/ba2_experts/ETFTrend.py", "last-row", "above_trend = bool(close.iloc[-1] > close.iloc[-trend:].mean())"):
         "ETFTrend signal: last COMPLETED close vs its SMA (trend gate, history by design; frame cut to rows < today)",
     ("packages/experts/ba2_experts/ETFTrend.py", "last-row", "momentum = float(close.iloc[-1] / close.iloc[-lookback - 1] - 1)"):

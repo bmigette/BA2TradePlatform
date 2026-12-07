@@ -80,7 +80,9 @@ def decoded_gated_rules(genome=None, kind="O_LC"):
                            "cond:o_lc-market-slope:mode": "off",
                            "cond:o_lc-market-slope:value": 0.1,
                            "cond:o_lc-market-rv:mode": "above",
-                           "cond:o_lc-market-rv:value": 1.25})
+                           "cond:o_lc-market-rv:value": 1.25,
+                           # the option signal leaf's mode gene, at its authored (bullish) direction
+                           "cond:o_lc-signal:mode": "above"})
     missing = [g for g in flat if g not in space]
     assert not missing, f"{kind} does not emit {missing}; the decode below would test nothing"
     decoded = decode_params(strategy, flat)
@@ -127,7 +129,7 @@ def test_an_unresolved_template_leaf_is_refused():
     template = _template_leaf()
     with pytest.raises(ValueError, match="mode_optimize"):
         assert_market_conditions_resolved(_entry_rule(template), "entry_rules")
-    with pytest.raises(ValueError, match="unresolved market-condition gene"):
+    with pytest.raises(ValueError, match="unresolved condition gene"):
         trade_rules_to_live_export(_entry_rule(template), [])
 
 
@@ -274,6 +276,56 @@ def test_an_undecoded_template_still_fails_that_same_export_path():
     with pytest.raises(HTTPException) as e:
         _derive_export_payload(backtest, "ruleset", None)
     assert e.value.status_code == 400 and "mode_optimize" in str(e.value.detail)
+
+
+def _pullback_strategy(monkeypatch):
+    """S2 with ``--pullback-gates``: its entry trees end with the three pullback TEMPLATE leaves
+    (mode gene on each, field gene on the RSI leaf). None of their fields is a market-condition field."""
+    monkeypatch.setattr(launcher, "_PULLBACK_GATES", True)
+    return launcher._build_strategy("S2", "deploy-pullback", "FMPRating")
+
+
+def test_an_undecoded_pullback_template_fails_the_export_path(monkeypatch):
+    """The pullback fields are not market-condition fields; the resolved check used to skip them,
+    so the template exported and deployed as its authored seed (``pullback_rsi_2 < 25`` etc.)."""
+    from fastapi import HTTPException
+    from types import SimpleNamespace
+
+    from app.api.backtests import _derive_export_payload
+
+    strategy = _pullback_strategy(monkeypatch)
+    backtest = SimpleNamespace(
+        id=4250, name="pullback-template", expert_name="FMPRating", engine_type="daily_expert",
+        strategy_params={"entryRules": strategy.entry_rules, "exitRules": strategy.exit_rules},
+        start_date=None, end_date=None, initial_capital=20_000.0)
+    with pytest.raises(HTTPException) as e:
+        _derive_export_payload(backtest, "ruleset", None)
+    detail = str(e.value.detail)
+    assert e.value.status_code == 400 and "s2-pb-rsi" in detail and "s2-pb-below-high" in detail
+
+
+def test_a_decoded_pullback_genome_exports_and_converts(monkeypatch):
+    from types import SimpleNamespace
+
+    from app.api.backtests import _derive_export_payload
+
+    strategy = _pullback_strategy(monkeypatch)
+    flat = {"cond:s2-pb-rsi:mode": "below", "cond:s2-pb-rsi:value": 15.0,
+            "cond:s2-pb-rsi:field": "pullback_rsi_3",
+            "cond:s2-pb-below-high:mode": "off", "cond:s2-pb-vs-sma200:mode": "above",
+            "cond:s2-pb-vs-sma200:value": 2.5}
+    assert not [g for g in flat if g not in collect_param_space(strategy)]
+    decoded = decode_params(strategy, flat)
+    payload = _derive_export_payload(SimpleNamespace(
+        id=4251, name="pullback-decoded", expert_name="FMPRating", engine_type="daily_expert",
+        strategy_params={"entryRules": decoded["entry_rules"], "exitRules": decoded["exit_rules"]},
+        start_date=None, end_date=None, initial_capital=20_000.0), "ruleset", None)
+    live = trade_rules_to_live_export(payload["entry_rules"], payload["exit_rules"], name="pb")
+    triggers = [t for rs in live["rulesets"] if rs["subtype"] == "enter_market"
+                for rule in rs["rules"] for t in rule["triggers"].values()]
+    assert {"event_type": "pullback_rsi_3", "operator": "<", "value": 15.0} in triggers
+    assert {"event_type": "price_vs_sma200_percent", "operator": ">", "value": 2.5} in triggers
+    assert not any(t["event_type"] == "percent_below_recent_high" for t in triggers)
 
 
 # --------------------------------------------------------------------- exit rulesets
@@ -802,6 +854,31 @@ def test_a_refused_payload_for_a_NEW_instance_creates_no_instance(live_db, tmp_p
     before = _db_counts()
     path = _payload(tmp_path, target=None, account_id=1, expert_params={})
 
+    assert _run(live_db, path, monkeypatch) == 1
+    assert _db_counts() == before
+
+
+def test_an_undecoded_pullback_template_payload_is_refused_and_writes_nothing(live_db, tmp_path,
+                                                                            monkeypatch):
+    """The importer's resolved check covers non-market fields too: the pullback template needs no
+    market profile, so before the fix nothing in front of the writes refused it."""
+    import json
+
+    strategy = _pullback_strategy(monkeypatch)
+    inst_id = _seed_instance()
+    before = _db_counts()
+    path = str(tmp_path / "payload.json")
+    json.dump([{
+        "backtest_id": 1, "target_instance_id": inst_id, "account_id": None,
+        "virtual_equity_pct": 10.0, "expert_name": "FMPRating", "label": "pullback-deploy",
+        "ruleset": {"entry_rules": strategy.entry_rules, "exit_rules": strategy.exit_rules},
+        "settings": {"settings": {"expert_params": {}}, "universe": None, "execution": {}},
+    }], open(path, "w"), default=str)
+
+    def _stop(name):
+        raise RuntimeError("reached the expert registry")
+
+    monkeypatch.setattr(live_db, "_expert_class", _stop)
     assert _run(live_db, path, monkeypatch) == 1
     assert _db_counts() == before
 

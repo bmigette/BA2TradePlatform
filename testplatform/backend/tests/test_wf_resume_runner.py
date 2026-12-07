@@ -123,6 +123,35 @@ def test_a_cut_off_topn_persist_reopens_a_completed_job(monkeypatch, host_db, la
     assert r.train_completed("rs-topn-wf1") is True
 
 
+def test_a_topn_persist_that_ended_incomplete_does_not_stop_the_chain(monkeypatch, host_db, launched,
+                                                                     capsys):
+    """The relaunch exited 0 but left ranks unsaved (the job stays unstamped): this driver goes on with
+    the chain, which selects from all_results, not the TOP rows. A NEW driver start retries the ranks
+    once (the job reads as not completed to it), so a deterministic failure costs one attempt per start,
+    never a loop."""
+    r, calls, _ = launched
+    oid = _seed_opt(host_db, "rs-thin-wf1", status="completed")
+    _register(host_db, oid, _dead())
+    r.run_train(["ba2-test", "optimize"], "rs-thin-wf1")            # rc 0, topn_done_at still None
+    assert calls == [["ba2-test", "optimize", "--resume-interrupted"]]
+    assert r.train_completed("rs-thin-wf1") is True
+    assert r.train_completed("rs-thin-wf1") is True
+    err = capsys.readouterr().out
+    assert err.count("TOP-N persist is INCOMPLETE") == 1 and "all_results" in err
+    nxt, _, _ = _real_runner(monkeypatch, host_db)
+    assert nxt.train_completed("rs-thin-wf1") is False                # the next start retries it
+
+
+def test_a_failed_topn_relaunch_still_stops_the_fold(monkeypatch, host_db, launched):
+    r, _, rc = launched
+    oid = _seed_opt(host_db, "rs-thin2-wf1", status="completed")
+    _register(host_db, oid, _dead())
+    rc["rc"] = 1
+    with pytest.raises(WF.WalkForwardError, match="exited with code 1"):
+        r.run_train(["ba2-test", "optimize"], "rs-thin2-wf1")
+    assert r.train_completed("rs-thin2-wf1") is False
+
+
 def test_the_engine_owns_the_resume_flag():
     with pytest.raises(WF.WalkForwardError, match="must not contain --resume-interrupted"):
         WF.check_user_optimize_args(["--expert", "X", "--resume-interrupted"])
@@ -290,9 +319,14 @@ def test_launcher_completes_a_cut_off_topn_persist(host_db, monkeypatch):
     half = _seed_bt(host_db, oid, "TOP2-rs-l-topn", datetime(2020, 1, 1), datetime(2025, 12, 31),
                     status="running")
     seen = []
-    monkeypatch.setattr(mod, "_persist_top_backtests",
-                        lambda opt_id, expert, **kw: seen.append((opt_id, kw["ranks"],
-                                                                  [c[2] for c in kw["candidates"]])))
+
+    def persist(opt_id, expert, **kw):                        # saves every rank it is given
+        seen.append((opt_id, kw["ranks"], [c[2] for c in kw["candidates"]]))
+        for rank in kw["ranks"]:
+            kw["persisted_ids"].append((rank, _seed_bt(host_db, opt_id, f"TOP{rank}-rs-l-topn",
+                                                       datetime(2020, 1, 1), datetime(2025, 12, 31))))
+        return len(kw["ranks"])
+    monkeypatch.setattr(mod, "_persist_top_backtests", persist)
     _writer(host_db, half, R.process_identity())              # still being written: hands off
     assert mod._cmd_optimize(_opt_args("rs-l-topn")) == 2 and seen == []
     _writer(host_db, half, _dead())
@@ -301,6 +335,111 @@ def test_launcher_completes_a_cut_off_topn_persist(host_db, monkeypatch):
     db = host_db()
     try:
         assert db.get(Backtest, half).status == "failed"
+        assert db.get(Run, oid).topn_done_at is not None
+    finally:
+        db.close()
+
+
+def _thin_job(host_db, name):
+    """A completed job whose END-OF-JOB persist saved ranks 1 and 2 of 3 (rank 3's re-run failed): unstamped,
+    its runner dead, the missing rank recorded on the optimization -- the state the next driver start sees."""
+    from app.models.strategy_optimization import StrategyOptimization as SO
+    mod = _launcher_module()
+    oid = _seed_opt(host_db, name, status="completed")
+    db = host_db()
+    try:
+        row = db.get(SO, oid)
+        row.all_results = [{"params": {"g": i}, "key": f"k{i}", "fitness": float(i), "trades": 5}
+                           for i in (3, 2, 1)]
+        db.commit()
+    finally:
+        db.close()
+    _register(host_db, oid, _dead())
+    ids = [(r, _seed_bt(host_db, oid, f"TOP{r}-{name}", datetime(2020, 1, 1), datetime(2025, 12, 31)))
+           for r in (1, 2)]
+    assert mod._finish_topn_persist(oid, name, [1, 2, 3], ids) == [3]          # end of job: NOT stamped
+    return mod, oid
+
+
+def _topn_state(host_db, oid):
+    from app.models.strategy_optimization import StrategyOptimization as SO
+    from app.models.strategy_optimization import StrategyOptimizationRunner as Run
+    db = host_db()
+    try:
+        return (db.get(Run, oid).topn_done_at is not None,
+                (db.get(SO, oid).optimization_config or {}).get(R.TOPN_RECORD_KEY))
+    finally:
+        db.close()
+
+
+def _retry_persist(host_db, name, asked, fail=(), boom=False):
+    def persist(opt_id, expert, **kw):
+        asked.append(list(kw["ranks"]))
+        if boom:
+            raise RuntimeError("worker pool died")
+        for rank in kw["ranks"]:
+            if rank not in fail:
+                kw["persisted_ids"].append((rank, _seed_bt(host_db, opt_id, f"TOP{rank}-{name}",
+                                                           datetime(2020, 1, 1), datetime(2025, 12, 31))))
+    return persist
+
+
+def test_the_end_of_job_persist_records_its_missing_ranks_and_stays_unstamped(host_db):
+    _mod, oid = _thin_job(host_db, "rs-l-end")
+    stamped, rec = _topn_state(host_db, oid)
+    assert stamped is False and rec["missing_after_persist"] == [3] and "retried" not in rec
+
+
+def test_a_successful_retry_stamps_the_job_normally(host_db, monkeypatch):
+    mod, oid = _thin_job(host_db, "rs-l-ok")
+    asked = []
+    monkeypatch.setattr(mod, "_persist_top_backtests", _retry_persist(host_db, "rs-l-ok", asked))
+    assert mod._cmd_optimize(_opt_args("rs-l-ok")) == 0
+    assert asked == [[3]]                                          # only the missing rank
+    stamped, rec = _topn_state(host_db, oid)
+    assert stamped is True and rec["retried"] == [3] and rec["incomplete_after_retry"] == []
+
+
+@pytest.mark.parametrize("boom", [False, True], ids=["retry-fails-again", "retry-raises"])
+def test_a_failed_retry_stamps_the_job_incomplete_and_no_later_start_retries_it(host_db, monkeypatch, launched,
+                                                                                capsys, boom):
+    name = f"rsb{int(boom)}-wf1"
+    mod, oid = _thin_job(host_db, name)
+    asked = []
+    monkeypatch.setattr(mod, "_persist_top_backtests", _retry_persist(host_db, name, asked, fail=(3,), boom=boom))
+    assert mod._cmd_optimize(_opt_args(name)) == 0                 # never a failed job: the GA result is complete
+    out = capsys.readouterr().out
+    assert "incomplete after retry: ranks [3]" in out and "ERROR" in out
+    stamped, rec = _topn_state(host_db, oid)
+    assert stamped is True and rec["retried"] == [3] and rec["incomplete_after_retry"] == [3]
+    assert ("worker pool died" in rec.get("retry_error", "")) == boom      # recorded only when it raised
+    # a second operator / driver relaunch: the job is done, nothing re-runs
+    assert mod._cmd_optimize(_opt_args(name)) == 0 and asked == [[3]]
+    # the next driver start: the fold's train job reads as completed and nothing is launched
+    r, calls, _ = launched
+    assert r.train_completed(name) is True
+    plan = WF.make_plan(f"rsb{int(boom)}", [_fold()], ["--expert", "FMPRating"], "ba2-test", 1,
+                        WF.Thresholds(0.0, 1.5, 1), test_parallel=1, skip_train=False, only_fold=None,
+                        embargo_days=0, selection={})
+    WF._train_one(plan, r, plan.folds[0], 1, name, lambda *_: None)
+    assert calls == []
+
+
+def test_finish_topn_persist_stamps_only_a_complete_persist(host_db):
+    from app.models.strategy_optimization import StrategyOptimizationRunner as Run
+    mod = _launcher_module()
+    oid = _seed_opt(host_db, "rs-l-fin", status="completed")
+    _register(host_db, oid, _dead())
+    assert mod._finish_topn_persist(oid, "rs-l-fin", [1, 2, 3], [(1, 11), (3, 13)]) == [2]
+    db = host_db()
+    try:
+        assert db.get(Run, oid).topn_done_at is None
+    finally:
+        db.close()
+    assert mod._finish_topn_persist(oid, "rs-l-fin", [1, 2, 3], [(3, 13), (1, 11), (2, 12)]) == []
+    assert mod._finish_topn_persist(oid, "rs-l-fin", [], []) == []        # nothing measured: nothing owed
+    db = host_db()
+    try:
         assert db.get(Run, oid).topn_done_at is not None
     finally:
         db.close()

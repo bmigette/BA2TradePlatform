@@ -497,6 +497,56 @@ def test_the_http_circuit_opens_after_three_failures(world, pass_token):
     assert "3 times in a row" in reason
 
 
+class _CountingLock:
+    """A lock that counts the threads that have asked for it (holding it or queued on it)."""
+
+    def __init__(self):
+        import threading
+
+        self._lock, self._meta, self.asked = threading.Lock(), threading.Lock(), 0
+
+    def __enter__(self):
+        with self._meta:
+            self.asked += 1
+        self._lock.acquire()
+        return self
+
+    def __exit__(self, *exc):
+        self._lock.release()
+
+
+def test_requests_queued_behind_a_failing_one_stop_once_the_circuit_opens(world, pass_token):
+    """Item 9: the circuit is checked before the fetch lock. Requests of concurrent threads already
+    queued on that lock when the circuit opened still went to Alpha Vantage, one after the other."""
+    import threading
+
+    from ba2_providers.options.alphavantage import AlphaVantageOptionsError
+
+    root, _ = world
+    calls, go = [], threading.Event()
+
+    def failing(symbol, session, api_key, timeout=None):
+        calls.append((symbol, session))
+        go.wait(5.0)
+        raise AlphaVantageOptionsError("HTTPError: 503")
+
+    live, _ = _live_reader(root, fetch=failing)
+    live._fetch_lock = _CountingLock()
+    wanted = [(sym, s) for sym in ("AAA", "BBB") for s in SESSIONS[:3]]       # 6 requests, 3 open the circuit
+    threads = [threading.Thread(target=live.observe, args=w, daemon=True) for w in wanted]
+    for t in threads:
+        t.start()
+    deadline = time.monotonic() + 5.0
+    while live._fetch_lock.asked < len(wanted) and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert live._fetch_lock.asked == len(wanted), "not every request reached the fetch lock"
+    go.set()
+    for t in threads:
+        t.join(10.0)
+
+    assert len(calls) == live.CIRCUIT_AFTER, calls
+
+
 def test_a_request_has_a_total_deadline(world, pass_token, monkeypatch):
     """Item 9: a trickling or hung response cannot outlive REQUEST_DEADLINE_S."""
     root, _ = world

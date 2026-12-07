@@ -129,14 +129,24 @@ def warnings(recorder):
     return recorder.warnings
 
 
+#: The decision-time price the bundle's ``price_at_date`` answers on the daily clock (the test
+#: clock): deliberately NOT any close of the fixtures, so a stored bar close is visible.
+DECISION_PRICE = 321.25
+
+
+def bundle_for(provider, price=DECISION_PRICE):
+    """A backtest bundle: the OHLCV history and the decision-price read (``price_at_date``)."""
+    return SimpleNamespace(ohlcv=lambda: provider, price_at_date=lambda symbol, as_of: price)
+
+
 def analyze(frames, settings, symbol="AAA", as_of=AS_OF, honour=False, expert=None,
-            subtype=None, default_spy=True):
+            subtype=None, default_spy=True, price=DECISION_PRICE):
     """``default_spy`` adds a sound SPY when the test gives none: every evaluation reads SPY
     for the gap check."""
     if default_spy and "SPY" not in frames:
         frames = {**frames, "SPY": provider_frame(uptrend())}
     provider = FakeOHLCV(frames, honour=honour)
-    bundle = SimpleNamespace(ohlcv=lambda: provider)
+    bundle = bundle_for(provider, price)
     expert = expert or object.__new__(PullbackReversion)
     rec = expert.analyze_as_of(as_of, BacktestContext(
         providers=bundle, settings=settings, subtype=subtype, extra={"symbol": symbol}))
@@ -166,7 +176,7 @@ def test_long_entry_is_buy_with_depth_confidence():
     assert rec.confidence == pytest.approx(50 + 50 * min(max((5.0 - rsi) / 5.0, 0), 1))
     assert 50 < rec.confidence <= 100
     assert rec.expected_profit_percent == 0.0
-    assert rec.current_price == pytest.approx(long_dip()[-1])
+    assert rec.current_price == DECISION_PRICE   # the decision-time price, not the session close
     assert rec.raw_outputs["session"] == LAST_SESSION
     assert rec.raw_outputs["action"] == "entry"
 
@@ -292,7 +302,7 @@ def test_decision_day_candle_cannot_change_the_decision(as_of):
     base, _ = analyze({"AAA": completed}, settings, as_of=as_of)
     assert rec.signal == OrderRecommendation.BUY
     assert rec.raw_outputs == base.raw_outputs
-    assert rec.current_price == base.current_price == pytest.approx(long_dip()[-1])
+    assert rec.current_price == base.current_price == DECISION_PRICE
     assert provider.calls == [("AAA", fetch_kwargs(SESSION, as_of)),
                               ("SPY", fetch_kwargs(SESSION, as_of))]
 
@@ -363,7 +373,7 @@ def test_spy_is_read_once_per_session_across_symbols():
     frames = {"AAA": provider_frame(long_dip()), "BBB": provider_frame(uptrend()),
               "SPY": provider_frame(uptrend())}
     provider = FakeOHLCV(frames)
-    bundle = SimpleNamespace(ohlcv=lambda: provider)
+    bundle = bundle_for(provider)
     expert = object.__new__(PullbackReversion)
 
     def run(symbol, as_of=AS_OF):
@@ -381,7 +391,7 @@ def test_spy_is_read_once_per_session_across_symbols():
     # Another provider object (another run) on the same session reads its own SPY.
     other = FakeOHLCV(frames)
     expert.analyze_as_of(datetime(2024, 6, 18, 13, 35, tzinfo=timezone.utc), BacktestContext(
-        providers=SimpleNamespace(ohlcv=lambda: other), settings=settings,
+        providers=bundle_for(other), settings=settings,
         extra={"symbol": "AAA"}))
     assert [c[0] for c in other.calls] == ["AAA", "SPY"]
     assert expert._spy_memo[1] is other
@@ -704,17 +714,30 @@ def test_settings_definitions_defaults_and_choices():
 
 
 # --------------------------------------------------------------------------- live == backtest
-def _live_expert(monkeypatch, frames, subtype=None):
+def _live_expert(monkeypatch, frames, subtype=None, quote=DECISION_PRICE, quotes=None):
+    """Live: the decision price is the ACCOUNT quote (``_get_current_price``); the bundle's
+    bar-based ``price_at_date`` must never be read."""
     monkeypatch.setattr(MODULE, "_utc_now", lambda: AS_OF)
     captured, statuses = [], []
     monkeypatch.setattr(MODULE, "add_instance", lambda row: captured.append(row))
     monkeypatch.setattr(MODULE, "update_instance", lambda row: statuses.append(row.status))
-    bundle = SimpleNamespace(ohlcv=lambda: FakeOHLCV(frames))
+
+    def no_bar_price(symbol, as_of):
+        pytest.fail(f"live read price_at_date({symbol}, {as_of}) instead of the account quote")
+
+    bundle = SimpleNamespace(ohlcv=lambda: FakeOHLCV(frames), price_at_date=no_bar_price)
     expert = object.__new__(PullbackReversion)
     expert.id = 1
     expert.logger = SimpleNamespace(error=lambda *a, **kw: pytest.fail(str(a)))
     expert._live_providers = lambda: bundle
     expert._resolve_settings = lambda keys: settings_for()
+
+    def account_quote(symbol):
+        if quotes is not None:
+            quotes.append(symbol)
+        return quote
+
+    expert._get_current_price = account_quote
     analysis = SimpleNamespace(id=10, subtype=subtype, status=None, state={})
     expert.run_analysis("AAA", analysis)
     return analysis, captured, statuses
@@ -731,6 +754,100 @@ def test_live_run_analysis_persists_the_backtest_decision(monkeypatch):
     assert row.expected_profit_percent == 0.0
     assert row.data["PullbackReversion"] == rec.raw_outputs
     assert analysis.state == {"PullbackReversion": rec.raw_outputs}
+
+
+def test_live_stores_the_account_quote_not_the_last_completed_close(monkeypatch):
+    """Live passes the wall clock as ``as_of`` for the SESSION rule, but the stored price is the
+    account quote (``_decision_price`` with as_of None), never the bundle's bar-based read."""
+    frames = {"AAA": with_today(provider_frame(long_dip()), 500.0), "SPY": spy_full()}
+    quotes = []
+    _, captured, _ = _live_expert(monkeypatch, frames, quote=187.5, quotes=quotes)
+    assert quotes == ["AAA"]
+    assert captured[0].price_at_date == 187.5 != pytest.approx(long_dip()[-1])
+    assert captured[0].recommended_action == OrderRecommendation.BUY
+
+
+def test_live_without_an_account_quote_skips_instead_of_storing_a_bar_close(monkeypatch):
+    from ba2_common.core.types import MarketAnalysisStatus
+    from ba2_experts.PullbackReversion import SKIP_NO_PRICE
+    frames = {"AAA": with_today(provider_frame(long_dip()), 500.0), "SPY": spy_full()}
+    analysis, captured, statuses = _live_expert(monkeypatch, frames, quote=None)
+    assert captured == []
+    assert analysis.status == statuses[-1] == MarketAnalysisStatus.SKIPPED
+    assert analysis.state["skipped"] is True and analysis.state["skip_reason"] == SKIP_NO_PRICE
+    assert "AAA" in analysis.state["skip_message"]
+
+
+# --------------------------------------------------------------------------- decision price
+def test_signal_stays_on_completed_bars_while_the_stored_price_is_the_decision_price():
+    """Owner decision (Q-PB): the RSI/SMA gates read the completed daily bars; only the STORED
+    price is the decision-time price, as every other expert stores it."""
+    settings = settings_for()
+    cheap, _ = analyze({"AAA": provider_frame(long_dip())}, settings, price=10.0)
+    rich, _ = analyze({"AAA": provider_frame(long_dip())}, settings, price=900.0)
+    assert cheap.raw_outputs == rich.raw_outputs == {**pure(long_dip(), settings),
+                                                     "session": LAST_SESSION}
+    assert cheap.signal == rich.signal == OrderRecommendation.BUY
+    assert (cheap.current_price, rich.current_price) == (10.0, 900.0)
+
+
+def test_intraday_clock_stores_the_accounts_decision_price():
+    """On an intraday clock the seam asks the run's account (the close of the latest ENDED bar)."""
+    from ba2_common.core.knowability import intraday_decisions
+    stamp = datetime(2024, 6, 18, 10, 0, tzinfo=timezone.utc)   # engine stamp: 10:00 New York
+    frame = with_today(provider_frame(long_dip(), end="2024-06-17"), 999.0, day="2024-06-18")
+    provider = FakeOHLCV({"AAA": frame, "SPY": provider_frame(uptrend(), end="2024-06-17")})
+    bundle = bundle_for(provider, price=None)
+    asked = []
+
+    class Account:
+        def get_instrument_current_price(self, symbol):
+            asked.append(symbol)
+            return 183.0
+
+    expert = object.__new__(PullbackReversion)
+    expert._decision_account_cache = (bundle, Account())
+    with intraday_decisions(True):
+        rec = expert.analyze_as_of(stamp, BacktestContext(
+            providers=bundle, settings=settings_for(), extra={"symbol": "AAA"}))
+    assert asked == ["AAA"]
+    assert rec.signal == OrderRecommendation.BUY and rec.raw_outputs["session"] == "2024-06-17"
+    assert rec.current_price == 183.0
+
+
+def test_no_decision_price_skips_the_symbol_with_its_own_reason(warnings):
+    """An intraday tick with no ended bar for the symbol (the account's NoDecisionPrice, turned into
+    None by the seam): skipped for this decision, logged, never persisted, never a bar close."""
+    from app.services.backtest.daily_engine import _recommendation_to_expert_recommendation
+    from ba2_common.core.knowability import NoDecisionPrice, intraday_decisions
+    from ba2_experts.PullbackReversion import SKIP_NO_PRICE
+
+    provider = FakeOHLCV({"AAA": provider_frame(long_dip()), "SPY": provider_frame(uptrend())})
+    bundle = bundle_for(provider, price=None)
+
+    class Account:
+        def get_instrument_current_price(self, symbol):
+            raise NoDecisionPrice(f"no bar of {symbol} has ended")
+
+    expert = object.__new__(PullbackReversion)
+    expert._decision_account_cache = (bundle, Account())
+    for subtype in (None, AnalysisUseCase.OPEN_POSITIONS):
+        with intraday_decisions(True):
+            rec = expert.analyze_as_of(AS_OF, BacktestContext(
+                providers=bundle, settings=settings_for(), subtype=subtype, extra={"symbol": "AAA"}))
+        assert rec.skip is True and rec.skip_reason == SKIP_NO_PRICE == "no_price"
+        assert rec.signal == OrderRecommendation.HOLD and rec.confidence == 0.0
+        assert rec.current_price is None
+        assert "no decision price" in rec.details
+        assert _recommendation_to_expert_recommendation(
+            rec, expert_instance_id=1, symbol="AAA", as_of=AS_OF, allow_hold=True,
+            subtype=subtype) is None
+    assert len(warnings) == 1 and "AAA" in warnings[0] and "no_price" in warnings[0]
+
+
+def test_daily_clock_without_a_decision_price_skips_too():
+    rec, _ = analyze({"AAA": provider_frame(long_dip())}, settings_for(), price=None)
+    assert rec.skip is True and rec.skip_reason == "no_price" and rec.current_price is None
 
 
 def test_live_bar_d_reads_the_same_session_as_the_backtest_bar_d():

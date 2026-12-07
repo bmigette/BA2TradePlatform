@@ -211,8 +211,10 @@ def gated(L, monkeypatch):
 
 def test_manifests_are_replaced_and_checked_on_the_test_window(L, gated):
     block, calls = gated
-    out = L._rebase_run_data(block, _spec_dict(static_universe=["AAPL", "NEW"],
-                                               manifests={"ohlcv-v1": "new"}))
+    spec = _spec_dict(static_universe=["AAPL", "NEW"], manifests={"ohlcv-v1": "new"})
+    rebased = L._rebase_run_data(block, spec)
+    assert calls == []          # the snapshots are checked on the final block (after the universe recompute)
+    out = L._check_rebased_market_conditions(rebased, spec)
     assert out["market_condition_manifests"] == {"ohlcv-v1": "new"}
     assert out["market_condition"]["manifests"] == {"ohlcv-v1": "new"}
     assert out["market_condition"]["facts"] == {"ohlcv-v1": {"digest_seen": "new"}}
@@ -384,3 +386,147 @@ def test_persist_recomputes_the_universe_only_under_a_window_override(L, monkeyp
     assert "if window is not None:\n            bt_block = _test_window_static_universe(" in src
     # after the rebase: the rebase's exclusions must be in the block the superset is computed from
     assert src.index("_rebase_run_data(bt_block, data_rebase)") < src.index("_test_window_static_universe(")
+
+
+# ---- 2026-11-26 audit: the rebased run is validated like a fresh launch of the same configuration over the TEST
+# window and universe -- after the test-window universe recompute, on the run's own clock, chain quality included
+
+class _StopAtTrialConfig(Exception):
+    pass
+
+
+def _persist_until_trial_config(L, monkeypatch, backtest_block, window, spec, name):
+    """Run ``_persist_top_backtests`` with ``data_rebase`` up to the first trial config and stop there.
+    Returns the block the trial config would have been built from (the validated, rebased block)."""
+    import app.models  # noqa: F401
+    from app.models.database import Base, SessionLocal, engine
+    from app.models.strategy import Strategy
+    from app.models.strategy_optimization import StrategyOptimization
+    from app.services import strategy_optimization_handler as soh
+    Base.metadata.create_all(bind=engine)
+    built = []
+
+    def stop(block, *a, **k):
+        built.append(block)
+        raise _StopAtTrialConfig()
+    monkeypatch.setattr(soh, "_build_daily_trial_config", stop)
+    monkeypatch.setattr(soh, "_build_hoisted_state", lambda block: None)
+    db = SessionLocal()
+    try:
+        strat = Strategy(name=name, entry_rules=[], exit_rules=[])
+        db.add(strat); db.commit(); db.refresh(strat)
+        opt = StrategyOptimization(
+            strategy_id=strat.id, name=f"{name}-train", fitness_metric="sharpe", optimization_type="genetic",
+            optimization_config={"backtest": backtest_block},
+            all_results=[{"params": {}, "fitness": 1.0, "trades": 10}], best_params={}, best_fitness=1.0,
+            status="completed")
+        db.add(opt); db.commit(); db.refresh(opt)
+        opt_id = opt.id
+    finally:
+        db.close()
+    with pytest.raises(_StopAtTrialConfig):
+        L._persist_top_backtests(opt_id, "FMPRating", n=1, parallel=1, candidates=[({}, "k", 1.0)], ranks=[1],
+                                 name_prefix="WF3-OOS-R", use_remote_workers=False, persisted_ids=[],
+                                 window=window, data_rebase=spec)
+    return built[0]
+
+
+def test_persist_checks_the_manifest_on_the_test_window_universe_and_clock(L, gated, monkeypatch):
+    """The train superset held OLD (gone before the test window); the test superset holds NEW. Coverage
+    is checked on the recomputed TEST universe, on the run's 5-minute clock (intraday session rows)."""
+    from ba2_providers.screener import universe_superset as us
+    from app.services.backtest import rerun_handler as rh
+    from app.services.backtest import seam_wiring
+    block, _ = gated
+    block.update(screener_opt={"store": "S"}, screener_universe_rule=us.RULE_ID, execution_interval="5min")
+    monkeypatch.setattr(rh, "recompute_static_universe", lambda b, ranges, *, row_id=None: {
+        **b, "enabled_instruments": ["AAPL", "NEW"],
+        "_universe_recompute_note": {"static_universe_size": 2, "previous_size": 2, "computed_size": 2,
+                                     "excluded_for_missing_cache": [], "criteria_version": None}})
+    seen = []
+    monkeypatch.setattr(seam_wiring, "check_market_condition_coverage",
+                        lambda cfg, ctx: seen.append(("coverage", tuple(cfg["enabled_instruments"]),
+                                                      cfg.get("execution_interval"))))
+    monkeypatch.setattr(seam_wiring, "check_market_condition_window",
+                        lambda cfg, ctx: seen.append(("window", tuple(cfg["enabled_instruments"]),
+                                                      cfg.get("execution_interval"))))
+    out = _persist_until_trial_config(L, monkeypatch, block, ("2026-01-01", "2026-12-31"),
+                                      _spec_dict(screener_store="S2", manifests={"ohlcv-v1": "new"}),
+                                      "wf-rebase-universe")
+    assert seen == [("coverage", ("AAPL", "NEW"), "5min"), ("window", ("AAPL", "NEW"), "5min")]
+    assert out["market_condition_manifests"] == {"ohlcv-v1": "new"}
+    assert out["market_condition"]["facts"] == {"ohlcv-v1": {"digest_seen": "new"}}
+
+
+def test_a_fresh_launch_checks_the_manifest_on_the_runs_own_clock(L, monkeypatch):
+    from app.services.backtest import seam_wiring
+    seen = []
+    monkeypatch.setattr(L, "_MARKET_CONDITION_PROFILES", ("ohlcv-v1",))
+    monkeypatch.setattr(L, "_MARKET_CONDITION_MANIFESTS", {"ohlcv-v1": "pin"})
+    monkeypatch.setattr(L, "_market_condition_manifest_facts", lambda digest, profile: {"reader": _Reader()})
+    monkeypatch.setattr(seam_wiring, "check_market_condition_coverage",
+                        lambda cfg, ctx: seen.append(cfg.get("execution_interval")))
+    monkeypatch.setattr(seam_wiring, "check_market_condition_window",
+                        lambda cfg, ctx: seen.append(cfg.get("execution_interval")))
+    strat = L._build_strategy("O_LC", "fresh-clock", "FMPRating")
+    L._apply_market_conditions("optimize", _static_block(execution_interval="5min"), strat)
+    assert seen == ["5min", "5min"]
+
+
+def test_spec_carries_the_iv_quality_flags_only_when_the_command_states_them(L):
+    spec = L._data_rebase_from_optimize_args(["--universe", "A", "--iv-quality-accept", "bbb,aaa",
+                                              "--iv-quality-max-run", "4"])
+    assert spec["iv_quality"] == {"max_run": "4", "max_rate": None, "accept": ("AAA", "BBB")}
+    assert "iv_quality" not in L._data_rebase_from_optimize_args(["--universe", "A"])
+
+
+def _iv_block(**kw):
+    from ba2_common.core.market_conditions import IV_PROFILE
+    from tests.test_launcher_iv_profile import MC_END, MC_START
+    settings = {"market_condition_profile": IV_PROFILE, "market_condition_option_source": "thetadata"}
+    b = _static_block(start_date=MC_START, end_date=MC_END, enabled_instruments=["AAA", "BBB"],
+                      excluded_instruments=[], options_store="thetadata",
+                      experts=[{"class": "FMPRating", "settings": settings}],
+                      market_condition_profiles=[IV_PROFILE], market_condition_manifests={IV_PROFILE: "old"},
+                      market_condition={"profiles": [IV_PROFILE], "manifests": {IV_PROFILE: "old"},
+                                        "facts": {IV_PROFILE: {"option_source": "thetadata"}}, "genes": ["g"]})
+    b.update(kw)
+    return b
+
+
+def _iv_test(monkeypatch, tmp_path, name, **manifest_kw):
+    """A real iv-v1 snapshot for the phase-B command (``tests.test_launcher_iv_profile``'s builder)."""
+    import ba2_common.config as bc
+    from ba2_common.core.market_conditions import IV_PROFILE
+    from tests.test_launcher_iv_profile import MC_END, MC_START, _publish_iv_manifest
+    store, digest = _publish_iv_manifest(tmp_path / name, **manifest_kw)
+    monkeypatch.setattr(bc, "CACHE_FOLDER", str(store.cache_root))
+    return (MC_START, MC_END), _spec_dict(static_universe=["AAA", "BBB"], manifests={IV_PROFILE: digest})
+
+
+def test_a_deferred_test_on_a_broken_chain_is_refused_unless_the_command_accepts_it(L, monkeypatch, tmp_path):
+    from ba2_common.core.market_conditions import IV_PROFILE
+    window, spec = _iv_test(monkeypatch, tmp_path, "broken", bad=("AAA",))
+    with pytest.raises(ValueError, match="AAA") as e:
+        _persist_until_trial_config(L, monkeypatch, _iv_block(), window, spec, "wf-rebase-chain")
+    assert "--iv-quality-accept" in str(e.value)
+    spec["iv_quality"] = {"max_run": None, "max_rate": None, "accept": ("AAA",)}
+    out = _persist_until_trial_config(L, monkeypatch, _iv_block(), window, spec, "wf-rebase-chain-ok")
+    assert out["market_condition"]["facts"][IV_PROFILE]["iv_quality_accepted"] == ["AAA"]
+
+
+def test_a_deferred_test_on_a_chain_from_another_option_source_is_refused(L, monkeypatch, tmp_path):
+    window, spec = _iv_test(monkeypatch, tmp_path, "othersrc", option_source="alphavantage")
+    with pytest.raises(ValueError, match="alphavantage"):
+        _persist_until_trial_config(L, monkeypatch, _iv_block(), window, spec, "wf-rebase-source")
+
+
+def test_a_train_job_without_the_source_setting_is_still_held_to_its_recorded_option_source(L, monkeypatch, tmp_path):
+    """An older train job's experts carry no ``market_condition_option_source`` setting, so the per-run seam
+    check has nothing to compare. Its launch still RECORDED the source its snapshot was built from: a phase-B
+    snapshot built from another vendor's chain is refused against that record."""
+    from ba2_common.core.market_conditions import IV_PROFILE
+    window, spec = _iv_test(monkeypatch, tmp_path, "othersrc-old-row", option_source="alphavantage")
+    block = _iv_block(experts=[{"class": "FMPRating", "settings": {"market_condition_profile": IV_PROFILE}}])
+    with pytest.raises(ValueError, match="alphavantage.*thetadata|thetadata.*alphavantage"):
+        _persist_until_trial_config(L, monkeypatch, block, window, spec, "wf-rebase-source-old-row")

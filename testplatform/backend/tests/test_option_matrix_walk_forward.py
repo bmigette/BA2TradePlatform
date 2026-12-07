@@ -349,3 +349,85 @@ def test_an_abbreviated_job_window_or_budget_is_refused_too(env, flag, capsys):
     err = capsys.readouterr().err
     assert "cannot be given" in err or "ambiguous option" in err
     assert env.fake.trained == [] and env.made == []
+
+
+# ------------------------------------------------------------------ redesign flags (the stock matrix's)
+
+
+#: The owner's planned UNSEEDED option rerun: cold folds, 2 searches per fold, the set-score verdict.
+UNSEEDED = ["--wf-no-chain-seed", "--wf-restarts", "2", "--wf-verdict", "set-score", "--pass-min-oos-score", "0",
+            "--pass-min-oos-trades-per-year", "6"]
+
+
+class FitFake(Fake):
+    """Training jobs report a best fitness: the -r2 search of every fold wins."""
+
+    def train_best_fitness(self, name):
+        return 2.0 if name.endswith("-r2") else 1.0
+
+
+def test_the_redesign_flags_reach_the_option_cell(env):
+    spec = _cell(env, *PHASE_A, *UNSEEDED, "--wf-min-train-years", "2")
+    assert (spec.chain_seed, spec.restarts, spec.verdict_mode, spec.min_oos_score,
+            spec.min_oos_trades_per_year, spec.min_train_years) == (False, 2, "set-score", 0.0, 6.0, 2.0)
+
+
+def test_an_unseeded_set_score_option_cell_runs_cold_restarts_and_records_its_settings(env, monkeypatch):
+    import json
+    env.fake = FitFake()
+    monkeypatch.setattr(M, "_make_wf_runner", lambda args, selection: env.fake)
+    assert M.main(_argv(env, *PHASE_A, *UNSEEDED)) == 0
+    cell = env.fake.order[0][:-4]
+    assert env.fake.order == [f"{cell}-wf{k}{r}" for k in (1, 2, 3) for r in ("", "-r2")]
+    assert env.fake.tested == [(f"{cell}-wf1-r2", 1), (f"{cell}-wf2-r2", 2)]     # wf3 deferred
+    for name, cmd in env.fake.trained:
+        assert _flag(cmd, "--chain-seed-from") is None and "--persist-final-population" not in cmd
+        assert _flag(cmd, "--generations") == "30", name                          # every fold cold
+    cmds = dict(env.fake.trained)
+    # the matrix's --seed 42 is the launcher default: restart 1 runs on it, restart 2 gets its own GA seed
+    assert _flag(cmds[f"{cell}-wf1"], "--seed") is None
+    assert _flag(cmds[f"{cell}-wf1-r2"], "--seed") == str(WF.restart_seed(f"{cell}-wf1-r2"))
+    with open(os.path.join(env.report, cell, "cell.json"), encoding="utf-8") as fh:
+        doc = json.load(fh)
+    assert (doc["chain_seed"], doc["restarts"], doc["verdict_mode"], doc["min_oos_score"],
+            doc["min_oos_trades_per_year"]) == (False, 2, "set-score", 0.0, 6.0)
+
+
+def test_the_redesign_defaults_keep_the_option_cell_name_and_only_a_setting_moves_it(env):
+    base = _cell(env, *PHASE_A).name
+    assert _cell(env, *PHASE_A, "--wf-restarts", "1", "--wf-verdict", "winner").name == base
+    names = {_cell(env, *PHASE_A, *flags).name for flags in (
+        ["--wf-no-chain-seed"], ["--wf-no-chain-seed", "--wf-restarts", "2"],
+        ["--wf-verdict", "set-score", "--pass-min-oos-score", "0", "--pass-min-oos-trades-per-year", "6"],
+        ["--wf-min-train-years", "2"])}
+    assert len(names) == 4 and base not in names
+    # the trade floor decides no job: it is not part of the name
+    assert _cell(env, *PHASE_A, *UNSEEDED[:-1], "12").name == _cell(env, *PHASE_A, *UNSEEDED).name
+
+
+def test_restarts_refuse_a_stated_non_default_ga_seed(env):
+    with pytest.raises(SystemExit, match="--seed 7, not the launcher's default 42"):
+        _cell(env, *PHASE_A, *UNSEEDED, "--seed", "7")
+
+
+@pytest.mark.parametrize("flags,match", [
+    (["--wf-restarts", "2"], "--wf-no-chain-seed"),
+    (["--wf-verdict", "set-score"], "--pass-min-oos-score"),
+    (["--wf-verdict", "set-score", "--pass-min-oos-score", "0"], "--pass-min-oos-trades-per-year"),
+    (["--pass-min-oos-trades-per-year", "6"], "--wf-verdict set-score"),
+    (["--wf-min-train-years", "0"], "--wf-min-train-years"),
+])
+def test_a_bad_redesign_setting_is_refused_before_anything_runs(env, capsys, flags, match):
+    with pytest.raises(SystemExit):
+        M.main(_argv(env, *PHASE_A, *flags))
+    assert match in capsys.readouterr().err
+    assert env.made == [] and env.fake.trained == []
+
+
+@pytest.mark.parametrize("flags", [["--wf-no-chain-seed"], ["--wf-restarts", "2"], ["--wf-verdict", "winner"],
+                                   ["--pass-min-oos-score", "0"], ["--pass-min-oos-trades-per-year", "6"],
+                                   ["--wf-min-train-years", "2"]])
+def test_the_redesign_flags_need_walk_forward(env, capsys, flags):
+    with pytest.raises(SystemExit):
+        M.main(_argv(env, *flags, wf=False))
+    assert "need --walk-forward" in capsys.readouterr().err

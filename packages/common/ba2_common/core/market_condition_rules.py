@@ -371,16 +371,39 @@ def _unresolved_reason(leaf: Mapping) -> str:
     return ""
 
 
+def _iter_condition_leaves(node: Any, path: str) -> Iterator[Tuple[str, Mapping]]:
+    """Yield ``(label, leaf)`` for EVERY condition leaf under ``node``, whatever its field: a dict
+    naming a ``field`` (or its ``event_type`` alias) that is not a group. Labels as
+    :func:`iter_market_condition_leaves`."""
+    def walk(n: Any, p: str) -> Iterator[Tuple[str, Mapping]]:
+        if isinstance(n, dict):
+            field = n.get("field") or n.get("event_type")
+            if isinstance(field, str) and n.get("conditions") is None:
+                yield (str(n["id"]) if n.get("id") else p), n
+            for key, value in n.items():
+                yield from walk(value, f"{p}.{key}")
+        elif isinstance(n, (list, tuple)):
+            for i, value in enumerate(n):
+                yield from walk(value, f"{p}[{i}]")
+
+    yield from walk(node, path)
+
+
 def assert_market_conditions_resolved(rules: Any, where: str) -> None:
-    """Refuse an UNRESOLVED market-condition leaf (design section 5: live gets concrete rules)."""
+    """Refuse an UNRESOLVED condition leaf (design section 5: live gets concrete rules).
+
+    Every leaf is checked, not only market-condition fields: a mode or field gene can sit on any
+    field (the pullback RSI / below-high / vs-SMA200 gates, the option ``rec_direction`` leaf), and
+    the deploy converter ignores the template keys, so an undecoded leaf would go live as its
+    authored seed."""
     bad: List[str] = []
-    for label, leaf in iter_market_condition_leaves(rules, where):
+    for label, leaf in _iter_condition_leaves(rules, where):
         reason = _unresolved_reason(leaf)
         if reason:
-            bad.append(f"{label} ({leaf.get('field')}): {reason}")
+            bad.append(f"{label} ({leaf.get('field') or leaf.get('event_type')}): {reason}")
     if bad:
         raise ValueError(
-            f"{where}: unresolved market-condition gene(s) -- " + "; ".join(bad) +
+            f"{where}: unresolved condition gene(s) -- " + "; ".join(bad) +
             ". Live deployment receives resolved conditions only: export a DECODED genome (the "
             "optimizer's chosen mode written onto the leaf as an ordinary operator/threshold), "
             "never the search template.")
