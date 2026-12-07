@@ -551,11 +551,10 @@ fold reports, early elimination, deferral, refit). Without `--walk-forward` the 
   criteria version), as it already took the store and the manifests. The universe RESTRICTION stays
   the one the train job recorded; the refit uses the current file.
 - **Refused as well:** `--start/--end/--generations/--name` overrides, `--print-universe`, a
-  non-O_STYLE command, and `--screen-preset` (small-account jobs 6 and 7): a fixed screen has no
-  screener genes, and the out-of-sample re-run's test-window universe recompute
-  (`rerun_handler.recompute_static_universe`) refuses a run without screener gene ranges, so the cell
-  would ERROR after training fold 1. The chain skips those two jobs in walk-forward mode with that
-  reason in its status file. The holdout rail and the DGS3MO check (`refresh_fred_cache.py
+  non-O_STYLE command. (`--screen-preset`, small-account jobs 6 and 7, was refused here until
+  fix/audit-bt: the out-of-sample re-run now recomputes a fixed screen's universe from the stored
+  preset, `rerun_handler.is_fixed_screen`. The chain still skips those two jobs in walk-forward mode,
+  by owner decision, and says so in its status file.) The holdout rail and the DGS3MO check (`refresh_fred_cache.py
   --check-rate-window` over the cell's span) are checked before anything trains.
 - **Abbreviations (review 2026-11-15).** The launcher's optimize parser accepts abbreviations
   (`--seed-pop b.json` IS `--seed-population`). The engine refuses any option that is a prefix of a
@@ -664,7 +663,7 @@ driver's preflight refuses the missing style or universe file by name, and the c
 AV completeness check as such, not as an incomplete store.
 
 **Not covered.**
-- Small-account jobs 6 and 7 (fixed screens, see above).
+- Small-account jobs 6 and 7 in the chain's walk-forward mode (fixed screens; owner decision, see above).
 - Comparing a phase-B panel's 2020-2025 values with phase A's (no per-date digests in the panel).
 - Nothing was launched: no real optimization, no real out-of-sample re-run, no remote worker. The
   style path was exercised with fake runners, a recording fake interpreter for the shell scripts, and

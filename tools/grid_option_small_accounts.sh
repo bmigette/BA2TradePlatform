@@ -96,9 +96,11 @@
 # s3chain_small-wf.status), so a plain chain's files are never overwritten. Each job first runs its own --dry-run as a
 # PREFLIGHT (a style or universe file missing from this checkout, a refused flag, the holdout rail, a changed data
 # identity): a refusal is recorded with the driver's reason and that job is skipped. The status line of a job records
-# its cell VERDICT (PASS / FAIL / PENDING / ERROR). Jobs 6 and 7 are NOT launched in this mode: a fixed screen
-# (--screen-preset) cannot be walk-forward-tested yet (run_option_style_wf.py says why). The chain prints which mode it
-# runs in at start: an exported WF_ARGS left in the environment turns the plain chain into walk-forward.
+# its cell VERDICT (PASS / FAIL / PENDING / ERROR). Jobs 6 and 7 (fixed screens, --screen-preset) are NOT launched in
+# this mode, by OWNER DECISION: the driver itself accepts a fixed screen since fix/audit-bt (its out-of-sample re-run
+# recomputes the preset's universe), but those two jobs stay out of the walk-forward chain; run one by hand as
+# option_style_job.sh ... --walk-forward to test it. The chain prints which mode it runs in at start: an exported
+# WF_ARGS left in the environment turns the plain chain into walk-forward.
 # Phase B (January 2027, after _OPTION_HOLDOUT_START moved): the same WF_ARGS without --wf-data-end, with
 # AV_END=2026-12-31 so the Alpha Vantage completeness check covers the 2026 test year, and the 2026 panel and
 # manifests in the job environment (SCREENER_PANEL, MC_OHLCV, MC_TA, SCREENER_STORE).
@@ -119,7 +121,7 @@ if [ -n "$WF_ARGS" ]; then
 fi
 AV_END="${AV_END:-2025-12-31}"                        # last day the AV completeness check requires
 if [ -n "$WF_ARGS" ]; then
-    echo "grid_option_small_accounts.sh: WALK-FORWARD mode, because WF_ARGS is set ($WF_ARGS): jobs 1-5 run as unseeded walk-forward cells after a dry-run preflight each, jobs 6-7 are skipped; status in $GRID_DIR/s3chain_small-wf.status"
+    echo "grid_option_small_accounts.sh: WALK-FORWARD mode, because WF_ARGS is set ($WF_ARGS): jobs 1-5 run as unseeded walk-forward cells after a dry-run preflight each, jobs 6-7 are skipped (owner decision); status in $GRID_DIR/s3chain_small-wf.status"
 else
     echo "grid_option_small_accounts.sh: PLAIN mode, because WF_ARGS is empty or unset: seven seeded optimize jobs; status in $GRID_DIR/s3chain_small.status"
 fi
@@ -207,7 +209,7 @@ fi
 #    GUARD: the AV store must hold the whole list, the ten names downloaded separately included (checklist 3).
 NDX="$REPO/tools/options_universe_nasdaq.txt"
 if [ -n "$WF_ARGS" ]; then
-    echo "jobN50 SKIPPED in walk-forward mode: a fixed screen (--screen-preset ndx30) cannot be walk-forward-tested yet (tools/run_option_style_wf.py) $(date -Is)" >> s3chain_small${WFT}.status
+    echo "jobN50 SKIPPED in walk-forward mode: owner decision, the fixed-screen jobs (--screen-preset ndx30) stay out of the walk-forward chain (run it by hand with --walk-forward to test it) $(date -Is)" >> s3chain_small${WFT}.status
 elif av_complete "$NDX" s3N50; then
     UFILE="$NDX" SCREEN="--screen-preset ndx30" bash "$JOB" wheel50k_ndx s3N50 "$B/bundle_jobNdx.json" \
         --estimates-source fmp --initial-capital 50000 --equity-cap 50000 > s3N50_run.log 2>&1
@@ -222,7 +224,7 @@ fi
 #    basis: the panel's split factor), so one contract reserves at most about $5,000. Default fitness (the premium
 #    family's soft30, as jobs 2 and 6). Same universe as jobs 1-5, re-checked here because job 6 ran in between.
 if [ -n "$WF_ARGS" ]; then
-    echo "jobW10 SKIPPED in walk-forward mode: a fixed screen (--screen-preset cheap50) cannot be walk-forward-tested yet (tools/run_option_style_wf.py) $(date -Is)" >> s3chain_small${WFT}.status
+    echo "jobW10 SKIPPED in walk-forward mode: owner decision, the fixed-screen jobs (--screen-preset cheap50) stay out of the walk-forward chain (run it by hand with --walk-forward to test it) $(date -Is)" >> s3chain_small${WFT}.status
 elif av_complete "$STAGE2" s3W10; then
     SCREEN="--screen-preset cheap50" bash "$JOB" cheap10k s3W10 "$B/bundle_jobCheap.json" \
         --estimates-source fmp --initial-capital 10000 --equity-cap 10000 > s3W10_run.log 2>&1

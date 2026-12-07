@@ -169,14 +169,26 @@ def _grid_code():
 
 
 def _grid_jobs():
-    """Every `[ENV=..] bash "$JOB" <style> <suffix> ...` command of the grid script: [(env, argv after "$JOB")]."""
+    """Every chain job of the grid script, in order: [(env, argv after "$JOB")], argv = <style> <suffix> <bundle> [args].
+
+    Jobs 1-5 are entries of ``stage2_jobs`` (``"$1" <tag> <log> <bundle file> <style> <suffix> [args]``; ``$1`` is
+    run_job or wf_preflight, which run ``bash "$JOB" <style> <suffix> "$B/<bundle file>" [args]``); jobs 6-7 are
+    literal ``[ENV=..] bash "$JOB" <style> <suffix> ...`` lines. The dispatchers' own ``bash "$JOB" "$1" "$2"`` lines
+    are not jobs."""
     out = []
     for line in _grid_code().splitlines():
+        if line.strip().startswith('"$1" '):
+            _, _tag, log, bfile, style, suffix, *rest = shlex.split(line)
+            assert log == suffix, line                   # each job's log prefix is its suffix
+            out.append(({}, [style, suffix, f"$B/{bfile}", *rest]))
+            continue
         if 'bash "$JOB"' not in line:
             continue
         toks = shlex.split(line.split(">", 1)[0])
         i = toks.index("bash")
         assert toks[i + 1] == "$JOB"
+        if toks[i + 2].startswith("$"):                  # run_job / wf_preflight: "$1" "$2" = an entry's style, suffix
+            continue
         out.append((dict(t.split("=", 1) for t in toks[:i]), toks[i + 2:]))
     return out
 
@@ -200,11 +212,16 @@ def test_the_chain_reads_the_av_store_and_guards_each_universe_on_it():
     assert "thetadata" not in code and "option_universe_preflight" not in code     # no ThetaData check is left
     fn = code[code.index("av_complete() {"):code.index("STAGE2=")]
     assert "tools/download_av_option_chains.py" in fn and "--require-complete" in fn
-    assert "--start 2020-01-02 --end 2025-12-31" in fn
-    # jobs 1-5 behind the stage-2 list's check, job 6 behind the NASDAQ list's check, each skipped (and said) otherwise
-    g1, j1 = code.index('if av_complete "$STAGE2" s3stage2'), code.index('bash "$JOB" long10k')
-    g6, j6 = code.index('if av_complete "$NDX" s3N50'), code.index('bash "$JOB" wheel50k_ndx')
-    assert g1 < j1 < code.index('bash "$JOB" burst10k') < code.index("SKIPPED", j1) < g6 < j6 < code.index("SKIPPED", j6)
+    assert '--start 2020-01-02 --end "$AV_END"' in fn and 'AV_END="${AV_END:-2025-12-31}"' in code
+    # jobs 1-5 (the stage2_jobs entries) run only behind the stage-2 list's check, job 6 behind the NASDAQ list's
+    # check, each skipped (and said) otherwise
+    jobs15 = code[code.index("stage2_jobs() {"):code.index("STAGE2=")]
+    assert jobs15.index('"$1" L10 ') < jobs15.index('"$1" B10 ')
+    g1 = code.index('if av_complete "$STAGE2" s3stage2; then')
+    j1 = code.index("stage2_jobs run_job", g1)
+    g6, j6 = code.index('elif av_complete "$NDX" s3N50'), code.index('bash "$JOB" wheel50k_ndx')
+    assert code.count("stage2_jobs run_job") == 1 and code.index("STAGE2=") < g1
+    assert g1 < j1 < code.index("else", j1) < code.index("SKIPPED", j1) < g6 < j6 < code.index("SKIPPED", j6)
     assert 'NDX="$REPO/tools/options_universe_nasdaq.txt"' in code
     extra = [x for x in (_TOOLS / "options_universe_nasdaq_av_extra.txt").read_text(encoding="utf-8").split("\n")
              if x and not x.startswith("#")]
@@ -214,7 +231,7 @@ def test_the_chain_reads_the_av_store_and_guards_each_universe_on_it():
 def test_the_job_script_feeds_ufile_to_both_universe_flags_and_screen_replaces_the_cap_band():
     job = _JOB.read_text(encoding="utf-8")
     assert 'SCREEN="${SCREEN:---screener-cap-band large}"' in job          # default = every earlier job
-    assert re.search(r"--screener-panel \S+ \$SCREEN \\", job)
+    assert re.search(r'--screener-panel \S+ \$SCREEN \$\{WHEEL_ARGS\[@\]\+"\$\{WHEEL_ARGS\[@\]\}"\} \\', job)
     assert "--screener-cap-band large \\" not in job
     assert '--screener-universe-file "$UFILE"' in job and '--universe "$UNIVERSE"' in job
     assert '< "$UFILE"' in job and "s/#.*//" in job                          # comment lines never reach --universe
@@ -302,7 +319,8 @@ def test_the_default_thetadata_command_is_byte_identical_to_the_script_before_th
     old_script.write_bytes(old)
     args = [style, suffix, "b.json", "--estimates-source", "fmp"]
     home = {"BA2_HOME": (tmp_path / "home").as_posix()}           # one data home: the cache paths are compared too
-    rc_new, new_argv, new_store, err = _run_job_script(tmp_path / "new", args, home)
+    # WHEEL_GENES=0: the opt-out of the wheel screener genes (on by default since 2026-12-04) restores that command
+    rc_new, new_argv, new_store, err = _run_job_script(tmp_path / "new", args, {**home, "WHEEL_GENES": "0"})
     rc_old, old_argv, old_store, err_old = _run_job_script(tmp_path / "old", args, home, script=old_script)
     assert rc_new == rc_old == 0, (err, err_old)
     assert new_argv == old_argv and new_store == old_store == "thetadata"
@@ -313,9 +331,12 @@ def test_the_default_thetadata_command_is_byte_identical_to_the_script_before_th
 @_NEEDS_BASH
 def test_every_chain_job_reads_the_av_store_and_names_it(tmp_path):
     """Each of the chain commands (seven since job 7), run through the job script with the chain's OPTION_HISTORY_SOURCE: the AV store
-    and vendor flags, no thetadata anywhere, the -optalphavantage name and BACKTEST_OPTIONS_STORE=alphavantage."""
+    and vendor flags, no thetadata anywhere, the -optalphavantage name and BACKTEST_OPTIONS_STORE=alphavantage. The
+    wheel screener genes are on by default (-whl) except for the fixed screens of jobs 6-7 (SCREEN=--screen-preset)."""
     repl = {"$NDX": _UNIVERSE.as_posix(), "$B/": ""}
-    for n, (env, argv) in enumerate(_grid_jobs()):
+    jobs = _grid_jobs()
+    assert len(jobs) == 7
+    for n, (env, argv) in enumerate(jobs):
         env = {k: repl.get(v, v) for k, v in env.items()}
         argv = [a.replace("$B/", "") for a in argv]
         rc, got, store, err = _run_job_script(tmp_path / str(n), argv, {"OPTION_HISTORY_SOURCE": "alphavantage", **env})
@@ -323,7 +344,9 @@ def test_every_chain_job_reads_the_av_store_and_names_it(tmp_path):
         assert store == "alphavantage", argv[:2]
         assert [t for t in got if "thetadata" in t] == [], argv[:2]
         assert _last(got, "--options-store") == "alphavantage" and _last(got, "--option-history-source") == "alphavantage"
-        assert _last(got, "--name") == f"optm-DeterministicScorer-O_STYLE-{argv[0]}-{argv[1]}-optalphavantage"
+        whl = "" if "--screen-preset" in env.get("SCREEN", "") else "-whl"
+        assert _last(got, "--name") == f"optm-DeterministicScorer-O_STYLE-{argv[0]}-{argv[1]}-optalphavantage{whl}"
+        assert ("--screener-wheel-genes" in got) == (whl == "-whl"), argv[:2]
         assert _last(got, "--option-spread-model") == "pow-2026-09-22"
 
 

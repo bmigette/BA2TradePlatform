@@ -585,10 +585,44 @@ def test_the_matrix_walk_forward_has_the_same_guard(env, monkeypatch, tmp_path):
 # ------------------------------------------------------------------ merge dependency preflight (item 5)
 
 
-def test_a_style_missing_from_the_styles_file_is_refused_with_the_merge_order(env, tmp_path, capsys):
+def _chain_styles():
+    """The styles the small-account chain names, in job order: the stage2_jobs entries (``"$1" <tag> <log> <bundle>
+    <style> ...``) and the literal ``bash "$JOB" <style> ...`` lines (not the dispatchers' ``"$1"``)."""
+    import shlex
+
+    styles = []
+    text = (_ROOT / "tools" / "grid_option_small_accounts.sh").read_text(encoding="utf-8").replace("\\\n", " ")
+    for line in text.splitlines():
+        s = line.strip()
+        if s.startswith("#"):
+            continue
+        if s.startswith('"$1" '):
+            styles.append(shlex.split(s)[4])
+        elif 'bash "$JOB" ' in s:
+            tok = shlex.split(s.split(">", 1)[0])
+            style = tok[tok.index("bash") + 2]
+            if not style.startswith("$"):
+                styles.append(style)
+    return styles
+
+
+def test_every_style_the_chain_names_is_defined_in_the_styles_file(env):
+    """Since feat/premium-mandatory-loss-exit is merged, every style of the chain exists, so the driver's preflight
+    (which refuses an undefined style before anything trains) passes each of them."""
+    styles = _chain_styles()
+    assert styles == ["long10k", "premium_stop", "mid_share", "long", "burst10k", "wheel50k_ndx", "cheap10k"]
+    defined = json.loads(Path(STYLES).read_text(encoding="utf-8"))["styles"]
+    assert [s for s in styles if s not in defined] == []
+    for style in styles:
+        cmd = recipe()
+        cmd[cmd.index("--style") + 1] = style
+        S.preflight(cmd)                                     # no SystemExit
+
+
+def test_a_style_missing_from_the_styles_file_is_refused_before_anything_runs(env):
     cmd = recipe()
-    cmd[cmd.index("--style") + 1] = "premium_stop"
-    with pytest.raises(SystemExit, match="premium_stop.*not defined.*feat/premium-mandatory-loss-exit"):
+    cmd[cmd.index("--style") + 1] = "no_such_style"
+    with pytest.raises(SystemExit, match="'no_such_style' is not defined"):
         S.main(_argv(env, *PHASE_A, cmd=cmd))
     assert env.made == [] and env.calls == []
 

@@ -252,7 +252,8 @@ def test_job7_runs_behind_its_own_av_check_of_the_stage2_list_after_job6():
     j6, g7, j7 = code.index('bash "$JOB" wheel50k_ndx'), code.index('if av_complete "$STAGE2" s3W10'), \
         code.index('bash "$JOB" cheap10k')
     assert j6 < g7 < j7 < code.index("jobW10 SKIPPED", j7)
-    assert 'echo "jobW10 exit $? $(date -Is)" >> s3chain_small.status' in code
+    # ${WFT} is empty in the plain chain (s3chain_small.status) and -wf in walk-forward mode
+    assert 'echo "jobW10 exit $? $(date -Is)" >> s3chain_small${WFT}.status' in code and 'WFT=""' in code
 
 
 @_NEEDS_BASH
