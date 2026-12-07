@@ -157,6 +157,27 @@ _LOSS_SIDE_STOP_OPERATORS = {
 }
 
 
+def _rule_share_cap_pct(event_action) -> Optional[float]:
+    """The ``value`` of the rule's ``structure_share`` trigger, or None when it has none.
+
+    The cap is an UPPER bound (``share < X``; ``<=`` too), the only form a sizing ceiling can keep;
+    any other operator, or two such triggers, raises ``ValueError`` (the action is then not built and
+    the rule does not fire, loudly) instead of being read as some other cap."""
+    triggers = getattr(event_action, "triggers", None)
+    if not isinstance(triggers, dict):
+        return None
+    caps = []
+    for cfg in triggers.values():
+        if isinstance(cfg, dict) and cfg.get("event_type") == ExpertEventType.N_STRUCTURE_SHARE.value:
+            if cfg.get("operator") not in ("<", "<="):
+                raise ValueError(f"structure_share must be an upper bound ('<' or '<='), "
+                                 f"got {cfg.get('operator')!r}; it cannot be kept as a sizing cap")
+            caps.append(cfg.get("value"))
+    if len(caps) > 1:
+        raise ValueError(f"a rule carries {len(caps)} structure_share triggers; which one caps the member?")
+    return caps[0] if caps else None
+
+
 def forced_option_exit(event_action) -> bool:
     """True when ``event_action``'s CLOSE_OPTION is a FORCED (risk) exit.
 
@@ -1431,6 +1452,12 @@ class TradeActionEvaluator:
                 # existing BUY is built exactly as before.
                 if action_config.get('entry_tag') is not None:
                     kwargs['entry_tag'] = action_config.get('entry_tag')
+                    # ...and the cap of the rule's own structure_share leaf, when it has one: the stock
+                    # is sized later, in a batch, where the rule-time condition cannot see the
+                    # same-cycle candidates (plan 2026-11-11 stock-member share cap).
+                    share_cap = _rule_share_cap_pct(event_action)
+                    if share_cap is not None:
+                        kwargs['share_cap_pct'] = share_cap
             elif action_type == ExpertActionType.ADJUST_TAKE_PROFIT:
                 # Extract reference_value and percent (value) for TP calculation
                 kwargs['reference_value'] = action_config.get('reference_value')

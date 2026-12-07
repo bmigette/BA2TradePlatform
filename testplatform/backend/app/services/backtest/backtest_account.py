@@ -711,6 +711,16 @@ class BacktestAccount(AccountInterface, OptionsAccountInterface):
         # mark the trial as invalid rather than scoring it on the (nonsensical) numbers a
         # continued simulation would produce.
         self._wiped_out: bool = False
+        # WHY the run was marked wiped out, and on which bar: "net_liquidation" (nlv <= 0) or
+        # "equity_cap_drawdown" (a capped run's cumulative real P&L fell the whole cap from its
+        # peak). None / None while the run is alive. results.py reports both.
+        self._wiped_out_reason: Optional[str] = None
+        self._wiped_out_date: Optional[datetime] = None
+        # Running state for the cap-drawdown rule: the first recorded equity (the P&L base, as in
+        # equity_cap.capped_drawdown_curve) and the running peak of cumulative P&L. Only touched
+        # when a cap is configured.
+        self._cap_dd_base: Optional[float] = None
+        self._cap_dd_peak_pnl: float = 0.0
         # contract_symbol -> signed option lot (qty in CONTRACTS, multiplier 100). Kept
         # SEPARATE from ``self._positions`` (which is the equity ledger keyed by the plain
         # underlying symbol and multiplier-unaware) so option marking can value at
@@ -2877,8 +2887,10 @@ class BacktestAccount(AccountInterface, OptionsAccountInterface):
                 f"the run is rejected rather than silently coerced to a flat curve."
             )
         if nlv <= 0:
-            self._wiped_out = True
+            self._mark_wiped_out("net_liquidation", as_of)
             nlv = 0.0
+        if self._equity_cap is not None:
+            self._check_cap_drawdown(nlv, as_of)
         snap = {
             "date": as_of,
             "net_liquidating_value": nlv,
@@ -2888,6 +2900,28 @@ class BacktestAccount(AccountInterface, OptionsAccountInterface):
         self._equity_snapshots.append(snap)
         self._snapshot_dates.append(as_of)
         return snap
+
+    def _mark_wiped_out(self, reason: str, as_of: datetime) -> None:
+        """Set the wipe-out flag. The FIRST cause wins; the engine stops on the same bar."""
+        if not self._wiped_out:
+            self._wiped_out = True
+            self._wiped_out_reason = reason
+            self._wiped_out_date = as_of
+
+    def _check_cap_drawdown(self, nlv: float, as_of: datetime) -> None:
+        """Equity-cap kill: cumulative real P&L down by the whole cap from its peak ends the run.
+
+        The arithmetic is ``equity_cap.drawdown_reached_cap``, the same function behind the
+        reported ``capped_drawdown_curve``; the P&L base is the FIRST recorded equity, exactly as
+        there. ``nlv`` is the value being recorded (already clamped at 0).
+        """
+        from app.services.backtest.equity_cap import drawdown_reached_cap
+        if self._cap_dd_base is None:
+            self._cap_dd_base = nlv
+        pnl = nlv - self._cap_dd_base
+        self._cap_dd_peak_pnl = max(self._cap_dd_peak_pnl, pnl)
+        if drawdown_reached_cap(pnl, self._cap_dd_peak_pnl, self._equity_cap):
+            self._mark_wiped_out("equity_cap_drawdown", as_of)
 
     def _update_position(self, symbol: str, signed_qty: float, fill_px: float) -> None:
         """Apply a signed fill to the ledger.

@@ -2447,6 +2447,22 @@ _SCREEN_PRESETS = {
     "xl": {"market_cap_min": 1e10, "market_cap_max": 0, "price_min": 10, "volume_min": 500000,
            "dollar_volume_min": 0, "float_min": 10000000, "relative_volume_min": 0, "price_drop_pct": 0,
            "price_drop_days": 5, "weinstein_stage2_only": False, "max_stocks": 50},
+    # ``ndx30`` (small-account job 6, style wheel50k_ndx, owner 2026-11-12): the xl floors with a 30-name cut ranked by
+    # market cap, so with --screener-universe-file tools/options_universe_nasdaq.txt each scan keeps the 30 largest of
+    # those NASDAQ-listed names (point in time, through the metric store). No price cap (an unaffordable put is
+    # refused by sizing). sort_metric is stated although market_cap is also the off value: the ranking IS the screen.
+    "ndx30": {"market_cap_min": 1e10, "market_cap_max": 0, "price_min": 10, "volume_min": 500000,
+              "dollar_volume_min": 0, "float_min": 10000000, "relative_volume_min": 0, "price_drop_pct": 0,
+              "price_drop_days": 5, "weinstein_stage2_only": False, "max_stocks": 30, "sort_metric": "market_cap"},
+    # ``cheap50`` (small-account job 7, style cheap10k, owner 2026-11-13): the xl floors with a share-price CEILING of
+    # $50, so a $10k account can secure one put (strike x 100 <= $5,000). The ceiling is a screen key, evaluated at
+    # every scan on the price knowable at the decision (the panel's "now" x its as-traded split factor ``fac``,
+    # ``live_sim.select_from_columns``): a name enters and leaves as its price crosses $50, never a list of today's
+    # cheap names. With --screener-universe-file tools/options_universe_stage2.txt each scan keeps the 50 largest by
+    # market cap of the listed names that pass (the restriction and the price test act BEFORE the cut).
+    "cheap50": {"market_cap_min": 1e10, "market_cap_max": 0, "price_min": 10, "price_max": 50, "volume_min": 500000,
+                "dollar_volume_min": 0, "float_min": 10000000, "relative_volume_min": 0, "price_drop_pct": 0,
+                "price_drop_days": 5, "weinstein_stage2_only": False, "max_stocks": 50, "sort_metric": "market_cap"},
 }
 
 
@@ -8534,7 +8550,14 @@ _STYLE_ASSIGNS_STOCK = {"O_CSP", "O_JL", "O_RS", "O_WHEEL", "O_CBS", "O_PBS", "O
 #: in their exits. Admissible (revision E1), but the option-entry ``action_overrides`` have
 #: nothing to act on for them.
 _STYLE_EQUITY_ENTRY = {"O_CC", "O_PP"}
-_STYLE_MEMBER_FIELDS = {"key", "action_overrides", "exit_overrides", "note", "neutral_entry_mode"}
+#: ``mandatory_exits`` (owner decision 2026-11-11): a list of the member's OWN exit rule ids (as its single
+#: builder authors them, e.g. ``opt_sl``) that are ALWAYS on inside the style: no ``exit:<rule>:enabled`` gene,
+#: the rule is present in every decoded genome; its threshold genes stay searched.
+#: ``mandatory_entry`` (true): the member's entry rule(s) are always on (no ``entry:<rule>:enabled`` gene); the
+#: gates stay searched. ``structure_share``: the member's OWN share band, overriding the style-level one.
+#: All three absent = exactly what every existing style builds.
+_STYLE_MEMBER_FIELDS = {"key", "action_overrides", "exit_overrides", "note", "neutral_entry_mode",
+                        "mandatory_exits", "mandatory_entry", "structure_share"}
 #: Values of a member's ``neutral_entry_mode`` (the ``--neutral-entry-mode`` choices).
 _STYLE_NEUTRAL_MODES = ("legacy", "hold", "low_confidence", "joint")
 _STYLE_FIELDS = {"status", "note", "members", "price_cap_policy", "convex_fitness_waiver", "risk",
@@ -8874,15 +8897,11 @@ def _validate_style_risk(where: str, risk) -> None:
 _STYLE_STRUCTURE_SHARE_FIELDS = {"min", "max", "step"}
 
 
-def _validate_style_structure_share(where: str, style: dict) -> None:
-    """The ``structure_share`` band: exactly min/max/step, plain numbers, 0 < min <= max <= 100,
-    step > 0; needs the option risk manager (the condition reads the sleeve rails' equity and the
-    pending charges only that mode records) and at least one option-entry member (otherwise the
-    field would be inert)."""
+def _validate_share_band(where: str, band) -> None:
+    """One ``structure_share`` band (style-level or a member's own): exactly min/max/step, plain numbers,
+    0 < min <= max <= 100, step > 0."""
     import math
 
-    where = f"{where} structure_share"
-    band = style["structure_share"]
     if not isinstance(band, dict):
         raise ValueError(f"{where}: must be an object, got {band!r}")
     if set(band) != _STYLE_STRUCTURE_SHARE_FIELDS:
@@ -8899,11 +8918,33 @@ def _validate_style_structure_share(where: str, style: dict) -> None:
     if band["max"] > band["min"] and band["step"] > band["max"] - band["min"]:
         raise ValueError(f"{where}: step {band['step']} exceeds max - min "
                          f"({band['max'] - band['min']}); the gene would have a single value")
+
+
+def _validate_style_structure_share(where: str, style: dict) -> None:
+    """The style-level ``structure_share`` band (``_validate_share_band``); needs the option risk manager (the
+    condition reads the sleeve rails' equity and the pending charges only that mode records) and at least one
+    option-entry member (otherwise the field would be inert)."""
+    where = f"{where} structure_share"
+    _validate_share_band(where, style["structure_share"])
     if "risk" not in style:
         raise ValueError(f"{where}: needs a risk block (risk_manager_mode classic_options); "
                          f"without the option risk manager the share is never kept")
     if not any(mem["key"] not in _STYLE_EQUITY_ENTRY for mem in style["members"]):
         raise ValueError(f"{where}: the style has no option entry member to apply it to")
+
+
+def _validate_style_member_structure_share(mwhere: str, key: str, band, style: dict) -> None:
+    """A member's OWN ``structure_share`` band: it replaces the style-level band for this member (and opts the
+    member in when the style has none). Same band rules; the style needs the option risk manager. An
+    equity-entry member (O_CC / O_PP, which open by buying shares) may carry one too, and ONLY its own: the
+    cap is then kept where the stock is SIZED (``TradeRiskManagement._calculate_order_quantities``, which
+    counts what the same sizing pass already granted the member), the rule-time leaf being the cheap
+    pre-check on holdings from earlier cycles."""
+    where = f"{mwhere} structure_share"
+    _validate_share_band(where, band)
+    if "risk" not in style:
+        raise ValueError(f"{where}: the style needs a risk block (risk_manager_mode classic_options); "
+                         f"without the option risk manager the share is never kept")
 
 
 def _style_risk(kind: "str | None") -> "dict | None":
@@ -8922,6 +8963,24 @@ def _style_member_neutral_mode(mem: dict) -> str:
 
 def _style_has_non_legacy_neutral(style: dict) -> bool:
     return any(_style_member_neutral_mode(m) != "legacy" for m in style["members"])
+
+
+def _validate_style_mandatory_exits(where: str, ids) -> None:
+    """The SHAPE of a member's ``mandatory_exits``: a non-empty list of distinct non-empty strings. Whether each
+    id names a toggleable exit rule of the member needs the member's builder, so ``_style_scope_exits`` checks
+    that at build time (still before any DB work: the optimize command builds the style first)."""
+    if not isinstance(ids, list):
+        raise ValueError(f"{where}: mandatory_exits must be a list of exit rule ids, got {ids!r}")
+    if not ids:
+        raise ValueError(f"{where}: mandatory_exits must be non-empty (drop the field instead)")
+    seen: set = set()
+    for rid in ids:
+        if not isinstance(rid, str) or not rid:
+            raise ValueError(f"{where}: mandatory_exits entries must be non-empty strings (exit rule ids), "
+                             f"got {rid!r}")
+        if rid in seen:
+            raise ValueError(f"{where}: mandatory_exits names {rid!r} twice")
+        seen.add(rid)
 
 
 def _validate_style(name: str, style: dict) -> None:
@@ -8983,6 +9042,13 @@ def _validate_style(name: str, style: dict) -> None:
             _validate_style_action_overrides(mwhere, key, mem["action_overrides"])
         if "exit_overrides" in mem:
             _validate_style_exit_overrides(mwhere, mem["exit_overrides"])
+        if "mandatory_exits" in mem:
+            _validate_style_mandatory_exits(mwhere, mem["mandatory_exits"])
+        if "mandatory_entry" in mem and mem["mandatory_entry"] is not True:
+            raise ValueError(f"{mwhere}: mandatory_entry must be true when present (drop the field "
+                             f"for an entry rule the GA may switch off), got {mem['mandatory_entry']!r}")
+        if "structure_share" in mem:
+            _validate_style_member_structure_share(mwhere, key, mem["structure_share"], style)
     if _style_has_non_legacy_neutral(style):
         legacy_neutral = [m["key"] for m in members if m["key"] in _NEUTRAL_ENTRY_MEMBERS
                           and _style_member_neutral_mode(m) == "legacy"]
@@ -9141,7 +9207,7 @@ def _style_append_structure_share(key: str, rule: dict, band: dict) -> None:
 
 
 def _style_entry_rules(key: str, tag: int, src_rules, action_overrides,
-                       structure_share=None) -> "tuple[list, dict]":
+                       structure_share=None, mandatory_entry: bool = False) -> "tuple[list, dict]":
     """ONE member's entry rules inside a style: a deep copy of its OWN builder's rules,
     namespaced, each made toggleable, and every opening action tagged with the member's
     ``entry_tag`` -- ``option_entry_tag`` on an option entry, ``entry_tag`` on the equity
@@ -9160,8 +9226,16 @@ def _style_entry_rules(key: str, tag: int, src_rules, action_overrides,
     _style_reid_rules(key, rules, "entry", rule_map, cond_map)
     option_entries = set(get_option_entry_action_values())
     for rule in rules:
-        rule["toggle_optimize"] = True
-        rule["toggleOptimize"] = True        # canonical rules carry the camelCase mirror
+        if mandatory_entry:
+            # ALWAYS ON: no toggle, so no ``entry:<rule>:enabled`` gene; the gates stay searched.
+            if rule.get("enabled") is False:
+                raise ValueError(f"mandatory_entry: {key} entry rule {rule['id']!r} is authored OFF; a "
+                                 f"mandatory rule must be on")
+            rule.pop("toggle_optimize", None)
+            rule.pop("toggleOptimize", None)
+        else:
+            rule["toggle_optimize"] = True
+            rule["toggleOptimize"] = True    # canonical rules carry the camelCase mirror
         actions = list(rule.get("actions") or [])
         types = [str(a.get("action_type") or a.get("action") or "") for a in actions]
         if not actions:
@@ -9190,7 +9264,8 @@ def _style_entry_rules(key: str, tag: int, src_rules, action_overrides,
         if not tagged:
             raise ValueError(f"{key} entry rule {rule['id']!r}: none of its actions {types} "
                              f"opens a position that carries the member tag")
-        if structure_share is not None and any(at in option_entries for at in types):
+        if structure_share is not None and any(
+                at in option_entries or at == ExpertActionType.BUY.value for at in types):
             _style_append_structure_share(key, rule, structure_share)
     return rules, {"entry_rules": rule_map, "entry_conds": cond_map}
 
@@ -9258,7 +9333,33 @@ def _style_tag_leaf(leaf_id: str, tag: int) -> dict:
                            "comparison": "==", "value": float(tag)})
 
 
-def _style_scope_exits(key: str, tag: int, src_rules, exit_overrides) -> "tuple[list, dict]":
+def _style_make_exits_mandatory(key: str, rules: list, mandatory) -> None:
+    """Make the member's ``mandatory`` exit rules (by the ORIGINAL rule id, in place, before namespacing) ALWAYS
+    ON: the rule's ``toggle_optimize`` is removed, so ``collect_param_space`` emits no ``exit:<rule>:enabled``
+    gene and ``_decode_rule_list`` (which drops a rule only on a gene of 0 or an authored ``enabled: False``)
+    keeps it in every genome. Its threshold genes are untouched. Refused by name: an id that is not one of the
+    member's exit rules, a rule with no on/off gene to remove (nothing to make mandatory: it is already always
+    on) and a rule authored OFF (a mandatory rule must be on)."""
+    if not mandatory:
+        return
+    own = [r.get("id") for r in rules]
+    for rid in mandatory:
+        if rid not in own:
+            raise ValueError(f"mandatory_exits names {rid!r}, which is not an exit rule of {key} "
+                             f"(its exit rules: {own})")
+        rule = rules[own.index(rid)]
+        if rule.get("enabled") is False:
+            raise ValueError(f"mandatory_exits: exit rule {rid!r} of {key} is authored OFF; a mandatory rule "
+                             f"must be on")
+        if not (rule.get("toggle_optimize") or rule.get("toggleOptimize")):
+            raise ValueError(f"mandatory_exits: exit rule {rid!r} of {key} has no on/off gene, so there is "
+                             f"nothing to make mandatory (it is already always on)")
+        rule.pop("toggle_optimize", None)
+        rule.pop("toggleOptimize", None)
+
+
+def _style_scope_exits(key: str, tag: int, src_rules, exit_overrides,
+                       mandatory=None) -> "tuple[list, dict]":
     """ONE member's exit rules inside a style: a deep copy of its OWN builder's exits (its own
     debit/credit bands, authored-off rules, roll rules, overlay chain, in its own order), with
     ``exit_overrides`` applied by original condition id, every rule and condition id namespaced,
@@ -9276,6 +9377,7 @@ def _style_scope_exits(key: str, tag: int, src_rules, exit_overrides) -> "tuple[
 
     rules = deepcopy(list(src_rules or []))
     _style_apply_exit_overrides(key, rules, exit_overrides)
+    _style_make_exits_mandatory(key, rules, mandatory)
     originals = [r.get("id") for r in rules]
     rule_map: dict = {}
     cond_map: dict = {}
@@ -9442,6 +9544,8 @@ def _build_strategy_style(kind: str):
     id_maps: dict = {}
     owners: dict = {}
     shared: dict = {}
+    mandatory_entries: dict = {}
+    mandatory_exits: dict = {}
     style_non_legacy = _style_has_non_legacy_neutral(style)
     for mem in style["members"]:
         key = mem["key"]
@@ -9457,11 +9561,20 @@ def _build_strategy_style(kind: str):
                 # evaluate_entry_rules_on_hold lets HOLD reach entry rules; this fixed
                 # leaf (no gene) keeps a directional member's admission what it was.
                 _append_directional_leaf(src, key)
+            # the member's own share band beats the style-level one; neither = no share leaf
+            # (a stock-entry member -- O_CC / O_PP -- is capped by its OWN band only: the style-level band
+            # keeps meaning "every OPTION member", so a style holding them is unchanged by it)
+            share = (mem["structure_share"] if "structure_share" in mem
+                     else None if key in _STYLE_EQUITY_ENTRY
+                     else style["structure_share"] if "structure_share" in style else None)
+            if mem.get("mandatory_entry"):
+                mandatory_entries[key] = [r.get("id") for r in src.entry_rules]
             e_rules, e_map = _style_entry_rules(
-                key, tag, src.entry_rules, mem.get("action_overrides"),
-                style["structure_share"] if "structure_share" in style else None)
+                key, tag, src.entry_rules, mem.get("action_overrides"), share,
+                bool(mem.get("mandatory_entry")))
             x_rules, x_map = _style_scope_exits(key, tag, src.exit_rules,
-                                                mem.get("exit_overrides"))
+                                                mem.get("exit_overrides"),
+                                                mem.get("mandatory_exits"))
             _style_claim_ids(key, "entry", e_rules, owners, shared)
             _style_claim_ids(key, "exit", x_rules, owners, shared)
         except ValueError as e:
@@ -9475,6 +9588,8 @@ def _build_strategy_style(kind: str):
         entry += e_rules
         exits += x_rules
         id_maps[key] = {**e_map, **x_map}
+        if mem.get("mandatory_exits"):
+            mandatory_exits[key] = list(mem["mandatory_exits"])
     s = Strategy(name=f"{kind}-{style['name']}", entry_rules=entry, exit_rules=exits)
     option_entries = set(get_option_entry_action_values())
     first_option = next((a for r in entry for a in r["actions"]
@@ -9483,6 +9598,9 @@ def _build_strategy_style(kind: str):
     if first_option is not None:
         s.entry_action = deepcopy(first_option)  # type: ignore[attr-defined]
     s.style_id_maps = id_maps                     # type: ignore[attr-defined]
+    # {member: [original rule ids]} whose on/off gene the style removed (seed translation retires them)
+    s.style_mandatory_exits = mandatory_exits     # type: ignore[attr-defined]
+    s.style_mandatory_entries = mandatory_entries  # type: ignore[attr-defined]
     return s
 
 
@@ -10405,6 +10523,7 @@ def _assemble_seed_population(bundle: dict, strat, space: dict, anchor: str, pop
             print(f"optimize: seed screener fill NOTE: {note}", flush=True)
     seeds, provenance = [], []
     dropped_dead: dict = {}
+    dropped_mandatory: dict = {}
     for i, ind in enumerate(inds):
         contributions = []
         for c in ind["contributions"]:
@@ -10417,9 +10536,24 @@ def _assemble_seed_population(bundle: dict, strat, space: dict, anchor: str, pop
             dead = sorted(g for g in c["genes"] if g not in space and g in _style_dead_gene_keys())
             if dead:
                 dropped_dead.setdefault(i, []).extend(f"{member}:{g}" for g in dead)
+            # A MANDATORY rule of the member has no on/off gene in the style: the source's toggle for it is
+            # retired HERE, by name. ON (1) is exactly what the style does, so it is dropped and reported; OFF
+            # (0) would seed a threshold for a rule the style never lets switch off, so it is refused (fold it
+            # in the bundle's policy: a ``mandatory`` entry on the contribution).
+            retired = {}
+            for ns, table in (("exit", strat.style_mandatory_exits), ("entry", strat.style_mandatory_entries)):
+                for rid in (table[member] if member in table else ()):
+                    retired[f"{ns}:{rid}:enabled"] = rid
+            for g in sorted(g for g in c["genes"] if g in retired):
+                if c["genes"][g] != 1:
+                    sys.exit(f"optimize: seed bundle refused: seed #{i}: {member}: gene {g!r}="
+                             f"{c['genes'][g]!r} switches the member's {retired[g]!r} rule OFF, but this style "
+                             f"makes it mandatory (always on); build the bundle with a policy 'mandatory' entry "
+                             f"for {g!r} so the other genes describe a rule that is on")
+                dropped_mandatory.setdefault(i, []).append(f"{member}:{g}")
             try:
                 genes = {_style_translate_key(g, strat.style_id_maps[member], member, space): v
-                         for g, v in c["genes"].items() if g not in dead}
+                         for g, v in c["genes"].items() if g not in dead and g not in retired}
             except ValueError as e:
                 sys.exit(f"optimize: seed bundle refused: seed #{i}: {e}")
             r = c["resolved"]
@@ -10447,7 +10581,8 @@ def _assemble_seed_population(bundle: dict, strat, space: dict, anchor: str, pop
                               for c, cc in zip(contributions, ind["contributions"])],
             "origin_counts": counts, "clamped": prov["clamped"], "conflicts": prov["conflicts"],
             "fills": sorted(k for k, o in prov["origin"].items() if o == "fill"),
-            "dropped_dead": sorted(set(dropped_dead.get(i, [])))})
+            "dropped_dead": sorted(set(dropped_dead.get(i, []))),
+            "dropped_mandatory": sorted(set(dropped_mandatory.get(i, [])))})
     return seeds, provenance
 
 
@@ -10469,6 +10604,9 @@ def _print_seed_report(provenance: list, space: dict, anchor: str, fill: dict) -
     dead = sorted({k.split(":", 1)[1] for p in provenance for k in p["dropped_dead"]})
     if dead:
         print(f"  stage-1 genes dropped (pinned dead for a style job, not in its space): {dead}")
+    retired = sorted({k.split(":", 1)[1] for p in provenance for k in p["dropped_mandatory"]})
+    if retired:
+        print(f"  stage-1 toggles retired (the style makes the rule mandatory, always on; seeded ON): {retired}")
     filled = sorted({k for p in provenance for k in p["fills"]})
     if filled:
         print(f"  filled genes ({len(filled)}), policy fill patterns {json.dumps(fill, sort_keys=True)}:")

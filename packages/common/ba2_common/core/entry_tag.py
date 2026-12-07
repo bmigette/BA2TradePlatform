@@ -122,3 +122,40 @@ def entry_tag_of_actions(actions: Any) -> Optional[int]:
     if len(tags) > 1:
         raise ValueError(f"entry actions of one rule disagree on entry_tag: {sorted(tags)}")
     return next(iter(tags), None)
+
+
+#: The CANDIDATE order ``data`` key carrying a stock-entry member's share cap into the equity sizing
+#: pass: ``{"entry_tag": <member tag>, "pct": <cap, percent of the sleeve's equity>}``. Written by
+#: ``trade_cycle.build_entry_candidate`` from the fired BuyAction, read by
+#: ``TradeRiskManagement._calculate_order_quantities``. Absent on every candidate whose rule carries
+#: no ``structure_share`` leaf (every existing rule): nothing then reads or writes it.
+MEMBER_SHARE_CAP_KEY = "member_share_cap"
+
+
+def coerce_share_cap_pct(raw: Any) -> float:
+    """A share cap in percent of the sleeve: a finite real with 0 < pct <= 100 (bool refused)."""
+    if isinstance(raw, bool) or not isinstance(raw, numbers.Real):
+        raise ValueError(f"share cap must be a number in (0, 100], got {raw!r}")
+    pct = float(raw)
+    if not math.isfinite(pct) or not 0.0 < pct <= 100.0:
+        raise ValueError(f"share cap must be a number in (0, 100], got {raw!r}")
+    return pct
+
+
+def member_share_cap_of(order: Any) -> Optional[tuple]:
+    """``(entry_tag, cap_pct)`` a candidate order carries, or None when it carries no cap.
+
+    A key holding anything but ``{"entry_tag": <tag>, "pct": <cap>}`` raises ``ValueError``: a
+    corrupted cap must refuse loudly, never read as "no cap"."""
+    data = getattr(order, "data", None)
+    if not isinstance(data, dict):
+        return None
+    raw = data.get(MEMBER_SHARE_CAP_KEY)
+    if raw is None:
+        return None
+    if not isinstance(raw, dict) or set(raw) != {"entry_tag", "pct"}:
+        raise ValueError(f"{MEMBER_SHARE_CAP_KEY} must be {{'entry_tag', 'pct'}}, got {raw!r}")
+    tag = coerce_entry_tag(raw["entry_tag"])
+    if tag is None:
+        raise ValueError(f"{MEMBER_SHARE_CAP_KEY} carries no entry_tag: {raw!r}")
+    return tag, coerce_share_cap_pct(raw["pct"])

@@ -47,7 +47,7 @@ from ba2_common.core.OptionRiskManagement import (
     admit_option_entry, option_risk_manager_enabled, record_submitted,
 )
 from ba2_common.core.earnings_stamp import ORDER_EVENT_DATE_KEY, stamped_event_date
-from ba2_common.core.entry_tag import ORDER_ENTRY_TAG_KEY, coerce_entry_tag
+from ba2_common.core.entry_tag import ORDER_ENTRY_TAG_KEY, coerce_entry_tag, coerce_share_cap_pct
 from ba2_common.core.option_request import ResolvedStructure
 from ba2_common.core.option_types import OptionContract, OptionLeg, OptionPosition
 from ba2_common.core.option_selection_policy import SelectionPolicy, validate_wired_weights
@@ -911,7 +911,7 @@ class BuyAction(TradeAction):
                  order_recommendation: OrderRecommendation, existing_order: Optional[TradingOrder] = None,
                  expert_recommendation: Optional[ExpertRecommendation] = None,
                  lot_size: Optional[int] = None, percent: Optional[float] = None,
-                 entry_tag: Any = None):
+                 entry_tag: Any = None, share_cap_pct: Any = None):
         super().__init__(instrument_name, account, order_recommendation, existing_order, expert_recommendation)
         self.close_percent = percent
         # Optional round-lot constraint: the risk manager sizes the order in
@@ -927,6 +927,13 @@ class BuyAction(TradeAction):
         # close order is not an entry row, so it carries no member tag (the tag names who OPENED
         # a position, and EntryTagCondition reads it off the entry row only).
         self.entry_tag = coerce_entry_tag(entry_tag)
+        # The member's structure_share CAP (percent of the sleeve), copied by the evaluator off the
+        # rule's own ``structure_share`` leaf. It is NOT written to the order row: it rides the sizing
+        # candidate (``trade_cycle.build_entry_candidate``) into ``TradeRiskManagement``, which keeps
+        # the member within it where the stock is sized. None on every rule without that leaf.
+        self.share_cap_pct = None if share_cap_pct is None else coerce_share_cap_pct(share_cap_pct)
+        if self.share_cap_pct is not None and self.entry_tag is None:
+            raise ValueError("BuyAction: a share cap needs an entry_tag (the member whose share it caps)")
 
     def _equity_lot_size(self) -> int:
         """The round lot IN THE EQUITY BOOK'S UNIT.
