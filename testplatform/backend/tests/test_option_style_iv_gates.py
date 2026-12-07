@@ -9,6 +9,8 @@ Alpha Vantage option store (docs/plans/2026-11-15-option-iv-conditions.md). Pinn
 * while the pinned digest is the placeholder ``PENDING_IV_V1_BUILD`` (the AV snapshot is not built yet) such a job
   is REFUSED (exit 2, nothing launched), never launched without the gates; so is a universe with no pinned digest,
   a malformed digest and an unknown ``IV_GATES`` value;
+* the pinned manifest (2026-12-07) brings its chain-quality accept list ``tools/iv_quality_accept/<universe file>``
+  (owner: accept all breaching names); ``IV_QUALITY_ACCEPT`` overrides it, ``none`` accepts nothing;
 * a ThetaData job is unchanged; ``IV_GATES=1`` on it is refused;
 * the profile and the manifest reach the walk-forward driver, every fold command and the deferred tests, and the
   profile (not the masked manifest) is part of the cell name. The out-of-sample re-run of an iv-gated style genome
@@ -182,6 +184,49 @@ def test_iv_quality_accept_reaches_the_optimize_command(tmp_path):
     assert argv.count("--iv-quality-accept") == 1 and _last(argv, "--iv-quality-accept") == "AAPL,BRK.B"
     # inside the recipe, before the operator's extra args (which still override last)
     assert argv.index("--iv-quality-accept") < argv.index("--estimates-source")
+
+
+_ACCEPT_DIR = _TOOLS / "iv_quality_accept"
+
+
+def _accept_list(ufile):
+    return (_ACCEPT_DIR / ufile).read_text(encoding="utf-8").strip()
+
+
+def test_each_pinned_universe_has_a_valid_accept_list():
+    """Owner 2026-12-07 'accept all': the pinned manifest's chain-quality breaches are accepted by name."""
+    for ufile, pin in _pins().items():
+        if pin == PENDING:
+            continue
+        text = _accept_list(ufile)
+        assert re.fullmatch(r"[A-Z0-9./-]+(,[A-Z0-9./-]+)*", text), ufile
+        names = text.split(",")
+        universe = {x.strip().upper() for x in (_TOOLS / ufile).read_text().splitlines()
+                    if x.strip() and not x.startswith("#")}
+        assert len(names) == len(set(names)) and set(names) <= universe, ufile
+
+
+@_NEEDS_BASH
+@pytest.mark.parametrize("ufile", ["options_universe_stage2.txt", "options_universe_nasdaq.txt",
+                                   "options_universe_top100.txt"])
+def test_the_pinned_manifest_brings_its_accept_list(tmp_path, ufile):
+    rc, argv, _, err = _run(tmp_path, env_extra={**AV, "UFILE": (_TOOLS / ufile).as_posix()})
+    assert rc == 0, err
+    assert argv.count("--iv-quality-accept") == 1 and _last(argv, "--iv-quality-accept") == _accept_list(ufile)
+
+
+@_NEEDS_BASH
+def test_the_accept_list_follows_the_operator(tmp_path):
+    rc, argv, _, err = _run(tmp_path / "own", env_extra={**AV, "IV_QUALITY_ACCEPT": "AAPL"})
+    assert rc == 0, err
+    assert _last(argv, "--iv-quality-accept") == "AAPL"
+    rc, argv, _, err = _run(tmp_path / "none", env_extra={**AV, "IV_QUALITY_ACCEPT": "none"})
+    assert rc == 0, err
+    assert "--iv-quality-accept" not in argv
+    # a manifest other than the pin gets no default list (the list was measured on the pinned snapshot)
+    rc, argv, _, err = _run(tmp_path / "other", env_extra={**AV, "IV_MANIFEST": IV})
+    assert rc == 0, err
+    assert "--iv-quality-accept" not in argv
 
 
 @_NEEDS_BASH

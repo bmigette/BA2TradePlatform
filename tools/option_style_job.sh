@@ -62,16 +62,21 @@
 #                 the manifest is masked under --wf-defer-last-test, so phase B passes its 2026 build like MC_OHLCV).
 #   IV_MANIFEST   the iv-v1 manifest digest (64 hex). Default: the digest pinned below for the universe file
 #                 (options_universe_stage2.txt, options_universe_nasdaq.txt or options_universe_top100.txt; any other
-#                 UFILE must set it). While a
-#                 pinned digest is still the placeholder PENDING_IV_V1_BUILD (the AV iv-v1 snapshot is not built yet;
-#                 build/verify/prepare-host commands: tools/grid_option_small_accounts.sh, "IV GATES"), an
-#                 alphavantage job with IV gates on is REFUSED (exit 2) rather than launched without them.
+#                 UFILE must set it). Pinned 2026-12-07: built on the Alpha Vantage store over 2020-01-02..2025-12-31
+#                 (build/verify/prepare-host commands: tools/grid_option_small_accounts.sh, "IV GATES"). A pin still
+#                 at the placeholder PENDING_IV_V1_BUILD REFUSES (exit 2) an alphavantage job with IV gates on rather
+#                 than launching it without them.
 #   IV_QUALITY_ACCEPT  SYM[,SYM...]: symbols whose iv-v1 CHAIN-QUALITY breach the job accepts (`optimize
 #                 --iv-quality-accept`). The launcher re-judges chain quality over EACH run's own window (every
 #                 walk-forward fold's training window and, through the current command, every deferred test), so a
 #                 `warm_market_conditions.py verify --iv-accept-symbols` acceptance does NOT carry over: name the
 #                 same symbols here. Part of the recipe (folds, deferred tests); under --wf-defer-last-test its value
 #                 is masked in the cell name like the manifests. Refused when the job has no iv-v1 gates.
+#                 Default with the PINNED manifest: tools/iv_quality_accept/<universe file> (owner 2026-12-07 "accept
+#                 all": every symbol breaching the default thresholds over the whole window, any fold training window
+#                 or any single year 2020-2025, daily or intraday clock; mostly illiquid names and ADRs whose AV chain
+#                 has no usable ATM quote; an iv gate then simply takes no entry there). none = accept nothing.
+#                 A non-pinned IV_MANIFEST gets no default list.
 # The FMP key is read from the master's test DB (appsetting FMP_API_KEY) into the environment of the job; it is
 # never written to a file, an argument or a log. Needs `refresh_fred_cache.py --check-rate-window` to pass
 # (DGS3MO cached for the window) or the job does not start.
@@ -148,9 +153,9 @@ SCREENER_PANEL="${SCREENER_PANEL:-03d21a4a2f176c69}"
 # The iv-v1 snapshot per universe file, built on the Alpha Vantage store over 2020-01-02..2025-12-31 (see IV_GATES).
 IV_PENDING=PENDING_IV_V1_BUILD
 case "$(basename "$UFILE")" in
-  options_universe_stage2.txt) IV_PINNED=PENDING_IV_V1_BUILD ;;
-  options_universe_nasdaq.txt) IV_PINNED=PENDING_IV_V1_BUILD ;;
-  options_universe_top100.txt) IV_PINNED=PENDING_IV_V1_BUILD ;;
+  options_universe_stage2.txt) IV_PINNED=8b6770e7d4eec4d86a897e98d26f69b16fa8930aecd38a3e95c73d33ab73cb12 ;;
+  options_universe_nasdaq.txt) IV_PINNED=a8a4b845d1458ed78928cf135864ffbed96555a524988e83fe2fe532e79c71ec ;;
+  options_universe_top100.txt) IV_PINNED=3fc56a2d20198c8c48d4e4514d2ace1c0838fd7a1a5492afe5e843ec6bb72260 ;;
   *)                           IV_PINNED="" ;;
 esac
 IV_PROFILE=""; IV_MANIFEST_ARG=""; IV_NAME_TAG=""; IV_ACCEPT_ARGS=()
@@ -177,6 +182,13 @@ case "${IV_GATES:-default}" in
        [ "${#IV_MANIFEST}" = 64 ] || { echo "option_style_job.sh: IV GATES REFUSED: IV_MANIFEST must be a 64-hex" \
                                             "digest, got '$IV_MANIFEST'" >&2; exit 2; }
        IV_PROFILE=",iv-v1"; IV_MANIFEST_ARG=",iv-v1=$IV_MANIFEST"; IV_NAME_TAG="-iv"
+       IV_ACCEPT_FILE="$REPO/tools/iv_quality_accept/$(basename "$UFILE")"
+       if [ -z "${IV_QUALITY_ACCEPT:-}" ] && [ "$IV_MANIFEST" = "$IV_PINNED" ]; then
+         [ -s "$IV_ACCEPT_FILE" ] || { echo "option_style_job.sh: IV GATES REFUSED: the pinned iv-v1 manifest for" \
+             "$(basename "$UFILE") has no accept list $IV_ACCEPT_FILE; set IV_QUALITY_ACCEPT=SYM,... or none" >&2; exit 2; }
+         IV_QUALITY_ACCEPT=$(tr -d '\r\n' < "$IV_ACCEPT_FILE")
+       fi
+       [ "${IV_QUALITY_ACCEPT:-}" = none ] && IV_QUALITY_ACCEPT=""
        if [ -n "${IV_QUALITY_ACCEPT:-}" ]; then
          case "$IV_QUALITY_ACCEPT" in
            *[!A-Z0-9.,/-]*|,*|*,|*,,*) echo "option_style_job.sh: IV GATES REFUSED: IV_QUALITY_ACCEPT must be"                 "SYM[,SYM...] (upper case, no spaces), got '$IV_QUALITY_ACCEPT'" >&2; exit 2 ;;

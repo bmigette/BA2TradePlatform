@@ -116,9 +116,12 @@
 #
 # IV GATES (owner 2026-11-15; docs/plans/2026-11-15-option-iv-conditions.md): every job of this chain reads the AV
 # store, so option_style_job.sh adds the iv-v1 profile (IV30/RV20 and IV30/IV60 gates, searched per member) with the
-# iv-v1 manifest pinned there per universe file, and tags the names -iv. Until those pins are real digests (the
-# placeholder PENDING_IV_V1_BUILD) EVERY job REFUSES (exit 2; in walk-forward mode its preflight records the refusal),
-# rather than running without the gates. IV_GATES=0 in the chain's environment runs the chain as before, byte for
+# iv-v1 manifest pinned there per universe file, and tags the names -iv. Pinned 2026-12-07 (stage2 8b6770e7...,
+# nasdaq a8a4b845..., top100 3fc56a2d...; AV store 2020-01-02..2025-12-31), each with its chain-quality accept list
+# tools/iv_quality_accept/<universe file> (owner 2026-12-07: accept every breaching name; IV_QUALITY_ACCEPT overrides,
+# none accepts nothing). A pin set back to the placeholder PENDING_IV_V1_BUILD makes EVERY job REFUSE (exit 2; in
+# walk-forward mode its preflight records the refusal) rather than run without the gates. IV_GATES=0 in the chain's
+# environment runs the chain as before, byte for
 # byte. IV_MANIFEST=<digest> in the chain's environment overrides the pin of EVERY job (job 6's NASDAQ list
 # included): use it only where all launched jobs read one list (the walk-forward chain: jobs 1-5, the stage-2 list).
 # Build the snapshot on the machine holding the COMPLETE AV store (checklist 3), from the repo root with the test venv,

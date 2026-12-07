@@ -574,3 +574,15 @@ reads.
 file (`IV_MANIFEST` overrides it) and the name tag `-iv`; `IV_GATES=0` is the command of before. While a pin is the
 placeholder `PENDING_IV_V1_BUILD` the job refuses (exit 2). ThetaData jobs are unchanged. The build, verify and
 prepare-host commands for the two chain universes are in the header of `tools/grid_option_small_accounts.sh`.
+
+**Pinned 2026-12-07** (Alpha Vantage store, 2020-01-02..2025-12-31): stage2 (750 names) `8b6770e7…`, nasdaq (201)
+`a8a4b845…`, top100 (97) `3fc56a2d…`. Hashes verify; the chain-quality check refuses many names (stage2 395 of 750,
+nasdaq 73, top100 8: APP GE MUFG RTX SAN SMFG TTE UBS over the whole window). They are mostly illiquid names and
+ADRs whose AV chain has no usable ATM quote or no expiry near 60 days for weeks at a time. Large caps are clean
+(NVDA, AMZN, KO under 1% unknown). **Owner decision 2026-12-07: accept all.** While an iv gate is on, a name with
+unknown IV takes no entry; the GA can switch the gate off. Each universe's accept list is
+`tools/iv_quality_accept/<universe file>`: every name that breaches the default thresholds (run > 20 sessions or
+rate > 40%) over the whole window, any walk-forward training window (2020-2023, 2020-2024) or any single year
+2020-2025, on the daily or the intraday clock, because the launcher re-judges quality per run window. The style recipe
+passes it by default with the pinned manifest; the stage-1 matrix passes it with `--iv-quality-accept`. Live
+TastyTrade chains may carry IV where AV had none, so backtest and live can differ on those names.
