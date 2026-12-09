@@ -28,3 +28,8 @@ GDEV
 SSII
 BWLP
 BEP
+
+# 2026-12-03 (owner go): TRIB has daily bars but no 5-minute file in the Alpaca history store (never in the
+#   5-minute download list), so every small-band screen refused its static universe. Fetch it with the
+#   January store rebuild; excluded until then.
+TRIB
