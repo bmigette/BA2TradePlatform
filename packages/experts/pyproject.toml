@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "ba2trade-experts"
-version = "2026.12.00024"
+version = "2026.12.00025"
 description = "BA2 Trade — expert implementations"
 requires-python = ">=3.11"
 dependencies = [
