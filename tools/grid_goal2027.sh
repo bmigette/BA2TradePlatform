@@ -421,6 +421,14 @@ run_step() {                      # $1 = step id; $2 = "dry" for --dry-run
   [ -n "$WORKERS" ] && args+=(--workers "$WORKERS")
   [ -n "$SCREENER_PANEL" ] && args+=(--screener-panel "$SCREENER_PANEL")
   args+=(--estimates-source "$ESTIMATES_SOURCE")
+  # G27_BAND_LATTICE_MIN=1: the small band's market-cap gene (5e7..2e9 step 1e8) starts off the zero lattice and
+  # decoded the 5e7 floor to 0.0, refused at generation 1 (2026-12-07); the driver then adds --lattice-anchor min and
+  # a new name to SMALL jobs only (mid, large, xl and senate unchanged). Unset = today's argv and names.
+  case "${G27_BAND_LATTICE_MIN:-}" in
+    "") ;;
+    1) args+=(--band-lattice-min) ;;
+    *) echo "G27_BAND_LATTICE_MIN must be 1 or unset, got '${G27_BAND_LATTICE_MIN}'" >&2; return 2 ;;
+  esac
   local suffix="$SUFFIX_BASE"
   local mc_o="$MC_OHLCV" mc_t="$MC_TA"
   if [ "$kind" = "senate" ]; then

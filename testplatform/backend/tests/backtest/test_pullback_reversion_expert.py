@@ -1,8 +1,9 @@
 """PullbackReversion: the expert contract around ``pullback_signal``.
 
 Recommendation mapping, the platform's decision-session rule (the decision day's own candle
-never enters a live or intraday decision), the SPY path, skips (recent listing, stopped
-trading) versus fail-loud data handling, warmup, and registration: backtest handler +
+never enters a live or intraday decision), the SPY path, skips (recent listing, history gap,
+stopped trading, stale entry history) versus fail-loud data handling, warmup, and registration:
+backtest handler +
 ba2_experts only, never the live registry.
 """
 import ast
@@ -563,24 +564,80 @@ def test_symbol_delisted_before_the_whole_window_is_still_skipped(warnings):
     assert "2023-01-31" in warnings[0]
 
 
+@pytest.mark.parametrize("subtype", [AnalysisUseCase.OPEN_POSITIONS, None,
+                                     AnalysisUseCase.ENTER_MARKET])
 @pytest.mark.parametrize("spy_end", ["2024-05-31", "2024-06-13"])
-def test_stale_symbol_with_stale_spy_aborts(spy_end):
+def test_stale_symbol_with_stale_spy_aborts(spy_end, subtype):
+    """Manage and entry pass alike: a stale symbol is skipped only against a current SPY. When
+    SPY is stale too, the provider is not serving the data session and the run aborts."""
     frames = {"AAA": provider_frame(long_dip(), end="2024-05-31"),
               "SPY": provider_frame(uptrend(), end=spy_end)}
     with pytest.raises(FMPHistoryCacheMiss, match="missing data, not a symbol that stopped"):
-        analyze(frames, settings_for(), subtype=AnalysisUseCase.OPEN_POSITIONS)
+        analyze(frames, settings_for(), subtype=subtype)
+
+
+@pytest.mark.parametrize("subtype", [None, AnalysisUseCase.ENTER_MARKET])
+def test_stale_symbol_in_the_entry_pass_without_spy_aborts(subtype):
+    with pytest.raises(FMPHistoryCacheMiss, match="Missing OHLCV history: SPY"):
+        analyze({"AAA": provider_frame(long_dip(), end="2024-05-31")}, settings_for(),
+                subtype=subtype, default_spy=False)
 
 
 @pytest.mark.parametrize("subtype", [None, AnalysisUseCase.ENTER_MARKET])
 @pytest.mark.parametrize("end", ["2024-05-31", "2023-01-31"])
-def test_stale_symbol_in_the_entry_pass_aborts_even_with_spy_current(subtype, end):
-    """The entry universe only holds symbols with a bar today, so a stale daily history there
-    is a stale cache: only the open-positions pass may skip a symbol that stopped trading."""
+def test_stale_symbol_in_the_entry_pass_is_skipped_with_spy_current(subtype, end, warnings):
+    """SIM (Grupo Simec ADR), goal2027 pb-small / pb-mid (2026-12-09): no bar 2020-04-16..23 nor
+    2022-09-29..10-07, so the entry decision on the next bar found its last completed session
+    over MAX_STALE_DAYS old and aborted the whole job. With SPY current it is skipped for that
+    decision under its OWN reason (not symbol_stopped_trading, which stays the manage pass's)."""
+    from app.services.backtest.daily_engine import _recommendation_to_expert_recommendation
+    from ba2_experts.PullbackReversion import SKIP_STALE_HISTORY, SKIP_STOPPED_TRADING
+
     frames = {"AAA": provider_frame(long_dip(), end=end), "SPY": provider_frame(uptrend())}
-    with pytest.raises(FMPHistoryCacheMiss, match="only the open-positions pass may skip"):
-        analyze(frames, settings_for(), subtype=subtype, honour=True)
+    rec, provider = analyze(frames, settings_for(), subtype=subtype, honour=True)
+    assert rec.skip is True and rec.skip_reason == SKIP_STALE_HISTORY == "stale_history"
+    assert rec.skip_reason != SKIP_STOPPED_TRADING
+    assert rec.signal == OrderRecommendation.HOLD and rec.confidence == 0.0
+    assert rec.expected_profit_percent == 0.0
+    assert rec.current_price == pytest.approx(long_dip()[-1])
+    assert f"last completed session {end}, data session {SESSION}" in rec.details
+    assert "SPY is current" in rec.details
+    # The probe runs only when the fetch window holds nothing (2023-01-31); SPY is the reference.
+    assert [c[0] for c in provider.calls] == (
+        ["AAA", "SPY"] if end == "2024-05-31" else ["AAA", "AAA", "SPY"])
+    assert len(warnings) == 1
+    for part in ("AAA", "stale_history", f"..{end}", "SPY sessions"):
+        assert part in warnings[0], part
+    assert _recommendation_to_expert_recommendation(
+        rec, expert_instance_id=1, symbol="AAA", as_of=AS_OF, allow_hold=True) is None
+    # The open-positions pass is unchanged.
     rec, _ = analyze(frames, settings_for(), subtype=AnalysisUseCase.OPEN_POSITIONS, honour=True)
     assert rec.skip_reason == "symbol_stopped_trading"
+
+
+def test_stale_symbol_with_corrupt_closes_aborts_in_the_entry_pass():
+    frame = provider_frame(long_dip(), end="2024-05-31")
+    frame.loc[200, "Close"] = float("nan")
+    with pytest.raises(FMPHistoryCacheMiss, match="Corrupt OHLCV history"):
+        analyze({"AAA": frame, "SPY": spy_full()}, settings_for())
+
+
+def test_stale_history_warns_once_per_symbol_per_instance(recorder):
+    """A thinly traded symbol stays stale over several consecutive decisions: one WARNING per
+    (symbol, instance), DEBUG after; another symbol or another instance warns again."""
+    expert = object.__new__(PullbackReversion)
+    frames = {"AAA": provider_frame(long_dip(), end="2024-05-31"),
+              "BBB": provider_frame(long_dip(), end="2024-05-31"), "SPY": spy_full()}
+    friday = AS_OF - timedelta(days=3)
+    frames_friday = {**frames, "SPY": frames["SPY"].iloc[:-1]}
+    first, _ = analyze(frames_friday, settings_for(), as_of=friday, expert=expert)
+    second, _ = analyze(frames, settings_for(), expert=expert)
+    assert first.skip_reason == second.skip_reason == "stale_history"
+    assert len(recorder.warnings) == 1 and len(recorder.debugs) == 1
+    assert "AAA" in recorder.debugs[0] and "stale_history" in recorder.debugs[0]
+    analyze(frames, settings_for(), symbol="BBB", expert=expert)            # another symbol
+    analyze(frames, settings_for())                                         # another instance
+    assert len(recorder.warnings) == 3 and len(recorder.debugs) == 1
 
 
 # --------------------------------------------------------------------------- recent listings
@@ -863,6 +920,8 @@ def test_live_bar_d_reads_the_same_session_as_the_backtest_bar_d():
      "insufficient_history", AnalysisUseCase.ENTER_MARKET),
     ({"AAA": provider_frame(long_dip(), end="2024-05-31"), "SPY": provider_frame(_wiggle(100, 200))},
      "symbol_stopped_trading", AnalysisUseCase.OPEN_POSITIONS),
+    ({"AAA": provider_frame(long_dip(), end="2024-05-31"), "SPY": provider_frame(_wiggle(100, 200))},
+     "stale_history", AnalysisUseCase.ENTER_MARKET),
 ])
 def test_live_run_analysis_skips_like_deterministic_scorer(monkeypatch, frames, reason, subtype):
     from ba2_common.core.types import MarketAnalysisStatus
@@ -875,9 +934,11 @@ def test_live_run_analysis_skips_like_deterministic_scorer(monkeypatch, frames, 
                               "skip_message": rec.details}
 
 
-def test_live_entry_analysis_of_a_stale_symbol_fails_instead_of_skipping(monkeypatch):
+def test_live_entry_analysis_of_a_stale_symbol_with_stale_spy_fails_instead_of_skipping(
+        monkeypatch):
     from ba2_common.core.types import MarketAnalysisStatus
-    frames = {"AAA": provider_frame(long_dip(), end="2024-05-31"), "SPY": spy_full()}
+    frames = {"AAA": provider_frame(long_dip(), end="2024-05-31"),
+              "SPY": provider_frame(uptrend(), end="2024-06-13")}
     monkeypatch.setattr(MODULE, "_utc_now", lambda: AS_OF)
     monkeypatch.setattr(MODULE, "add_instance", lambda row: pytest.fail("no row expected"))
     monkeypatch.setattr(MODULE, "update_instance", lambda row: None)
@@ -890,7 +951,7 @@ def test_live_entry_analysis_of_a_stale_symbol_fails_instead_of_skipping(monkeyp
     analysis = SimpleNamespace(id=10, subtype=AnalysisUseCase.ENTER_MARKET, status=None, state={})
     expert.run_analysis("AAA", analysis)
     assert analysis.status == MarketAnalysisStatus.FAILED and errors
-    assert "only the open-positions pass may skip" in analysis.state["error"]
+    assert "missing data, not a symbol that stopped" in analysis.state["error"]
 
 
 # --------------------------------------------------------------------------- registration

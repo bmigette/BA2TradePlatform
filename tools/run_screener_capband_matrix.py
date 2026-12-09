@@ -335,6 +335,26 @@ def regime_split_tokens(args, strat) -> list:
     return []
 
 
+def band_lattice_tokens(args, band) -> list:
+    """`--lattice-anchor min` under ``--band-lattice-min`` for a cap band whose market-cap gene ``min`` is NOT on its
+    step lattice counted from zero, else []. Opt-in so every older grid's names stay byte-identical (golden names).
+
+    The small band searches 5e7..2e9 step 1e8. On the legacy ``zero`` lattice (``round(v/step)*step``) a raw value at
+    the 5e7 floor -- where a bounded mutation clamps -- decodes to round(0.5)*1e8 = 0.0, outside the declared range, and
+    the launcher refuses the genome (ScreenerGenomeOutOfRange, job-fatal): goal2027's small cells died at generation 1
+    (2026-12-07). The ``min`` lattice decodes 5e7, 1.5e8, ... 1.95e9 and never leaves the range. Mid and large start on
+    their lattice, so they get nothing and keep their argv and names; a band that gets the token also gets a new name
+    (the digest), so no older zero-lattice job or checkpoint is ever resumed under it."""
+    if not getattr(args, "band_lattice_min", False):
+        return []
+    from ba2_providers.screener.universe_superset import SCREENER_CAP_BANDS
+    spec = SCREENER_CAP_BANDS.get(band)
+    if spec is None:
+        return []
+    ratio = spec["min"] / spec["step"]
+    return [] if abs(ratio - round(ratio)) < 1e-9 else ["--lattice-anchor", "min"]
+
+
 def exploration_range_tokens(args, expert, strat) -> list:
     """`--search-exploration-ranges` for a job whose (expert, strategy) pair the flag is defined for (goal2027 item
     2.9), else []. The launcher refuses the flag for any other pair, so it is not forwarded (the caller prints a
@@ -867,6 +887,11 @@ def main() -> int:
                     help="Search the per-symbol PULLBACK entry gates (RSI 2-5, below the 20-day high, price vs SMA200; "
                          "each with an off value; goal2027 design 2026-11-10 part 3) on every S1-S7 job. REQUIRES "
                          "--name-suffix to contain 'pullback'. Not forwarded to the FactorRanker job (bypass) or SQM.")
+    ap.add_argument("--band-lattice-min", action="store_true", default=False,
+                    help="Launch every job of a cap band whose market-cap gene min is off its step lattice counted "
+                         "from zero (today: small, 5e7..2e9 step 1e8) with --lattice-anchor min, under a new job name. "
+                         "On the legacy zero lattice the 5e7 floor decodes to 0.0 and the launcher refuses the genome. "
+                         "Other bands are unchanged. Absent = today's commands and names.")
     ap.add_argument("--regime-split-entry", default=None, choices=("context", "entry", "all"), metavar="SCOPE",
                     help="Split every S1-S7 entry rule into a SPY-above-200 rule and a SPY-below-200 rule with their "
                          "own '-dn' genes (launcher --regime-split-entry; SCOPE context|entry|all). REQUIRES "
@@ -1412,6 +1437,10 @@ def main() -> int:
         if args.regime_split_entry and not rs_tokens:
             print(f"[{i}/{len(jobs)}] NOTE {name}: {strat or 'bypass'} takes no regime split, flag not applied",
                   flush=True)
+        # --lattice-anchor min for a band whose market-cap gene min is off its zero lattice (small): appended last;
+        # digest on its own, so only those jobs change name.
+        la_tokens = band_lattice_tokens(args, band)
+        cmd += la_tokens
         job_name = name
         # The walk-forward budgets and fold spec are part of the cell identity: a changed budget,
         # window, top-N or pass rule must never resume an older cell's -wf/-refit names. Under
@@ -1430,7 +1459,7 @@ def main() -> int:
             # redesign settings: tokens ONLY when not the default, so existing cells keep their names
             # (the set-score trade floor is none: like --pass-max-oos-dd it decides no job)
             *wf_redesign_name_tokens(args)])
-        if mc_tokens or excl_tokens or fr_tokens or dt_tokens or unc_tokens or sz_tokens or mp_tokens or ds_tokens or dp_tokens or er_tokens or spy_tokens or pb_tokens or rs_tokens or wf_tokens:
+        if mc_tokens or excl_tokens or fr_tokens or dt_tokens or unc_tokens or sz_tokens or mp_tokens or ds_tokens or dp_tokens or er_tokens or spy_tokens or pb_tokens or rs_tokens or la_tokens or wf_tokens:
             ident = (mask_data_tokens(cmd) if args.walk_forward and args.wf_defer_last_test
                      else cmd)
             job_name = _job_name(name, ident + wf_tokens)

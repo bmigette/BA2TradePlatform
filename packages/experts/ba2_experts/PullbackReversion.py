@@ -259,6 +259,11 @@ SKIP_HISTORY_GAP = "history_gap"
 #: bar of it has ended). The stored price is never a bar close standing in for it. DeterministicScorer's
 #: reason for the same case, so the live pass summary (``pass_price_health``) counts it alike.
 SKIP_NO_PRICE = "no_price"
+#: Entry pass only: the last completed session is over ``MAX_STALE_DAYS`` before the data session
+#: while SPY, read on the same decision, is current. The symbol missed sessions (thin trading, a
+#: halt) or its cache lags; its indicators cannot be read on this decision's session. The manage
+#: pass reports the same state as ``symbol_stopped_trading`` (a held position outliving its data).
+SKIP_STALE_HISTORY = "stale_history"
 
 
 def _utc_now() -> datetime:
@@ -343,6 +348,17 @@ def _span(bars) -> str:
     return f"{bars.index[0].date()}..{bars.index[-1].date()} ({len(bars)} sessions)"
 
 
+def _check_sound_closes(bars, name: str) -> None:
+    """Raise ``ValueError`` (the run aborts) unless every completed close is a positive finite
+    number on a unique session: a skip that is never evaluated must not hide corrupt data."""
+    try:
+        close = bars["Close"].to_numpy(dtype=float)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"Non-numeric close in {name}: {exc}") from exc
+    if not (np.isfinite(close) & (close > 0)).all() or not bars.index.is_unique:
+        raise ValueError(f"Corrupt OHLCV history for {name}: invalid close or duplicate session")
+
+
 def _check_short_history(frame, bars, session, name: str, spy_bars, older_history) -> Optional[str]:
     """Why a completed history under ``MIN_BARS`` (possibly empty on the listing day itself) is
     short. Both answers are SKIPPED by the expert, under different reasons: ``None`` for a
@@ -374,12 +390,7 @@ def _check_short_history(frame, bars, session, name: str, spy_bars, older_histor
             if earliest_ever < window_start:
                 gap = (f"it resumes on {earliest} but has rows from {earliest_ever}, before the "
                        f"window start {window_start}")
-    try:
-        close = bars["Close"].to_numpy(dtype=float)
-    except (TypeError, ValueError) as exc:
-        raise ValueError(f"Non-numeric close in {name}: {exc}") from exc
-    if not (np.isfinite(close) & (close > 0)).all() or not bars.index.is_unique:
-        raise ValueError(f"Corrupt OHLCV history for {name}: invalid close or duplicate session")
+    _check_sound_closes(bars, name)
     reference = spy_bars()
     if len(reference) < MIN_BARS:
         raise ValueError(f"Insufficient history in {SPY_SYMBOL}: {len(reference)} completed bars, "
@@ -396,11 +407,12 @@ def _check_short_history(frame, bars, session, name: str, spy_bars, older_histor
 
 
 def _check_stopped_trading(name: str, last, session, spy_bars) -> None:
-    """Return quietly only when ``name``'s stale history means it stopped trading (delisted,
-    or halted for over ``MAX_STALE_DAYS``): SPY, read on the same decision, is current. A
-    backtest keeps a delisted position and its manage pass analyses it every bar; aborting
-    the run there would make any long backtest fail on the first delisting. When SPY is stale
-    too, the provider is missing data and the run aborts."""
+    """Return quietly only when ``name``'s stale history is the symbol's own (it stopped
+    trading, was halted for over ``MAX_STALE_DAYS``, or traded too thinly to print a bar): SPY,
+    read on the same decision, is current. A backtest keeps a delisted position and its manage
+    pass analyses it every bar; aborting the run there would make any long backtest fail on the
+    first delisting, and in the entry pass one thinly traded symbol would kill a whole GA job.
+    When SPY is stale too, the provider is missing data and the run aborts."""
     reference = spy_bars()
     spy_last = reference.index[-1].date() if len(reference) else None
     if spy_last != session:
@@ -421,11 +433,11 @@ class PullbackReversion(MarketExpertInterface):
 
     Skips (DeterministicScorer's fields, logged at WARNING since the backtest drops them):
     ``insufficient_history`` for a recent listing, ``history_gap`` for a short history that is
-    not a listing, ``symbol_stopped_trading`` for a stale symbol while SPY is current,
-    ``no_bar_on_decision_session`` under the SPY gate, ``no_price`` when the decision-time price
-    (``_decision_price``: live the account quote, a backtest the engine's) is unavailable. Every other
-    data problem aborts. The stored ``current_price`` is that decision-time price; the signal reads the
-    completed daily bars only."""
+    not a listing, ``symbol_stopped_trading`` (manage pass) or ``stale_history`` (entry pass) for
+    a stale symbol while SPY is current, ``no_bar_on_decision_session`` under the SPY gate, ``no_price``
+    when the decision-time price (``_decision_price``: live the account quote, a backtest the engine's) is
+    unavailable. Every other data problem aborts. The stored ``current_price`` is that decision-time price;
+    the signal reads the completed daily bars only."""
 
     BACKTEST_WARMUP_BARS = BACKTEST_WARMUP_BARS
     #: Daily histories every decision reads besides the symbol's own (the gap/listing/stale
@@ -548,17 +560,27 @@ class PullbackReversion(MarketExpertInterface):
                    or (last is None and raw_last < window_start))
         if stopped:
             last_seen = last or raw_last
-            if use_case != AnalysisUseCase.OPEN_POSITIONS:
-                # The entry universe only holds symbols with a bar at the execution interval
-                # today (daily_engine.resolve_universe), so a stale DAILY history there is a
-                # stale cache, not a delisting. Only a held position can outlive its data.
-                raise ValueError(
-                    f"Stale OHLCV history for {symbol}: last completed session {last_seen}, data "
-                    f"session {session}, in a {use_case or 'entry'} decision (only the "
-                    "open-positions pass may skip a symbol that stopped trading)")
-            _check_stopped_trading(symbol, last_seen, session, spy)
+            _check_stopped_trading(symbol, last_seen, session, spy)  # SPY stale too: aborts
             if close is None:
                 close = float(frame["Close"].to_numpy(dtype=float)[np.argmax(stamps)])
+            if use_case != AnalysisUseCase.OPEN_POSITIONS:
+                # The entry universe only holds symbols with a bar at the execution interval
+                # on the decision day (daily_engine.resolve_universe), so this is not a
+                # delisting but a symbol whose DAILY history lags the data session: missed
+                # sessions or a lagging cache. It used to abort the run, and one thinly traded
+                # ADR then killed whole goal2027 jobs (SIM, 2026-12-09: no bar 2020-04-16..23
+                # nor 2022-09-29..10-07, bars again on the decision days), so it is skipped for
+                # the decision under its own reason, live and in a backtest alike.
+                _check_sound_closes(bars, symbol)  # corrupt data still aborts
+                if not (math.isfinite(close) and close > 0):
+                    raise ValueError(f"Corrupt OHLCV history for {symbol}: last close {close!r}")
+                return self._skip(
+                    symbol, SKIP_STALE_HISTORY,
+                    f"Stale OHLCV history for {symbol}: last completed session {last_seen}, data "
+                    f"session {session}, while {SPY_SYMBOL} is current, in a "
+                    f"{use_case or 'entry'} decision: missed sessions (thin trading, a halt) or "
+                    "a lagging cache; skipped for this decision",
+                    close, raw_first, last_seen, spy())
             return self._skip(
                 symbol, SKIP_STOPPED_TRADING,
                 f"{symbol} stopped trading: last completed session {last_seen}, data session "

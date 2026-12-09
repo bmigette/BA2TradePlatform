@@ -20,5 +20,5 @@
 REQUIRED_PACKAGE_VERSIONS = {
     "ba2_common": "2026.12.00058",
     "ba2_providers": "2026.12.00030",
-    "ba2_experts": "2026.12.00025",
+    "ba2_experts": "2026.12.00026",
 }
