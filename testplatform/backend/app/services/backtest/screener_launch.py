@@ -87,6 +87,10 @@ class ScreenerLaunchRequest:
     #: a restriction symbol the panel cannot select (not in the panel, or on its reviewed exclusion list) REFUSES the
     #: launch; with this it is accepted and RECORDED (``screener_opt.universe_restriction.uncovered``).
     universe_allow_uncovered: bool = False
+    #: the caller's own exclusion list (CLI ``--exclude-symbols``), removed from the universe right after this launch.
+    #: The hermetic cache check skips them: an excluded symbol is never loaded, so its missing bars must not refuse the
+    #: launch (TRIB, goal2027 2026-12-06).  The static universe and every stamp are unchanged.
+    excluded_symbols: Sequence[str] = ()
 
 
 @dataclass
@@ -301,7 +305,12 @@ def prepare_screener_launch(req: ScreenerLaunchRequest, *, emit: Emit = _print) 
                 return False
         return True
 
-    uncached = [s for s in enabled if not has_bars(s)]
+    excluded = {str(s).upper() for s in req.excluded_symbols}
+    uncached = [s for s in enabled if s.upper() not in excluded and not has_bars(s)]
+    skipped = [s for s in enabled if s.upper() in excluded and not has_bars(s)]
+    if skipped:
+        emit(f"optimize: cache check: {len(skipped)} uncached static-universe symbols are on the job's exclusion list "
+             f"and are not checked: {', '.join(skipped)}")
     return PreparedScreenerLaunch(request=req, use_sim=use_sim, base=base, scr_opt=scr_opt, panel_dir=panel_dir,
                                   enabled=enabled, uncached=uncached, intervals=ivs, cache_dir=cache_dir,
                                   screener_opt=screener_opt,

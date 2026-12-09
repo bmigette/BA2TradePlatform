@@ -11108,7 +11108,9 @@ def _cmd_optimize(args) -> int:
                 panel=(os.path.abspath(args.screener_panel) if getattr(args, "screener_panel", None) else None),
                 exclude_uncached=bool(getattr(args, "screener_exclude_uncached", False)),
                 universe_restriction=_screener_universe_restriction(args),
-                universe_allow_uncovered=bool(getattr(args, "screener_universe_allow_uncovered", False)))
+                universe_allow_uncovered=bool(getattr(args, "screener_universe_allow_uncovered", False)),
+                # applied right after the launch (_apply_exclude_symbols): the cache check skips them
+                excluded_symbols=_resolve_exclude_symbols_arg(getattr(args, "exclude_symbols", None)))
             try:
                 _prep = _sl.prepare_screener_launch(_sreq)
                 if getattr(args, "print_universe", False):
