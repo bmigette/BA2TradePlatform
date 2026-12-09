@@ -38,6 +38,10 @@ REPORT_COLUMNS = ["old", "new", "process_date", "verdict", "cusip_changed", "old
                   "fmp_conflicts", "bounds_lower", "bounds_upper", "reason"]
 
 
+class _SkipFundamentals(Exception):
+    """A reviewed ``accept_prices_skip_fundamentals`` decision: the pair merges its prices only."""
+
+
 def _stat(path: str) -> Optional[str]:
     try:
         st = os.stat(path)
@@ -88,12 +92,19 @@ def plan(cache_root: str, daily_store: str, out: str, *, decisions_path: Optiona
     fmp_dir = os.path.join(cache_root, "fmp_history")
     fund_dir = os.path.join(cache_root, "screener_fundamentals")
     fmp_listing = os.listdir(fmp_dir) if os.path.isdir(fmp_dir) else []
+    decisions = rn.load_decisions(decisions_path)
     for v in verdicts:
         if v["verdict"] in rn.ACCEPTED:
             bad = fm.judge_fmp(fmp_dir, v["old"], v["new"], fmp_listing) if fmp_listing else None
-            if bad:
-                v.update(verdict=bad[0], reason=bad[1])
-                log(f"renames: {v['old']} -> {v['new']}: {bad[0]} ({bad[1]})")
+            if not bad:
+                continue
+            e = rn.reviewed_decision(decisions, v["old"], v["new"], bad[0])
+            if e is not None and e["decision"] == rn.SKIP_FUNDAMENTALS:
+                v.update(fundamentals_merge="skipped", fundamentals_reason=f"{bad[0]}: {bad[1]}; reviewed: {e['reason']} ({e['reviewed_by']})")
+                log(f"renames: {v['old']} -> {v['new']}: {v['verdict']}, fundamentals NOT merged ({bad[0]}, reviewed decision)")
+                continue
+            v.update(verdict=bad[0], reason=bad[1])
+            log(f"renames: {v['old']} -> {v['new']}: {bad[0]} ({bad[1]})")
 
     os.makedirs(out, exist_ok=True)
     files: Dict[str, str] = {}
@@ -137,11 +148,15 @@ def plan(cache_root: str, daily_store: str, out: str, *, decisions_path: Optiona
             for s in (old, new):
                 tokens[f"screener_fundamentals/{kind}/{s}{ext}"] = _stat(os.path.join(fund_dir, kind, f"{s}{ext}"))
         try:
+            if v.get("fundamentals_merge") == "skipped":
+                raise _SkipFundamentals()
             v["fmp"] = fm.merge_fmp_history(fmp_dir, old, new, (lower, upper),
                                             lambda name, payload: stage(f"fmp_history/{name}", json.dumps(payload).encode("utf-8")),
                                             fmp_listing) if fmp_listing else {}
             v["fundamentals"] = fm.merge_screener_fundamentals(fund_dir, old, new, (lower, upper),
                                                                lambda rel, data: stage(f"screener_fundamentals/{rel}", data)) if os.path.isdir(fund_dir) else {}
+        except _SkipFundamentals:
+            v["fmp"], v["fundamentals"] = {}, {}
         except fm.MergeRefusal as e:
             v.update(verdict="fmp_merge_refused", reason=str(e))
             log(f"renames: {old} -> {new}: fmp_merge_refused ({e})")
@@ -152,7 +167,6 @@ def plan(cache_root: str, daily_store: str, out: str, *, decisions_path: Optiona
         moved.extend(pair_moved)
         accepted.append(v)
 
-    decisions = rn.load_decisions(decisions_path)
     problems = rn.unacknowledged(verdicts, decisions)
     old_map = {v["old"]: v["new"] for v in accepted}
     review: List[str] = []
@@ -181,7 +195,8 @@ def plan(cache_root: str, daily_store: str, out: str, *, decisions_path: Optiona
                    "build_built_at": manifest.get("built_at"), "corporate_actions_sha256": sha256_files(corporate_action_paths(daily_store)),
                    "decisions_sha256": rn.sha256_file(decisions_path or rn.DECISIONS_PATH) if os.path.isfile(decisions_path or rn.DECISIONS_PATH) else None},
         "renames": [{k: v.get(k) for k in ("old", "new", "process_date", "verdict", "reason", "cusip_changed", "old_first", "old_last",
-                                            "new_first", "new_last", "bounds", "links")} for v in accepted],
+                                            "new_first", "new_last", "bounds", "links", "fundamentals_merge", "fundamentals_reason")}
+                    for v in accepted],
         "not_merged": [{k: v.get(k) for k in ("old", "new", "process_date", "verdict", "reason", "cusip_changed")} for v in verdicts
                        if v["verdict"] not in rn.ACCEPTED],
         "files": dict(sorted(files.items())), "move_out": sorted(moved), "read_tokens": dict(sorted(read_tokens.items())),

@@ -754,4 +754,4 @@ def test_excluded_symbols_are_never_panel_symbols_and_are_listed(tmp_path):
 
 def test_the_pipeline_reads_the_screener_exclusion_list():
     from ba2_providers.screener.live_sim_build import load_exclusions
-    assert {"IAC", "ADEA", "IPEXR"} <= set(load_exclusions())
+    assert {"PPLI", "ADEA", "IPEXR"} <= set(load_exclusions())

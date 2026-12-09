@@ -308,7 +308,9 @@ Rules to know:
   lines and acknowledge each refusal in `ba2_providers/ohlcv/alpaca_history/rename_decisions.json`, then
   `python tools/merge_renames.py apply --overlay <dir>` (moves the old tickers' OHLCV files to `_meta/renamed_out/<run_id>/`,
   installs `_meta/rename_table.json`, which the metric store, the panel and the gate certificate read) and
-  `python tools/merge_renames.py check` before each grid. Plan: [plans/2026-12-09-single-ticker-renames.md](plans/2026-12-09-single-ticker-renames.md).
+  `python tools/merge_renames.py check` before each grid. Build the metric store into a NEW directory afterwards. Owner decisions
+  2026-12-09 (SATS/ECHO prices only, five keep-separate pairs, exclusion moves, universe additions), the successor download of
+  that day and the January order of operations: [plans/2026-12-09-single-ticker-renames.md](plans/2026-12-09-single-ticker-renames.md) §5-§6.
 - Adjusted: splits, reverse splits, same-symbol unit splits, stock dividends, and spin-offs (factor 1 + rate x
   spun-off close / parent close on the ex-date, prices only: the engine does not credit spun-off shares, so an
   unadjusted parent would show a fake loss, e.g. IAC 2020-07-01). Not adjusted: cash dividends. Reused tickers and
@@ -395,7 +397,9 @@ drops them.
 
 Rebuild order with the dated file (replaces `tools/screener_store_universe.txt` in rows 3 and 3b of 4.1 and in the Alpaca download
 and `prepare_history.py` steps): (1) download (`alpaca_history_download.py` / `prepare_history.py --steps download`,
-`--symbols-file tools/screener_store_universe_dated.txt`); (2) `split-table,build,verify` (the build writes
+`--symbols-file tools/screener_store_universe_dated.txt`); (2) `split-table,build`, the FMP / AV / screener-fundamentals
+warm-ups, then the **single-ticker rename merge** (`tools/merge_renames.py plan` -> `apply`, see the rule above and
+[plans/2026-12-09-single-ticker-renames.md](plans/2026-12-09-single-ticker-renames.md) §5), then `verify` (the build writes
 `_meta/suspensions.json`: every added name must appear there as `delisted` with the same last session);
 (3) **regenerate the allow-stale list** from that `suspensions.json` (delisted events whose last bar is > 10 days before `--end`;
 the old 144-name file is far too short, expect ~1,700 names) and pass it as `--allow-stale-symbols`; (4) metric store and daily

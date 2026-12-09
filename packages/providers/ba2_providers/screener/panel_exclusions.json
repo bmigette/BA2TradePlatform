@@ -61,11 +61,11 @@
    "reviewed_by": "owner (B. Migette) 2026-10-20"
   },
   {
-   "symbol": "IAC",
+   "symbol": "PPLI",
    "kind": "exclude",
-   "reason": "spliced ticker: on 2020-07-01 the IAC symbol passed to the new IAC (Match separation; old IAC became MTCH); raw overnight jump x3.14 with no split or spin-off listed, so one series holds two companies",
-   "added": "2026-10-20",
-   "reviewed_by": "owner (B. Migette) 2026-10-20"
+   "reason": "spliced series (moved from IAC, owner 2026-12-09, single ticker per company): on 2020-07-01 the IAC symbol passed to the new IAC (Match separation; old IAC became MTCH); IAC was renamed PPLI 2026-06-04 and PPLI's Alpaca series is the same series (identical after the split table's factors), so PPLI holds the splice; one series holds two companies",
+   "added": "2026-12-09",
+   "reviewed_by": "owner (B. Migette) 2026-12-09 (IAC entry of 2026-10-20 moved to the new ticker)"
   },
   {
    "symbol": "ADEA",
@@ -73,27 +73,6 @@
    "reason": "spliced ticker: Xperi/Adeia separation on 2022-10-03 (ADEAV -> ADEA); raw overnight jump x2.13 with no spin-off listed, so one series holds two companies",
    "added": "2026-10-20",
    "reviewed_by": "owner (B. Migette) 2026-10-20"
-  },
-  {
-   "symbol": "GRAF",
-   "kind": "exclude",
-   "reason": "reused ticker: GRAF 2018-10..2024 is an earlier company (SPAC) and the Alpaca name change GRAF->TONT 2026-07-27 belongs to the 2024 listing; one symbol holds two companies (Alpaca corporate actions name_changes; rename audit 2026-10-21)",
-   "added": "2026-10-21",
-   "reviewed_by": "owner (B. Migette) 2026-10-21"
-  },
-  {
-   "symbol": "IPOD",
-   "kind": "exclude",
-   "reason": "reused ticker: IPOD 2020-11..2025 is an earlier SPAC; the 2025-06 IPODU->IPOD unit split and the IPOD->CCAQ rename 2026-05-27 belong to a later listing; one symbol holds two companies (Alpaca corporate actions name_changes; rename audit 2026-10-21)",
-   "added": "2026-10-21",
-   "reviewed_by": "owner (B. Migette) 2026-10-21"
-  },
-  {
-   "symbol": "HLX",
-   "kind": "exclude",
-   "reason": "unclean rename: Helix renamed HLX->HOS 2026-09-02, but the vendor's HOS history is Hornbeck Offshore (2010-2019): the successor ticker is reused, so the company cannot be carried under one ticker (Alpaca corporate actions name_changes; rename audit 2026-10-21)",
-   "added": "2026-10-21",
-   "reviewed_by": "owner (B. Migette) 2026-10-21"
   },
   {
    "symbol": "SVII",
@@ -117,37 +96,9 @@
    "reviewed_by": "owner (B. Migette) 2026-10-21"
   },
   {
-   "symbol": "HVII",
-   "kind": "exclude",
-   "reason": "unclean rename: HVII->ONEN 2026-09-24 changes CUSIP (SPAC merger) and price continuity cannot be verified (successor not in the store) (Alpaca corporate actions name_changes; rename audit 2026-10-21)",
-   "added": "2026-10-21",
-   "reviewed_by": "owner (B. Migette) 2026-10-21"
-  },
-  {
-   "symbol": "IPCX",
-   "kind": "exclude",
-   "reason": "unclean rename: IPCX->WATR 2026-08-17 changes CUSIP (SPAC merger) and price continuity cannot be verified (successor not in the store) (Alpaca corporate actions name_changes; rename audit 2026-10-21)",
-   "added": "2026-10-21",
-   "reviewed_by": "owner (B. Migette) 2026-10-21"
-  },
-  {
-   "symbol": "IPEX",
-   "kind": "exclude",
-   "reason": "unclean rename: IPEX->GOW 2026-09-28 changes CUSIP (SPAC merger) and price continuity cannot be verified (successor not in the store) (Alpaca corporate actions name_changes; rename audit 2026-10-21)",
-   "added": "2026-10-21",
-   "reviewed_by": "owner (B. Migette) 2026-10-21"
-  },
-  {
    "symbol": "JFB",
    "kind": "exclude",
    "reason": "unclean rename: JFB->XTND 2026-09-04 changes CUSIP and price continuity cannot be verified (successor not in the store) (Alpaca corporate actions name_changes; rename audit 2026-10-21)",
-   "added": "2026-10-21",
-   "reviewed_by": "owner (B. Migette) 2026-10-21"
-  },
-  {
-   "symbol": "NHIC",
-   "kind": "exclude",
-   "reason": "unclean rename: NHIC->NWCL 2026-09-22 changes CUSIP (SPAC merger) and price continuity cannot be verified (successor not in the store) (Alpaca corporate actions name_changes; rename audit 2026-10-21)",
    "added": "2026-10-21",
    "reviewed_by": "owner (B. Migette) 2026-10-21"
   },
@@ -187,26 +138,10 @@
    "reviewed_by": "owner (B. Migette) 2026-10-21 rule: reused or unclean tickers are excluded"
   },
   {
-   "symbol": "ETHM",
-   "kind": "delisted",
-   "last_session": "2026-04-30",
-   "reason": "Alpaca daily bars end 2026-04-30 while the vendor listing still shows the symbol (stale-listed); treated as no longer trading after its last bar. Found when the 2026 H1 out-of-sample re-runs refused the panel",
-   "added": "2026-11-08",
-   "reviewed_by": "owner (B. Migette) 2026-11-08"
-  },
-  {
    "symbol": "MMTXU",
    "kind": "delisted",
    "last_session": "2026-04-29",
    "reason": "Alpaca daily bars end 2026-04-29 while the vendor listing still shows the symbol (stale-listed); treated as no longer trading after its last bar. Found when the 2026 H1 out-of-sample re-runs refused the panel",
-   "added": "2026-11-08",
-   "reviewed_by": "owner (B. Migette) 2026-11-08"
-  },
-  {
-   "symbol": "SATS",
-   "kind": "delisted",
-   "last_session": "2026-06-23",
-   "reason": "Alpaca daily bars end 2026-06-23 while the vendor listing still shows the symbol (stale-listed); treated as no longer trading after its last bar. Found when the 2026 H1 out-of-sample re-runs refused the panel",
    "added": "2026-11-08",
    "reviewed_by": "owner (B. Migette) 2026-11-08"
   }

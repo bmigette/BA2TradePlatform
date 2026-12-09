@@ -74,15 +74,29 @@ def test_an_old_bar_the_new_series_lacks_is_a_coverage_gap():
     assert judge(full.iloc[:100], full.drop(index=50))["verdict"] == "coverage_gap"
 
 
-def test_high_low_mismatch_is_tolerated_only_on_a_repaired_day():
+def test_high_low_mismatch_is_tolerated_only_on_repaired_or_vendor_event_days_plus_two():
     full = bars("2020-01-01", 120)
     new = full.copy()
-    new.loc[10, "High"] += 1.0
-    day = new.loc[10, "Date"].strftime("%Y-%m-%d")
-    assert judge(full.iloc[:100], new)["verdict"] == "overlap_mismatch"
+    rows = [10, 20, 30]
+    new.loc[rows, "High"] += 1.0
+    days = {new.loc[i, "Date"].strftime("%Y-%m-%d") for i in rows}
+    assert judge(full.iloc[:100], new)["verdict"] == "overlap_mismatch"                       # 3 > MAX_DAILY_HL_OTHER
     v = rn.judge_pair("OLD", "NEW", links=[link("OLD", "NEW", "2024-06-01")], old_1d=full.iloc[:100], new_1d=new, old_5m=None,
-                      new_5m=None, old_events=NO_EVENTS, new_events=NO_EVENTS, new_cut=False, repair_days={day})
-    assert v["verdict"] == "duplicate" and v["overlap_1d"]["hl_mismatch_repaired"] == 1
+                      new_5m=None, old_events=NO_EVENTS, new_events=NO_EVENTS, new_cut=False, repair_days=days)
+    assert v["verdict"] == "duplicate" and v["overlap_1d"]["hl_mismatch_repaired"] == 3
+    two = full.copy()
+    two.loc[[10, 20], "Low"] -= 1.0
+    assert judge(full.iloc[:100], two)["verdict"] == "duplicate"                              # two re-fetch corrections: recorded
+    oc = full.copy()
+    oc.loc[10, "Close"] += 0.01
+    assert judge(full.iloc[:100], oc)["verdict"] == "overlap_mismatch"                        # a daily Close never
+    vend = bars("2021-04-12", 10)
+    vnew = vend.copy()
+    vnew.loc[vnew["Date"] == pd.Timestamp("2021-04-19"), "High"] += 1                          # a KNOWN_VENDOR_EVENT_DAYS outage day
+    vnew.loc[[0, 1, 2], "Low"] -= 1
+    assert judge(vend, vnew)["verdict"] == "overlap_mismatch"
+    vnew.loc[[2], "Low"] += 1
+    assert judge(vend, vnew)["verdict"] == "duplicate"
 
 
 def test_old_bars_before_the_new_start_are_prepended_unless_the_new_series_was_cut():
@@ -126,8 +140,10 @@ def test_5min_bars_are_compared_too():
     d = bars("2020-01-01", 50)
     five = bars("2020-01-01 09:30", 200, freq="5min")
     other = five.copy()
-    other.loc[5, "Close"] += 1
+    other.loc[:4, "Close"] += 1                                                                   # 5 tape corrections: tolerated
     assert judge(d, d, old_5m=five.iloc[:150], new_5m=five)["verdict"] == "duplicate"
+    assert judge(d, d, old_5m=five.iloc[:150], new_5m=other)["verdict"] == "duplicate"
+    other.loc[5, "Close"] += 1
     assert judge(d, d, old_5m=five.iloc[:150], new_5m=other)["verdict"] == "overlap_mismatch_5min"
 
 
@@ -175,6 +191,9 @@ def test_refusals_need_a_reviewed_decision(tmp_path):
     p.write_text(json.dumps({"entries": [dict(entry, reviewed_by="owner", verdict="seam_jump")]}))
     assert "now says" in rn.unacknowledged(verdicts, rn.load_decisions(str(p)))[0]
     p.write_text(json.dumps({"entries": [dict(entry, decision="exclude")]}))
+    with pytest.raises(rn.RenameError):
+        rn.load_decisions(str(p))
+    p.write_text(json.dumps({"entries": [dict(entry, decision="accept_prices_skip_fundamentals")]}))     # only for fmp_cik_mismatch
     with pytest.raises(rn.RenameError):
         rn.load_decisions(str(p))
 
@@ -232,7 +251,7 @@ def test_screener_fundamentals_frame_merge():
 
 
 # ------------------------------------------------------------------------------------------------------------ plan / apply / check
-def _tiny_cache(tmp_path, pairs=(("SCVL", "SHOE"),), same_series=True):
+def _tiny_cache(tmp_path, pairs=(("SCVL", "SHOE"),), same_series=True, new_cik="0000001"):
     """A cache root + daily store: each (old, new) pair is a rename on 2026-06-12 whose old series ends 2026-06-11."""
     root = tmp_path / "cache"
     hist = root / rn.HISTORY_DIRNAME
@@ -264,7 +283,7 @@ def _tiny_cache(tmp_path, pairs=(("SCVL", "SHOE"),), same_series=True):
     for old, new in pairs:
         (fmp / f"income_statement_annual__{old}.json").write_text(json.dumps(
             [{"symbol": old, "date": "2020-12-31", "cik": "0000001"}, {"symbol": old, "date": "2019-12-31", "cik": "0000001"}]))
-        (fmp / f"income_statement_annual__{new}.json").write_text(json.dumps([{"symbol": new, "date": "2020-12-31", "cik": "0000001"}]))
+        (fmp / f"income_statement_annual__{new}.json").write_text(json.dumps([{"symbol": new, "date": "2020-12-31", "cik": new_cik}]))
         (fmp / f"price_target__{old}.json").write_text("[]")
     fund = root / "screener_fundamentals" / "market_cap"
     fund.mkdir(parents=True)
@@ -375,3 +394,22 @@ def test_gate_certificate_covers_the_rename_table(tmp_path):
         vf.read_gate_certificate(str(meta))
     vf.write_gate_certificate(str(meta), {"structure": {"status": vf.STATUS_PASS}})
     assert vf.read_gate_certificate(str(meta))["rename_table_sha256"]
+
+
+def test_cik_mismatch_refuses_unless_reviewed_to_merge_prices_only(tmp_path):
+    """SATS/ECHO (owner 2026-12-09): identical bars, FMP CIKs differ -> drop the old ticker, keep the new one's fundamentals."""
+    c = _tiny_cache(tmp_path, new_cik="0000002")
+    none = str(tmp_path / "none.json")
+    rep = rb.plan(c["root"], c["store"], str(tmp_path / "o1"), decisions_path=none, exclusions_path=none, log=lambda m: None)
+    assert rep["verdicts"] == {"fmp_cik_mismatch": 1} and rep["unacknowledged"]
+    dec = tmp_path / "dec.json"
+    dec.write_text(json.dumps({"entries": [{"old": "SCVL", "new": "SHOE", "verdict": "fmp_cik_mismatch",
+                                            "decision": "accept_prices_skip_fundamentals", "reason": "r", "added": "2026-12-09",
+                                            "reviewed_by": "owner 2026-12-09"}]}))
+    out = tmp_path / "o2"
+    rep = rb.plan(c["root"], c["store"], str(out), decisions_path=str(dec), exclusions_path=none, log=lambda m: None)
+    assert rep["verdicts"] == {"duplicate": 1} and rep["old_tickers_dropped"] == ["SCVL"] and rep["unacknowledged"] == []
+    assert not (out / "fmp_history").exists() and not (out / "screener_fundamentals").exists()
+    table = json.loads((out / rn.HISTORY_DIRNAME / "_meta" / rn.RENAME_TABLE_NAME).read_text())
+    assert table["renames"][0]["fundamentals_merge"] == "skipped" and "fmp_cik_mismatch" in table["renames"][0]["fundamentals_reason"]
+    assert table["move_out"] == [f"{rn.HISTORY_DIRNAME}/SCVL_1d.parquet"]

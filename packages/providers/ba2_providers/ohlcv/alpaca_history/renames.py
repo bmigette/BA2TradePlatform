@@ -20,8 +20,11 @@ multiplied by F_old(t) / F_new(t) (split x spin-off factors with date > t), volu
     duplicate      the bars overlap and are IDENTICAL after normalization (Open and Close within REL_TOL; High/Low too except on a
                    day ``bar_repairs.csv`` lists for either ticker: the repair's FMP witness is per ticker; volume within rounding), the
                    new series covers every old bar from its first day on; the old 5-minute bars (if any) are identical on the common
-                   bars too (Open/Close exactly; High/Low may differ on at most MAX_5MIN_HL_SHARE of them: raw-feed corrections between
-                   the two fetches, ODV/OGG 1 of 53,696; counted in the evidence).  The new files are unchanged.
+                   bars too.  Tolerated and recorded in the evidence (the two tickers were FETCHED at different times, and Alpaca corrects
+                   its tape): daily High/Low on a day either ticker's build repaired or a KNOWN_VENDOR_EVENT_DAYS outage day (EQR/VMRK
+                   2021-04-19: the old fetch held a partial-session bar), plus at most MAX_DAILY_HL_OTHER other daily High/Low days; at
+                   most max(5, 1e-4 x common) differing 5-minute bars (DOMO/HUCK 2 of 148,259).  Daily Open/Close never.  The new files
+                   are unchanged.
     merge_prepend  as ``duplicate``, and the OLD series starts earlier than the new one (USEG/BSIN): the old bars before the new
                    first day (rebased) are prepended to the new files.  Not when the new series was cut on purpose (a split-table
                    series break or a ``reused_tickers.json`` drop of the NEW symbol): then the earlier bars are another company's and
@@ -69,12 +72,16 @@ HISTORY_DIRNAME = "AlpacaHistoryOHLCVProvider"
 TABLE_FORMAT = 1
 
 REL_TOL = 1e-6                     # normalized Open/Close/High/Low equality (both files come from the same raw bars)
-MAX_5MIN_HL_SHARE = 1e-4          # 5-minute High/Low: a few raw-feed corrections between the two fetches are tolerated (and recorded)
+MAX_DAILY_HL_OTHER = 2            # daily High/Low-only mismatches tolerated outside repaired / known vendor-event days (recorded)
+MAX_5MIN_BAD_SHARE = 1e-4          # 5-minute bars that differ (tape corrections between two fetches): tolerated up to
+MAX_5MIN_BAD_MIN = 5               #   max(MAX_5MIN_BAD_MIN, share x common bars), recorded; the DAILY Open/Close must be identical
 VOLUME_REL_TOL = 1e-4              # normalized volume (rounded to whole shares after adjustment, then rebased): reported only
 CONCAT_MAX_MISSING_SESSIONS = 3    # concat: NYSE sessions allowed between the old last bar and the new first bar
 SEAM_MAX_LOG = math.log(1.15)      # concat: |ln(new first Open / rebased old last Close)| above this is a jump, not a seam
 
 ACCEPTED = ("duplicate", "merge_prepend", "concat")
+KEEP_SEPARATE, SKIP_FUNDAMENTALS = "keep_separate", "accept_prices_skip_fundamentals"
+DECISIONS = (KEEP_SEPARATE, SKIP_FUNDAMENTALS)
 NOT_A_RENAME = ("otc_destination",)
 
 
@@ -198,7 +205,9 @@ def compare_overlap(old_rebased: pd.DataFrame, new: pd.DataFrame, repair_days: S
     bad_oc = oc > REL_TOL
     bad_hl = (hl > REL_TOL) & ~bad_oc
     days = np.array([d.strftime("%Y-%m-%d") for d in common])
-    repaired = np.isin(days, list(repair_days)) if repair_days else np.zeros(len(days), dtype=bool)
+    from ba2_providers.ohlcv.alpaca_history.verify import KNOWN_VENDOR_EVENT_DAYS
+    excused = set(repair_days) | set(KNOWN_VENDOR_EVENT_DAYS)        # ticker-specific repairs; the vendor's outage days (re-fetched since)
+    repaired = np.isin(days, list(excused))
     va, vb = a["Volume"].to_numpy(dtype="float64"), b["Volume"].to_numpy(dtype="float64")
     vol_bad = np.abs(va - vb) > 2.0 + np.abs(vb) * VOLUME_REL_TOL   # daily volume is rounded after adjustment: counted, not refused
     res.update(price_mismatch=int(bad_oc.sum()), hl_mismatch_unrepaired=int((bad_hl & ~repaired).sum()),
@@ -264,7 +273,7 @@ def judge_pair(old: str, new: str, *, links: Sequence[Mapping[str, Any]], old_1d
         if not (seam > 0 and abs(math.log(seam)) <= SEAM_MAX_LOG):
             return out("seam_jump", f"new first Open / old last Close = {seam:.4f}: not a continuous seam")
         return out("concat", f"adjacent series ({miss} sessions between), same CUSIP, seam {seam:.4f}")
-    if cmp["price_mismatch"] or cmp["hl_mismatch_unrepaired"]:
+    if cmp["price_mismatch"] or cmp["hl_mismatch_unrepaired"] > MAX_DAILY_HL_OTHER:
         return out("overlap_mismatch", f"{cmp['price_mismatch']} Open/Close and {cmp['hl_mismatch_unrepaired']} High/Low mismatches on "
                                        f"{cmp['common']} common days after normalization (max rel diff {cmp['max_rel_diff']:.3g}, first {cmp['first_mismatch']})")
     n0 = new_1d["Date"].iloc[0]
@@ -276,7 +285,7 @@ def judge_pair(old: str, new: str, *, links: Sequence[Mapping[str, Any]], old_1d
     if old_5m is not None and not old_5m.empty:
         c5 = compare_overlap(rebase_to(old_5m, old_events, new_events), new_5m)
         ev["overlap_5min"] = c5
-        if c5["price_mismatch"] or c5["hl_mismatch_unrepaired"] > max(1, int(MAX_5MIN_HL_SHARE * c5["common"])):
+        if c5["price_mismatch"] + c5["hl_mismatch_unrepaired"] > max(MAX_5MIN_BAD_MIN, int(MAX_5MIN_BAD_SHARE * c5["common"])):
             return out("overlap_mismatch_5min", f"{c5['price_mismatch']} Open/Close and {c5['hl_mismatch_unrepaired']} High/Low mismatches on "
                                                 f"{c5['common']} common 5-minute bars (first {c5['first_mismatch']})")
         f5 = new_5m["Date"].iloc[0]
@@ -366,9 +375,10 @@ def old_ticker_bounds(old: str, verdict: Mapping[str, Any], links: Mapping[str, 
 
 def load_decisions(path: Optional[str] = None) -> List[Dict[str, Any]]:
     """The REVIEWED acknowledgements of refused candidates (``rename_decisions.json``): each entry needs old, new, verdict (the
-    refusal it acknowledges), decision (``keep_separate``: both tickers keep their own data, the old one ends at the rename like a
-    delisting), reason, added, reviewed_by.  Same rules as screener/panel_exclusions.json: a reviewed_by starting with 'pending'
-    REFUSES ``apply``."""
+    refusal it acknowledges), decision, reason, added, reviewed_by.  Decisions: ``keep_separate`` (both tickers keep their own
+    data, the old one ends at the rename like a delisting) and, for ``fmp_cik_mismatch`` only, ``accept_prices_skip_fundamentals``
+    (the bars proved one series: the old ticker is dropped like a duplicate, but its fundamentals are NOT merged; the new ticker
+    keeps its own).  Same rules as screener/panel_exclusions.json: a reviewed_by starting with 'pending' REFUSES ``apply``."""
     p = path or DECISIONS_PATH
     if not os.path.isfile(p):
         return []
@@ -379,13 +389,23 @@ def load_decisions(path: Optional[str] = None) -> List[Dict[str, Any]]:
         miss = [k for k in ("old", "new", "verdict", "decision", "reason", "added", "reviewed_by") if not e.get(k)]
         if miss:
             raise RenameError(f"rename decision {e!r} lacks {miss}")
-        if e["decision"] != "keep_separate":
-            raise RenameError(f"rename decision {e!r}: decision must be 'keep_separate' (an exclusion belongs in screener/panel_exclusions.json)")
+        if e["decision"] not in DECISIONS:
+            raise RenameError(f"rename decision {e!r}: decision must be one of {DECISIONS} (an exclusion belongs in screener/panel_exclusions.json)")
+        if e["decision"] == SKIP_FUNDAMENTALS and e["verdict"] != "fmp_cik_mismatch":
+            raise RenameError(f"rename decision {e!r}: {SKIP_FUNDAMENTALS} only acknowledges fmp_cik_mismatch")
         key = (e["old"].upper(), e["new"].upper())
         if key in seen:
             raise RenameError(f"rename decisions list {key} twice")
         seen.add(key)
     return entries
+
+
+def reviewed_decision(decisions: Sequence[Mapping[str, Any]], old: str, new: str, verdict: str) -> Optional[Mapping[str, Any]]:
+    """The REVIEWED (not pending) decision for exactly this old, new and verdict, or None."""
+    for e in decisions:
+        if (e["old"].upper(), e["new"].upper(), e["verdict"]) == (old, new, verdict) and not str(e["reviewed_by"]).lower().startswith("pending"):
+            return e
+    return None
 
 
 def unacknowledged(verdicts: Sequence[Mapping[str, Any]], decisions: Sequence[Mapping[str, Any]]) -> List[str]:
