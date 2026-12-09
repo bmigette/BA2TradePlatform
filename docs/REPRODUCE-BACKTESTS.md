@@ -301,6 +301,14 @@ Rules to know:
   sessions per side also refuses), or when Alpaca lists a split / spin-off inside the old range that the split table never judged
   (it sees the current series only; decide it in `split_overrides.json`). The merged symbol's build-manifest entry carries `predecessor`
   (key, cut, bars, dropped bars, seam statistics) and the old chunks' hashes enter `inputs_sha256`.
+- **One ticker per company (owner 2026-10-21; built 2026-12-09, first used by the January 2027 rebuild).** After `build` and
+  every FMP / AV / screener-fundamentals warm-up, BEFORE `verify`: `python tools/merge_renames.py plan --out <new dir>` judges
+  each rename of `rename_successors.csv` against the built cache (old bars identical to the new ticker's after normalization =
+  `duplicate`; prepend / concat; refusals with reasons) and writes the merged layout + `rename_report.json`; fix its `REVIEW`
+  lines and acknowledge each refusal in `ba2_providers/ohlcv/alpaca_history/rename_decisions.json`, then
+  `python tools/merge_renames.py apply --overlay <dir>` (moves the old tickers' OHLCV files to `_meta/renamed_out/<run_id>/`,
+  installs `_meta/rename_table.json`, which the metric store, the panel and the gate certificate read) and
+  `python tools/merge_renames.py check` before each grid. Plan: [plans/2026-12-09-single-ticker-renames.md](plans/2026-12-09-single-ticker-renames.md).
 - Adjusted: splits, reverse splits, same-symbol unit splits, stock dividends, and spin-offs (factor 1 + rate x
   spun-off close / parent close on the ex-date, prices only: the engine does not credit spun-off shares, so an
   unadjusted parent would show a fake loss, e.g. IAC 2020-07-01). Not adjusted: cash dividends. Reused tickers and

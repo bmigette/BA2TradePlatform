@@ -799,6 +799,27 @@ def require_store_history_source(store_dir: str, job_source: str, *, building: b
         what=f"metric store {store_dir}")
 
 
+def drop_renamed_universe(symbols: List[str], ohlcv_history_source: str) -> Tuple[List[str], Dict[str, str], str]:
+    """ONE TICKER PER COMPANY (docs/plans/2026-12-09-single-ticker-renames.md): an exact universe on the Alpaca history loses the
+    OLD ticker of every accepted rename of the cache's installed rename table (the new ticker carries the merged history).  Returns
+    (kept, {dropped old: new}, table identity).  Without a table nothing is dropped and a WARNING says so; the fmp history has no
+    rename table ("n/a")."""
+    if ohlcv_history_source != "alpaca":
+        return symbols, {}, "n/a"
+    import ba2_common.config as _cfg  # read at call time so tests rebinding CACHE_FOLDER win
+    from ba2_providers.ohlcv.alpaca_history import renames as _rn
+    table = _rn.load_rename_table(_cfg.CACHE_FOLDER)
+    if table is None:
+        logger.warning(f"metric-store: no rename table at {_rn.table_path(_cfg.CACHE_FOLDER)}: renamed companies are NOT "
+                       f"de-duplicated (tools/merge_renames.py plan + apply)")
+        return symbols, {}, "none"
+    kept, dropped = _rn.drop_renamed(symbols, table)
+    if dropped:
+        logger.info(f"metric-store: {len(dropped)} old ticker(s) of renamed companies dropped from the universe (rename table "
+                    f"{_rn.table_identity(table)}): {dict(sorted(dropped.items()))}")
+    return kept, dict(sorted(dropped.items())), _rn.table_identity(table)
+
+
 def build_store(store_dir: str, api_key: str, start: str, end: str, *,
                 market_cap_min: float, price_min: float, volume_min: float,
                 ohlcv_get, ohlcv_history_source: str, mcap_get=None, float_get=None, shares_get=None,
@@ -869,6 +890,7 @@ def build_store(store_dir: str, api_key: str, start: str, end: str, *,
         # from ONE screener call restricted to the list; a listed symbol the screener no longer
         # carries is still built (its OHLCV decides) and flagged ``not_in_screener``.
         wanted = list(dict.fromkeys(str(x).strip() for x in universe_symbols if str(x).strip()))
+        wanted, renamed_dropped, rename_table_id = drop_renamed_universe(wanted, ohlcv_history_source)
         by_screen = {r.get("symbol"): r for r in _fetch_screener_rows(api_key)}
         static_by_sym = {}
         for sym in wanted:
@@ -883,6 +905,7 @@ def build_store(store_dir: str, api_key: str, start: str, end: str, *,
             "n_symbols": len(wanted),
             "symbols_sha256": hashlib.sha256(chr(10).join(sorted(wanted)).encode()).hexdigest(),
             "floors_applied": False, "not_in_screener": sorted(not_in_screener),
+            "rename_table": rename_table_id, "renamed_dropped": renamed_dropped,
             "reference_thresholds_ignored": {"market_cap_min": market_cap_min,
                                              "price_min": price_min, "volume_min": volume_min}}
         if universe_symbols_path:

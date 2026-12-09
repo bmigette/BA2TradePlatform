@@ -1,0 +1,23 @@
+{
+ "_doc": "REVIEWED acknowledgements of REFUSED rename candidates (tools/merge_renames.py; docs/plans/2026-12-09-single-ticker-renames.md). Every candidate the merge refuses (verdict other than duplicate / merge_prepend / concat / otc_destination) needs an entry here with the SAME old, new and verdict, or `apply` refuses. decision 'keep_separate' (the only one): both tickers keep their own data, the old series ends at the rename like a delisting (an exclusion belongs in screener/panel_exclusions.json). An entry whose reviewed_by starts with 'pending' REFUSES apply. Entries below were proposed from the 2026-12-09 scratch run on the 2026-11-04 split-table build; the successor_missing / successor_5min_missing refusals are expected to clear after the January download (runs 4/5) and are NOT listed.",
+ "entries": [
+  {"old": "LBYAV", "new": "LBTYA", "verdict": "overlap_mismatch", "decision": "keep_separate",
+   "reason": "LBYAV is a when-issued line (7 sessions, 2024-11-04..12); its prices differ from LBTYA's by up to 56% after normalization: not the same series",
+   "added": "2026-12-09", "reviewed_by": "pending owner review"},
+  {"old": "PRMW", "new": "PRMB", "verdict": "overlap_mismatch", "decision": "keep_separate",
+   "reason": "Primo Water -> Primo Brands (2024-11-11, CUSIP change, merger with BlueTriton): 1046 of 2228 common days differ (up to 45%); PRMB's pre-merger history is not PRMW's",
+   "added": "2026-12-09", "reviewed_by": "pending owner review"},
+  {"old": "VIAC", "new": "PARA", "verdict": "overlap_mismatch", "decision": "keep_separate",
+   "reason": "PARA is a reused / spliced ticker (Banzai from 2026-08); every common day differs; PARA is already a reviewed panel exclusion",
+   "added": "2026-12-09", "reviewed_by": "pending owner review"},
+  {"old": "SVII", "new": "NUCL", "verdict": "no_overlap_gap", "decision": "keep_separate",
+   "reason": "SVII -> SVIIF (OTC) 2025-10-21 -> NUCL from 2026-02-25: 86 sessions without a bar, continuity cannot be verified; SVII is already a reviewed panel exclusion",
+   "added": "2026-12-09", "reviewed_by": "pending owner review"},
+  {"old": "RAAQ", "new": "IQMX", "verdict": "cusip_changed_no_overlap", "decision": "keep_separate",
+   "reason": "SPAC merger (CUSIP change) 2026-07-02, adjacent series (seam 0.95) but no common bar proves continuity",
+   "added": "2026-12-09", "reviewed_by": "pending owner review"},
+  {"old": "SATS", "new": "ECHO", "verdict": "fmp_cik_mismatch", "decision": "keep_separate",
+   "reason": "Alpaca bars identical (2632 days, same CUSIP) but FMP's SATS statements/insider filings name CIK 1920406 (2020-2025) and ECHO's CIK 1415404 (2006-2025): owner to decide whether the merge may proceed without the fundamentals merge",
+   "added": "2026-12-09", "reviewed_by": "pending owner review"}
+ ]
+}

@@ -416,10 +416,11 @@ def _ohlcv_path(cache_folder: str, sym: str, history_source: str) -> Optional[st
 
 def source_fingerprint(cache_folder: str, symbols: List[str], first_day: str, end_day: str,
                        lag: int, snapshot: Optional[str], exclusions_path: Optional[str] = None, *,
-                       history_source: str) -> str:
+                       history_source: str, rename_table_sha256: Optional[str] = None) -> str:
     """The panel's identity.  The OHLCV history is part of it, so an alpaca panel never lands in (and
     overwrites) an fmp panel's directory.  The legacy source adds nothing: an existing fmp panel keeps the
-    fingerprint its stored jobs name."""
+    fingerprint its stored jobs name.  An installed rename table (single ticker per company) is part of it too; without
+    one nothing is added, so a panel built before the merge keeps its fingerprint."""
     check_history_source(history_source)
     h = hashlib.sha1()
     try:
@@ -431,6 +432,8 @@ def source_fingerprint(cache_folder: str, symbols: List[str], first_day: str, en
              f"{os.path.basename(snapshot or '')}".encode())
     if history_source != LEGACY_HISTORY_SOURCE:
         h.update(f"|{OHLCV_HISTORY_SOURCE_KEY}={history_source}".encode())
+    if rename_table_sha256 is not None:
+        h.update(f"|renames={rename_table_sha256}".encode())
     fund = os.path.join(cache_folder, "screener_fundamentals")
     for s in symbols:
         p = _ohlcv_path(cache_folder, s, history_source)
@@ -671,6 +674,34 @@ def load_bars(cache_folder: str, symbols: List[str], sessions: List[str], worker
     return bars, bar_ord, no_data
 
 
+def apply_rename_table(cache_folder: str, symbols: List[str], history_source: str, exclusions_path: Optional[str],
+                       log: Callable[[str], None]) -> Tuple[List[str], Dict[str, str], Optional[Dict[str, Any]]]:
+    """ONE TICKER PER COMPANY (docs/plans/2026-12-09-single-ticker-renames.md), Alpaca history only: drop the OLD ticker of every
+    accepted rename of the installed table (``<cache>/AlpacaHistoryOHLCVProvider/_meta/rename_table.json``) and REFUSE when the
+    reviewed exclusion list still names an old ticker (the entry must move to the new ticker or go).  Returns (symbols,
+    {dropped old: new}, table or None).  No table: nothing changes and the log says renames are not applied."""
+    if history_source != "alpaca":
+        return symbols, {}, None
+    from ba2_providers.ohlcv.alpaca_history import renames as rn
+    table = rn.load_rename_table(cache_folder)
+    if table is None:
+        log(f"daily panel: WARNING no rename table at {rn.table_path(cache_folder)}: renamed companies are NOT de-duplicated "
+            f"(tools/merge_renames.py plan + apply)")
+        return symbols, {}, None
+    old = rn.renamed_old_tickers(table)
+    stale = sorted(f"{e['symbol']} ({e.get('kind', 'exclude')}) -> {old[str(e['symbol']).upper()]}"
+                   for e in load_entries(exclusions_path) if str(e["symbol"]).upper() in old)
+    if stale:
+        raise ls.SimulationRefusal(f"panel_exclusions.json names old ticker(s) of renamed companies: {stale}; the old ticker is no "
+                                   f"longer in any universe (rename table {rn.table_identity(table)}): move each entry to the new "
+                                   f"ticker or remove it (reviewed)")
+    kept, dropped = rn.drop_renamed(symbols, table)
+    if dropped:
+        log(f"daily panel: {len(dropped)} old ticker(s) of renamed companies dropped (rename table {rn.table_identity(table)}): "
+            f"{dict(sorted(dropped.items()))}")
+    return kept, dict(sorted(dropped.items())), table
+
+
 def build_daily_panel(cache_folder: str, symbols: List[str], first_day: str, end_day: str, *,
                       lag_days: int = ls.SHARES_LAG_DAYS, workers: int = 8, force: bool = False,
                       log: Callable[[str], None] = print, out_root: Optional[str] = None,
@@ -690,8 +721,10 @@ def build_daily_panel(cache_folder: str, symbols: List[str], first_day: str, end
             f"`ba2-test prewarm --screener-panel` / `ba2-test build-screener-metrics --daily-panel`")
     symbols = sorted(set(symbols))
     check_history_source(history_source)
+    symbols, renamed_dropped, rename_table = apply_rename_table(cache_folder, symbols, history_source, exclusions_path, log)
     fp = source_fingerprint(cache_folder, symbols, first_day, end_day, lag_days, snap, exclusions_path,
-                            history_source=history_source)
+                            history_source=history_source,
+                            rename_table_sha256=rename_table["sha256"] if rename_table else None)
     root = out_root or ls.panel_root(cache_folder)
     path = os.path.join(root, fp[:16])
     man = ls.read_manifest(path)
@@ -764,7 +797,9 @@ def build_daily_panel(cache_folder: str, symbols: List[str], first_day: str, end
         log(f"daily panel: EXCLUDED (reviewed list) {e['symbol']}: {e['reason']} [{e['added']}, {e['reviewed_by']}]")
     for sy in unneeded:
         log(f"daily panel: NOTE exclusion {sy} is not needed by this build's data (stale/no-share condition gone): review the entry")
+    from ba2_providers.ohlcv.alpaca_history.renames import table_identity
     manifest = {"source_fingerprint": fp, "panel_fingerprint": fp[:16], **stamp_history_source(history_source), "stale_listed_symbols": stale_listed,
+                "rename_table": table_identity(rename_table) if history_source == "alpaca" else "n/a", "renamed_dropped": renamed_dropped,
                 "stale_listed_last_bar": {sy: date.fromordinal(int(bar_ord[sy][-1])).isoformat() for sy in stale_listed},
                 "stale_listed_count": len(stale_listed),
                 "excluded_unusable": excluded_unusable, "acknowledged_delisted": acknowledged_delisted,

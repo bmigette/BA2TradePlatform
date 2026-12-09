@@ -906,6 +906,7 @@ def gate_failed(results: Dict[str, Dict[str, Any]]) -> List[str]:
 GATE_CERTIFICATE_NAME = "gate_certificate.json"
 BUILD_MANIFEST_NAME = "build_manifest.json"
 SUSPENSIONS_NAME = "suspensions.json"          # the build's exchange suspension events: part of what the gate certifies
+RENAME_TABLE_NAME = "rename_table.json"        # the installed single-ticker merge (tools/merge_renames.py): part of what the gate certifies
 
 
 class GateCertificateError(RuntimeError):
@@ -921,11 +922,18 @@ def _sha256_file(path: str) -> str:
     return h.hexdigest()
 
 
+def _rename_table_sha(meta_dir: str) -> Optional[str]:
+    p = os.path.join(meta_dir, RENAME_TABLE_NAME)
+    return _sha256_file(p) if os.path.isfile(p) else None
+
+
 def write_gate_certificate(meta_dir: str, results: Dict[str, Dict[str, Any]]) -> Dict[str, Any]:
     """``<meta>/gate_certificate.json``: the FULL gate's verdict on the build manifest it read (its sha256 and run_id) and on the
     ``suspensions.json`` next to it (its sha256: a backtest that liquidates suspended names must run on the events the gate saw, on
-    every machine).  Written on PASS and on FAIL (a FAIL replaces an older PASS); only a full-cache gate writes it (a ``--symbols``
-    subset never does).  An Alpaca build always writes suspensions.json, so a missing one is GateCertificateError."""
+    every machine) and on the installed rename table (``rename_table_sha256``, null without one: the merge moves files after the
+    build, so the gate must run AFTER ``tools/merge_renames.py apply``).  Written on PASS and on FAIL (a FAIL replaces an older PASS);
+    only a full-cache gate writes it (a ``--symbols`` subset never does).  An Alpaca build always writes suspensions.json, so a missing
+    one is GateCertificateError."""
     from ba2_providers.ohlcv.alpaca_history.split_build import atomic_write
     manifest = os.path.join(meta_dir, BUILD_MANIFEST_NAME)
     susp = os.path.join(meta_dir, SUSPENSIONS_NAME)
@@ -938,6 +946,7 @@ def write_gate_certificate(meta_dir: str, results: Dict[str, Dict[str, Any]]) ->
     cert = {"status": STATUS_FAIL if failed else STATUS_PASS, "failed": failed,
             "build_run_id": run_id, "build_manifest_sha256": _sha256_file(manifest),
             "suspensions_sha256": _sha256_file(susp),
+            "rename_table_sha256": _rename_table_sha(meta_dir),
             "checks": {k: v["status"] for k, v in results.items()},
             "verified_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")}
     atomic_write(os.path.join(meta_dir, GATE_CERTIFICATE_NAME), json.dumps(cert, indent=1).encode("utf-8"))
@@ -962,4 +971,7 @@ def read_gate_certificate(meta_dir: str) -> Dict[str, Any]:
         raise GateCertificateError(f"{path} predates the suspension-events certification: re-run the gate")
     if not os.path.isfile(susp) or _sha256_file(susp) != cert["suspensions_sha256"]:
         raise GateCertificateError(f"{path} certifies other suspension events than the current {susp}: re-run the gate")
+    if cert.get("rename_table_sha256") != _rename_table_sha(meta_dir):      # a certificate older than the merge has no key: None
+        raise GateCertificateError(f"{path} certifies another rename-merge state than the current {os.path.join(meta_dir, RENAME_TABLE_NAME)} "
+                                   f"(installed or changed after the gate ran): re-run the gate")
     return cert
