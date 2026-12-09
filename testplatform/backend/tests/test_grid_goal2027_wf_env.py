@@ -162,6 +162,22 @@ def test_the_stated_panel_reaches_the_driver_and_nothing_else_changes(tmp_path):
     assert argv[:i] + argv[i + 2:] == GOLDEN["B:ds-large"]
 
 
+@pytest.mark.parametrize("key", ["A:s8-fr-small", "A:ds-large", "A:senate"])
+def test_band_lattice_min_adds_one_driver_flag_and_nothing_else(tmp_path, key):
+    """G27_BAND_LATTICE_MIN=1 forwards --band-lattice-min (the driver applies it to the small band only)."""
+    phase, step = key.split(":")
+    rc, argv, err = run_step(str(tmp_path), step, {"PHASE": phase, "G27_BAND_LATTICE_MIN": "1"})
+    assert rc == 0, err
+    assert argv.count("--band-lattice-min") == 1
+    argv.remove("--band-lattice-min")
+    assert argv == GOLDEN[key]
+
+
+def test_a_bad_band_lattice_min_value_refuses_the_step(tmp_path):
+    rc, _argv, err = run_step(str(tmp_path), "s8-fr-small", {"PHASE": "A", "G27_BAND_LATTICE_MIN": "yes"})
+    assert rc != 0 and "G27_BAND_LATTICE_MIN" in err
+
+
 @pytest.mark.parametrize("env,rc", [
     ({"PHASE": "B", "STEPS": "rank-large ds-large"}, 1),          # a daily-panel step and no panel stated
     ({"PHASE": "B", "STEPS": "s9-fr-small"}, 1),
