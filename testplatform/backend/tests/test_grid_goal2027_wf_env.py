@@ -205,11 +205,12 @@ def test_every_setting_travels_to_the_systemd_unit_even_an_empty_worker_list(tmp
     the unit ran on the defaults; and WORKERS="" (local-only) was dropped as empty, so the unit took
     the default worker list."""
     env = {"WORKERS": "", "PARALLEL": "4", "G27_MARKET_EXIT": "exit,stop", "G27_REGIME_SPLIT": "entry",
-           "PASS_DD_MULT": "3", "PASS_MAX_OOS_DD": "40", "SCREENER_PANEL": "/c/daily_panel/P2027"}
+           "G27_BAND_LATTICE_MIN": "1", "PASS_DD_MULT": "3", "PASS_MAX_OOS_DD": "40", "SCREENER_PANEL": "/c/daily_panel/P2027"}
     rc, out, err = _run_body(tmp_path, env, 'unit_env_args; printf "%s\n" "${local_env[@]}"')
     assert rc == 0, err
     for want in ("--setenv=WORKERS=", "--setenv=PARALLEL=4", "--setenv=G27_MARKET_EXIT=exit,stop",
                  "--setenv=G27_REGIME_SPLIT=entry", "--setenv=PASS_DD_MULT=3", "--setenv=PASS_MAX_OOS_DD=40",
-                 "--setenv=SCREENER_PANEL=/c/daily_panel/P2027", "--setenv=PHASE=A"):
+                 "--setenv=SCREENER_PANEL=/c/daily_panel/P2027", "--setenv=PHASE=A",
+                 "--setenv=G27_BAND_LATTICE_MIN=1"):
         assert want in out, (want, out)
     assert not [ln for ln in out if ln.startswith("--setenv=MC_SEN_OHLCV=")]     # unset stays unset

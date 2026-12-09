@@ -1014,11 +1014,10 @@ x {S1, S2, S6} x 3 bands (18), FMPEarningsDrift x {S1, S2, S3, S5} and FMPInside
 The master runs from a DEDICATED checkout and venv, never the owner PC's main clone (`FORBIDDEN_CHECKOUTS`) nor the fleet worker's
 tree: `setup` creates the venv on Windows; on Linux the fleet venv plus `PYTHONPATH` isolation is used, and `check_venv` asserts
 every module imports from THIS checkout. `start` on Linux runs a systemd transient unit (`ba2-goal2027`, `MemoryMax` 80G; the FMP
-key is read from the master's own DB and never put on a command line). **Trap (from reading the script, not from a failure):** that
-unit receives only the variables in `start`'s `--setenv` list (`PHASE`, `ESTIMATES_SOURCE`, `MC_*`, `WORKERS`, `PARALLEL`,
-`BA2_MAX_REMOTE_SLOTS`, `STEPS`, `BA2_HOME`, `STORE`, the budget variables, ...). `G27_MARKET_EXIT` and `G27_REGIME_SPLIT` are NOT on
-it, so under `start` they are silently dropped; use `run` under your own `systemd-run`, or add them to the list. The operator's
-launch sets neither, which is the intended default.
+key is read from the master's own DB and never put on a command line). **Trap:** that unit receives only the variables in
+`unit_env_args` (`PHASE`, `ESTIMATES_SOURCE`, `MC_*`, `WORKERS`, `PARALLEL`, `STEPS`, the budget and verdict variables,
+`G27_MARKET_EXIT`, `G27_REGIME_SPLIT` since `ef83f094`, `G27_BAND_LATTICE_MIN` since 2026-12-09, ...). A NEW wrapper setting must be
+added to that list (and to `WRAPPER_VARS` in `testplatform/backend/tests/grid_wrapper_harness.py`), or `start` silently drops it.
 
 **Budget** (design 2026-11-10): `POPULATION=300`, `WF_FIRST_GENERATIONS=30`, `WF_NEXT_GENERATIONS=20`, `WF_TOP_N=3`, `EARLY_STOP=5`
 with `EARLY_STOP_MIN_REL=0.01`, fitness `consistent_annual_return`, `--robust-fitness`, per-band spread 3 / 9 / 17 bps
@@ -1069,6 +1068,26 @@ sample, hence the single ruleset for the classic lanes and the split kept only i
 `tools/strategy_research/atr_grid/select_strategies.py` writes only `experts` and `evidence`, so **regenerating the plan drops
 `late_strategies`**, and `--late-strategy` then refuses ("has no 'late_strategies' section"). Re-add the block after any
 regeneration and commit it.
+
+**Phase-A retries and fixes, 2026-12-06..09 (operator record).** The main run ended 2026-12-07 12:29 UTC; small-band and some
+pullback cells had failed and were retried by watcher scripts on remote227 (`home-goal2027/g27_retry_small{2,3}.sh`, logs next to
+them). What failed, and what fixed it:
+
+| Failure | Cause | Fix (where) |
+|---|---|---|
+| every small cell refused on TRIB, although it is on `excluded_symbols.txt` | the launcher applied `--exclude-symbols` AFTER the screener's hermetic cache check | TRIB_5min built and installed (2026-12-06); the cache check now skips the job's own exclusions (dev `0d505e1b`) |
+| ed-small, icb-small: `ScreenerGenomeOutOfRange: screener_market_cap_min=0.0` at generation 1 | the small band's market-cap gene (5e7..2e9 step 1e8) decoded on the legacy ZERO lattice: a mutation clamped to 5e7 and `round(0.5)*1e8` gave 0.0 | driver flag `--band-lattice-min` (small band only: `--lattice-anchor min`, new job names), wrapper env `G27_BAND_LATTICE_MIN=1` (dev `eb79aef0`). Mid, large, xl, senate keep their argv and names |
+| fr-small, s8/s9-fr-small: OGG uncached; ds-small, s8/s9-ds-small: FMP fundamentals "not pre-warmed" (NSLR, SHOE, VIVO) | 2026 ticker renames (ODV->OGG, SSSS->NSLR, SCVL->SHOE, VVPR->VIVO): the Alpaca rebuild keys the whole history under the NEW ticker, while the fundamentals and the 5-minute successor download covered only the old one | OGG_5min built per symbol; FMP prewarm of 20 renamed tickers; both copied to the 227 cache without overwriting (2026-12-09). The general fix is the single-ticker merge ([plans/2026-12-09-single-ticker-renames.md](plans/2026-12-09-single-ticker-renames.md)) |
+| pb-small training, pb-mid out-of-sample re-run: "Stale OHLCV history for SIM" | SIM (thin ADR) prints no daily bar for days at a time but has a bar on the decision day | PullbackReversion skips such a symbol for the decision (`stale_history`), live and backtest alike; still aborts when SPY is stale too or the history is corrupt (dev `007c29aa`, ba2_experts minimum raised) |
+
+The retry (`g27_retry_small3.sh`) waits for icb-mid, checks out dev `85996e4e` (the commit the worker pulls: a worker updates with
+`git pull --ff-only`, so the master must run the dev head or it excludes its worker) and reruns pb-mid and every small cell, ed/icb-small
+last. That commit carries the audit fixes, so `goal2027_env.sh` also sets `PASS_MIN_OOS_TRADES_PER_YEAR=12` (the wrapper refuses
+`WF_VERDICT=set-score` without it) and `G27_BAND_LATTICE_MIN=1`. Names checked on the host with `dry-run` at that commit: pb-mid and
+the completed large/mid cells keep theirs, small cells get new ones. Caveat: pb-mid's training ran on the older PullbackReversion
+(bar price), its out-of-sample re-runs on the newer one (decision-time price). The ICB S5/S6 and TRIB edits made on 227 are on dev
+since `85996e4e`. Alpha Vantage estimate files for 10 renamed tickers were still missing on 2026-12-09 (the key answered with the
+25-a-day free limit); the earnings-drift and insider-cluster cells read those (`--estimates-source alphavantage`), everything else is FMP.
 
 **Monitoring.** `bash tools/grid_goal2027.sh status [-v]` (alive?, current step, the grid summary); reports under
 `reports/goal2027_wf/` (`summary.md`, per cell `report.md`); `tools/report_grid_results.py` for the economics. `stop` stops the
