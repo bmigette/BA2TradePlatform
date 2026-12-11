@@ -2297,6 +2297,10 @@ class DailyBacktestEngine:
         filled = self.account.refresh_orders()
         if filled:
             self.account.refresh_transactions()
+        # 4-bis. SHARED BOOK only (>1 member): the live wash-trade retry, after the fill pass that may have cleared a
+        #     blocker; a re-submitted order fills on the next bar's pass. One ``is None`` test on every other run.
+        if self._members is not None and self._retry_washtrade_locks(as_of_dt):
+            self.account.invalidate_order_cache()
 
         # Settlement change signal (review 2026-08-30 F8). The three passes below run
         # AFTER the roll above and write synthetic FILLED orders of their own — the
@@ -2386,6 +2390,46 @@ class DailyBacktestEngine:
             self.account.refresh_transactions()
         if filled or settled:
             self.account.invalidate_order_cache()
+
+    def _retry_washtrade_locks(self, as_of_dt: datetime) -> bool:
+        """The live TradeManager retry, per bar, on a shared book: the SAME ba2_common function
+        (``washtrade.retry_locked_order``). A re-submitted order fills on the next fill pass (live: within the next
+        refresh cycle). Age is SIMULATED time since the engine first saw the lock. Returns whether any lock was
+        re-submitted or expired (the order cache is then stale)."""
+        from ba2_common.core.washtrade import RETRY_STILL_LOCKED, retry_locked_order
+        changed = False
+        for o in list(self.account._orders_filtered(statuses={OrderStatus.WASHTRADE_LOCKED})):
+            first = self._lock_seen.setdefault(o.id, as_of_dt)
+            if first == as_of_dt:
+                self._note_conflict(as_of_dt, "washtrade_locked", self._order_member(o), symbol=o.symbol,
+                                    order_id=o.id)
+            outcome = retry_locked_order(self.account, o, age_hours=(as_of_dt - first).total_seconds() / 3600.0,
+                                         expire=self._expire_lock, log=logger)
+            if outcome != RETRY_STILL_LOCKED:
+                changed = True
+                self._lock_seen.pop(o.id, None)
+                self._note_conflict(as_of_dt, f"washtrade_{outcome}", self._order_member(o), symbol=o.symbol,
+                                    order_id=o.id)
+        return changed
+
+    @staticmethod
+    def _expire_lock(order, blocker, age_hours) -> None:
+        """The backtest's give-up for a lock past the max age: live's (``TradeManager._expire_washtrade_locked_order``)
+        -- the unsent entry is cancelled and its WAITING transaction failed, with live's reason text."""
+        from ba2_common.core.trade_cycle import fail_unsent_entry
+        from ba2_common.core.washtrade import washtrade_expiry_reason
+        fail_unsent_entry(order, washtrade_expiry_reason(blocker, age_hours))
+
+    def _order_member(self, order) -> Optional[int]:
+        """The member (expert instance id) an order belongs to, through its transaction; None without one."""
+        txn = get_instance(Transaction, order.transaction_id) if order.transaction_id else None
+        return txn.expert_id if txn is not None else None
+
+    def _note_conflict(self, as_of_dt: datetime, kind: str, instance_id: Optional[int], **detail) -> None:
+        """Append one entry to the run's conflict log (a >1-member run)."""
+        m = self._members.get(instance_id) if instance_id is not None else None
+        self.conflicts.append({"at": as_of_dt.isoformat(), "kind": kind, "instance_id": instance_id,
+                               "member": m.label if m else None, **detail})
 
     def _apply_option_expiry(self, as_of: datetime) -> bool:
         """Resolve every held option position that has reached its expiry.

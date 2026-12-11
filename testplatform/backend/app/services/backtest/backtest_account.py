@@ -3015,7 +3015,7 @@ class BacktestAccount(AccountInterface, OptionsAccountInterface):
         exactly as the snapshot's ``equity`` is. NOT ``true_equity()``: the cap is what may be spent.
 
         Cash can still never go negative: the expert's actual-available clamp reads the snapshot's
-        ``buying_power`` (= cash, floored at 0), not this figure.
+        ``buying_power`` (= cash, floored at 0; on a shared book net of working BUYs), not this figure.
         """
         value = float(self.deployed_equity())
         if not math.isfinite(value):
@@ -3060,15 +3060,41 @@ class BacktestAccount(AccountInterface, OptionsAccountInterface):
         """
         eq = self.deployed_equity()
         cash = self.get_balance()
+        # SHARED BOOK: a broker deducts open BUY orders from buying power at once (Alpaca), so another
+        # expert's same-bar entry is visible to the next expert's sizing (plan 2026-12-10, Decision 4);
+        # a single-expert run keeps cash, as always.
+        bp = cash - self._working_buy_notional() if self.shared_by_experts else cash
         return _AttrDict(
             {
                 "balance": cash,
                 "cash": cash,
                 "equity": eq,
-                "buying_power": max(cash, 0.0),
+                "buying_power": max(bp, 0.0),
                 "multiplier": 1.0,
             }
         )
+
+    def _working_buy_notional(self) -> float:
+        """Cash this account's WORKING equity BUY orders still have to pay (shared book only).
+
+        Primary orders only (a dependent leg is protective) and equity only (an option debit is
+        reserved through ``reserved_option_buying_power``). Priced at the limit when there is one,
+        else at the decision price: a working order with neither is refused loudly, never valued at 0.
+        """
+        from ba2_common.core.interfaces.ReadOnlyAccountInterface import WORKING_ORDER_STATUSES
+        total = 0.0
+        for o in self._orders_filtered(statuses=WORKING_ORDER_STATUSES):
+            if (o.side != OrderDirection.BUY or o.depends_on_order
+                    or getattr(o, "asset_class", None) == AssetClass.OPTION):
+                continue
+            remaining = float(o.quantity or 0.0) - float(o.filled_qty or 0.0)
+            if remaining <= 0:
+                continue
+            px = o.limit_price or self.get_instrument_current_price(o.symbol)
+            if px is None:
+                raise ValueError(f"working BUY order {o.id} on {o.symbol} has no price to hold buying power at")
+            total += remaining * float(px)
+        return total
 
     def get_positions(self) -> Any:
         """List of open ledger positions (non-zero qty)."""
@@ -3297,8 +3323,16 @@ class BacktestAccount(AccountInterface, OptionsAccountInterface):
         active-status working set includes WASHTRADE_LOCKED anyway, so a "locked" order used
         to just fill regardless (a confusing half-state: live delays/holds, backtest fills).
         Disabling the check makes the divergence explicit and the order state consistent:
-        the backtest behaves as live-after-unlock (the order executes)."""
-        return False
+        the backtest behaves as live-after-unlock (the order executes).
+
+        SHARED BOOK (multi-expert backtest, design 2026-12-10): ON, with live's rule -- one expert
+        may sell a symbol while another has a buy working, so an order with TP/SL goes through as a
+        complex order and one without is WASHTRADE_LOCKED; ``refresh_orders`` never fills a locked
+        order and the engine re-submits it with the shared retry (``washtrade.retry_locked_order``).
+        A single-expert run keeps the gate off, as above."""
+        if not self.shared_by_experts:
+            return False
+        return super()._is_washtrade_lock_candidate(trading_order)
 
     def submit_order(self, trading_order, tp_price=None, sl_price=None, is_closing_order=False):
         """Submit an order through the inherited path, then drop the in-memory order cache.
@@ -3368,6 +3402,10 @@ class BacktestAccount(AccountInterface, OptionsAccountInterface):
         # brackets are NO LONGER order rows — they are checked directly in _apply_bracket_exits
         # below (lean simulator). SQL-filtered to active statuses so terminal orders aren't materialised.
         working = list(self._orders_filtered(statuses=active))
+        if self.shared_by_experts:
+            # A WASHTRADE_LOCKED order is UNSENT (not at the broker): it never fills; the engine re-submits it
+            # (DailyBacktestEngine._retry_washtrade_locks). Only a shared book can hold one.
+            working = [o for o in working if o.status != OrderStatus.WASHTRADE_LOCKED]
         # SL-before-TP: when a single bar's range spans BOTH the take-profit (limit) and the
         # stop-loss (stop) leg of an OCO pair, the intrabar order is ambiguous — fill the STOP
         # FIRST so the conservative worst-case (stop-loss) wins and cancels the TP sibling. A
@@ -7590,10 +7628,10 @@ class BacktestAccount(AccountInterface, OptionsAccountInterface):
     ) -> Any:
         """Called by the INHERITED ``submit_order`` after validation/persistence.
 
-        ``use_complex_order`` is accepted for signature parity and ignored: it is the live
-        wash-trade escape (see docs/WASHTRADE-LOCK.md), and the simulated broker has no
-        wash-trade rule, so it can never be set here — ``_find_opposing_working_order``
-        would have to find a blocker first.
+        ``use_complex_order`` is the live wash-trade escape (see docs/WASHTRADE-LOCK.md). It can
+        be set only on a SHARED book (``_is_washtrade_lock_candidate`` is off otherwise): the
+        inherited ``submit_order`` then skips its TP/SL adjust block because the BROKER builds the
+        legs, so the simulated broker records them on the transaction here.
 
         Assign a synthetic broker id and mark the order working; the per-bar fill engine
         (``refresh_orders``) decides when/whether it fills. We do NOT reimplement
@@ -7611,6 +7649,13 @@ class BacktestAccount(AccountInterface, OptionsAccountInterface):
         trading_order.broker_order_id = self._next_broker_id()
         if trading_order.status != OrderStatus.WAITING_TRIGGER:
             trading_order.status = OrderStatus.ACCEPTED
+        if use_complex_order and trading_order.transaction_id and (tp_price or sl_price):
+            # A COMPLEX submission (the wash-trade exemption): AccountInterface.submit_order skips its adjust block
+            # because the BROKER builds the legs -- here the simulated broker records them on the transaction,
+            # exactly what that block would have done. Reachable only on a shared book (the gate is off otherwise).
+            txn = get_instance(Transaction, trading_order.transaction_id)
+            if txn is not None:
+                self.adjust_tp_sl(txn, tp_price, sl_price, source="complex_submit")
         update_instance(trading_order)
         return trading_order
 

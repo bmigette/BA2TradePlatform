@@ -1,6 +1,7 @@
 """Two experts holding ONE symbol on ONE BacktestAccount: one expert's exit (bracket TP/SL, a ruleset close, a
 FactorRanker rebalance sell) never sells the other's shares, and each expert's TP/SL covers only its own quantity.
-Design 2026-12-10, "Shared symbols": the FIRST implementation task."""
+Design 2026-12-10, "Shared symbols": the FIRST implementation task. The two classic tests also run on a SHARED book
+(wash-trade gate on, buying power net of working buys, the engine's per-bar lock retry): the same outcome."""
 from __future__ import annotations
 
 from datetime import date, datetime
@@ -97,11 +98,12 @@ def _assert_b_untouched(account, a_id, b_id):
     _assert_never_oversold(b_id, "SYN", account)
 
 
-def test_a_bracket_take_profit_sells_only_its_own_transaction():
+@pytest.mark.parametrize("shared_book", [False, True], ids=["one-book-flags-off", "shared-book"])
+def test_a_bracket_take_profit_sells_only_its_own_transaction(shared_book):
     members = [_member(301, "A", entry_actions=_bracket(3.0)),      # +3%: crossed on day 2
                _member(302, "B", entry_actions=_bracket(50.0))]     # +50%: never crossed
     engine, account, _ps, ctx = H.build(members, {"SYN": H.bar_rows(DAYS, RISING)}, start=START, end=END,
-                                        account_id=301, shared_book=False, multi_block=False)
+                                        account_id=301, shared_book=shared_book, multi_block=shared_book)
     try:
         engine.run()
         _assert_b_untouched(account, 301, 302)
@@ -109,12 +111,13 @@ def test_a_bracket_take_profit_sells_only_its_own_transaction():
         ctx.__exit__(None, None, None)
 
 
-def test_a_ruleset_close_sells_only_its_own_transaction():
+@pytest.mark.parametrize("shared_book", [False, True], ids=["one-book-flags-off", "shared-book"])
+def test_a_ruleset_close_sells_only_its_own_transaction(shared_book):
     close_a = [{"id": "c", "action_type": "close", "conditions": {"type": "AND", "conditions": [
         {"id": "p", "field": "profit_loss_percent", "op": ">", "value": 2}]}}]
     members = [_member(311, "A", exit_rules=close_a), _member(312, "B")]
     engine, account, _ps, ctx = H.build(members, {"SYN": H.bar_rows(DAYS, RISING)}, start=START, end=END,
-                                        account_id=311, shared_book=False, multi_block=False)
+                                        account_id=311, shared_book=shared_book, multi_block=shared_book)
     try:
         engine.run()
         _assert_b_untouched(account, 311, 312)
