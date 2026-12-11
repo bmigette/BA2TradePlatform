@@ -2412,6 +2412,32 @@ Expected: PASS.
 
 ---
 
+## Task 14b: Review fixes for the conflict log (DONE)
+
+- **Observation only.** `_capital_clamp` never raises: an unreadable breakdown, or a `CapitalUnmeasurable` from the
+  direct `overalloc_reserved_by_others` call, is logged at ERROR and returned as `{"reason": "unreadable"}`;
+  `_observed_clamp` records it as `clamp_unreadable` (with the stage) and attributes nothing to it. Live sizing
+  treats that state as a refusal of the entry and carries on; so does the run.
+- **Logged only when cut.** The pass-start clamp (`_current_clamp`) is gone; the clamp is read at each decision point.
+  - RM sizing (`_note_sizing_cuts`): while a clamp is in force, the SAME candidates are sized again by the live RM
+    with the balance read through `_own_room` (the breakdown with `available = virtual - used`, i.e. the account's
+    clamps lifted), on fresh transient candidates (`_entry_candidate`, the one builder the staging also uses).
+    `entry_clamped` = funded below that, `entry_refused` = nothing where the own room funds it. A candidate its
+    own room does not fund either is the member's own rules: not logged.
+  - Equity gate (`_note_gate_refusal`): `entry_refused` only when the same gate passes on the own room.
+  - Option route (`_note_option_entry`): the clamp is read before `execute`; logged only when the action reports a
+    capital-headroom cut (`data["capital_headroom_cut"]`) or a capital refusal. The entry cannot be sized twice
+    (it submits), so the record cannot say whether the own room alone would also have cut it.
+  - Bypass: a rebalance sizes off its equity slice, never the spendable balance, so the shared cash binds only at
+    the fill. The account's cash-secured guards record each cut on a shared book (`BacktestAccount.fill_cuts`);
+    the engine drains them every bar into `rebalance_under_clamp` (bypass member) or `fill_clamped` (others).
+- **Reconciliation.** `member_attribution` adds `account_pnl` (last equity point less the initial capital),
+  `sum_member_pnl`, `unattributed_pnl_residual`, `residual_components` (`short_borrow_cost`,
+  `unattributed_trades_pnl`) and `residual_note` (the account charges no margin interest, pays no idle-cash interest,
+  simulates no dividends).
+
+---
+
 ## Task 15: Report and standalone sum (`run_multi_expert`)
 
 **Files:**

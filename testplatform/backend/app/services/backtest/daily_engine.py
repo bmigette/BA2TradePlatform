@@ -45,9 +45,10 @@ from __future__ import annotations
 
 import bisect
 import random
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import date, datetime, time as dtime, timezone
-from typing import Any, Callable, Dict, List, NamedTuple, Optional, Tuple
+from typing import Any, Callable, Dict, Iterator, List, NamedTuple, Optional, Tuple
 
 import numpy as np
 
@@ -616,6 +617,28 @@ class _MemberRuntime:
                    su_mode=mode, su_static=static)
 
 
+@contextmanager
+def _own_room(expert: Any) -> Iterator[None]:
+    """>1-member observation only: inside, ``expert``'s balance breakdown reports its OWN room (virtual - used) as
+    available, i.e. the account's clamps (shared buying power, other members' reserve, the margin ceiling) lifted,
+    and is otherwise the live breakdown read at that instant. Restored on exit, whatever happens inside."""
+    had_own = "_available_balance_breakdown" in vars(expert)
+    real = expert._available_balance_breakdown
+
+    def own_room(*args: Any, **kwargs: Any) -> Any:
+        b = real(*args, **kwargs)
+        return None if b is None else b._replace(available=b.virtual - b.used)
+
+    expert._available_balance_breakdown = own_room
+    try:
+        yield
+    finally:
+        if had_own:
+            expert._available_balance_breakdown = real
+        else:
+            del expert._available_balance_breakdown
+
+
 class DailyBacktestEngine:
     """Daily multi-asset simulator driving the real ba2trade order path.
 
@@ -782,8 +805,6 @@ class DailyBacktestEngine:
         self.conflicts: List[Dict[str, Any]] = []
         self.capital_samples: Dict[int, List[float]] = {}
         self._lock_seen: set = set()      # WASHTRADE_LOCKED order ids already logged as a conflict
-        self._current_clamp: Optional[Dict[str, Any]] = None
-        self._option_member_ids: frozenset = frozenset()   # filled in by ``run()`` (the option sleeves' ids)
         _multi = config.get("multi_expert")      # optional block (absent = single-expert run)
         if _multi is not None and len(_multi["members"]) > 1:
             # The screener gate and its guard are PER MEMBER here (``_MemberRuntime``); a run-level copy would be
@@ -977,8 +998,6 @@ class DailyBacktestEngine:
             if option_risk_manager_enabled(getattr(expert, "settings", None),
                                            expert_instance_id=expert_id)
         ]
-        # The members whose entries size on the OPTION path's equity base (``_capital_clamp``).
-        self._option_member_ids = frozenset(eid for _e, eid in self._option_sleeves)
 
         i = 0
         n_days = len(days)
@@ -1066,8 +1085,6 @@ class DailyBacktestEngine:
             #    portfolio manager (which itself prices + submits orders), SKIPPING
             #    TradeActionEvaluator/TradeConditions, TradeRiskManagement and position_sizing.
             for expert, expert_id, settings, ruleset_id in self.experts:
-                if self._members is not None:
-                    self._current_clamp = None      # a member's clamp lives exactly as long as its own entry pass
                 # Run-cadence gate: only ANALYSE for new positions on the expert's
                 # scheduled entry bars (execution_schedule_enter_market). Between run
                 # bars the loop still advances — fills + open-position management below
@@ -1105,10 +1122,6 @@ class DailyBacktestEngine:
                                        else self._member_entry_universe(expert_id, universe, as_of_dt))
                 if entry_ok:
                     analyzed_entry_days.add(_day_key)
-                    if self._members is not None:
-                        # >1 member: is the ACCOUNT (shared cash / buying power, another member's reserve, the
-                        # margin ceiling) cutting this member below its own room? Read ONCE, before its entries.
-                        self._current_clamp = self._capital_clamp(expert, expert_id)
                     if self.price.is_intraday:
                         self.intraday_counters["undecidable_symbol_days"] += (
                             len(self.config["enabled_instruments"]) - len(universe))
@@ -1206,8 +1219,10 @@ class DailyBacktestEngine:
 
             # 5. record per-bar equity / drawdown point.
             self.account.snapshot_equity(as_of_dt)
-            if self._members is not None and _is_session_close(days, i):
-                self._sample_member_capital()      # >1 member: each member's capital in use at the close
+            if self._members is not None:
+                self._drain_fill_cuts(as_of_dt)    # >1 member: this bar's entry fills the shared cash cut
+                if _is_session_close(days, i):
+                    self._sample_member_capital()  # >1 member: each member's capital in use at the close
 
             # 5a. account wipeout (net_liquidating_value <= 0): a real account can't go
             #     negative, so continuing to simulate further bars/trades on top of a wiped
@@ -1831,9 +1846,9 @@ class DailyBacktestEngine:
                 if not ok_equity:
                     self._log(f"entry equity-gate: {symbol} skipped for expert {expert_id} "
                               f"@ {as_of:%Y-%m-%d} — {equity_reason}")
-                    if self._members is not None and self._current_clamp is not None:
-                        # The account cut this member's room and the entry never reached sizing: refused.
-                        self._note_entry_under_clamp(as_of, expert_id, symbol, 0.0, stage="equity_gate")
+                    if self._members is not None:
+                        # >1 member: refused BY THE ACCOUNT only when the member's own room would have passed.
+                        self._note_gate_refusal(expert, expert_id, symbol, as_of, equity_check)
                     return False
 
             # PER-ENTRY ROUTING (E1): the actions THIS fired rule produced decide the path, via
@@ -1848,22 +1863,20 @@ class DailyBacktestEngine:
             if route == ENTRY_ROUTE_OPTION:
                 # OPTION entry: the option action sizes + submits ITSELF in execute (no equity
                 # leg, no RM candidate sizing) — submit directly, like the open-positions path.
+                # >1 member: the account's clamp as the option action will see it (its capital headroom reads the
+                # equity base), read BEFORE the entry spends anything.
+                clamp = (self._observed_clamp(expert, expert_id, as_of, "option", equity_base=True)
+                         if self._members is not None else None)
                 results = evaluator.execute(submit_to_broker=True)
                 placed = any(r.get("success") and (r.get("data") or {}).get("order_id") for r in results)
-                if self._members is not None and self._current_clamp is not None:
-                    # An option entry sizes itself: the record says only whether an order was PLACED (1.0) or not
-                    # (0.0) under the clamp; it carries no share quantity.
-                    self._note_entry_under_clamp(as_of, expert_id, symbol, 1.0 if placed else 0.0, stage="option")
+                if clamp is not None:
+                    self._note_option_entry(as_of, expert_id, symbol, results, placed, clamp)
                 return placed
 
             # EQUITY entry: stage a TRANSIENT candidate (NOT persisted) for the temp-list RM
             # pass via the shared trade_cycle builder (same shape live uses).
-            from ba2_common.core.trade_cycle import (
-                build_entry_candidate, fired_entry_lot_size, fired_entry_share_cap)
-            candidate = build_entry_candidate(recommendation, self.account.id,
-                                              lot_size=fired_entry_lot_size(evaluator),
-                                              share_cap=fired_entry_share_cap(evaluator))
-            equity_candidates.append((candidate, evaluator, symbol, recommendation))
+            equity_candidates.append((self._entry_candidate(evaluator, recommendation), evaluator, symbol,
+                                      recommendation))
             return False
         except Exception as e:  # noqa: BLE001
             _reraise_option_basis_refusal(e)
@@ -2294,9 +2307,8 @@ class DailyBacktestEngine:
             # A refused add is a rule decision the manager already skipped and logged, exactly
             # as live; the run carries on and counts it.
             self._refused_adds += len(pm.last_refused_adds)
-            if self._members is not None and self._current_clamp is not None:
-                self._note_conflict(as_of, "rebalance_under_clamp", expert_id,
-                                    refused_adds=list(pm.last_refused_adds), **self._current_clamp)
+            # >1 member: a rebalance sizes off its slice of EQUITY, never the account's spendable balance, so the shared
+            # cash can only cut an add at its FILL; those are logged from the fill pass (``_drain_fill_cuts``).
         except Exception as e:  # noqa: BLE001 — a rebalance failure must not kill the run
             _reraise_option_basis_refusal(e)
             self._log(f"bypass rebalance failed for expert {expert_id} @ {as_of:%Y-%m-%d}: {e}")
@@ -2456,23 +2468,37 @@ class DailyBacktestEngine:
         txn = get_instance(Transaction, order.transaction_id) if order.transaction_id else None
         return txn.expert_id if txn is not None else None
 
-    def _capital_clamp(self, expert: Any, expert_id: int) -> Optional[Dict[str, Any]]:
+    def _entry_candidate(self, evaluator: Any, recommendation: Any) -> Any:
+        """The TRANSIENT equity entry candidate for a fired rule, through the shared trade_cycle builder (the shape
+        live stages). One definition for the staging and for the >1-member own-room sizing (``_note_sizing_cuts``)."""
+        from ba2_common.core.trade_cycle import build_entry_candidate, fired_entry_lot_size, fired_entry_share_cap
+        return build_entry_candidate(recommendation, self.account.id,
+                                     lot_size=fired_entry_lot_size(evaluator),
+                                     share_cap=fired_entry_share_cap(evaluator))
+
+    def _capital_clamp(self, expert: Any, expert_id: int, *, equity_base: bool = False) -> Optional[Dict[str, Any]]:
         """When the ACCOUNT (shared cash / buying power, another member's reserve, the margin ceiling) cuts this
         member below its own room (virtual - used), say by how much and why; None when it does not.
 
         Read from the SAME live sizing functions the member's entries are sized by (``_available_balance_breakdown``,
-        ``_get_actual_available_balance``, ``overalloc_reserved_by_others``), observed from here and never changed:
-        asked once per member entry pass, on a >1-member run only, so a single-expert run never calls it."""
-        from ba2_common.core.interfaces.MarketExpertInterface import overalloc_reserved_by_others
-        equity_base = expert_id in self._option_member_ids
+        ``_get_actual_available_balance``, ``overalloc_reserved_by_others``), observed from here and never changed.
+        OBSERVATION ONLY: a figure it cannot read is logged at ERROR and returned as ``{"reason": "unreadable"}``,
+        never raised -- live sizing treats an unreadable balance as a refusal of that entry and carries on, so the
+        observer must not abort a run the sizing would have continued. Asked on a >1-member run only."""
+        from ba2_common.core.interfaces.MarketExpertInterface import (CapitalUnmeasurable,
+                                                                      overalloc_reserved_by_others)
         b = expert._available_balance_breakdown(equity_base=equity_base)
         if b is None:
-            raise RuntimeError(f"multi-expert: member {expert_id}'s available balance is unreadable (see the log)")
+            return self._clamp_unreadable(expert_id, "its available balance is unreadable (see the log)")
         own_room = b.virtual - b.used
         if b.available >= own_room - 0.01:
             return None
         cash = expert._get_actual_available_balance(self.account, expert_id=expert_id)
-        reserved = overalloc_reserved_by_others(self.account, exclude_expert_id=expert_id, equity_base=equity_base)
+        try:
+            reserved = overalloc_reserved_by_others(self.account, exclude_expert_id=expert_id,
+                                                    equity_base=equity_base)
+        except CapitalUnmeasurable as e:
+            return self._clamp_unreadable(expert_id, f"another member's reserve is unmeasurable: {e}")
         if cash is not None and cash < own_room:
             reason = "shared cash / buying power" + (" and other members' reserve" if reserved > 0 else "")
         elif reserved > 0 and cash is not None and cash - reserved < own_room:
@@ -2482,12 +2508,96 @@ class DailyBacktestEngine:
         return {"own_room": own_room, "available": b.available, "cash": cash, "reserved_by_others": reserved,
                 "reason": reason}
 
-    def _note_entry_under_clamp(self, as_of: datetime, expert_id: int, symbol: str, quantity: float,
-                                **detail) -> None:
-        """One entry of a member whose room the account cut (``_current_clamp``): ``entry_clamped`` when it was still
-        funded, ``entry_refused`` when it got nothing."""
-        self._note_conflict(as_of, "entry_clamped" if quantity > 0 else "entry_refused", expert_id,
-                            symbol=symbol, quantity=quantity, **detail, **self._current_clamp)
+    @staticmethod
+    def _clamp_unreadable(expert_id: int, why: str) -> Dict[str, Any]:
+        logger.error(f"[daily_engine] multi-expert: member {expert_id}'s capital clamp is unreadable: {why}")
+        return {"reason": "unreadable", "detail": why}
+
+    def _observed_clamp(self, expert: Any, expert_id: int, as_of: datetime, stage: str, *,
+                        equity_base: bool = False) -> Optional[Dict[str, Any]]:
+        """``_capital_clamp`` for one decision point: an unreadable clamp is RECORDED (``clamp_unreadable``, with the
+        stage) and nothing is attributed to it (None); otherwise the clamp, or None when the account cuts nothing."""
+        clamp = self._capital_clamp(expert, expert_id, equity_base=equity_base)
+        if clamp is not None and clamp["reason"] == "unreadable":
+            self._note_conflict(as_of, "clamp_unreadable", expert_id, stage=stage, **clamp)
+            return None
+        return clamp
+
+    def _note_sizing_cuts(self, expert_id: int, candidates: List[Any], funded: List[Any], as_of: datetime) -> None:
+        """>1 member, after the RM sized the member's candidates: when the account cuts the member's room, size the
+        SAME candidates again from the member's OWN room (the live RM unchanged, its balance read with the account's
+        clamps lifted -- ``_own_room``) and log each one the account cut: ``entry_clamped`` (funded below what it
+        wanted) or ``entry_refused`` (nothing, where its own room would have funded it). A candidate its own room
+        would not fund either is the member's own rules, never a conflict. The second sizing is on fresh transient
+        candidates and changes nothing; it runs only while a clamp is in force."""
+        from ba2_common.core.instance_resolver import get_instance_resolver
+        from ba2_common.core.TradeRiskManagement import TradeRiskManagement
+        expert = get_instance_resolver().get_expert_instance(expert_id)    # the object the RM sized with
+        clamp = self._observed_clamp(expert, expert_id, as_of, "sizing")
+        if clamp is None:
+            return
+        rm = TradeRiskManagement(indicator_provider=self._indicator_provider, as_of=as_of)
+        fresh = [(self._entry_candidate(ev, rec), rec) for _c, ev, _sym, rec in candidates]
+        with _own_room(expert):
+            wanted = {c.symbol: float(c.quantity or 0.0) for c in rm.size_candidate_orders(expert_id, fresh)}
+        got = {c.symbol: float(c.quantity or 0.0) for c in funded}
+        for _c, _ev, sym, _rec in candidates:
+            want, have = wanted.get(sym, 0.0), got.get(sym, 0.0)
+            if have < want - 1e-9:
+                self._note_conflict(as_of, "entry_clamped" if have > 0 else "entry_refused", expert_id, symbol=sym,
+                                    quantity=have, wanted=want, stage="sizing", **clamp)
+
+    def _note_gate_refusal(self, expert: Any, expert_id: int, symbol: str, as_of: datetime,
+                           equity_check: Callable[[], Any]) -> None:
+        """>1 member, the minimum-equity gate refused an entry: ``entry_refused`` when the account cut the member's
+        room AND the SAME gate passes on its own room; a member whose own room is below the gate refused it itself."""
+        clamp = self._observed_clamp(expert, expert_id, as_of, "equity_gate")
+        if clamp is None:
+            return
+        with _own_room(expert):
+            ok_own, _why = equity_check()
+        if ok_own:
+            self._note_conflict(as_of, "entry_refused", expert_id, symbol=symbol, quantity=0.0, stage="equity_gate",
+                                **clamp)
+
+    #: Message fragments of the option action's CAPITAL refusals (``TradeActions._fit_debit_to_capital`` and
+    #: ``_reserve_refusal``), the only option refusals the account's clamp can cause.
+    _OPTION_CAPITAL_REFUSALS = ("Insufficient option capital", "exceeds the expert's capital headroom")
+
+    def _note_option_entry(self, as_of: datetime, expert_id: int, symbol: str, results: List[Dict[str, Any]],
+                           placed: bool, clamp: Dict[str, Any]) -> None:
+        """>1 member, an option entry while the account cut the member's room. The option action sizes itself from
+        its capital headroom (the clamped figure) and says when that headroom CUT its size
+        (``data["capital_headroom_cut"]``) or refused it for capital (``_OPTION_CAPITAL_REFUSALS``): only those are
+        logged, carrying the action's own note. It does not report whether its own room alone would also have cut it
+        (the entry cannot be sized twice: it submits), so an option record means "cut while the account clamped"."""
+        if placed:
+            cut = next(((r.get("data") or {})["capital_headroom_cut"] for r in results
+                        if r.get("success") and "capital_headroom_cut" in (r.get("data") or {})), None)
+            if cut is not None:
+                self._note_conflict(as_of, "entry_clamped", expert_id, symbol=symbol, stage="option",
+                                    action_note=cut, **clamp)
+            return
+        refusal = next((str(r.get("message")) for r in results if not r.get("success")
+                        and any(f in str(r.get("message")) for f in self._OPTION_CAPITAL_REFUSALS)), None)
+        if refusal is not None:
+            self._note_conflict(as_of, "entry_refused", expert_id, symbol=symbol, quantity=0.0, stage="option",
+                                action_note=refusal, **clamp)
+
+    def _drain_fill_cuts(self, as_of_dt: datetime) -> None:
+        """>1 member: the entry fills the account's cash-secured guards cut on this bar (``BacktestAccount.fill_cuts``)
+        as conflicts. A BYPASS member's (FactorRanker sizes its rebalance off its slice of equity, so the shared cash
+        can only bind at the fill) is ``rebalance_under_clamp``; any other member's is ``fill_clamped``."""
+        cuts = self.account.fill_cuts
+        if not cuts:
+            return
+        bypass = {eid for e, eid, _s, _r in self.experts if getattr(e, "bypasses_classic_rm", False)}
+        for c in cuts:
+            txn = get_instance(Transaction, c["transaction_id"]) if c["transaction_id"] else None
+            iid = txn.expert_id if txn is not None else None
+            self._note_conflict(as_of_dt, "rebalance_under_clamp" if iid in bypass else "fill_clamped", iid,
+                                reason="shared cash at the fill", **c)
+        cuts.clear()
 
     def _sample_member_capital(self) -> None:
         """Each member's capital in use at the session close: the SAME used-balance function live sizing reads
@@ -2746,12 +2856,9 @@ class DailyBacktestEngine:
             _reraise_option_basis_refusal(e)
             self._log(f"candidate risk manager failed for expert {expert_id}: {e}")
             return False
-        if self._members is not None and self._current_clamp is not None:
-            # >1 member, the account cut this member's room: every candidate it sized is logged, funded (clamped) or
-            # not (refused). The RM drops an unfunded candidate, hence the 0.0 default.
-            got = {c.symbol: float(c.quantity or 0.0) for c in funded}
-            for _cand, _ev, sym, _rec in candidates:
-                self._note_entry_under_clamp(as_of, expert_id, sym, got.get(sym, 0.0))
+        if self._members is not None:
+            # >1 member: each candidate the account sized BELOW what the member's own room would have given it.
+            self._note_sizing_cuts(expert_id, candidates, funded, as_of)
 
         created_any = False
         for cand in funded:

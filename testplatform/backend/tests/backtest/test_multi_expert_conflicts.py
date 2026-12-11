@@ -2,9 +2,11 @@
 
 Design "Output": every entry shrunk or refused by the shared cash, buying power or another member's reserve is logged
 with its reason and member; each member's P&L, trades, average and peak capital in use. The reasons are read from the
-LIVE sizing functions (``_available_balance_breakdown``, ``overalloc_reserved_by_others``) by the engine, once per
-member entry pass, on a >1-member run only. Orderings and records are asserted, not dollar figures (RM sizing), except
-the reserve ceiling."""
+LIVE sizing functions (``_available_balance_breakdown``, ``overalloc_reserved_by_others``) by the engine at each
+decision point, on a >1-member run only. An entry is logged only when the account gave it LESS than the member's own
+room would have (the same RM sizing re-run with the account's clamps lifted); a bypass rebalance only when the shared
+cash cut one of its adds at the fill. Orderings and records are asserted, not dollar figures (RM sizing), except the
+reserve ceiling."""
 from __future__ import annotations
 
 import copy
@@ -48,14 +50,14 @@ class _BuyOwn(MarketExpertInterface):
                               current_price=float(close or 0.0), details="stub", expected_profit_percent=5.0)
 
 
-def _member(iid, label, symbol, pct, priority, reserve=0.0):
+def _member(iid, label, symbol, pct, priority, reserve=0.0, per_instrument=100.0):
     return {"instance_id": iid, "label": label, "symbols": [symbol], "pct": pct, "reserve": reserve,
             "priority": priority, "factory": lambda i, ps, _s=symbol: _BuyOwn(i, ps, _s),
-            "settings": {"max_virtual_equity_per_instrument_percent": (100.0, "float")}}
+            "settings": {"max_virtual_equity_per_instrument_percent": (per_instrument, "float")}}
 
 
-def _build(members, account_id, multi=True):
-    bars = {"SYNA": H.bar_rows(DAYS, FLAT), "SYNB": H.bar_rows(DAYS, FLAT)}
+def _build(members, account_id, multi=True, closes=FLAT):
+    bars = {"SYNA": H.bar_rows(DAYS, closes), "SYNB": H.bar_rows(DAYS, closes)}
     return H.build(members, bars, start=START, end=END, account_id=account_id, shared_book=multi,
                    multi_block=multi, sort_by_priority=True)
 
@@ -150,9 +152,178 @@ def test_a_single_expert_engine_records_nothing():
     try:
         engine.run()
         assert engine.conflicts == [] and engine.capital_samples == {}
-        assert engine._current_clamp is None
     finally:
         ctx.__exit__(None, None, None)
+
+
+def test_a_fully_funded_entry_under_a_clamp_is_not_logged():
+    """B's room is cut by A's spending (a clamp is in force), but B's own per-instrument cap (10 % of 80k) wants less
+    than the account still gives it: B gets everything it wanted, so nothing is logged."""
+    engine, _account, _ps, ctx = _build([_member(A_ID, "A", "SYNA", 80.0, 2),
+                                         _member(B_ID, "B", "SYNB", 80.0, 1, per_instrument=10.0)], 671)
+    try:
+        engine.run()
+        assert 0 < _notional(B_ID, "SYNB") <= 8_000.0 + 100.0
+        assert engine._capital_clamp(_expert(engine, B_ID), B_ID)["reason"].startswith("shared cash")   # in force
+        assert _entry_records(engine, "B") == [], engine.conflicts
+        assert _entry_records(engine, "A") == []
+    finally:
+        ctx.__exit__(None, None, None)
+
+
+def test_a_refusal_by_the_members_own_rules_is_not_a_conflict():
+    """B (5 %, per-instrument cap 1 %: $50, less than one $100 share) is refused by its OWN sizing whatever the account
+    says, while A has spent the shared cash: never logged as a conflict."""
+    engine, _account, _ps, ctx = _build([_member(A_ID, "A", "SYNA", 99.0, 2),
+                                         _member(B_ID, "B", "SYNB", 5.0, 1, per_instrument=1.0)], 672)
+    try:
+        engine.run()
+        assert _notional(B_ID, "SYNB") == 0
+        assert engine._capital_clamp(_expert(engine, B_ID), B_ID) is not None       # the account did clamp B
+        assert _entry_records(engine, "B") == [], engine.conflicts
+    finally:
+        ctx.__exit__(None, None, None)
+
+
+def test_an_unreadable_balance_is_recorded_and_never_aborts_the_run():
+    """Live sizing treats an unreadable balance as a refusal of that entry and carries on; the observer must too."""
+    engine, _account, _ps, ctx = _build([_member(A_ID, "A", "SYNA", 50.0, 2), _member(B_ID, "B", "SYNB", 50.0, 1)],
+                                        673)
+    try:
+        b = _expert(engine, B_ID)
+        b._available_balance_breakdown = lambda *a, **k: None          # unreadable, as a failed read returns
+        assert engine._capital_clamp(b, B_ID)["reason"] == "unreadable"
+        engine.run()                                                   # no RuntimeError
+        recs = [c for c in engine.conflicts if c["kind"] == "clamp_unreadable"]
+        assert recs and recs[0]["member"] == "B" and recs[0]["reason"] == "unreadable"
+        assert recs[0]["stage"] == "equity_gate"                     # the gate refused B's entry, as live
+        assert _notional(A_ID, "SYNA") > 0 and _notional(B_ID, "SYNB") == 0
+    finally:
+        ctx.__exit__(None, None, None)
+
+
+def test_an_unmeasurable_reserve_is_unreadable_not_raised(monkeypatch):
+    import importlib
+    MEI = importlib.import_module("ba2_common.core.interfaces.MarketExpertInterface")   # the module, not the class
+
+    class _Clamped:
+        def _available_balance_breakdown(self, **_k):
+            return MEI.ExpertBalance(virtual=100.0, used=0.0, available=10.0)
+
+        def _get_actual_available_balance(self, *_a, **_k):
+            return 10.0
+
+    def _boom(*_a, **_k):
+        raise MEI.CapitalUnmeasurable(["txn 9 (no open price)"])
+
+    engine, _account, _ps, ctx = _build([_member(A_ID, "A", "SYNA", 50.0, 2), _member(B_ID, "B", "SYNB", 50.0, 1)],
+                                        674)
+    try:
+        monkeypatch.setattr(MEI, "overalloc_reserved_by_others", _boom)
+        clamp = engine._capital_clamp(_Clamped(), B_ID)
+        assert clamp["reason"] == "unreadable" and "txn 9" in clamp["detail"]
+    finally:
+        ctx.__exit__(None, None, None)
+
+
+class _BypassOne(MarketExpertInterface):
+    """FactorRanker-style bypass stub: 90 % of its slice in SYNB on every bar."""
+    bypasses_classic_rm = True
+
+    def __init__(self, id, ps):
+        super().__init__(id)
+
+    @classmethod
+    def description(cls):
+        return "bypass stub"
+
+    def render_market_analysis(self, m):
+        return ""
+
+    def run_analysis(self, s, m):
+        return None
+
+    def analyze_as_of(self, as_of, context):
+        return Recommendation(signal=OrderRecommendation.OVERWEIGHT, confidence=0.0, current_price=None,
+                              details="stub", raw_outputs={"targets": {"SYNB": 0.90}, "book": {"universe_size": 1}})
+
+
+def _bypass_member(iid, label, pct, priority):
+    return {"instance_id": iid, "label": label, "symbols": ["SYNB"], "pct": pct, "reserve": 0.0, "priority": priority,
+            "factory": lambda i, ps: _BypassOne(i, ps), "bypass": True,
+            "settings": {"max_virtual_equity_per_instrument_percent": (100.0, "float")}}
+
+
+@pytest.mark.parametrize("a_pct, cut", [(80.0, True), (10.0, False)], ids=["cash-spent", "cash-left"])
+def test_a_bypass_rebalance_is_logged_only_when_the_shared_cash_cuts_an_add(a_pct, cut):
+    """FR sizes its rebalance off its slice of EQUITY (never the spendable balance), so the shared cash binds at the
+    FILL: A (priority 2) fills first and leaves too little for FR's 450 shares -> ``rebalance_under_clamp`` with what
+    FR wanted and got. With cash to spare, no record (the old code logged every bypass rebalance under a clamp)."""
+    engine, account, _ps, ctx = _build([_member(A_ID, "A", "SYNA", a_pct, 2), _bypass_member(B_ID, "FR", 50.0, 1)],
+                                       675 if cut else 676)
+    try:
+        engine.run()
+        recs = [c for c in engine.conflicts if c["kind"] == "rebalance_under_clamp"]
+        assert [c for c in engine.conflicts if c["kind"] == "fill_clamped"] == []
+        if not cut:
+            assert recs == [], engine.conflicts
+            return
+        assert recs, engine.conflicts
+        first = recs[0]
+        assert first["member"] == "FR" and first["symbol"] == "SYNB" and first["unit"] == "shares"
+        assert 0 <= first["got"] < first["wanted"]
+        assert first["reason"] == "shared cash at the fill"
+        assert account.fill_cuts == []                                 # drained into the log
+    finally:
+        ctx.__exit__(None, None, None)
+
+
+def test_a_margin_call_is_a_run_level_event(monkeypatch):
+    from app.services.backtest.multi_expert import member_attribution
+    engine, account, _ps, ctx = _build([_member(A_ID, "A", "SYNA", 30.0, 2), _member(B_ID, "B", "SYNB", 30.0, 1)],
+                                       677)
+    try:
+        calls = iter([False, False, True])
+        monkeypatch.setattr(account, "maybe_margin_call_liquidation", lambda: next(calls, False))
+        engine.run()
+        recs = [c for c in engine.conflicts if c["kind"] == "margin_call_liquidation"]
+        assert len(recs) == 1 and recs[0]["instance_id"] is None and recs[0]["member"] is None
+        out = member_attribution(engine, account, _attribution_config())
+        assert out["margin_events"] == recs
+    finally:
+        ctx.__exit__(None, None, None)
+
+
+def _attribution_config():
+    return {"end_date": END, "initial_capital": H.STARTING_CASH, "multi_expert": {"members": [
+        {"instance_id": iid, "label": label, "class": "stub", "source": {"backtest": {"id": iid}}, "notes": []}
+        for iid, label in ((A_ID, "A"), (B_ID, "B"))]}}
+
+
+def test_member_pnl_plus_the_residual_is_the_account_pnl():
+    """Rising prices, both members hold to the end: their P&L plus the (here ~0: long-only, no commission, no borrow)
+    residual is the account's P&L."""
+    rising = [100.0 + 2.0 * i for i in range(len(DAYS))]
+    engine, account, _ps, ctx = _build([_member(A_ID, "A", "SYNA", 40.0, 2), _member(B_ID, "B", "SYNB", 40.0, 1)],
+                                       678, closes=rising)
+    try:
+        engine.run()
+        out = member_attribution_of(engine, account)
+        assert out["account_pnl"] == pytest.approx(account.get_balance_history()[-1]["net_liquidating_value"]
+                                                   - H.STARTING_CASH)
+        assert out["account_pnl"] > 0 and all(m["pnl"] > 0 for m in out["members"])
+        assert out["sum_member_pnl"] == pytest.approx(sum(m["pnl"] for m in out["members"]))
+        assert out["sum_member_pnl"] + out["unattributed_pnl_residual"] == pytest.approx(out["account_pnl"])
+        assert out["unattributed_pnl_residual"] == pytest.approx(0.0, abs=1e-6)
+        assert out["residual_components"] == {"short_borrow_cost": 0.0, "unattributed_trades_pnl": 0.0}
+        assert "margin interest" in out["residual_note"]
+    finally:
+        ctx.__exit__(None, None, None)
+
+
+def member_attribution_of(engine, account):
+    from app.services.backtest.multi_expert import member_attribution
+    return member_attribution(engine, account, _attribution_config())
 
 
 # --- the run's results (unit) ----------------------------------------------------------------------------------------
@@ -204,6 +375,8 @@ def test_member_attribution_through_the_handler(_seams):
     assert results["total_trades"] > 0
     assert sum(r["trades"] for r in rows) == len(results["trades"])
     assert sum(r["pnl"] for r in rows) == pytest.approx(sum(t["pnl"] for t in results["trades"]))
+    assert me["account_pnl"] == pytest.approx(results["final_equity"] - cfg["initial_capital"], abs=0.01)
+    assert me["sum_member_pnl"] + me["unattributed_pnl_residual"] == pytest.approx(me["account_pnl"])
     assert isinstance(me["conflicts"], list)
     assert isinstance(me["shared_symbols"], list)
     assert isinstance(me["margin_events"], list)

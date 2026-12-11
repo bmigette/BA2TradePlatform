@@ -1113,13 +1113,25 @@ def shared_symbols(transactions: List[Any], labels: Dict[int, str], *, run_end: 
     return out
 
 
+#: What ``unattributed_pnl_residual`` (account P&L minus the members' round-trip P&L) holds. The backtest account
+#: charges no margin interest, pays no interest on idle cash and simulates no dividends.
+RESIDUAL_NOTE = ("account P&L minus the members' round-trip P&L: the short borrow fee (charged to the account per "
+                 "session, not to a trade; residual_components.short_borrow_cost), round trips no member owns "
+                 "(residual_components.unattributed_trades_pnl), option settlement cash no round-trip row carries, and "
+                 "the averaging of a scaled add/reduce into one row per transaction. No margin interest, idle-cash "
+                 "interest or dividends are modelled, so a long-only commission-only run reconciles to ~0.")
+
+
 def member_attribution(engine: Any, account: Any, config: Dict[str, Any]) -> Dict[str, Any]:
     """``results["multi_expert"]`` of a run carrying the block: the ``member_results`` rows (the resolver's notes),
     EXTENDED per member with its round-trip ``pnl`` and ``trades`` and the average and peak of its capital in use at
     each session close, plus the run's conflict log, the symbols two members held at once and the margin events.
 
     Trades are the account's round trips (the same rows the results' trade list is built from), each attributed to
-    the member owning its transaction. A trade whose transaction no member owns is reported, never dropped."""
+    the member owning its transaction. A trade whose transaction no member owns is reported, never dropped.
+
+    RECONCILED: ``account_pnl`` (the last equity point less the initial capital) = ``sum_member_pnl`` +
+    ``unattributed_pnl_residual``, with the residual's measured components and ``RESIDUAL_NOTE`` on what it holds."""
     from ba2_common.core.trade_store import transactions_where
     out = member_results(config)
     txns = list(transactions_where())
@@ -1153,6 +1165,16 @@ def member_attribution(engine: Any, account: Any, config: Dict[str, Any]) -> Dic
         wiped_at = getattr(account, "_wiped_out_date", None)
         margin_events.append({"kind": "wiped_out", "at": wiped_at.isoformat() if wiped_at else None,
                               "reason": getattr(account, "_wiped_out_reason", None)})
+    history = account.get_balance_history()
+    account_pnl = ((float(history[-1]["net_liquidating_value"]) if history else float(config["initial_capital"]))
+                   - float(config["initial_capital"]))
+    sum_member_pnl = sum(m["pnl"] for m in out["members"])
+    out["account_pnl"] = account_pnl
+    out["sum_member_pnl"] = sum_member_pnl
+    out["unattributed_pnl_residual"] = account_pnl - sum_member_pnl
+    out["residual_components"] = {"short_borrow_cost": float(account.short_borrow_cost),
+                                  "unattributed_trades_pnl": sum(float(t["pnl"]) for t in stray)}
+    out["residual_note"] = RESIDUAL_NOTE
     out["conflicts"] = list(engine.conflicts)
     out["shared_symbols"] = shared_symbols(txns, labels, run_end=config["end_date"])
     out["margin_events"] = margin_events

@@ -667,6 +667,15 @@ class BacktestAccount(AccountInterface, OptionsAccountInterface):
     def enable_shared_book(self) -> None:
         """Mark this account as shared by more than one expert (set once, before the first bar)."""
         self.shared_by_experts = True
+        #: Entry fills the cash-secured guards CUT (or cancelled) on a shared book, oldest first. The engine drains
+        #: them into its conflict log after each fill pass (``DailyBacktestEngine._drain_fill_cuts``).
+        self.fill_cuts: List[Dict[str, Any]] = []
+
+    def _note_fill_cut(self, order, wanted: float, got: float, unit: str) -> None:
+        """SHARED BOOK ONLY (every caller tests ``shared_by_experts``): a cash-secured guard filled ``order`` at
+        ``got`` of the ``wanted`` ``unit``s (0 = cancelled) because the shared cash could not pay for all of it."""
+        self.fill_cuts.append({"order_id": order.id, "transaction_id": order.transaction_id,
+                               "symbol": order.symbol, "wanted": float(wanted), "got": float(got), "unit": unit})
 
     def __init__(
         self,
@@ -4451,6 +4460,8 @@ class BacktestAccount(AccountInterface, OptionsAccountInterface):
         if cost <= cash + 1e-6:
             return True  # affordable at full size -> no cap
         affordable = int(cash // per_contract) if cash > 0 else 0
+        if self.shared_by_experts:
+            self._note_fill_cut(order, qty, max(affordable, 0), "contracts")
         if affordable < 1:
             logger.error(
                 "BACKTEST option cash-secured: LONG %s %g @ %.4f (cost $%.2f) exceeds cash "
@@ -4615,6 +4626,8 @@ class BacktestAccount(AccountInterface, OptionsAccountInterface):
         if per_structure_cost > 0:
             affordable = int(fill_cash // per_structure_cost) if fill_cash > 0 else 0
             if affordable < structures:
+                if self.shared_by_experts:
+                    self._note_fill_cut(parent, structures, max(affordable, 0), "structures")
                 if affordable < 1:
                     # Not even one structure affordable -> the combo does NOT open this bar. Cancel
                     # the parent + legs so it isn't retried forever (mirrors the equity guard).
@@ -8108,6 +8121,8 @@ class BacktestAccount(AccountInterface, OptionsAccountInterface):
             cur = self._positions.get(order.symbol)
             if (cur.qty if cur else 0.0) >= 0 and signed * fill_px + commission > self._cash + 1e-6:
                 affordable = int((self._cash - commission) / fill_px)
+                if self.shared_by_experts:
+                    self._note_fill_cut(order, qty, max(0, affordable), "shares")
                 logger.error(
                     "BACKTEST cash-secured safeguard TRIPPED on %s: BUY %g @ %.4f "
                     "(cost $%.2f + $%.2f commission = $%.2f) exceeds cash $%.2f -> clamping to "
