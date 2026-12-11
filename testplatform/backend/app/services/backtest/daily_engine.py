@@ -785,6 +785,13 @@ class DailyBacktestEngine:
         self._current_clamp: Optional[Dict[str, Any]] = None
         _multi = config.get("multi_expert")      # optional block (absent = single-expert run)
         if _multi is not None and len(_multi["members"]) > 1:
+            # The screener gate and its guard are PER MEMBER here (``_MemberRuntime``); a run-level copy would be
+            # silently ignored by every member, so it refuses.
+            stray = [k for k in ("screener_runtime", "screener_universe_guard", "screener_static_universe")
+                     if k in config and config[k] is not None]
+            if stray:
+                raise ValueError(f"multi-expert run with {len(_multi['members'])} members carries run-level {stray}; "
+                                 f"on such a run they belong in each member's member_config")
             self._members = {int(b["instance_id"]): _MemberRuntime.build(b, price_source, config)
                              for b in _multi["members"]}
             self.capital_samples = {iid: [] for iid in self._members}
@@ -1086,6 +1093,11 @@ class DailyBacktestEngine:
                 if entry_ok or manage_ok:
                     if universe is None:
                         universe, entry_universe = self._bar_universes(as_of_dt)
+                    # A >1-member run: THIS member's gate and guard, on every bar it runs a pass (entry OR manage) and
+                    # for every expert type -- exactly the bars and experts on which a single-expert run evaluates
+                    # its run-level gate in ``_bar_universes``. Only a classic member's entry pass reads the result.
+                    member_universe = (entry_universe if self._members is None
+                                       else self._member_entry_universe(expert_id, universe, as_of_dt))
                 if entry_ok:
                     analyzed_entry_days.add(_day_key)
                     if self.price.is_intraday:
@@ -1123,8 +1135,6 @@ class DailyBacktestEngine:
                     # _run_expert_bar now self-sizes + submits equity entries via the temp-list flow
                     # (_size_and_submit_candidates) — only funded orders are persisted + submitted, so
                     # there is no separate _size_and_submit DB pass over qty=0 rows here anymore.
-                    member_universe = (entry_universe if self._members is None
-                                       else self._member_entry_universe(expert_id, universe, as_of_dt))
                     self._run_expert_bar(
                         expert, expert_id, settings, ruleset_id, member_universe, as_of_dt
                     )

@@ -31,7 +31,8 @@ def bar_rows(days, closes):
 
 
 def build(members: List[Dict[str, Any]], bars: Dict[str, list], *, start: datetime, end: datetime,
-          account_id: int, shared_book: bool, multi_block: bool, sort_by_priority: bool = False):
+          account_id: int, shared_book: bool, multi_block: bool, sort_by_priority: bool = False,
+          extra_config: Dict[str, Any] = None):
     from app.services.backtest.backtest_account import BacktestAccount
     from app.services.backtest.backtest_db import (backtest_trading_db, seed_account_definition,
                                                    seed_expert_instance)
@@ -88,6 +89,7 @@ def build(members: List[Dict[str, Any]], bars: Dict[str, list], *, start: dateti
              "priority": m["priority"], "virtual_equity_pct": m["pct"],
              "overalloc_min_res_pct": m["reserve"], "member_config": dict(m.get("member_config", {}))}
             for m in members]}
+    config.update(extra_config or {})
     engine = DailyBacktestEngine(account=account, experts=[e for _m, e in experts], price_source=ps,
                                  config=config, indicator_provider=NoAtrIndicatorProvider())
     return engine, account, ps, ctx

@@ -1331,7 +1331,6 @@ def run_daily_backtest(
             _su_rec = engine.screener_universe_record()
             if _su_rec is not None:
                 results["screener_universe"] = _su_rec
-            _sr = config.get("screener_runtime") or {}
             if getattr(engine, "_screen_gate", None) is not None:
                 engine._screen_gate.assert_complete()                  # job-fatal: a selectable name without bars
                 _gd = engine._screen_gate.diagnostics()
@@ -1343,12 +1342,9 @@ def run_daily_backtest(
                 # level carries no screener_runtime there).
                 for _mg in engine.member_screen_gates():
                     _mg.assert_complete()
-            if _sr.get("criteria_version"):
-                # WHICH definition and WHICH data this run was gated by
-                results["screener_gate"] = {"criteria_version": _sr["criteria_version"],
-                                            "panel_fingerprint": _sr.get("panel_fingerprint"), "behaviour": "post-fix",
-                                            **(engine._screen_gate.diagnostics()
-                                               if getattr(engine, "_screen_gate", None) is not None else {})}
+            _sg_rec = screener_gate_results(engine, config)
+            if _sg_rec is not None:
+                results["screener_gate"] = _sg_rec
             results.update(_car_trade_thresholds_for_experts(config))
             if basis_report is not None:
                 # Recorded on the result: what was judged, and every symbol that could NOT be (never ok).
@@ -1362,6 +1358,25 @@ def run_daily_backtest(
             set_backtest_ohlcv_override(None)
             set_backtest_history_source(None)
             clear_backtest_market_conditions()
+
+
+def screener_gate_results(engine: Any, config: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """``results["screener_gate"]``: WHICH definition and WHICH data the run was gated by, or None without a panel
+    gate. A >1-member run (``engine._members``) records each panel-gated member apart, keyed by its instance id
+    (``{"members": {id: {"label", ...}}}``); the run level carries no screener_runtime there."""
+    members = getattr(engine, "_members", None)
+    if members is not None:
+        per = {str(iid): {"label": m.label, "criteria_version": m.screener_runtime["criteria_version"],
+                          "panel_fingerprint": m.screener_runtime.get("panel_fingerprint"), "behaviour": "post-fix",
+                          **(m.screen_gate.diagnostics() if m.screen_gate is not None else {})}
+               for iid, m in members.items() if m.screener_runtime and m.screener_runtime.get("criteria_version")}
+        return {"members": per} if per else None
+    _sr = config.get("screener_runtime") or {}
+    if not _sr.get("criteria_version"):
+        return None
+    return {"criteria_version": _sr["criteria_version"], "panel_fingerprint": _sr.get("panel_fingerprint"),
+            "behaviour": "post-fix",
+            **(engine._screen_gate.diagnostics() if getattr(engine, "_screen_gate", None) is not None else {})}
 
 
 def _decision_time_record(engine, config: Dict[str, Any]) -> Optional[Dict[str, Any]]:

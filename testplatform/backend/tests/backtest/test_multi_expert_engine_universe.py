@@ -208,3 +208,100 @@ def test_member_panel_gates_are_listed_for_the_end_of_run_check():
     assert engine.member_screen_gates() == [sentinel]
     engine._members = None
     assert engine.member_screen_gates() == []
+
+
+# --------------------------------------------------------------------- review findings (bypass/basket, manage bars)
+class _BypassRecorder(_Recorder):
+    bypasses_classic_rm = True
+
+
+class _BasketRecorder(_Recorder):
+    analyzes_as_basket = True
+
+
+@pytest.fixture
+def dated_gate(monkeypatch):
+    """Like ``fake_gate`` but records (runtime name, bar date) per call, and stubs the bypass/basket passes (the gate
+    is under test, not their trading)."""
+    from app.services.backtest import daily_engine as E
+    calls = []
+
+    def fake(runtime, as_of_dt, cache, *, intraday, gate=None, wheel=None):
+        if not runtime:
+            return None
+        calls.append((runtime["name"], as_of_dt.date()))
+        return runtime["allowed"]
+    monkeypatch.setattr(E, "_screened_symbols_for_bar", fake)
+    monkeypatch.setattr(E.DailyBacktestEngine, "_run_bypass_expert_bar", lambda *a, **k: None)
+    monkeypatch.setattr(E.DailyBacktestEngine, "_run_basket_expert_bar", lambda *a, **k: None)
+    return calls
+
+
+@pytest.mark.parametrize("kind", ["bypass", "basket"])
+def test_a_bypass_or_basket_member_counts_its_own_gate_and_guard(dated_gate, kind):
+    """Single-expert evaluates the gate (and counts its guard) for EVERY expert type; a >1-member run does the same
+    per member, so a bypass/basket member's guard is never silently inert."""
+    factory = (lambda i, ps: _BypassRecorder(i, ps)) if kind == "bypass" else (lambda i, ps: _BasketRecorder(i, ps))
+    a = {**_member(481, "A", ["SYN"], {"screener_runtime": {"name": "a", "allowed": ["SYN", "ZZZ"]},
+                                       "screener_universe_guard": "refuse"}),
+         "factory": factory, "bypass": kind == "bypass"}
+    b = _member(482, "B", ["ALT"])
+    engine, _asked = _run([a, b], multi_block=True, account_id=481 if kind == "bypass" else 491)
+    assert {name for name, _d in dated_gate} == {"a"}
+    assert {d for _n, d in dated_gate} == set(DAYS)
+    rec = engine.screener_universe_record()["members"]["481"]
+    assert (rec["decisions"], rec["outside_static_universe"]) == (1, 1)
+    from app.services.backtest.daily_engine import ScreenerUniverseRefusal
+    with pytest.raises(ScreenerUniverseRefusal, match=r"member A \(instance 481\)"):
+        engine.refuse_if_screener_universe_outside()
+
+
+def test_a_member_gate_is_evaluated_on_manage_only_bars(dated_gate):
+    """Entry on Tuesdays only, management every bar: single-expert evaluates the gate on every bar that runs a pass
+    (entry OR manage); so does each member."""
+    a = {**_member(501, "A", ["SYN"], {"screener_runtime": {"name": "a", "allowed": ["SYN"]}}),
+         "settings": {"execution_schedule_enter_market": (
+             {"days": {d: d == "tuesday" for d in ("monday", "tuesday", "wednesday", "thursday", "friday",
+                                                   "saturday", "sunday")}}, "json"),
+             "execution_schedule_open_positions": (
+                 {"days": {d: True for d in ("monday", "tuesday", "wednesday", "thursday", "friday",
+                                             "saturday", "sunday")}}, "json")}}
+    b = _member(502, "B", ["ALT"])
+    engine, asked = _run([a, b], multi_block=True, account_id=501)
+    assert {d for _n, d in dated_gate} == set(DAYS)
+    assert asked[501] == {"SYN"}
+
+
+@pytest.mark.parametrize("key,value", [("screener_runtime", {"name": "run", "allowed": ["SYN"]}),
+                                       ("screener_universe_guard", "refuse")])
+def test_a_stray_run_level_screener_key_refuses_on_a_multi_member_run(key, value):
+    """Per-member on a >1-member run: a run-level copy would be silently ignored, so it refuses."""
+    with pytest.raises(ValueError, match=key):
+        H.build([_member(511, "A", ["SYN"]), _member(512, "B", ["ALT"])], {s: BARS[s] for s in ("SYN", "ALT")},
+                start=START, end=END, account_id=511, shared_book=True, multi_block=True,
+                extra_config={key: value})
+
+
+def test_screener_gate_results_are_per_member_on_a_multi_member_run():
+    from app.services.backtest.daily_backtest_handler import screener_gate_results
+    from app.services.backtest.daily_engine import _MemberRuntime
+
+    class _Gate:
+        def diagnostics(self):
+            return {"no_price_candidate_decisions": 2}
+
+    class _Engine:
+        _screen_gate = None
+        _members = {7: _MemberRuntime(7, "A", frozenset({"SYN"}),
+                                      {"criteria_version": "live-daily-v2", "panel_fingerprint": "fp"}, _Gate()),
+                    8: _MemberRuntime(8, "B", frozenset({"ALT"}), None)}
+    rec = screener_gate_results(_Engine(), {"multi_expert": {"members": [{}, {}]}})
+    assert rec == {"members": {"7": {"label": "A", "criteria_version": "live-daily-v2", "panel_fingerprint": "fp",
+                                     "behaviour": "post-fix", "no_price_candidate_decisions": 2}}}
+
+    class _Single:
+        _screen_gate = _Gate()
+        _members = None
+    assert screener_gate_results(_Single(), {"screener_runtime": {"criteria_version": "v", "panel_fingerprint": "f"}}) \
+        == {"criteria_version": "v", "panel_fingerprint": "f", "behaviour": "post-fix", "no_price_candidate_decisions": 2}
+    assert screener_gate_results(_Single(), {}) is None

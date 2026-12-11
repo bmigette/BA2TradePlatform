@@ -231,3 +231,24 @@ def test_a_stored_row_member_runs_on_its_own_schedule_in_its_settings(tmp_path, 
     assert row_expert.settings["execution_schedule_open_positions"] == manage
     assert row_expert.settings["allow_automated_trade_opening"] is True        # the stored row's forced gates
     assert built[2][0].settings["execution_schedule_enter_market"] is None     # the live member: its own (none)
+
+
+def test_a_stored_factorranker_member_seeds_its_own_universe_not_the_union(run_db):
+    """Task 11 review: a bypass member resolves its universe from its seeded ``enabled_instruments`` setting, so on a
+    >1-member run it must be the member's OWN symbols (the run level carries the union)."""
+    from app.services.backtest.daily_backtest_handler import _build_member_experts
+    from app.services.backtest.multi_expert import ResolvedMember, build_run_config, parse_spec
+    from tests.backtest.test_multi_expert_resolver_row import _cfg
+    from tests.backtest.test_multi_expert_spec import _spec
+    spec = parse_spec(_spec())
+    a = _cfg()
+    b = _cfg(enabled_instruments=["NVDA"], experts=[{"class": "FactorRanker", "settings": {}}])
+    members = []
+    for m, c in zip(spec.members, (a, b)):
+        c["account_settings"] = {k: v for k, v in c["account_settings"].items() if k != "equity_cap"}
+        members.append(ResolvedMember(spec=m, class_name=c["experts"][0]["class"], config=c,
+                                      symbols=tuple(c["enabled_instruments"]), uses_options=False))
+    cfg = build_run_config(spec, members, backtest_id=1)
+    assert cfg["enabled_instruments"] == ["AAPL", "MSFT", "NVDA"]
+    built = {iid: e for e, iid, _s, _r in _build_member_experts(cfg, run_db, 1)}
+    assert set(built[2].settings["enabled_instruments"]) == {"NVDA"}
