@@ -1086,6 +1086,10 @@ def run_daily_backtest(
         # this particular config arrived in.
         **normalize_market_condition_keys(config),
     }
+    if "multi_expert" in config:   # optional block: a multi-expert run only
+        # The run's OWN copy: seeding a live member appends its rule-import notes to its block
+        # (_build_live_member_expert), which must never reach the caller's config.
+        config["multi_expert"] = copy.deepcopy(config["multi_expert"])
 
     # Free the PREVIOUS run's OHLCV memo if this run's working set (universe + window + interval)
     # differs. The memo is kept across one job's GA population (the big perf win) but the pool
@@ -1823,8 +1827,10 @@ def _build_live_member_expert(block: Dict[str, Any], resolver: Any,
         if body is None:
             return None
         rid, warnings = RulesImporter.import_ruleset({"ruleset": copy.deepcopy(body)})
-        for w in warnings:
-            logger.info(f"multi-expert live member {iid} ({name}) {slot} ruleset: {w}")
+        for w in warnings:      # e.g. a rule name another member's import already took: renamed or reused
+            note = (f"{block['label']} (live instance {live['instance_id']}): {slot} ruleset import: {w}")
+            logger.warning(f"multi-expert {note}")
+            block["notes"].append(note)          # the run's own copy of the block (run_daily_backtest)
         return rid
 
     enter_id = imported(live["enter_ruleset"], "enter")

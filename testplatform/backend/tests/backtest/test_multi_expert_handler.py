@@ -282,3 +282,21 @@ def test_a_stored_factorranker_member_seeds_its_own_universe_not_the_union(run_d
     assert cfg["enabled_instruments"] == ["AAPL", "MSFT", "NVDA"]
     built = {iid: e for e, iid, _s, _r in _build_member_experts(cfg, run_db, 1)}
     assert set(built[2].settings["enabled_instruments"]) == {"NVDA"}
+
+
+def test_a_live_members_rule_import_warnings_reach_its_notes(tmp_path, run_db):
+    """``RulesImporter`` warns when a rule name is already taken in the run's DB (renamed or reused): the live member's
+    notes say so (it was logged at INFO only)."""
+    from ba2_common.core.db import add_instance
+    from ba2_common.core.models import EventAction
+    from ba2_common.core.types import ExpertEventRuleType
+    from app.services.backtest.daily_backtest_handler import _build_member_experts
+    from app.services.backtest.multi_expert import member_results
+    cfg = _live_and_row_config(tmp_path, per_symbol={"AAPL": {}})
+    add_instance(EventAction(name="first", type=ExpertEventRuleType.TRADING_RECOMMENDATION_RULE, subtype=None,
+                             triggers={}, actions={}, extra_parameters={}))     # another content under the name
+    _build_member_experts(cfg, run_db, 1)
+    notes = member_results(cfg)["members"][1]["notes"]
+    hits = [n for n in notes if "enter ruleset import" in n]
+    assert hits == ["wheel (live instance 5): enter ruleset import: Rule 'first' exists with DIFFERENT content; "
+                    "imported as 'first-1'"]
