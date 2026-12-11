@@ -281,6 +281,7 @@ installer's default `~/ba2-venvs/test`.
 | `cache-usage`, `cache-clear` | inspect or clear the cache |
 | `runs list/save/delete/clear-unsaved/prune/stats`, `report` | manage tracked runs; write an HTML summary |
 | `replay ...` | replay a recorded live-session bundle offline (inventory, experts, gather, historical, warm-plan, warm) |
+| `multi-expert run --spec --out` | replay several experts on ONE shared account and write a JSON report ([docs/MULTI-EXPERT-BACKTEST.md](../docs/MULTI-EXPERT-BACKTEST.md)) |
 
 **`ba2cli.py`** is a thin HTTP client for the REST API, used for scripting and LLM agents.
 Its global options are `--host <server> --port 8000 [--token $BA2_ADMIN_TOKEN] [--human]`. It

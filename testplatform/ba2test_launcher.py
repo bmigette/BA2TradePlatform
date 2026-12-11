@@ -1015,6 +1015,33 @@ _METRIC_COL = {
 }
 
 
+def _cmd_multi_expert(args) -> int:
+    """``multi-expert run``: resolve the members, run the shared account and each member alone, write the report.
+
+    A refused spec (``MultiExpertRefused``) exits 2 and writes no report; any other error propagates."""
+    from app.models.database import SessionLocal
+    from app.services.backtest import multi_expert as M
+
+    with open(_caller_path(args.spec), encoding="utf-8") as f:
+        raw = json.load(f)
+    out = _caller_path(args.out)
+    db = SessionLocal()
+    try:
+        report = M.run_multi_expert(raw, db=db)
+    except M.MultiExpertRefused as e:
+        print(f"ba2-test multi-expert: REFUSED: {e}", file=sys.stderr)
+        return 2
+    finally:
+        db.close()
+    with open(out, "w", encoding="utf-8") as f:
+        json.dump(report, f, indent=1, default=str)
+    c = report["combined"]
+    # c.get: display only (a report always carries these keys; the CLI test's stub does not).
+    print(f"combined: total_return {c['total_return']}%  max_drawdown {c.get('max_drawdown')}%  "
+          f"CAR {c.get('annualized_return')}%  -> {out}")
+    return 0
+
+
 def _cmd_report(args) -> int:
     """Write an HTML summary of tracked backtests: per-expert best performer + counts,
     overall leaderboard, and per-optimization-job stats."""
@@ -14002,6 +14029,15 @@ def main(argv: "list | None" = None) -> int:
                          "is pushed; the other source's history folder is neither copied nor "
                          "pruned.")
 
+    # multi-expert: several experts trade ONE shared backtest account (docs/MULTI-EXPERT-BACKTEST.md).
+    me = sub.add_parser("multi-expert",
+                        help="Replay several experts on ONE shared account "
+                             "(docs/plans/2026-12-10-multi-expert-backtest-design.md).")
+    mesub = me.add_subparsers(dest="multi_expert_cmd", required=True)
+    mer = mesub.add_parser("run", help="Run a multi-expert spec and write the report JSON.")
+    mer.add_argument("--spec", required=True, help="the run spec (JSON)")
+    mer.add_argument("--out", required=True, help="where to write the report (JSON)")
+
     # Split out the backtest passthrough before full parsing.
     if argv and argv[0] == "backtest":
         return _cmd_backtest(argv[1:])
@@ -14027,6 +14063,7 @@ def main(argv: "list | None" = None) -> int:
         "ml-grid": lambda: _cmd_ml_grid(args),
         "ml-features": lambda: _cmd_ml_features(args),
         "sync-cache": lambda: _cmd_sync_cache(args),
+        "multi-expert": lambda: _cmd_multi_expert(args),
     }[args.cmd]()
 
 

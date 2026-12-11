@@ -19,6 +19,7 @@ at that date and are not kept up to date afterwards: check the code before relyi
 ## Reference
 
 - [FACTORRANKER_EXPERT.md](FACTORRANKER_EXPERT.md) — the FactorRanker expert: factors, universe, self-executing rebalance
+- [MULTI-EXPERT-BACKTEST.md](MULTI-EXPERT-BACKTEST.md) — `ba2-test multi-expert run`: several experts on one shared backtest account; spec, refusals, report caveats
 - [WASHTRADE-LOCK.md](WASHTRADE-LOCK.md) — wash-trade locking decision record; read before changing the wash-trade path
 - [IBKR-SETUP.md](IBKR-SETUP.md) — Interactive Brokers: IB Gateway paper setup, account settings, what works and what the IBKR API cannot do; design and every unverified assumption in [plans/2026-10-03-ibkr-support-design.md](plans/2026-10-03-ibkr-support-design.md)
 - [features/expert_priority.md](features/expert_priority.md) — scheduled expert priority (ordering of experts that fire at the same instant)
