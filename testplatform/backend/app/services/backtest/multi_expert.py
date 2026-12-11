@@ -5,16 +5,21 @@ Every behaviour this adds to the engine/account is gated on MORE THAN ONE member
 from __future__ import annotations
 
 import copy
+import logging
 import math
 import os
+import re
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import date
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 from ba2_common.core.estimates_source import ESTIMATES_SOURCE_KEY
 from ba2_common.core.ohlcv_history import OHLCV_HISTORY_SOURCE_KEY
 
 from app.services.backtest.rerun_handler import rebuild_config_for_backtest
+
+logger = logging.getLogger(__name__)
 
 
 class MultiExpertRefused(ValueError):
@@ -256,21 +261,129 @@ def resolve_backtest_member(spec: MultiExpertSpec, member: MemberSpec, bt: Any, 
 # Live members (plan Task 8): one ExpertInstance read READ-ONLY from a trade DB file, with its CURRENT settings.
 # ---------------------------------------------------------------------------------------------------------------------
 
+def _ro_uri(path: "Path") -> str:
+    from urllib.parse import quote
+    return f"file:{quote(path.as_posix(), safe='/:')}?mode=ro"
+
+
 def _read_only_engine(src: "Path") -> Any:
     """A SQLAlchemy engine over ``src`` that cannot write: the SQLite URI ``mode=ro`` (the file is opened read-only by
     the OS call, and a missing file is an error, never created) plus ``PRAGMA query_only`` on every connection. No
-    ``create_all``, no migration, no pool that outlives ``dispose()``."""
+    ``create_all``, no migration, no pool that outlives ``dispose()``. Used on the SNAPSHOT copy (``_live_snapshot``),
+    never on a live trade DB."""
     import sqlite3
-    from urllib.parse import quote
     from sqlalchemy import create_engine
     from sqlalchemy.pool import NullPool
-    uri = f"file:{quote(src.as_posix(), safe='/:')}?mode=ro"
+    uri = _ro_uri(src)
 
     def connect() -> sqlite3.Connection:
         con = sqlite3.connect(uri, uri=True, check_same_thread=False)
         con.execute("PRAGMA query_only = ON")
         return con
     return create_engine("sqlite://", creator=connect, poolclass=NullPool)
+
+
+#: Raw-copy attempts before a snapshot of a DB that keeps changing under the copy is refused.
+_SNAPSHOT_ATTEMPTS = 5
+
+
+def _sibling(src: "Path", suffix: str) -> "Path":
+    return src.with_name(src.name + suffix)
+
+
+def _files_state(src: "Path") -> Tuple[Optional[Tuple[int, int]], ...]:
+    """(size, mtime_ns) of the DB file and its -wal / -shm / -journal siblings; None for an absent one."""
+    out = []
+    for suffix in ("", "-wal", "-shm", "-journal"):
+        try:
+            st = _sibling(src, suffix).stat()
+        except FileNotFoundError:
+            out.append(None)
+        else:
+            out.append((st.st_size, st.st_mtime_ns))
+    return tuple(out)
+
+
+def _snapshot_into(src: "Path", dst: "Path", where: str) -> None:
+    """Write a consistent copy of ``src``'s COMMITTED state to ``dst`` without the source directory gaining or losing a
+    file (live trade DBs run in WAL mode and are open by a running app).
+
+    * A -wal AND a -shm exist (an app has the DB open): the SQLite ONLINE BACKUP API from a ``mode=ro`` +
+      ``query_only`` source connection, in ONE step (``pages=-1``). One step is one read transaction: a WAL reader sees
+      one committed snapshot (committed WAL frames included, an open transaction never) and does not block the writer.
+      The ro connection uses the existing -wal/-shm and creates nothing. A raw file copy is NOT used here: a checkpoint
+      (and the WAL restart after it) between copying the main file and the -wal yields a main/-wal pair from two
+      different moments, which is corruption, not a snapshot.
+    * Otherwise (no live WAL connection, e.g. a cleanly closed app): a ``mode=ro`` open would CREATE -wal/-shm next to
+      a WAL-mode file (measured, SQLite 3.49), so the main file (and any leftover -wal / -journal, which SQLite replays
+      or rolls back in the copy) is copied RAW, and the copy is kept only if no source file changed during it (size +
+      mtime of every sibling equal before and after); else retried. A -shm is never copied: it is derived from the
+      -wal and is rebuilt in the copy.
+    The copy is then switched to journal_mode=DELETE so the read-only reader needs no -wal/-shm of its own."""
+    import shutil
+    import sqlite3
+    for _attempt in range(_SNAPSHOT_ATTEMPTS):
+        before = _files_state(src)
+        if before[0] is None:
+            raise MultiExpertRefused(f"{where}: no such trade DB file")
+        if before[1] is not None and before[2] is not None:
+            try:
+                source = sqlite3.connect(_ro_uri(src), uri=True, timeout=30)
+                try:
+                    source.execute("PRAGMA query_only = ON")
+                    target = sqlite3.connect(dst)
+                    try:
+                        source.backup(target, pages=-1)
+                        target.execute("PRAGMA journal_mode = DELETE")
+                    finally:
+                        target.close()
+                finally:
+                    source.close()
+            except sqlite3.Error as e:
+                raise MultiExpertRefused(f"{where}: cannot snapshot the open trade DB ({type(e).__name__}: {e})") from e
+            return
+        for suffix in ("", "-wal", "-journal"):
+            if _sibling(src, suffix).exists():
+                try:
+                    shutil.copyfile(_sibling(src, suffix), _sibling(dst, suffix))
+                except FileNotFoundError:       # a sibling vanished mid-copy: the state check below retries
+                    pass
+        if _files_state(src) == before:
+            try:
+                con = sqlite3.connect(dst)
+                try:
+                    con.execute("PRAGMA journal_mode = DELETE")     # replays a copied -wal / hot journal into dst
+                finally:
+                    con.close()
+            except sqlite3.Error as e:
+                raise MultiExpertRefused(f"{where}: the trade DB copy cannot be opened ({type(e).__name__}: {e})") from e
+            return
+        for suffix in ("", "-wal", "-journal"):         # changed under the copy: start again from nothing
+            _sibling(dst, suffix).unlink(missing_ok=True)
+    raise MultiExpertRefused(f"{where}: the trade DB kept changing during {_SNAPSHOT_ATTEMPTS} copy attempts; "
+                             f"no consistent snapshot")
+
+
+@contextmanager
+def _live_snapshot(src: "Path", where: str) -> Iterator[Any]:
+    """A read-only engine over a consistent temp COPY of the trade DB ``src`` (``_snapshot_into``); the temp dir is
+    removed afterwards, refusal or not. The live DB and its directory are only ever read."""
+    import shutil
+    import tempfile
+    from pathlib import Path
+    tmp = Path(tempfile.mkdtemp(prefix="ba2-live-snapshot-"))
+    try:
+        copy_path = tmp / "snapshot.sqlite"
+        _snapshot_into(src, copy_path, where)
+        engine = _read_only_engine(copy_path)
+        try:
+            yield engine
+        finally:
+            engine.dispose()
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+        if tmp.exists():
+            logger.warning("multi_expert: could not remove the live-DB snapshot dir %s", tmp)
 
 
 def _refuse_unreadable_rows(rows: List[Any], definitions: Dict[str, Any], where: str) -> None:
@@ -335,6 +448,11 @@ def _body_names_option(body: Optional[Dict[str, Any]]) -> bool:
     return False
 
 
+#: A setting KEY that names a credential. Such rows are dropped from a live member, never copied: no backtestable
+#: expert defines one (credentials are app settings, e.g. ``finnhub_api_key``), so dropping cannot change a decision.
+_CREDENTIAL_KEY = re.compile(r"api_key|apikey|token|secret|password|passwd|credential", re.IGNORECASE)
+
+
 def read_live_instance(db_path: str, instance_id: int) -> Dict[str, Any]:
     """One live ExpertInstance, its RAW setting rows and its rule bodies, read READ-ONLY from a trade DB file.
 
@@ -357,8 +475,7 @@ def read_live_instance(db_path: str, instance_id: int) -> Dict[str, Any]:
     if not src.is_file():
         raise MultiExpertRefused(f"{where}: no such trade DB file")
     notes: List[str] = []
-    engine = _read_only_engine(src)
-    try:
+    with _live_snapshot(src, where) as engine:
         with Session(engine) as s:
             inst = s.get(ExpertInstance, instance_id)
             if inst is None:
@@ -370,6 +487,10 @@ def read_live_instance(db_path: str, instance_id: int) -> Dict[str, Any]:
             definitions = cls.get_merged_settings_definitions()
             rows = s.exec(select(ExpertSetting).where(ExpertSetting.instance_id == instance_id)
                           .order_by(ExpertSetting.id)).all()
+            dropped = [r.key for r in rows if _CREDENTIAL_KEY.search(r.key)]
+            if dropped:      # names only: a value never reaches the record, the config or a note
+                rows = [r for r in rows if not _CREDENTIAL_KEY.search(r.key)]
+                notes.append(f"{where}: dropped {len(dropped)} credential-like setting(s): {', '.join(dropped)}")
             raw_rows = copy.deepcopy([{"key": r.key, "value_str": r.value_str, "value_json": r.value_json,
                                        "value_float": r.value_float} for r in rows])
             _refuse_unreadable_rows(rows, definitions, where)
@@ -407,8 +528,6 @@ def read_live_instance(db_path: str, instance_id: int) -> Dict[str, Any]:
                       "live_virtual_equity_pct": float(inst.virtual_equity_pct),
                       "setting_rows": raw_rows, "enter_ruleset": enter,
                       "open_positions_ruleset": body(inst.open_positions_ruleset_id, "open-positions")}
-    finally:
-        engine.dispose()
     if bypass:
         source = _bypass_universe_source(cls, decoded, instance_id)
         if source == "screener":

@@ -49,6 +49,19 @@ RUNS = {"earnings_drift_handler": _earnings_drift_results,
         "factorranker_trial": _factorranker_results}
 
 
+@pytest.fixture(autouse=True)
+def _seams_wired_outside_the_fixture_providers():
+    """Wire the process-wide backtest seams BEFORE any hermetic block, as the other backtest tests do.
+
+    ``wire_backtest_seams`` wires once per process, and its TradeConditions resolver binds ``ba2_providers.get_provider``
+    at wiring time. Wired first INSIDE ``hermetic_providers()``, it would bind the FIXTURE provider for the rest of the
+    process (the hermetic block restores the module attribute, not that binding), and a later test would read fixture
+    OHLCV through the real resolver (test_seam_wiring did). The hermetic blocks restore everything they patch."""
+    from app.services.backtest.seam_wiring import wire_backtest_seams
+    wire_backtest_seams()
+    yield
+
+
 @pytest.mark.parametrize("name", sorted(RUNS))
 def test_single_expert_run_matches_the_pre_change_baseline(name):
     fp = results_fingerprint(RUNS[name]())

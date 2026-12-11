@@ -1409,6 +1409,25 @@ Add a test that `resolve_live_member` produces those symbols and that an option 
 
 ---
 
+## Task 8b: Live read from a snapshot; credentials dropped; golden-guard seam leak (review findings, DONE)
+
+- **WAL-safe read.** A `mode=ro` open of a cleanly closed WAL DB CREATES `-wal`/`-shm` next to it (measured, SQLite
+  3.49). `read_live_instance` now reads a temp copy (`_live_snapshot`, removed afterwards, refusal or not). When a
+  `-wal` AND `-shm` exist (an app has the DB open) the copy is the online backup API from a `mode=ro` + `query_only`
+  source in ONE step (one read transaction = one committed snapshot; creates nothing). Otherwise the main file (plus a
+  leftover `-wal`/`-journal`) is copied raw and kept only if every sibling's size + mtime is unchanged across the copy
+  (5 attempts, then refused). A raw copy of an OPEN WAL DB is never used: a checkpoint between the main-file and
+  `-wal` copies gives a pair from two moments. `-shm` is never copied (rebuilt from the `-wal`).
+- **Credentials.** Setting rows whose key matches `api_key|apikey|token|secret|password|passwd|credential`
+  (case-insensitive) are dropped before decoding, with a note naming the keys (never values). No backtestable expert
+  defines such a key (credentials are app settings).
+- **Test pollution.** `wire_backtest_seams` wires once per process and binds `ba2_providers.get_provider` at wiring time;
+  the golden guard wired first inside `hermetic_providers()`, leaving the fixture OHLCV provider in the process-wide
+  resolver. The guard now wires the seams before any hermetic block (autouse fixture), as the other backtest tests do.
+  Golden unchanged.
+
+---
+
 ## Task 9: Run-config builder (key classes, data-source refusals, one-member passthrough)
 
 **Files:**

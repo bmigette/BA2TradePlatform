@@ -243,3 +243,113 @@ def test_the_resolver_engine_cannot_write(tmp_path):
     finally:
         eng.dispose()
     assert _digest(db) == before
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# Task 8b: the read goes through a temp SNAPSHOT (live DBs run in WAL mode and are open), and credentials never travel.
+# ---------------------------------------------------------------------------------------------------------------------
+
+def _listing(directory):
+    """Names + sizes of every file, plus the main file's mtime: what the read must never change."""
+    out = sorted((p.name, p.stat().st_size) for p in directory.iterdir())
+    return out, (directory / "live.sqlite").stat().st_mtime_ns
+
+
+@pytest.fixture
+def snapshot_tmp(tmp_path, monkeypatch):
+    """Route tempfile.mkdtemp into a watched dir so a test can prove the snapshot dir is removed afterwards."""
+    import tempfile
+    root = tmp_path / "snapshots"
+    root.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(root))
+    return root
+
+
+def test_an_open_wal_db_is_read_from_a_snapshot_of_its_committed_state(tmp_path, snapshot_tmp):
+    import sqlite3
+
+    from app.services.backtest.multi_expert import read_live_instance
+    db = _live_db(tmp_path / "live")
+    writer = sqlite3.connect(db)                    # the running app: WAL mode, frames never checkpointed
+    try:
+        assert writer.execute("PRAGMA journal_mode=WAL").fetchone()[0] == "wal"
+        writer.execute("PRAGMA wal_autocheckpoint=0")
+        writer.execute("UPDATE expertinstance SET priority = 7 WHERE id = 5")
+        writer.commit()                             # committed, but only in the -wal file
+        writer.execute("UPDATE expertinstance SET priority = 9 WHERE id = 5")   # open, uncommitted transaction
+        assert (tmp_path / "live" / "live.sqlite-wal").stat().st_size > 0
+        assert (tmp_path / "live" / "live.sqlite-shm").exists()          # the online-backup path, not the raw copy
+        before = _listing(tmp_path / "live")
+        rec = read_live_instance(db, 5)
+        assert _listing(tmp_path / "live") == before                      # no file gained, lost or grown
+    finally:
+        writer.rollback()
+        writer.close()
+    assert rec["live_priority"] == 7                # the committed WAL frame, never the open transaction
+    assert list(snapshot_tmp.iterdir()) == []       # the snapshot dir is gone
+
+
+def test_a_closed_wal_db_gains_no_wal_or_shm_files(tmp_path, snapshot_tmp):
+    """A cleanly closed WAL DB has no -wal/-shm; a mode=ro open would CREATE both next to it (SQLite 3.49)."""
+    import sqlite3
+
+    from app.services.backtest.multi_expert import read_live_instance
+    db = _live_db(tmp_path / "live")
+    con = sqlite3.connect(db)
+    assert con.execute("PRAGMA journal_mode=WAL").fetchone()[0] == "wal"
+    con.execute("UPDATE expertinstance SET priority = 6 WHERE id = 5")
+    con.commit()
+    con.close()
+    before = _listing(tmp_path / "live")
+    assert [name for name, _ in before[0]] == ["live.sqlite"]
+    rec = read_live_instance(db, 5)
+    assert _listing(tmp_path / "live") == before
+    assert rec["live_priority"] == 6
+    assert list(snapshot_tmp.iterdir()) == []
+
+
+def test_a_refusal_inside_the_read_still_removes_the_snapshot(tmp_path, snapshot_tmp):
+    from app.services.backtest.multi_expert import MultiExpertRefused, read_live_instance
+    with pytest.raises(MultiExpertRefused, match="instance 6"):
+        read_live_instance(_live_db(tmp_path / "live"), 6)
+    assert list(snapshot_tmp.iterdir()) == []
+
+
+def test_a_missing_db_is_refused_before_any_snapshot(tmp_path, snapshot_tmp):
+    from app.services.backtest.multi_expert import MultiExpertRefused, read_live_instance
+    with pytest.raises(MultiExpertRefused, match="no such trade DB"):
+        read_live_instance(str(tmp_path / "nope.sqlite"), 5)
+    assert list(snapshot_tmp.iterdir()) == []
+    assert not (tmp_path / "nope.sqlite").exists()
+
+
+def test_credential_like_settings_never_travel(tmp_path):
+    from app.services.backtest.multi_expert import resolve_live_member
+    secret = "sk-DO-NOT-LEAK-4242"
+    db = _live_db(tmp_path, extra_settings=[{"key": "some_api_key", "value_str": secret},
+                                            {"key": "Broker_Password", "value_str": secret},
+                                            {"key": "oauth_TOKEN", "value_json": {"t": secret}}])
+    spec = _live_spec(db)
+    rm = resolve_live_member(spec, spec.members[1])
+    keys = {r["key"] for r in rm.live["setting_rows"]}
+    assert keys == {"enabled_instruments", "max_virtual_equity_per_instrument_percent"}
+    assert not {"some_api_key", "Broker_Password", "oauth_TOKEN"} & set(rm.live["decoded"])
+    assert secret not in repr(rm.live) and secret not in repr(rm.config) and secret not in repr(rm.notes)
+    dropped = [n for n in rm.notes if "credential-like" in n]
+    assert len(dropped) == 1 and "dropped 3 credential-like setting(s)" in dropped[0]
+    assert all(k in dropped[0] for k in ("some_api_key", "Broker_Password", "oauth_TOKEN"))
+
+
+def test_a_db_that_keeps_changing_under_the_raw_copy_is_refused(tmp_path, snapshot_tmp, monkeypatch):
+    import itertools
+
+    from app.services.backtest import multi_expert as M
+    db = _live_db(tmp_path / "live")
+    before = _listing(tmp_path / "live")
+    real = M._files_state
+    tick = itertools.count()
+    monkeypatch.setattr(M, "_files_state", lambda src: real(src) + (next(tick),))   # every look sees a change
+    with pytest.raises(M.MultiExpertRefused, match="kept changing"):
+        M.read_live_instance(db, 5)
+    assert _listing(tmp_path / "live") == before
+    assert list(snapshot_tmp.iterdir()) == []
