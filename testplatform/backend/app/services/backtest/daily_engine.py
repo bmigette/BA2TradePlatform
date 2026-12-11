@@ -1001,6 +1001,7 @@ class DailyBacktestEngine:
 
         i = 0
         n_days = len(days)
+        last_dt: Optional[datetime] = None     # the last bar run, for the end-of-loop drain of the fill cuts
         while i < n_days:
             as_of = days[i]
             # Tz-AWARE UTC clock — the SAME contract the live path assumes: the experts'
@@ -1014,6 +1015,7 @@ class DailyBacktestEngine:
                 as_of_dt = as_of if as_of.tzinfo else as_of.replace(tzinfo=timezone.utc)
             else:
                 as_of_dt = datetime(as_of.year, as_of.month, as_of.day, tzinfo=timezone.utc)
+            last_dt = as_of_dt
 
             # Per-bar date-context (weekday / HH:MM / nth-weekday) computed ONCE here and passed to
             # every per-expert _schedule_allows_entry call below, instead of recomputing weekday +
@@ -1246,6 +1248,11 @@ class DailyBacktestEngine:
             else:
                 _k = _bisect.bisect_right(analysis_idx, i)
                 i = analysis_idx[_k] if _k < len(analysis_idx) else n_days
+
+        if self._members is not None and last_dt is not None:
+            # >1 member: every exit path of the loop (its end, the wipeout break) drains any cut queued after the
+            # bar's own drain at step 5, so no cut is lost from the conflict log. A no-op when none is queued.
+            self._drain_fill_cuts(last_dt)
 
         # The published regime lives in this run's scope and ends with it (run()); the measure memo
         # is process-wide and the GA reuses a worker across individuals -- clear it.
@@ -2493,7 +2500,11 @@ class DailyBacktestEngine:
         own_room = b.virtual - b.used
         if b.available >= own_room - 0.01:
             return None
-        cash = expert._get_actual_available_balance(self.account, expert_id=expert_id)
+        try:
+            cash = expert._get_actual_available_balance(self.account, expert_id=expert_id)
+        except Exception as e:  # noqa: BLE001 -- observation only: its policy lets a non-OSError propagate
+            return self._clamp_unreadable(expert_id, f"the account's actual balance is unreadable: "
+                                                     f"{type(e).__name__}: {e}")
         try:
             reserved = overalloc_reserved_by_others(self.account, exclude_expert_id=expert_id,
                                                     equity_base=equity_base)
@@ -2595,8 +2606,15 @@ class DailyBacktestEngine:
         for c in cuts:
             txn = get_instance(Transaction, c["transaction_id"]) if c["transaction_id"] else None
             iid = txn.expert_id if txn is not None else None
+            unowned: Dict[str, Any] = {}
+            if iid is None or iid not in self._members:
+                # Labelled, never a silent ``member: None``: the cut is real, no member can be charged with it.
+                why = (f"order {c['order_id']} has no transaction" if txn is None
+                       else f"transaction {txn.id} belongs to no member (expert_id {iid})")
+                logger.warning(f"[daily_engine] multi-expert: an unattributable fill cut at {as_of_dt}: {why}: {c}")
+                unowned = {"member": "(unattributed)", "unattributed": why}
             self._note_conflict(as_of_dt, "rebalance_under_clamp" if iid in bypass else "fill_clamped", iid,
-                                reason="shared cash at the fill", **c)
+                                reason="shared cash at the fill", **c, **unowned)
         cuts.clear()
 
     def _sample_member_capital(self) -> None:

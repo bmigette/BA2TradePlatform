@@ -226,6 +226,63 @@ def test_an_unmeasurable_reserve_is_unreadable_not_raised(monkeypatch):
         ctx.__exit__(None, None, None)
 
 
+def test_an_unreadable_actual_balance_is_unreadable_not_raised():
+    """``_get_actual_available_balance`` lets a non-OSError propagate (its exception policy); the observer must turn
+    it into ``clamp_unreadable``, never an abort."""
+    import importlib
+    MEI = importlib.import_module("ba2_common.core.interfaces.MarketExpertInterface")
+
+    class _Clamped:
+        def _available_balance_breakdown(self, **_k):
+            return MEI.ExpertBalance(virtual=100.0, used=0.0, available=10.0)
+
+        def _get_actual_available_balance(self, *_a, **_k):
+            raise RuntimeError("adapter SDK error")
+
+    engine, _account, _ps, ctx = _build([_member(A_ID, "A", "SYNA", 50.0, 2), _member(B_ID, "B", "SYNB", 50.0, 1)],
+                                        679)
+    try:
+        clamp = engine._capital_clamp(_Clamped(), B_ID)
+        assert clamp["reason"] == "unreadable" and "adapter SDK error" in clamp["detail"]
+    finally:
+        ctx.__exit__(None, None, None)
+
+
+def test_a_fill_cut_left_after_the_last_bar_is_still_drained():
+    """The bar loop drains the cuts at step 5; a cut queued after that (any later exit path: the last bar, a break)
+    is drained once more when the loop ends, never lost."""
+    engine, account, _ps, ctx = _build([_member(A_ID, "A", "SYNA", 50.0, 2), _member(B_ID, "B", "SYNB", 50.0, 1)],
+                                       680)
+    try:
+        real_cb = engine.progress_cb
+
+        def late_cut(pct, msg):
+            if pct >= 100.0:                         # the last bar, after its in-loop drain
+                account.fill_cuts.append({"order_id": 999, "transaction_id": None, "symbol": "SYNA",
+                                          "wanted": 5.0, "got": 1.0, "unit": "shares"})
+            real_cb(pct, msg)
+        engine.progress_cb = late_cut
+        engine.run()
+        assert account.fill_cuts == []
+        assert [c["order_id"] for c in engine.conflicts if c["kind"] == "fill_clamped"] == [999]
+    finally:
+        ctx.__exit__(None, None, None)
+
+
+def test_an_unattributable_fill_cut_is_labelled_explicitly():
+    engine, account, _ps, ctx = _build([_member(A_ID, "A", "SYNA", 50.0, 2), _member(B_ID, "B", "SYNB", 50.0, 1)],
+                                       681)
+    try:
+        account.fill_cuts.append({"order_id": 7, "transaction_id": None, "symbol": "SYNA", "wanted": 5.0, "got": 0.0,
+                                  "unit": "shares"})
+        engine._drain_fill_cuts(START)
+        (rec,) = engine.conflicts
+        assert rec["instance_id"] is None and rec["member"] == "(unattributed)"
+        assert rec["unattributed"] == "order 7 has no transaction"
+    finally:
+        ctx.__exit__(None, None, None)
+
+
 class _BypassOne(MarketExpertInterface):
     """FactorRanker-style bypass stub: 90 % of its slice in SYNB on every bar."""
     bypasses_classic_rm = True
