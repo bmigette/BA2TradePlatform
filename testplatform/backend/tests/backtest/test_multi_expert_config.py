@@ -199,15 +199,21 @@ def test_a_one_member_optimizer_row_loses_only_the_dropped_keys():
     assert {k: v for k, v in out.items() if k != "multi_expert"} == plain
 
 
-def test_the_screener_guard_is_unioned_without_turning_a_static_run_on():
+def test_the_screener_guard_is_per_member_on_a_multi_member_run():
+    """Task 11: the guard (and its static list) travels in each member's block; the run level carries none, so a
+    symbol one member lists can never satisfy another member's guard. One member: passes through unchanged."""
     from app.services.backtest.multi_expert import build_run_config
     spec, members = _members(_cfg(screener_universe_guard=None), _cfg(screener_universe_guard=None))
     assert "screener_universe_guard" not in build_run_config(spec, members, backtest_id=1)
     spec, members = _members(_cfg(screener_universe_guard="refuse", screener_static_universe=["AAPL", "MSFT", "X"]),
-                             _cfg(enabled_instruments=["NVDA"], screener_universe_guard=None))
+                             _cfg(enabled_instruments=["NVDA"], screener_universe_guard="warn"))
     cfg = build_run_config(spec, members, backtest_id=1)
-    assert cfg["screener_universe_guard"] == "refuse"
-    assert cfg["screener_static_universe"] == ["AAPL", "MSFT", "NVDA", "X"]
+    assert "screener_universe_guard" not in cfg and "screener_static_universe" not in cfg
+    a, b = (blk["member_config"] for blk in cfg["multi_expert"]["members"])
+    assert (a["screener_universe_guard"], a["screener_static_universe"]) == ("refuse", ["AAPL", "MSFT", "X"])
+    assert b["screener_universe_guard"] == "warn" and "screener_static_universe" not in b
+    one = build_run_config(spec, members[:1], backtest_id=1)
+    assert (one["screener_universe_guard"], one["screener_static_universe"]) == ("refuse", ["AAPL", "MSFT", "X"])
 
 
 def _mc(profile, digest=None):

@@ -45,6 +45,7 @@ from __future__ import annotations
 
 import bisect
 import random
+from dataclasses import dataclass, field
 from datetime import date, datetime, time as dtime, timezone
 from typing import Any, Callable, Dict, List, NamedTuple, Optional, Tuple
 
@@ -530,6 +531,91 @@ def refused_entries_result(engine: Any) -> Optional[Dict[str, Any]]:
     return {"count": len(refused), "first": refused[:20]}
 
 
+def _new_su_counters() -> Dict[str, Any]:
+    return {"decisions": 0, "gate_selected": 0, "outside_static_universe": 0, "outside_pruned_only": 0,
+            "first_examples": [], "_last_allowed": None}
+
+
+def _check_su_mode(mode: Any) -> None:
+    if mode not in (None, "refuse", "warn"):
+        raise ValueError(f"screener_universe_guard must be 'refuse', 'warn' or None, got {mode!r}")
+
+
+def _count_screener_selection(g: Dict[str, Any], loaded: frozenset, static: frozenset, allowed: List[str],
+                              as_of_dt: datetime) -> None:
+    """Count one gate selection against a loaded universe (``loaded``) and the static universe it was pruned from
+    (``static``). The gate memoises its answer per decision key (screen day / time), so a repeated answer is the SAME
+    list object: it is counted once per decision, not at every bar that asks."""
+    if g["_last_allowed"] is allowed:
+        return
+    g["_last_allowed"] = allowed
+    g["decisions"] += 1
+    g["gate_selected"] += len(allowed)
+    for sym in allowed:
+        if sym in loaded:
+            continue
+        if sym in static:
+            g["outside_pruned_only"] += 1           # inside the job's static universe: the PRUNE is wrong
+            kind = "outside_pruned_inside_static"
+        else:
+            g["outside_static_universe"] += 1       # outside the static universe: the SUPERSET is wrong
+            kind = "outside_static"
+        if len(g["first_examples"]) < 10 and all(e["symbol"] != sym for e in g["first_examples"]):
+            g["first_examples"].append({"symbol": sym, "as_of": str(as_of_dt), "kind": kind})
+
+
+def _su_record(mode: str, g: Dict[str, Any]) -> Dict[str, Any]:
+    return {"mode": mode, "decisions": g["decisions"], "gate_selected": g["gate_selected"],
+            "outside_static_universe": g["outside_static_universe"] + g["outside_pruned_only"],
+            "outside_static_only": g["outside_static_universe"],
+            "outside_pruned_inside_static": g["outside_pruned_only"],
+            "first_examples": list(g["first_examples"])}
+
+
+@dataclass
+class _MemberRuntime:
+    """One member of a >1-member multi-expert run (design 2026-12-10): its own symbols, its own screener gate and its
+    own screener-universe guard (counted against ITS loaded universe, not the run's union, which is weaker: a symbol
+    another member lists would satisfy it)."""
+    instance_id: int
+    label: str
+    symbols: frozenset
+    screener_runtime: Optional[Dict[str, Any]]
+    screen_gate: Any = None
+    wheel_gate: Any = None
+    screened_cache: Dict[str, List[str]] = field(default_factory=dict)
+    su_mode: Optional[str] = None
+    su_static: frozenset = frozenset()
+    su: Dict[str, Any] = field(default_factory=_new_su_counters)
+
+    @classmethod
+    def build(cls, block: Dict[str, Any], price_source: Any, config: Dict[str, Any]) -> "_MemberRuntime":
+        """The member's runtime from its block, built exactly as ``DailyBacktestEngine.__init__`` builds the run-level
+        one from a single-expert config (same gates, same store/history check, same guard validation)."""
+        mc = block["member_config"]
+        rt = mc.get("screener_runtime")        # optional, exactly as config.get("screener_runtime") in __init__
+        gate = wheel = None
+        if rt and rt.get("criteria_version"):
+            from app.services.backtest.screener_gate import PanelGate
+            gate = PanelGate(rt, price_source, intraday=price_source.is_intraday,
+                             history_source=resolve_job_history_source(config))
+        if rt and rt.get("wheel_panel"):
+            from app.services.backtest.screener_gate import WheelGate
+            wheel = WheelGate(rt, intraday=price_source.is_intraday,
+                              history_source=resolve_job_history_source(config))
+        if rt and rt.get("store"):
+            from ba2_providers.screener import metric_store as _ms
+            _ms.require_store_history_source(rt["store"], resolve_job_history_source(config))
+        # The guard, as the run level reads it: absent = not a screener-universe job (not "forgotten").
+        mode = mc["screener_universe_guard"] if "screener_universe_guard" in mc else None
+        _check_su_mode(mode)
+        symbols = frozenset(block["symbols"])
+        static = (frozenset(mc["screener_static_universe"])
+                  if mode and "screener_static_universe" in mc else symbols)
+        return cls(int(block["instance_id"]), str(block["label"]), symbols, rt, gate, wheel,
+                   su_mode=mode, su_static=static)
+
+
 class DailyBacktestEngine:
     """Daily multi-asset simulator driving the real ba2trade order path.
 
@@ -552,6 +638,10 @@ class DailyBacktestEngine:
         indicator_provider: the injected indicators provider for ATR sizing. Defaults to
             ``make_indicator_provider()`` (the ohlcv/'fmp'-backed pandas indicator calc).
     """
+
+    #: >1-member multi-expert runtimes (set in ``__init__``). The class default keeps an engine double built with
+    #: ``__new__`` (unit tests of single methods) on the single-expert path.
+    _members: Optional[Dict[int, "_MemberRuntime"]] = None
 
     def __init__(
         self,
@@ -618,15 +708,13 @@ class DailyBacktestEngine:
         # expert), so its absence means "not applicable", not "forgotten" (CLAUDE.md no-defaults rule is
         # about required config). Counts every gate selection against the run's LOADED universe.
         self._su_mode = config["screener_universe_guard"] if "screener_universe_guard" in config else None
-        if self._su_mode not in (None, "refuse", "warn"):
-            raise ValueError(f"screener_universe_guard must be 'refuse', 'warn' or None, got {self._su_mode!r}")
+        _check_su_mode(self._su_mode)
         self._su_loaded = frozenset(config["enabled_instruments"]) if self._su_mode else frozenset()
         # The job's STATIC universe (when the trial config carries it next to the per-trial pruned list that is
         # ``enabled_instruments``): lets a violation say WHICH set was wrong.  Absent = both are the same list.
         self._su_static = (frozenset(config["screener_static_universe"])
                            if self._su_mode and "screener_static_universe" in config else self._su_loaded)
-        self._su = {"decisions": 0, "gate_selected": 0, "outside_static_universe": 0, "outside_pruned_only": 0,
-                    "first_examples": [], "_last_allowed": None}
+        self._su = _new_su_counters()
         # BYPASS-expert (FactorRanker) per-run manager cache. The portfolio manager
         # holds only run-CONSTANT state (the resolver expert/account instances + ids), so building
         # it ONCE per expert avoids an ExpertInstance DB query on every rebalance bar.
@@ -688,6 +776,18 @@ class DailyBacktestEngine:
         # ENTRY-GATE counter (read-only; which leaf blocks entry recommendations). Always on: it only
         # reads ``evaluator.rule_evaluations`` after the evaluation. None disables it (zero-effect test).
         self._eg: Optional[EntryGateRecord] = EntryGateRecord()
+        # MULTI-EXPERT (design 2026-12-10): None on every run with fewer than two members -- that run takes exactly the
+        # code path it always took; every use below is one ``is None`` test, never inside a per-symbol loop.
+        self._members: Optional[Dict[int, _MemberRuntime]] = None
+        self.conflicts: List[Dict[str, Any]] = []
+        self.capital_samples: Dict[int, List[float]] = {}
+        self._lock_seen: Dict[int, datetime] = {}
+        self._current_clamp: Optional[Dict[str, Any]] = None
+        _multi = config.get("multi_expert")      # optional block (absent = single-expert run)
+        if _multi is not None and len(_multi["members"]) > 1:
+            self._members = {int(b["instance_id"]): _MemberRuntime.build(b, price_source, config)
+                             for b in _multi["members"]}
+            self.capital_samples = {iid: [] for iid in self._members}
 
     def _bypass_manager(self, expert_id: int) -> Any:
         """Lazily build + cache the portfolio manager for a bypass expert (run-constant).
@@ -1023,8 +1123,10 @@ class DailyBacktestEngine:
                     # _run_expert_bar now self-sizes + submits equity entries via the temp-list flow
                     # (_size_and_submit_candidates) — only funded orders are persisted + submitted, so
                     # there is no separate _size_and_submit DB pass over qty=0 rows here anymore.
+                    member_universe = (entry_universe if self._members is None
+                                       else self._member_entry_universe(expert_id, universe, as_of_dt))
                     self._run_expert_bar(
-                        expert, expert_id, settings, ruleset_id, entry_universe, as_of_dt
+                        expert, expert_id, settings, ruleset_id, member_universe, as_of_dt
                     )
 
                 # Manage EXISTING positions through the OPEN_POSITIONS ruleset (real RM/evaluator) on
@@ -1197,44 +1299,59 @@ class DailyBacktestEngine:
                 entry_universe = [s for s in universe if s in allowed_set]
         return universe, entry_universe
 
+    def _member_entry_universe(self, expert_id: int, universe: List[str], as_of_dt: datetime) -> List[str]:
+        """A >1-member run: the bar's decidable universe cut to THIS member's symbols, then its own screener gate
+        (and its own screener-universe guard). Basket experts analyse their own universe; bypass experts resolve
+        theirs from their ``enabled_instruments`` setting (seeded from the member's symbols)."""
+        m = self._members[expert_id]
+        mine = [s for s in universe if s in m.symbols]
+        allowed = _screened_symbols_for_bar(m.screener_runtime, as_of_dt, m.screened_cache,
+                                            intraday=self.price.is_intraday, gate=m.screen_gate, wheel=m.wheel_gate)
+        if allowed is None:
+            return mine
+        if m.su_mode:
+            _count_screener_selection(m.su, m.symbols, m.su_static, allowed, as_of_dt)
+        allowed_set = set(allowed)
+        return [s for s in mine if s in allowed_set]
+
+    def member_screen_gates(self) -> List[Any]:
+        """Every member's panel gate (a >1-member run), for the handler's end-of-run completeness check; empty
+        otherwise (the run-level gate is checked through ``_screen_gate`` as before)."""
+        if self._members is None:
+            return []
+        return [m.screen_gate for m in self._members.values() if m.screen_gate is not None]
+
     def _note_screener_selection(self, allowed: List[str], as_of_dt: datetime) -> None:
-        """Count one gate selection against the run's loaded universe.  The gate memoises its answer per
-        decision key (screen day / time), so a repeated answer is the SAME list object: it is counted once
-        per decision, not at every bar that asks."""
-        g = self._su
-        if g["_last_allowed"] is allowed:
-            return
-        g["_last_allowed"] = allowed
-        g["decisions"] += 1
-        g["gate_selected"] += len(allowed)
-        for sym in allowed:
-            if sym in self._su_loaded:
-                continue
-            if sym in self._su_static:
-                g["outside_pruned_only"] += 1           # inside the job's static universe: the PRUNE is wrong
-                kind = "outside_pruned_inside_static"
-            else:
-                g["outside_static_universe"] += 1       # outside the static universe: the SUPERSET is wrong
-                kind = "outside_static"
-            if len(g["first_examples"]) < 10 and all(e["symbol"] != sym for e in g["first_examples"]):
-                g["first_examples"].append({"symbol": sym, "as_of": str(as_of_dt), "kind": kind})
+        """Count one gate selection against the run's loaded universe (``_count_screener_selection``)."""
+        _count_screener_selection(self._su, self._su_loaded, self._su_static, allowed, as_of_dt)
 
     def screener_universe_record(self) -> Optional[Dict[str, Any]]:
-        """``results["screener_universe"]``, or None when the guard does not apply to this run."""
+        """``results["screener_universe"]``, or None when the guard does not apply to this run. A >1-member run
+        records each guarded member apart (``{"members": {instance_id: record + label}}``)."""
+        if self._members is not None:
+            per = {str(iid): {"label": m.label, **_su_record(m.su_mode, m.su)}
+                   for iid, m in self._members.items() if m.su_mode}
+            return {"members": per} if per else None
         if not self._su_mode:
             return None
-        g = self._su
-        return {"mode": self._su_mode, "decisions": g["decisions"], "gate_selected": g["gate_selected"],
-                "outside_static_universe": g["outside_static_universe"] + g["outside_pruned_only"],
-                "outside_static_only": g["outside_static_universe"],
-                "outside_pruned_inside_static": g["outside_pruned_only"],
-                "first_examples": list(g["first_examples"])}
+        return _su_record(self._su_mode, self._su)
 
     def refuse_if_screener_universe_outside(self) -> None:
         """RAISE ``ScreenerUniverseRefusal`` when the gate selected any symbol outside the loaded
         universe and the guard is 'refuse'; with 'warn' (a stored pre-superset row that keeps its frozen
-        list) log ONE loud WARNING with the counts instead.  The message says WHICH set was violated."""
+        list) log ONE loud WARNING with the counts instead.  The message says WHICH set was violated.
+        A >1-member run judges each guarded member against ITS loaded universe, under its own mode."""
+        if self._members is not None:
+            for m in self._members.values():
+                if m.su_mode:
+                    self._refuse_or_warn_su(m.su_mode, _su_record(m.su_mode, m.su), len(m.symbols),
+                                            f"member {m.label} (instance {m.instance_id}): ")
+            return
         rec = self.screener_universe_record()
+        self._refuse_or_warn_su(self._su_mode, rec, len(self._su_loaded), "")
+
+    def _refuse_or_warn_su(self, mode: Optional[str], rec: Optional[Dict[str, Any]], n_loaded: int,
+                           who: str) -> None:
         if rec is None or not rec["outside_static_universe"]:
             return
         which = []
@@ -1244,11 +1361,12 @@ class DailyBacktestEngine:
         if rec["outside_static_only"]:
             which.append(f"{rec['outside_static_only']} selected symbols are outside the job's STATIC universe "
                          f"(the superset derivation is wrong)")
-        msg = (f"{rec['outside_static_universe']} of {rec['gate_selected']} screener gate selections over "
-               f"{rec['decisions']} decisions are NOT in the run's loaded universe "
-               f"({len(self._su_loaded)} symbols loaded) and could never be traded: " + "; ".join(which) +
+        whose = "the member's" if who else "the run's"
+        msg = (f"{who}{rec['outside_static_universe']} of {rec['gate_selected']} screener gate selections over "
+               f"{rec['decisions']} decisions are NOT in {whose} loaded universe "
+               f"({n_loaded} symbols loaded) and could never be traded: " + "; ".join(which) +
                f"; first: {rec['first_examples']}")
-        if self._su_mode == "refuse":
+        if mode == "refuse":
             raise ScreenerUniverseRefusal(
                 f"Backtest refused: {msg}.", gate_selected=rec["gate_selected"], outside=rec["outside_static_universe"],
                 examples=rec["first_examples"])

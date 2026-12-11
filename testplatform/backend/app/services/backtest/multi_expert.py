@@ -633,12 +633,14 @@ if set(RUN_OPTIONAL_KEYS) != (set(OPTION_DATA_KEYS) | {"option_trade_records"} |
 #: Merged across members (data preparation needs the union).
 UNION_KEYS = frozenset({"enabled_instruments", "warmup_days", "market_condition_profiles",
                         "market_condition_manifests", "market_condition_profile", "market_condition_manifest",
-                        "benchmark_regime_gates", "screener_universe_guard", "screener_static_universe"})
+                        "benchmark_regime_gates"})
 #: Belong to ONE member (its rules, schedule, screener, run facts); moved into its block on a >1-member run.
-#: ``exit_conditions`` is the API-shaped alias of ``exit_rules`` (``strategy_uses_options`` reads it).
+#: ``exit_conditions`` is the API-shaped alias of ``exit_rules`` (``strategy_uses_options`` reads it). The screener
+#: gate AND its universe guard are the member's: the engine judges each member's gate selections against that
+#: member's own loaded universe (``daily_engine._MemberRuntime``), never against the run's union.
 PER_MEMBER_KEYS = ("experts", "entry_rules", "exit_rules", "exit_conditions", "buy_tree", "entry_action",
                    "enable_short", "run_schedule_override", "manage_schedule_override", "screener_runtime",
-                   "option_style")
+                   "screener_universe_guard", "screener_static_universe", "option_style")
 #: Scoring-only (fitness) keys a run never trades on, and the optimizer stamp; dropped from every multi-expert run.
 #: ``car_*_trades_*`` are the CAR fitness trade-count floors (``_car_trade_thresholds_for_experts``): scoring only.
 DROPPED_KEYS = frozenset({"robust_fitness", "fitness_win_rate_factor", "fitness_trade_scale_target",
@@ -786,7 +788,7 @@ def build_run_config(spec: MultiExpertSpec, members: List[ResolvedMember], *, ba
     ``persist_trading_db``, plus the ``multi_expert`` block.
 
     MORE than one: run facts from the spec; the data sources every member agrees on; unions (universe, warmup,
-    market-condition pins, screener guard); each member's own rules/schedule/screener in its block.
+    market-condition pins); each member's own rules/schedule/screener gate and screener guard in its block.
 
     ``_ga_trial`` is dropped, which would turn seam_wiring's market-condition refusals (no pinned manifest, a snapshot
     not covering the universe or the window) into logged errors; ``seam_wiring`` keeps them FATAL for any config that
@@ -827,18 +829,6 @@ def build_run_config(spec: MultiExpertSpec, members: List[ResolvedMember], *, ba
                market_condition_manifests=manifests)
     if any(m.config.get("benchmark_regime_gates") for m in members):    # optional launcher flag
         cfg["benchmark_regime_gates"] = True
-    guards = {m.config["screener_universe_guard"] for m in members
-              if "screener_universe_guard" in m.config and m.config["screener_universe_guard"] is not None}
-    if guards:
-        # RUN-LEVEL for now: the guard checks the UNION universe against the UNION static list, which is weaker than
-        # each member's own guard (a symbol one member lists can satisfy another member's screener). Task 11 scopes
-        # the screener gate, and this guard with it, per member.
-        cfg["screener_universe_guard"] = "refuse" if "refuse" in guards else "warn"
-        if any("screener_static_universe" in m.config for m in members):
-            cfg["screener_static_universe"] = sorted(
-                {s for m in members for s in (m.config["screener_static_universe"]
-                                              if "screener_static_universe" in m.config
-                                              else m.config["enabled_instruments"])})
     cfg["multi_expert"] = {"members": blocks}
     _refuse_unreadable_merged_pins(cfg)
     return cfg

@@ -86,7 +86,8 @@ def build(members: List[Dict[str, Any]], bars: Dict[str, list], *, start: dateti
         config["multi_expert"] = {"members": [
             {"instance_id": m["instance_id"], "label": m["label"], "symbols": list(m["symbols"]),
              "priority": m["priority"], "virtual_equity_pct": m["pct"],
-             "overalloc_min_res_pct": m["reserve"], "member_config": {}} for m in members]}
+             "overalloc_min_res_pct": m["reserve"], "member_config": dict(m.get("member_config", {}))}
+            for m in members]}
     engine = DailyBacktestEngine(account=account, experts=[e for _m, e in experts], price_source=ps,
                                  config=config, indicator_provider=NoAtrIndicatorProvider())
     return engine, account, ps, ctx

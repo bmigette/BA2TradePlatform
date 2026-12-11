@@ -1338,6 +1338,11 @@ def run_daily_backtest(
                 (logger.warning if _gd["no_price_candidate_decisions"] or _gd["outside_preload_candidate_decisions"] else logger.info)(
                     f"screener gate: {_gd['no_price_candidate_decisions']} candidate decisions without a price "
                     f"({_gd['no_price_symbol_count']} symbols), {_gd['outside_preload_candidate_decisions']} outside the preloaded set")
+            if getattr(engine, "_members", None) is not None:
+                # A >1-member run: each member's OWN panel gate gets the same job-fatal completeness check (the run
+                # level carries no screener_runtime there).
+                for _mg in engine.member_screen_gates():
+                    _mg.assert_complete()
             if _sr.get("criteria_version"):
                 # WHICH definition and WHICH data this run was gated by
                 results["screener_gate"] = {"criteria_version": _sr["criteria_version"],

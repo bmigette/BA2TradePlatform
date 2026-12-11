@@ -738,6 +738,9 @@ def assert_each_expert_serves_its_gates(config: Dict[str, Any]) -> None:
         PROFILE_SETTING, assert_fields_served, parse_profile_setting,
     )
 
+    if "multi_expert" in config:     # optional block: present only on a multi-expert run
+        _assert_each_member_serves_its_gates(config)
+        return
     specs = [spec for spec in (config.get("experts") or ()) if isinstance(spec, dict)]
     if not specs:
         return
@@ -751,6 +754,37 @@ def assert_each_expert_serves_its_gates(config: Dict[str, Any]) -> None:
             continue
         assert_fields_served(used, parse_profile_setting(settings.get(PROFILE_SETTING)),
                              where=f"expert {spec.get('class')!r} rules")
+
+
+def _assert_each_member_serves_its_gates(config: Dict[str, Any]) -> None:
+    """``assert_each_expert_serves_its_gates`` for a multi-expert run (design 2026-12-10): each member's rules,
+    settings and live rule bodies sit in ITS block, so they count against THAT member's own profile -- not as shared
+    rules every member evaluates (which would refuse a correctly gated >1-member run). Rules still at the run level
+    (a one-member passthrough) count against every member, exactly as in the single-expert check.
+
+    A member's profile is its expert setting: a stored-row member's ``member_config.experts[0].settings``, a LIVE
+    member's decoded setting rows (``live.decoded``; its spec settings are empty, its rows are what live reads)."""
+    from ba2_common.core.market_condition_rules import (
+        PROFILE_SETTING, assert_fields_served, parse_profile_setting,
+    )
+
+    shared = market_condition_leaf_fields_in(
+        {k: v for k, v in config.items() if k not in ("experts", "multi_expert")})
+    for i, block in enumerate(config["multi_expert"]["members"]):
+        live = block["live"] if "live" in block else None
+        if live is not None:
+            settings = live["decoded"]
+            name = live["class_name"]
+        else:
+            spec = block["member_config"]["experts"][0]
+            settings = spec["settings"] if isinstance(spec.get("settings"), dict) else {}
+            name = spec["class"]
+        used = shared + market_condition_leaf_fields_in(block, f"config.multi_expert.members[{i}]")
+        if not used:
+            continue
+        assert_fields_served(used, parse_profile_setting(settings[PROFILE_SETTING] if PROFILE_SETTING in settings
+                                                         else None),
+                             where=f"member {block['label']!r} ({name!r}) rules")
 
 
 def clear_backtest_market_conditions() -> None:
