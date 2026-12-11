@@ -15,21 +15,17 @@ from .types import OrderRecommendation, OrderStatus, OrderDirection, OrderOpenTy
 from .db import get_instance, get_all_instances, add_instance, update_instance
 from ba2_common.core.replay.clock import replay_now
 from ba2_common.core.trade_cycle import (
-    cancel_waiting_trigger_dependents, entry_submit_stop, fail_unsent_entry,
+    cancel_waiting_trigger_dependents, fail_unsent_entry,
     fail_waiting_transaction, row_or_none, select_enter_candidates, stage_funded_entry,
     submit_funded_entry)
 from ba2_common.core.replay.decision_record import (
     note_funded, note_gate, note_pass_error, note_selection, pass_discard, pass_fail, pass_skip,
     record_execute, record_pass_state)
+# The wash-trade lock lifetime/WARNING thresholds and the retry live in ONE place, shared with the
+# backtest: ba2_common.core.washtrade (see the WHY there and docs/WASHTRADE-LOCK.md).
 from ba2_common.core.washtrade import (
     went_out_as_contended_complex, was_rejected_as_washtrade, stamp_rejection,
     is_closing_order, retry_locked_order, washtrade_expiry_reason)
-# Wash-trade lock lifetime and WARNING threshold. ONE definition, shared with the backtest's
-# retry: they live in ba2_common.core.washtrade (see the WHY there and docs/WASHTRADE-LOCK.md).
-from ba2_common.core.washtrade import (
-    WASHTRADE_LOCK_MAX_AGE_HOURS as _WASHTRADE_LOCK_MAX_AGE_HOURS,
-    WASHTRADE_LOCK_WARN_AGE_HOURS as _WASHTRADE_LOCK_WARN_AGE_HOURS,
-)
 # ONE constant, TWO readers: the OCO stop leg places its limit this far through the stop,
 # and _force_close_breached_stops below decides a stop was jumped by the same number. See
 # the constant's own comment in AlpacaAccount for why they can never be allowed to drift.
