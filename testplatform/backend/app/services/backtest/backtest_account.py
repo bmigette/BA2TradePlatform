@@ -407,6 +407,30 @@ class _FillProbe:
     stop_price: Optional[float] = None
 
 
+@dataclass(frozen=True, slots=True)
+class RestingBracketLeg:
+    """One protective leg of an OPENED transaction, as the live broker would hold it while the position is open
+    (SHARED BOOK only; multi-expert plan Task 13b). The lean simulator keeps a transaction's TP/SL on the
+    transaction (``_apply_bracket_exits``), never as order rows, so without this view the wash-trade finder could
+    never see another member's resting stop: the most common real blocker (docs/WASHTRADE-LOCK.md, 2026-08-03 and
+    2026-09-22). Live's rows: an SL is a plain ``SELL_STOP`` (long) / ``BUY_STOP`` (short), a TP a ``SELL_LIMIT`` /
+    ``BUY_LIMIT`` (``AlpacaAccount._insert_oco_order_legs`` / the standing exit-order shape); they are working
+    (``ACCEPTED``) and depend on the transaction's entry. Never persisted, never filled: only the finder reads it.
+
+    ``id`` is a label (``bracket-SL:txn<id>``), not an order id: it is what a lock / complex stamp names as the
+    blocker, and no order can depend on it, exactly as no live order depends on another transaction's leg."""
+
+    id: str
+    symbol: str
+    side: OrderDirection
+    order_type: OrderType
+    status: OrderStatus
+    transaction_id: int
+    depends_on_order: Optional[int]
+    stop_price: Optional[float] = None
+    limit_price: Optional[float] = None
+
+
 # Per-share no-arbitrage tolerance for option-fill validation. The sparse options cache
 # occasionally carries junk indicative prints (e.g. a call at $0.01 while spot is $159.85
 # against a $105 strike — $54.85 of intrinsic); filling at such a premium and later
@@ -3345,8 +3369,26 @@ class BacktestAccount(AccountInterface, OptionsAccountInterface):
         result = super().submit_order(
             trading_order, tp_price=tp_price, sl_price=sl_price, is_closing_order=is_closing_order
         )
+        if self.shared_by_experts:
+            # The SIMULATED creation time a wash-trade lock is aged from (live: 24 h from ``created_at``). The row's
+            # own ``created_at`` is stamped with the WALL clock by the ORM, useless in a backtest; the first submit
+            # is where AccountInterface.submit_order persists a new order, and a re-submit keeps the first time.
+            oid = getattr(result, "id", None) or getattr(trading_order, "id", None)
+            if oid is not None:
+                self.__dict__.setdefault("_order_sim_created", {}).setdefault(oid, self._price.now())
         self.invalidate_order_cache()
         return result
+
+    def order_sim_created_at(self, order) -> datetime:
+        """The SIMULATED time ``order`` was first submitted on this SHARED book (its creation, in sim time).
+
+        Raises when it was never submitted here: a WASHTRADE_LOCKED order can only come from ``submit_order``'s
+        gate, so a lock without a creation time is a defect, never an age of 0 (which would disable the expiry)."""
+        created = self.__dict__.get("_order_sim_created", {}).get(order.id)
+        if created is None:
+            raise RuntimeError(f"order {order.id} ({order.symbol}) has no simulated creation time: it was never "
+                               f"submitted through this shared book's submit_order")
+        return created
 
     def submit_option_order(self, *args, **kwargs):
         """Submit option order(s) through the inherited path, then drop the order cache.
@@ -4802,25 +4844,10 @@ class BacktestAccount(AccountInterface, OptionsAccountInterface):
         ]
 
         filled_any = False
-        _min_dt = datetime.min.replace(tzinfo=timezone.utc)
         for txn_id, tp, sl, declared_side, expert_id, is_equity in opened:
             if not tp and not sl:
                 continue
-            # Use the account's cache-safe order accessor (as refresh_orders does) — never the
-            # detached Session rows. The ENTRY is the order with depends_on_order IS NULL (oldest);
-            # NET filled position = filled buys - sells. Zero net => already flat (e.g. a plain
-            # ruleset-close SELL filled this bar in the working loop) -> skip to avoid a double close.
-            entry = None
-            net = 0.0
-            for o in self._orders_filtered(transaction_id=txn_id):
-                if o.account_id != self.id:
-                    continue
-                if o.depends_on_order is None:
-                    if entry is None or ((o.created_at or _min_dt), (o.id or 0)) < (
-                            (entry.created_at or _min_dt), (entry.id or 0)):
-                        entry = o
-                if o.status == OrderStatus.FILLED and o.filled_qty:
-                    net += o.filled_qty if o.side == OrderDirection.BUY else -o.filled_qty
+            entry, net = self._bracket_entry_and_net(txn_id)
             if entry is None or abs(net) < 1e-9:
                 continue
             is_long = net > 0
@@ -4893,6 +4920,81 @@ class BacktestAccount(AccountInterface, OptionsAccountInterface):
                     c["stop_loss" if leg == "SL" else "take_profit"] += 1
                 break  # SL-first: at most one bracket close per txn per bar
         return filled_any
+
+    def _bracket_entry_and_net(self, txn_id) -> Tuple[Optional[TradingOrder], float]:
+        """(entry order, NET filled quantity) of one transaction: what its bracket closes against.
+
+        Use the account's cache-safe order accessor (as refresh_orders does) — never the detached Session
+        rows. The ENTRY is the order with depends_on_order IS NULL (oldest); NET filled position = filled
+        buys - sells. Zero net => already flat (e.g. a plain ruleset-close SELL filled this bar in the working
+        loop): the caller skips it to avoid a double close. ONE definition for the bracket pass
+        (``_apply_bracket_exits``) and the shared book's resting-leg view (``resting_bracket_legs``)."""
+        _min_dt = datetime.min.replace(tzinfo=timezone.utc)
+        entry = None
+        net = 0.0
+        for o in self._orders_filtered(transaction_id=txn_id):
+            if o.account_id != self.id:
+                continue
+            if o.depends_on_order is None:
+                if entry is None or ((o.created_at or _min_dt), (o.id or 0)) < (
+                        (entry.created_at or _min_dt), (entry.id or 0)):
+                    entry = o
+            if o.status == OrderStatus.FILLED and o.filled_qty:
+                net += o.filled_qty if o.side == OrderDirection.BUY else -o.filled_qty
+        return entry, net
+
+    def resting_bracket_legs(self, symbol: str) -> List[RestingBracketLeg]:
+        """The protective legs live would hold at the broker for ``symbol`` right now (SHARED BOOK view).
+
+        One leg per level of every OPENED transaction on ``symbol`` that the bracket pass would arm: the same
+        (entry, net) and the same close side and order type as ``_apply_bracket_exits`` (net sign; SL = stop,
+        TP = limit). A CLOSING transaction has none: live's ``close_transaction`` cancels the legs before it
+        sends the close, and the bracket pass reads OPENED rows only. A flat transaction (net 0) has none."""
+        legs: List[RestingBracketLeg] = []
+        for t in transactions_where(status=TransactionStatus.OPENED, symbol=symbol):
+            tp, sl = t.take_profit, t.stop_loss
+            if not tp and not sl:
+                continue
+            entry, net = self._bracket_entry_and_net(t.id)
+            if entry is None or abs(net) < 1e-9 or entry.symbol != symbol:
+                continue
+            is_long = net > 0
+            close_side = OrderDirection.SELL if is_long else OrderDirection.BUY
+            for leg, price, otype in (
+                ("SL", sl, OrderType.SELL_STOP if is_long else OrderType.BUY_STOP),
+                ("TP", tp, OrderType.SELL_LIMIT if is_long else OrderType.BUY_LIMIT),
+            ):
+                if not price:
+                    continue
+                legs.append(RestingBracketLeg(
+                    id=f"bracket-{leg}:txn{t.id}", symbol=symbol, side=close_side, order_type=otype,
+                    status=OrderStatus.ACCEPTED, transaction_id=t.id, depends_on_order=entry.id,
+                    stop_price=price if leg == "SL" else None, limit_price=price if leg == "TP" else None))
+        return legs
+
+    def _find_opposing_working_order(self, symbol, side, exclude_order_id=None):
+        """Live's finder (``AccountInterface._find_opposing_working_order``, unchanged), and on a SHARED book also
+        the resting TP/SL legs of every OPENED transaction (``resting_bracket_legs``), which live holds as broker
+        order rows and the lean simulator does not.
+
+        A leg is a blocker under EXACTLY live's predicates: opposite side, a working status
+        (``WORKING_ORDER_STATUSES``), an order type in ``_WASHTRADE_BLOCKING_ORDER_TYPES`` (MARKET/BUY_STOP/
+        SELL_STOP: an SL leg blocks, a TP limit leg never does), and not ``exclude_order_id`` (a dependent leg's
+        own parent; a leg is never anyone's parent). Like live, a leg is NOT excused for belonging to the same
+        transaction as the order being submitted: the broker nets one position per account, so a top-up is
+        blocked by its own stop and escapes only as a complex order (the 2026-11-16 SOLS/VRT top-ups, 4a28bd16).
+        A real working order wins over a leg (any blocker suffices for every caller). A single-expert run never
+        reaches this (the gate is off there) and would get live's answer unchanged."""
+        blocker = super()._find_opposing_working_order(symbol, side, exclude_order_id=exclude_order_id)
+        if blocker is not None or not self.shared_by_experts:
+            return blocker
+        from ba2_common.core.interfaces.ReadOnlyAccountInterface import WORKING_ORDER_STATUSES
+        for leg in self.resting_bracket_legs(symbol):
+            if (leg.side != side and leg.status in WORKING_ORDER_STATUSES
+                    and leg.order_type in self._WASHTRADE_BLOCKING_ORDER_TYPES
+                    and (exclude_order_id is None or leg.id != exclude_order_id)):
+                return leg
+        return None
 
     def _bracket_side_mismatch(self, txn_id, expert_id, symbol, declared_side, net) -> None:
         """A bracket's net fill sign contradicts its transaction's declared side. On a SHARED book

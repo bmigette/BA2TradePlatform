@@ -2239,6 +2239,35 @@ Expected: all PASS.
 
 ---
 
+## Task 13b: Review fixes for the wash-trade gate (DONE)
+
+1. **Resting TP/SL legs block, as live.** Live holds a transaction's TP/SL as broker order rows (SL a plain
+   `SELL_STOP`/`BUY_STOP`, TP a `SELL_LIMIT`/`BUY_LIMIT`); another expert's resting stop is the most common real
+   blocker (2026-08-03, 2026-09-22). The lean simulator keeps them on the transaction. On a shared book,
+   `BacktestAccount._find_opposing_working_order` now calls live's finder unchanged and, when it finds nothing, scans
+   `resting_bracket_legs(symbol)`: one `RestingBracketLeg` per level of every OPENED transaction, derived with the
+   bracket pass's own (entry, net) helper (`_bracket_entry_and_net`, extracted from `_apply_bracket_exits`; the pass
+   is otherwise unchanged). The legs face live's predicates: opposite side, `WORKING_ORDER_STATUSES`,
+   `_WASHTRADE_BLOCKING_ORDER_TYPES` (so an SL blocks and a lone TP never does), and `exclude_order_id`. A CLOSING
+   transaction has no legs (live cancels them before the close). A leg's id is the label `bracket-SL:txn<id>`, which
+   the lock log and the complex stamp name. **As live, a transaction's own stop is NOT excused:** the broker nets one
+   position, so a top-up WITH a stop goes out complex (the 2026-11-16 SOLS/VRT case, 4a28bd16) and a top-up without
+   TP/SL is locked. The shared finder in `ba2_common` is untouched.
+2. **Task 4b interplay:** a complex entry whose TP/SL come from `adjust_tp_sl(source="complex_submit")`, long and
+   short, and a complex top-up (not the opener) both close through `_apply_bracket_exits` on the declared side,
+   with no `BracketSideMismatch`. The top-up's bracket keys on the opener and closes the whole net.
+3. **Lock age from creation.** `BacktestAccount.submit_order` records each order's SIMULATED first-submit time on a
+   shared book (`order_sim_created_at`; the ORM's `created_at` is wall clock). The retry ages a lock from it, as live
+   ages it from `created_at`, so a lock first retried on a later bar, or re-locked, keeps its age. A lock with no
+   record raises.
+4. **`_lock_seen`** is now a set of the ids already logged as locked, pruned to the current locked set every pass.
+
+Tests: `tests/backtest/test_multi_expert_washtrade.py`, 12 new. The Task 13 close/retry test now strips B's
+ruleset stop, because that stop would now lock A's plain BUY. The single-expert path is unchanged: the gate is off,
+and the override returns live's answer. The three goldens and the bracket tests are green.
+
+---
+
 ## Task 14: Conflict log, margin events, capital samples, per-member attribution
 
 **Files:**

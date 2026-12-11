@@ -781,7 +781,7 @@ class DailyBacktestEngine:
         self._members: Optional[Dict[int, _MemberRuntime]] = None
         self.conflicts: List[Dict[str, Any]] = []
         self.capital_samples: Dict[int, List[float]] = {}
-        self._lock_seen: Dict[int, datetime] = {}
+        self._lock_seen: set = set()      # WASHTRADE_LOCKED order ids already logged as a conflict
         self._current_clamp: Optional[Dict[str, Any]] = None
         self._option_member_ids: frozenset = frozenset()   # filled in by ``run()`` (the option sleeves' ids)
         _multi = config.get("multi_expert")      # optional block (absent = single-expert run)
@@ -2418,20 +2418,27 @@ class DailyBacktestEngine:
     def _retry_washtrade_locks(self, as_of_dt: datetime) -> bool:
         """The live TradeManager retry, per bar, on a shared book: the SAME ba2_common function
         (``washtrade.retry_locked_order``). A re-submitted order fills on the next fill pass (live: within the next
-        refresh cycle). Age is SIMULATED time since the engine first saw the lock. Returns whether any lock was
-        re-submitted or expired (the order cache is then stale)."""
+        refresh cycle). Age is SIMULATED time since the order's creation (``BacktestAccount.order_sim_created_at``),
+        as live ages it from ``created_at`` (``TradeManager._washtrade_lock_age_hours``): a lock that is re-submitted
+        and locked again keeps its age. Returns whether any lock was re-submitted or expired (the order cache is then
+        stale). ``_lock_seen`` (the ids already logged as locked) is pruned to the current locked set every pass."""
         from ba2_common.core.washtrade import RETRY_STILL_LOCKED, retry_locked_order
         changed = False
-        for o in list(self.account._orders_filtered(statuses={OrderStatus.WASHTRADE_LOCKED})):
-            first = self._lock_seen.setdefault(o.id, as_of_dt)
-            if first == as_of_dt:
+        locked = list(self.account._orders_filtered(statuses={OrderStatus.WASHTRADE_LOCKED}))
+        self._lock_seen &= {o.id for o in locked}
+        for o in locked:
+            if o.id not in self._lock_seen:
+                self._lock_seen.add(o.id)
                 self._note_conflict(as_of_dt, "washtrade_locked", self._order_member(o), symbol=o.symbol,
                                     order_id=o.id)
-            outcome = retry_locked_order(self.account, o, age_hours=(as_of_dt - first).total_seconds() / 3600.0,
+            created = self.account.order_sim_created_at(o)
+            if created.tzinfo is None:
+                created = created.replace(tzinfo=timezone.utc)
+            outcome = retry_locked_order(self.account, o, age_hours=(as_of_dt - created).total_seconds() / 3600.0,
                                          expire=self._expire_lock, log=logger)
             if outcome != RETRY_STILL_LOCKED:
                 changed = True
-                self._lock_seen.pop(o.id, None)
+                self._lock_seen.discard(o.id)
                 self._note_conflict(as_of_dt, f"washtrade_{outcome}", self._order_member(o), symbol=o.symbol,
                                     order_id=o.id)
         return changed
