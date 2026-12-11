@@ -22,7 +22,8 @@ from ba2_common.core.replay.decision_record import (
     note_funded, note_gate, note_pass_error, note_selection, pass_discard, pass_fail, pass_skip,
     record_execute, record_pass_state)
 from ba2_common.core.washtrade import (
-    went_out_as_contended_complex, was_rejected_as_washtrade, stamp_rejection)
+    went_out_as_contended_complex, was_rejected_as_washtrade, stamp_rejection,
+    is_closing_order, retry_locked_order, washtrade_expiry_reason)
 # ONE constant, TWO readers: the OCO stop leg places its limit this far through the stop,
 # and _force_close_breached_stops below decides a stop was jumped by the same number. See
 # the constant's own comment in AlpacaAccount for why they can never be allowed to drift.
@@ -95,16 +96,12 @@ def _reset_benchmark_regime_cache() -> None:
     _BENCHMARK_REGIME_CACHE.update({"session": None, "regime": None, "retry_after": None,
                                     "failures": 0, "failure": None, "feed_warned_day": None})
 
-# Wash-trade lock lifetime. A lock is a WAIT, and a wait that outlives its signal is a
-# deadlock: an entry blocked by a protective stop on an open position can never clear on
-# its own, because that stop stays working at the broker for the life of the position.
-# Measured 2026-08-05: 13 entries stuck this way, the oldest for 9 days. Past the max age
-# the order is cancelled rather than retried forever — a market entry signal a day stale is
-# not one that should still fill. See docs/WASHTRADE-LOCK.md.
-_WASHTRADE_LOCK_MAX_AGE_HOURS = 24.0
-# Below the max age but past this, log at WARNING instead of DEBUG. The 2026-08-05 deadlock
-# went unnoticed for 9 days precisely because a still-blocked order only logged at DEBUG.
-_WASHTRADE_LOCK_WARN_AGE_HOURS = 1.0
+# Wash-trade lock lifetime and WARNING threshold. ONE definition, shared with the backtest's
+# retry: they live in ba2_common.core.washtrade (see the WHY there and docs/WASHTRADE-LOCK.md).
+from ba2_common.core.washtrade import (  # noqa: E402
+    WASHTRADE_LOCK_MAX_AGE_HOURS as _WASHTRADE_LOCK_MAX_AGE_HOURS,
+    WASHTRADE_LOCK_WARN_AGE_HOURS as _WASHTRADE_LOCK_WARN_AGE_HOURS,
+)
 
 # Grace period before a WAITING transaction whose entry looks dead is actually failed.
 # A transaction and its entry order are written by two separate statements, so a verdict
@@ -1564,52 +1561,15 @@ class TradeManager:
                     account = account_class(account_def.id)
                     account_cache[order.account_id] = account
 
-                # Same parent exclusion as submit_order: a dependent leg's own parent is a
-                # genuine bracket pair, not a wash-trade blocker — without this a protective leg
-                # could sit locked behind the very entry it protects.
-                blocker = account._find_opposing_working_order(
-                    order.symbol, order.side,
-                    exclude_order_id=getattr(order, 'depends_on_order', None),
+                # THE shared body (ba2_common.core.washtrade.retry_locked_order): the backtest's
+                # per-bar retry runs the same function. The age is read lazily (only when still
+                # blocked), exactly as it was inline.
+                retry_locked_order(
+                    account, order,
+                    age_hours=lambda: self._washtrade_lock_age_hours(order),
+                    expire=self._expire_washtrade_locked_order,
+                    log=self.logger,
                 )
-                if blocker is not None:
-                    age_hours = self._washtrade_lock_age_hours(order)
-                    if age_hours is not None and age_hours >= _WASHTRADE_LOCK_MAX_AGE_HOURS:
-                        self._expire_washtrade_locked_order(order, blocker, age_hours)
-                        continue
-                    msg = (
-                        f"Order {order_id} ({order.symbol} {order.side.value}) still locked "
-                        f"after {age_hours:.1f}h: opposite-side order {blocker.id} "
-                        f"({blocker.order_type.value}) working at broker"
-                        if age_hours is not None else
-                        f"Order {order_id} ({order.symbol} {order.side.value}) still locked: "
-                        f"opposite-side order {blocker.id} working at broker"
-                    )
-                    if age_hours is not None and age_hours >= _WASHTRADE_LOCK_WARN_AGE_HOURS:
-                        self.logger.warning(msg)
-                    else:
-                        self.logger.debug(msg)
-                    continue
-
-                is_closing = self._is_closing_order(order)
-
-                self.logger.info(
-                    f"Symbol {order.symbol} clear — re-submitting WASHTRADE_LOCKED order {order_id} "
-                    f"(is_closing_order={is_closing})"
-                )
-                order.status = OrderStatus.PENDING
-                update_instance(order)
-                # Re-thread the safeguard SL: the ORIGINAL submit early-returned at the washtrade
-                # lock BEFORE the TP/SL bracket block ran, so no protective leg exists yet. For a
-                # MARKET entry, order.stop_price carries the risk manager's safeguard SL (see
-                # _risk_atr_quantity) — pass it as sl_price so the WAITING_TRIGGER protective leg
-                # is created now, exactly like the first submit would have. Restricted to MARKET
-                # non-closing primaries: on stop/stop-limit types stop_price is the entry TRIGGER,
-                # not a protective stop, and closing orders need no bracket.
-                sl_price = None
-                if (order.order_type == OrderType.MARKET and not is_closing
-                        and not order.depends_on_order):
-                    sl_price = entry_submit_stop(order, order.stop_price or None)
-                account.submit_order(order, sl_price=sl_price, is_closing_order=is_closing)
             except Exception as e:
                 self.logger.error(f"Error processing WASHTRADE_LOCKED order {order_id}: {e}", exc_info=True)
 
@@ -1646,25 +1606,7 @@ class TradeManager:
         without this: the gate reads the broker's position book for such orders. This
         flag is what keeps the EXPERT's available-balance check off it as well.
         """
-        comment = (order.comment or '').lower()
-        if order.transaction_id:
-            txn = get_instance(Transaction, order.transaction_id)
-            if txn and txn.side != order.side:
-                logger.debug(
-                    f"Order {order.id} ({order.symbol} {order.side}) is CLOSING: "
-                    f"transaction {txn.id} side {txn.side} is the opposite side.")
-                return True
-            if txn:
-                return False  # A comment cannot override a known exposure increase.
-        if order.order_type == OrderType.MARKET and ('close' in comment or 'closing' in comment):
-            logger.debug(
-                f"Order {order.id} ({order.symbol} {order.side}) is CLOSING: MARKET order "
-                f"whose comment says close ({order.comment!r}).")
-            return True
-        logger.debug(
-            f"Order {order.id} ({order.symbol} {order.side}) is NOT closing: no "
-            f"opposite-side transaction and no close comment on a MARKET order.")
-        return False
+        return is_closing_order(order, log=logger)
 
     @staticmethod
     def _washtrade_lock_age_hours(order) -> Optional[float]:
@@ -1690,12 +1632,7 @@ class TradeManager:
         Also cancels any WAITING_TRIGGER protective leg hanging off it. Those legs wait on a
         parent status that will now never arrive, so leaving them would just move the leak.
         """
-        self._fail_unsent_entry(
-            order,
-            f"locked {age_hours:.1f}h (limit {_WASHTRADE_LOCK_MAX_AGE_HOURS}h) behind "
-            f"opposite-side order {blocker.id} ({blocker.order_type.value}, still working); "
-            f"the entry signal is stale and this blocker may never clear",
-        )
+        self._fail_unsent_entry(order, washtrade_expiry_reason(blocker, age_hours))
 
     def _fail_unsent_entry(self, order, reason: str) -> bool:
         """Cancel an entry that never reached the broker, and release everything behind it.

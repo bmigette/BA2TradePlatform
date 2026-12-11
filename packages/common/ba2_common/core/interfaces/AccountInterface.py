@@ -630,10 +630,27 @@ class AccountInterface(ReadOnlyAccountInterface):
         Any OTHER opposing order still blocks.
         """
         from sqlmodel import select
+        from ba2_common.core.trade_store import inmem_trades_active, orders_where
         # THE SHARED CONSTANT, not a rebuilt expression: the exposure ceiling counts a
         # working order's notional against the account with exactly this set, and two
         # copies of one definition are two definitions.
         working = WORKING_ORDER_STATUSES
+        if inmem_trades_active():
+            # Backtest in-memory book: a raw select(TradingOrder) there sees an EMPTY table
+            # (TradingOrder is an in-mem model), so the shared wash-trade retry
+            # (washtrade.retry_locked_order) could never find a blocker. Same predicates as the
+            # SQL below, applied in Python after the routed fetch (orders_where filters neither
+            # symbol, side nor order type); the first match in store order, as .first() takes
+            # the first SQL row -- any blocker suffices for every caller.
+            for o in orders_where(account_id=self.id, statuses=working):
+                if (o.symbol == symbol and o.side != side
+                        and o.order_type in self._WASHTRADE_BLOCKING_ORDER_TYPES
+                        and (exclude_order_id is None or o.id != exclude_order_id)):
+                    return o
+            return None
+        # LIVE (SQLite): the query as it always was, byte for byte -- which row .first()
+        # returns depends on SQLite's plan for exactly this statement, and the blocker id is
+        # logged and stamped on the order, so the live path is deliberately not re-routed.
         with get_db() as session:
             statement = select(TradingOrder).where(
                 TradingOrder.account_id == self.id,
