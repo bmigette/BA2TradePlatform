@@ -461,3 +461,215 @@ def resolve_live_member(spec: MultiExpertSpec, member: MemberSpec) -> ResolvedMe
     notes.extend(rec["notes"])
     return ResolvedMember(spec=member, class_name=rec["class_name"], config=cfg, symbols=symbols,
                           uses_options=uses_options, live=rec, notes=notes)
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# Run-config builder (plan Task 9): the members merged into ONE run_daily_backtest config with a ``multi_expert`` block.
+# ---------------------------------------------------------------------------------------------------------------------
+
+#: Set from the SPEC on every run (never taken from a member). ``persist_trading_db`` is never set: absent is off, so a
+#: replayed stored row can never overwrite its own trading DB. ``option_trade_records`` is output shape only
+#: (results.OPTION_TRADE_RECORDS_KEY: never a decision, fill or P&L): a >1-member option run states True, like a
+#: standalone run; a one-member run keeps its own.
+FIXED_KEYS = frozenset({"start_date", "end_date", "backtest_id", "seed", "initial_capital", "persist_trading_db",
+                        "name", "multi_expert", "option_trade_records"})
+#: Option DATA: an OPTION member must equal the spec's run block on each of these. An equity member's copies are inert
+#: (``_build_config`` writes ``options_store`` on every row) and are not compared.
+OPTION_DATA_KEYS = ("options_cache_db", "options_store", "options_parquet_root", "options_risk_free_rate")
+#: Every member must equal the spec's run block (the design's data-source refusal).
+MUST_MATCH_KEYS = ("execution_interval", OHLCV_HISTORY_SOURCE_KEY, ESTIMATES_SOURCE_KEY, "subtype",
+                   "stress_spread_bps", "intraday_basis_exclusions")
+if set(RUN_OPTIONAL_KEYS) != set(OPTION_DATA_KEYS) | {"option_trade_records"} | set(MUST_MATCH_KEYS[3:]):
+    raise RuntimeError("multi_expert: RUN_OPTIONAL_KEYS changed; classify the new key in the run-config builder")
+#: Merged across members (data preparation needs the union).
+UNION_KEYS = frozenset({"enabled_instruments", "warmup_days", "market_condition_profiles",
+                        "market_condition_manifests", "market_condition_profile", "market_condition_manifest",
+                        "benchmark_regime_gates", "screener_universe_guard", "screener_static_universe"})
+#: Belong to ONE member (its rules, schedule, screener, run facts); moved into its block on a >1-member run.
+PER_MEMBER_KEYS = ("experts", "entry_rules", "exit_rules", "buy_tree", "entry_action", "enable_short",
+                   "run_schedule_override", "manage_schedule_override", "screener_runtime", "option_style")
+#: Scoring-only (fitness) keys a run never trades on, and the optimizer stamp; dropped from every multi-expert run.
+DROPPED_KEYS = frozenset({"robust_fitness", "fitness_win_rate_factor", "fitness_trade_scale_target",
+                          "fitness_trade_scale_cap", "fitness_trade_scale", "profit_share_cap_pct",
+                          "profit_cap_pct", "_ga_trial"})
+CLASSIFIED_RUN_KEYS = (FIXED_KEYS | set(MUST_MATCH_KEYS) | set(OPTION_DATA_KEYS) | UNION_KEYS | set(PER_MEMBER_KEYS)
+                       | DROPPED_KEYS | {"account_settings", "commission_per_trade"})
+
+
+def _resolved(key: str, cfg: Dict[str, Any]) -> Any:
+    """``key`` as the run READS it, so two spellings of one decision compare equal (absent history = the legacy
+    source, absent interval = 1d, absent store = the resolved default, absent stress spread = 0)."""
+    from ba2_common.core import estimates_source as es
+    from ba2_common.core.ohlcv_history import resolve_job_history_source
+    from app.services.backtest.options_store import resolve_options_store
+    if key == OHLCV_HISTORY_SOURCE_KEY:
+        return resolve_job_history_source(cfg)
+    if key == ESTIMATES_SOURCE_KEY:
+        return es.resolve_job_estimates_source(cfg)
+    if key == "options_store":
+        return resolve_options_store(cfg)
+    if key == "execution_interval":
+        return cfg[key] if key in cfg else "1d"                 # the engine's reading (config.get(..., "1d"))
+    if key == "stress_spread_bps":
+        return float(cfg[key] or 0.0) if key in cfg else 0.0    # results' reading (config.get(...) or 0.0)
+    return cfg[key] if key in cfg else None        # absent == "this run has none"
+
+
+def _run_view(spec: MultiExpertSpec) -> Dict[str, Any]:
+    return {**spec.run, OHLCV_HISTORY_SOURCE_KEY: spec.run["ohlcv_history_source"],
+            ESTIMATES_SOURCE_KEY: spec.run["estimates_source"]}
+
+
+def _check_member_matches_run(spec: MultiExpertSpec, m: ResolvedMember) -> None:
+    where = m.spec.label
+    window = (str(m.config["start_date"])[:10], str(m.config["end_date"])[:10])
+    if window != (spec.start, spec.end):
+        raise MultiExpertRefused(f"{where}: its config runs on the window {window}, the spec's is "
+                                 f"{(spec.start, spec.end)}")
+    run_view = _run_view(spec)
+    keys = MUST_MATCH_KEYS + (OPTION_DATA_KEYS if m.uses_options else ())
+    for key in keys:
+        try:
+            mine, run = _resolved(key, m.config), _resolved(key, run_view)
+        except (KeyError, ValueError) as e:
+            raise MultiExpertRefused(f"{where}: {key} cannot be resolved: {e}") from e
+        if mine != run:
+            raise MultiExpertRefused(f"{where}: {key} is {mine!r}, the run's is {run!r}; members on "
+                                     f"different data sources cannot share one account")
+    acct = {k: v for k, v in m.config["account_settings"].items() if k != "starting_cash"}
+    want = {k: v for k, v in spec.run["account_settings"].items() if k != "starting_cash"}
+    if acct != want:
+        diff = sorted(k for k in set(acct) | set(want) if acct.get(k) != want.get(k))
+        raise MultiExpertRefused(f"{where}: account settings differ from the run's on {diff}")
+
+
+def _member_pins(m: ResolvedMember) -> Dict[str, Any]:
+    """The member's canonical market-condition pins (``seam_wiring.normalize_market_condition_keys``: plural profiles
+    + ``{profile: digest}``). A LIVE member's profile is an expert setting in its raw rows, and live pins no manifest,
+    so a gated live member refuses (v1): its replay could only compute conditions on a miss, which a multi-expert run
+    refuses like a GA trial does."""
+    from ba2_common.core.market_condition_rules import PROFILE_SETTING, parse_profile_setting
+    from app.services.backtest.seam_wiring import normalize_market_condition_keys
+    if m.live is not None:
+        decoded = m.live["decoded"]
+        try:
+            named = parse_profile_setting(decoded[PROFILE_SETTING] if PROFILE_SETTING in decoded else None)
+        except ValueError as e:
+            raise MultiExpertRefused(f"{m.spec.label}: its {PROFILE_SETTING} setting cannot be read: {e}") from e
+        if named:
+            raise MultiExpertRefused(f"{m.spec.label}: the live instance's {PROFILE_SETTING} names {list(named)}; "
+                                     f"live pins no market-condition manifest, so v1 cannot replay its gates")
+    try:
+        return normalize_market_condition_keys(m.config)
+    except (KeyError, ValueError) as e:
+        raise MultiExpertRefused(f"{m.spec.label}: its market-condition pins cannot be read: {e}") from e
+
+
+def _union_market_conditions(pins: List[Tuple[str, Dict[str, Any]]]) -> Tuple[List[str], Dict[str, str]]:
+    """Profiles in first-appearance order; each profile's ONE manifest digest. Two digests for one profile refuse
+    (two snapshots cannot serve one reader). A profile with no digest anywhere refuses: without a pinned snapshot the
+    run would compute conditions on a miss, which ``seam_wiring`` only LOGS outside a GA trial."""
+    profiles: List[str] = []
+    manifests: Dict[str, str] = {}
+    pinned_by: Dict[str, str] = {}
+    for label, p in pins:
+        for profile in p["market_condition_profiles"]:
+            if profile not in profiles:
+                profiles.append(profile)
+            digest = p["market_condition_manifests"].get(profile)
+            if not digest:
+                continue
+            if profile in manifests and manifests[profile] != digest:
+                raise MultiExpertRefused(f"market-condition profile {profile!r}: {pinned_by[profile]} pins manifest "
+                                         f"{manifests[profile]!r}, {label} pins {digest!r}; one run reads one snapshot")
+            manifests[profile], pinned_by[profile] = digest, label
+    unpinned = [p for p in profiles if p not in manifests]
+    if unpinned:
+        raise MultiExpertRefused(f"market-condition profile(s) {unpinned!r} have no pinned manifest; a multi-expert "
+                                 f"run reads published snapshots only (tools/warm_market_conditions.py)")
+    return profiles, {p: manifests[p] for p in profiles}
+
+
+def _member_block(m: ResolvedMember) -> Dict[str, Any]:
+    return {"instance_id": m.spec.index, "label": m.spec.label, "class": m.class_name,
+            "source": copy.deepcopy(m.spec.source),
+            "virtual_equity_pct": m.spec.virtual_equity_pct, "overalloc_min_res_pct": m.spec.overalloc_min_res_pct,
+            "priority": m.spec.priority, "symbols": list(m.symbols), "uses_options": m.uses_options,
+            "member_config": copy.deepcopy({k: m.config[k] for k in PER_MEMBER_KEYS if k in m.config}),
+            "live": copy.deepcopy(m.live)}
+
+
+def build_run_config(spec: MultiExpertSpec, members: List[ResolvedMember], *, backtest_id: int) -> Dict[str, Any]:
+    """ONE ``run_daily_backtest`` config for the members. Never mutates or shares a member's config (every nested
+    value is deep-copied: a stored-row rebuild shares its ``experts``/``settings`` dicts with its source).
+
+    ONE member: the member's own config passes through unchanged (strict parity with the plain single-expert run),
+    except the spec's run facts (backtest id, seed, cash), the dropped scoring/optimizer keys and
+    ``persist_trading_db``, plus the ``multi_expert`` block.
+
+    MORE than one: run facts from the spec; the data sources every member agrees on; unions (universe, warmup,
+    market-condition pins, screener guard); each member's own rules/schedule/screener in its block.
+
+    ``_ga_trial`` is dropped, which would turn seam_wiring's market-condition refusals (no pinned manifest, a snapshot
+    not covering the universe or the window) into logged errors; ``seam_wiring`` keeps them FATAL for any config that
+    carries the ``multi_expert`` block, and this builder refuses an unpinned profile up front."""
+    if not members:
+        raise MultiExpertRefused("a multi-expert run needs at least one member")
+    for m in members:
+        _check_member_matches_run(spec, m)
+    profiles, manifests = _union_market_conditions([(m.spec.label, _member_pins(m)) for m in members])
+    blocks = [_member_block(m) for m in members]
+    if len(members) == 1:
+        m = members[0]
+        cfg = copy.deepcopy({k: v for k, v in m.config.items()
+                             if k not in DROPPED_KEYS and k != "persist_trading_db"})
+        cfg.update(backtest_id=backtest_id, seed=spec.run["seed"], initial_capital=spec.initial_cash)
+        cfg["account_settings"]["starting_cash"] = spec.initial_cash
+        cfg["multi_expert"] = {"members": blocks}
+        return cfg
+    run_view = _run_view(spec)
+    cfg: Dict[str, Any] = {"start_date": spec.start, "end_date": spec.end, "backtest_id": backtest_id,
+                           "seed": spec.run["seed"], "initial_capital": spec.initial_cash,
+                           "account_settings": {**copy.deepcopy(spec.run["account_settings"]),
+                                                "starting_cash": spec.initial_cash}}
+    for key in MUST_MATCH_KEYS:
+        value = _resolved(key, run_view)
+        if value is not None:
+            cfg[key] = copy.deepcopy(value)
+    if any(m.uses_options for m in members):
+        for key in OPTION_DATA_KEYS:
+            value = _resolved(key, run_view)
+            if value is not None:
+                cfg[key] = copy.deepcopy(value)
+        cfg["option_trade_records"] = True
+    cfg["enabled_instruments"] = sorted({s for m in members for s in m.config["enabled_instruments"]})
+    cfg["warmup_days"] = max(int(m.config["warmup_days"]) for m in members)
+    cfg["experts"] = [copy.deepcopy(m.config["experts"][0]) for m in members]
+    cfg.update(market_condition_profiles=profiles, market_condition_manifests=manifests)
+    if any(m.config.get("benchmark_regime_gates") for m in members):    # optional launcher flag
+        cfg["benchmark_regime_gates"] = True
+    guards = {m.config["screener_universe_guard"] for m in members
+              if "screener_universe_guard" in m.config and m.config["screener_universe_guard"] is not None}
+    if guards:
+        cfg["screener_universe_guard"] = "refuse" if "refuse" in guards else "warn"
+        if any("screener_static_universe" in m.config for m in members):
+            cfg["screener_static_universe"] = sorted(
+                {s for m in members for s in (m.config["screener_static_universe"]
+                                              if "screener_static_universe" in m.config
+                                              else m.config["enabled_instruments"])})
+    cfg["multi_expert"] = {"members": blocks}
+    _refuse_unreadable_merged_pins(cfg)
+    return cfg
+
+
+def _refuse_unreadable_merged_pins(cfg: Dict[str, Any]) -> None:
+    """The merged config must read back as exactly the unioned pins (e.g. a legacy-key member next to a
+    setting member would contradict at the seam): refuse it now, naming the cause, not mid-run."""
+    from app.services.backtest.seam_wiring import market_condition_pins
+    try:
+        profiles, manifests = market_condition_pins(cfg, required=False)
+    except (KeyError, ValueError) as e:
+        raise MultiExpertRefused(f"the merged market-condition pins do not read back: {e}") from e
+    if (profiles, manifests) != (cfg["market_condition_profiles"], cfg["market_condition_manifests"]):
+        raise MultiExpertRefused(f"the merged market-condition pins read back as {profiles!r}/{manifests!r}, not "
+                                 f"{cfg['market_condition_profiles']!r}/{cfg['market_condition_manifests']!r}")

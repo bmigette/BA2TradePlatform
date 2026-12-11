@@ -396,6 +396,16 @@ def market_condition_pins(config: Dict[str, Any], *, required: bool = True
     return profiles, {p: manifests.get(p) for p in profiles}
 
 
+def market_condition_checks_fatal(config: Dict[str, Any]) -> bool:
+    """True when a market-condition data fault (a profile with no pinned manifest, a snapshot that does
+    not cover the universe or the window) must REFUSE the run rather than log: an optimizer config
+    (``_ga_trial``) or a multi-expert run (its ``multi_expert`` block; the multi-expert builder drops
+    ``_ga_trial``, and a replayed deployment must not trade on a cache gap). A one-off research run
+    carries neither and is told, then proceeds. Single-expert and GA configs never carry the block,
+    so their behaviour is unchanged."""
+    return bool(config.get("_ga_trial")) or "multi_expert" in config
+
+
 def normalize_market_condition_keys(config: Dict[str, Any]) -> Dict[str, Any]:
     """The canonical plural pins, for a caller that rebuilds a run config (``run_daily_backtest``
     normalises once so every later reader of that config sees one shape). A config carrying
@@ -472,7 +482,7 @@ def install_backtest_market_conditions(config: Dict[str, Any], price_source: Any
     for profile in profiles:
         digest = manifests.get(profile)
         if not digest:
-            if config.get("_ga_trial"):
+            if market_condition_checks_fatal(config):
                 raise ValueError(
                     f"market-condition profile {profile!r} is on but the trial config pins no "
                     f"manifest for it. An optimization must prepare one snapshot PER PROFILE "
@@ -572,7 +582,7 @@ def check_market_condition_coverage(config: Dict[str, Any], reader: Any) -> List
         f"Every gate on those symbols would read missing_session for the whole run, so they "
         f"would silently never enter. Warm and re-publish the snapshot for the full universe "
         f"(tools/warm_market_conditions.py plan/build), or run the narrower universe.")
-    if config.get("_ga_trial"):
+    if market_condition_checks_fatal(config):
         raise ValueError(message)
     _log.error(message)
     return missing
@@ -623,7 +633,7 @@ def check_market_condition_window(config: Dict[str, Any], reader: Any) -> List[s
         f"Each of those bars would read missing_session, so the gated entries would "
         f"be refused for a cache reason and the search would score that as strategy behaviour. "
         f"This is a job configuration fault, not a result.")
-    if config.get("_ga_trial"):
+    if market_condition_checks_fatal(config):
         raise ValueError(message)
     _log.error(message)
     return problems
