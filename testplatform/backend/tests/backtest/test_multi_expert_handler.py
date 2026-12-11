@@ -103,9 +103,15 @@ def test_each_members_notes_reach_the_run_results():
     cfg["multi_expert"]["members"][0]["notes"] = list(notes)
     with hermetic_providers():
         results = run_daily_backtest(copy.deepcopy(cfg))
-    assert results["multi_expert"] == member_results(cfg)
-    row = results["multi_expert"]["members"][0]
-    assert (row["instance_id"], row["class"], row["notes"]) == (1, "FMPEarningsDrift", notes)
+    # Task 14's attribution EXTENDS each row (pnl, trades, capital in use); the resolver's fields are kept as they were.
+    base = member_results(cfg)["members"]
+    rows = results["multi_expert"]["members"]
+    assert len(rows) == len(base)
+    for b, r in zip(base, rows):
+        assert {k: r[k] for k in b if k != "notes"} == {k: v for k, v in b.items() if k != "notes"}
+        assert r["notes"][:len(b["notes"])] == b["notes"]
+    row = rows[0]
+    assert (row["instance_id"], row["class"], row["notes"][:2]) == (1, "FMPEarningsDrift", notes)
 
 
 def test_a_plain_single_expert_run_has_no_multi_expert_results():

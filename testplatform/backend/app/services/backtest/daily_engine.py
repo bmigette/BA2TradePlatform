@@ -783,6 +783,7 @@ class DailyBacktestEngine:
         self.capital_samples: Dict[int, List[float]] = {}
         self._lock_seen: Dict[int, datetime] = {}
         self._current_clamp: Optional[Dict[str, Any]] = None
+        self._option_member_ids: frozenset = frozenset()   # filled in by ``run()`` (the option sleeves' ids)
         _multi = config.get("multi_expert")      # optional block (absent = single-expert run)
         if _multi is not None and len(_multi["members"]) > 1:
             # The screener gate and its guard are PER MEMBER here (``_MemberRuntime``); a run-level copy would be
@@ -976,6 +977,8 @@ class DailyBacktestEngine:
             if option_risk_manager_enabled(getattr(expert, "settings", None),
                                            expert_instance_id=expert_id)
         ]
+        # The members whose entries size on the OPTION path's equity base (``_capital_clamp``).
+        self._option_member_ids = frozenset(eid for _e, eid in self._option_sleeves)
 
         i = 0
         n_days = len(days)
@@ -1063,6 +1066,8 @@ class DailyBacktestEngine:
             #    portfolio manager (which itself prices + submits orders), SKIPPING
             #    TradeActionEvaluator/TradeConditions, TradeRiskManagement and position_sizing.
             for expert, expert_id, settings, ruleset_id in self.experts:
+                if self._members is not None:
+                    self._current_clamp = None      # a member's clamp lives exactly as long as its own entry pass
                 # Run-cadence gate: only ANALYSE for new positions on the expert's
                 # scheduled entry bars (execution_schedule_enter_market). Between run
                 # bars the loop still advances — fills + open-position management below
@@ -1100,6 +1105,10 @@ class DailyBacktestEngine:
                                        else self._member_entry_universe(expert_id, universe, as_of_dt))
                 if entry_ok:
                     analyzed_entry_days.add(_day_key)
+                    if self._members is not None:
+                        # >1 member: is the ACCOUNT (shared cash / buying power, another member's reserve, the
+                        # margin ceiling) cutting this member below its own room? Read ONCE, before its entries.
+                        self._current_clamp = self._capital_clamp(expert, expert_id)
                     if self.price.is_intraday:
                         self.intraday_counters["undecidable_symbol_days"] += (
                             len(self.config["enabled_instruments"]) - len(universe))
@@ -1197,6 +1206,8 @@ class DailyBacktestEngine:
 
             # 5. record per-bar equity / drawdown point.
             self.account.snapshot_equity(as_of_dt)
+            if self._members is not None and _is_session_close(days, i):
+                self._sample_member_capital()      # >1 member: each member's capital in use at the close
 
             # 5a. account wipeout (net_liquidating_value <= 0): a real account can't go
             #     negative, so continuing to simulate further bars/trades on top of a wiped
@@ -1820,6 +1831,9 @@ class DailyBacktestEngine:
                 if not ok_equity:
                     self._log(f"entry equity-gate: {symbol} skipped for expert {expert_id} "
                               f"@ {as_of:%Y-%m-%d} — {equity_reason}")
+                    if self._members is not None and self._current_clamp is not None:
+                        # The account cut this member's room and the entry never reached sizing: refused.
+                        self._note_entry_under_clamp(as_of, expert_id, symbol, 0.0, stage="equity_gate")
                     return False
 
             # PER-ENTRY ROUTING (E1): the actions THIS fired rule produced decide the path, via
@@ -1835,7 +1849,12 @@ class DailyBacktestEngine:
                 # OPTION entry: the option action sizes + submits ITSELF in execute (no equity
                 # leg, no RM candidate sizing) — submit directly, like the open-positions path.
                 results = evaluator.execute(submit_to_broker=True)
-                return any(r.get("success") and (r.get("data") or {}).get("order_id") for r in results)
+                placed = any(r.get("success") and (r.get("data") or {}).get("order_id") for r in results)
+                if self._members is not None and self._current_clamp is not None:
+                    # An option entry sizes itself: the record says only whether an order was PLACED (1.0) or not
+                    # (0.0) under the clamp; it carries no share quantity.
+                    self._note_entry_under_clamp(as_of, expert_id, symbol, 1.0 if placed else 0.0, stage="option")
+                return placed
 
             # EQUITY entry: stage a TRANSIENT candidate (NOT persisted) for the temp-list RM
             # pass via the shared trade_cycle builder (same shape live uses).
@@ -2275,6 +2294,9 @@ class DailyBacktestEngine:
             # A refused add is a rule decision the manager already skipped and logged, exactly
             # as live; the run carries on and counts it.
             self._refused_adds += len(pm.last_refused_adds)
+            if self._members is not None and self._current_clamp is not None:
+                self._note_conflict(as_of, "rebalance_under_clamp", expert_id,
+                                    refused_adds=list(pm.last_refused_adds), **self._current_clamp)
         except Exception as e:  # noqa: BLE001 — a rebalance failure must not kill the run
             _reraise_option_basis_refusal(e)
             self._log(f"bypass rebalance failed for expert {expert_id} @ {as_of:%Y-%m-%d}: {e}")
@@ -2371,6 +2393,8 @@ class DailyBacktestEngine:
                 if self.account.maybe_margin_call_liquidation():
                     settled = True
                     self.account.invalidate_order_cache()
+                    if self._members is not None:
+                        self._note_conflict(as_of_dt, "margin_call_liquidation", None)
             except Exception as e:  # noqa: BLE001 — a liquidation failure must not abort the run
                 _reraise_option_basis_refusal(e)
                 self._log(f"margin-call liquidation failed @ {as_of_dt}: {e}")
@@ -2424,6 +2448,48 @@ class DailyBacktestEngine:
         """The member (expert instance id) an order belongs to, through its transaction; None without one."""
         txn = get_instance(Transaction, order.transaction_id) if order.transaction_id else None
         return txn.expert_id if txn is not None else None
+
+    def _capital_clamp(self, expert: Any, expert_id: int) -> Optional[Dict[str, Any]]:
+        """When the ACCOUNT (shared cash / buying power, another member's reserve, the margin ceiling) cuts this
+        member below its own room (virtual - used), say by how much and why; None when it does not.
+
+        Read from the SAME live sizing functions the member's entries are sized by (``_available_balance_breakdown``,
+        ``_get_actual_available_balance``, ``overalloc_reserved_by_others``), observed from here and never changed:
+        asked once per member entry pass, on a >1-member run only, so a single-expert run never calls it."""
+        from ba2_common.core.interfaces.MarketExpertInterface import overalloc_reserved_by_others
+        equity_base = expert_id in self._option_member_ids
+        b = expert._available_balance_breakdown(equity_base=equity_base)
+        if b is None:
+            raise RuntimeError(f"multi-expert: member {expert_id}'s available balance is unreadable (see the log)")
+        own_room = b.virtual - b.used
+        if b.available >= own_room - 0.01:
+            return None
+        cash = expert._get_actual_available_balance(self.account, expert_id=expert_id)
+        reserved = overalloc_reserved_by_others(self.account, exclude_expert_id=expert_id, equity_base=equity_base)
+        if cash is not None and cash < own_room:
+            reason = "shared cash / buying power" + (" and other members' reserve" if reserved > 0 else "")
+        elif reserved > 0 and cash is not None and cash - reserved < own_room:
+            reason = "other members' reserve"
+        else:
+            reason = "account margin ceiling"
+        return {"own_room": own_room, "available": b.available, "cash": cash, "reserved_by_others": reserved,
+                "reason": reason}
+
+    def _note_entry_under_clamp(self, as_of: datetime, expert_id: int, symbol: str, quantity: float,
+                                **detail) -> None:
+        """One entry of a member whose room the account cut (``_current_clamp``): ``entry_clamped`` when it was still
+        funded, ``entry_refused`` when it got nothing."""
+        self._note_conflict(as_of, "entry_clamped" if quantity > 0 else "entry_refused", expert_id,
+                            symbol=symbol, quantity=quantity, **detail, **self._current_clamp)
+
+    def _sample_member_capital(self) -> None:
+        """Each member's capital in use at the session close: the SAME used-balance function live sizing reads
+        (WAITING/OPENED/CLOSING transactions), unadjusted for losses."""
+        from ba2_common.core.interfaces.MarketExpertInterface import (capital_transactions,
+                                                                      used_balance_for_transactions)
+        for iid in self._members:
+            self.capital_samples[iid].append(
+                used_balance_for_transactions(self.account, capital_transactions(iid), loss_adjusted=False))
 
     def _note_conflict(self, as_of_dt: datetime, kind: str, instance_id: Optional[int], **detail) -> None:
         """Append one entry to the run's conflict log (a >1-member run)."""
@@ -2673,6 +2739,12 @@ class DailyBacktestEngine:
             _reraise_option_basis_refusal(e)
             self._log(f"candidate risk manager failed for expert {expert_id}: {e}")
             return False
+        if self._members is not None and self._current_clamp is not None:
+            # >1 member, the account cut this member's room: every candidate it sized is logged, funded (clamped) or
+            # not (refused). The RM drops an unfunded candidate, hence the 0.0 default.
+            got = {c.symbol: float(c.quantity or 0.0) for c in funded}
+            for _cand, _ev, sym, _rec in candidates:
+                self._note_entry_under_clamp(as_of, expert_id, sym, got.get(sym, 0.0))
 
         created_any = False
         for cand in funded:

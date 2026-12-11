@@ -1346,8 +1346,9 @@ def run_daily_backtest(
             if _sg_rec is not None:
                 results["screener_gate"] = _sg_rec
             if "multi_expert" in config:   # optional block: present only on a multi-expert run (any member count)
-                from app.services.backtest.multi_expert import member_results
-                results["multi_expert"] = member_results(config)     # each member's resolver notes
+                from app.services.backtest.multi_expert import member_attribution
+                # EXTENDS the Task 11c rows (id, label, class, source, notes); never drops the notes.
+                results["multi_expert"] = member_attribution(engine, account, config)
             results.update(_car_trade_thresholds_for_experts(config))
             if basis_report is not None:
                 # Recorded on the result: what was judged, and every symbol that could NOT be (never ok).

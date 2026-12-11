@@ -1077,6 +1077,91 @@ def member_results(config: Dict[str, Any]) -> Dict[str, Any]:
                         for b in config["multi_expert"]["members"]]}
 
 
+NO_CAPITAL_SAMPLES_NOTE = ("capital in use is sampled on a run with more than one member only (a one-member run "
+                           "takes the single-expert path, which samples nothing)")
+
+
+def _as_date(raw: Any) -> Optional[date]:
+    """A transaction date (datetime or date) as a date; None stays None."""
+    if raw is None:
+        return None
+    return raw.date() if hasattr(raw, "date") and callable(raw.date) else raw
+
+
+def shared_symbols(transactions: List[Any], labels: Dict[int, str], *, run_end: Any) -> List[Dict[str, Any]]:
+    """Symbols two members held at the same time: per symbol and pair of members, the first day their holding
+    intervals ``[open_date, close_date or run_end]`` overlap. A transaction that never opened is not a holding.
+    Pure; sorted by symbol, then pair."""
+    end = _as_date(run_end)
+    spans: Dict[str, Dict[int, List[Tuple[date, date]]]] = {}
+    for t in transactions:
+        opened = _as_date(t.open_date)
+        if opened is None or t.expert_id not in labels:
+            continue
+        closed = _as_date(t.close_date) or end
+        spans.setdefault(t.symbol, {}).setdefault(t.expert_id, []).append((opened, closed))
+    out = []
+    for symbol in sorted(spans):
+        ids = sorted(spans[symbol])
+        for i, a in enumerate(ids):
+            for b in ids[i + 1:]:
+                starts = [max(sa, sb) for sa, ea in spans[symbol][a] for sb, eb in spans[symbol][b]
+                          if max(sa, sb) <= min(ea, eb)]
+                if starts:
+                    out.append({"symbol": symbol, "members": [labels[a], labels[b]], "instance_ids": [a, b],
+                                "first_overlap": min(starts).isoformat()})
+    return out
+
+
+def member_attribution(engine: Any, account: Any, config: Dict[str, Any]) -> Dict[str, Any]:
+    """``results["multi_expert"]`` of a run carrying the block: the ``member_results`` rows (the resolver's notes),
+    EXTENDED per member with its round-trip ``pnl`` and ``trades`` and the average and peak of its capital in use at
+    each session close, plus the run's conflict log, the symbols two members held at once and the margin events.
+
+    Trades are the account's round trips (the same rows the results' trade list is built from), each attributed to
+    the member owning its transaction. A trade whose transaction no member owns is reported, never dropped."""
+    from ba2_common.core.trade_store import transactions_where
+    out = member_results(config)
+    txns = list(transactions_where())
+    owner = {t.id: t.expert_id for t in txns}
+    pnl: Dict[int, float] = {}
+    trades: Dict[int, int] = {}
+    stray: List[Dict[str, Any]] = []
+    for row in account.get_round_trip_trades(option_records=False):
+        iid = owner.get(row["transaction_id"])
+        if iid is None:
+            stray.append({"transaction_id": row["transaction_id"], "symbol": row["symbol"], "pnl": row["pnl"]})
+            continue
+        pnl[iid] = pnl.get(iid, 0.0) + float(row["pnl"])
+        trades[iid] = trades.get(iid, 0) + 1
+    samples = engine.capital_samples
+    labels = {}
+    for m in out["members"]:
+        iid = m["instance_id"]
+        labels[iid] = m["label"]
+        m["pnl"] = pnl.get(iid, 0.0)
+        m["trades"] = trades.get(iid, 0)
+        s = samples.get(iid)
+        if s:
+            m["avg_capital_in_use"] = sum(s) / len(s)
+            m["peak_capital_in_use"] = max(s)
+        else:
+            m["avg_capital_in_use"] = m["peak_capital_in_use"] = None
+            m["notes"].append(NO_CAPITAL_SAMPLES_NOTE)
+    margin_events = [c for c in engine.conflicts if c["kind"] == "margin_call_liquidation"]
+    if getattr(account, "_wiped_out", False):
+        wiped_at = getattr(account, "_wiped_out_date", None)
+        margin_events.append({"kind": "wiped_out", "at": wiped_at.isoformat() if wiped_at else None,
+                              "reason": getattr(account, "_wiped_out_reason", None)})
+    out["conflicts"] = list(engine.conflicts)
+    out["shared_symbols"] = shared_symbols(txns, labels, run_end=config["end_date"])
+    out["margin_events"] = margin_events
+    if stray:
+        logger.error(f"multi-expert: {len(stray)} round trip(s) belong to no member: {stray}")
+        out["unattributed_trades"] = stray
+    return out
+
+
 def build_run_config(spec: MultiExpertSpec, members: List[ResolvedMember], *, backtest_id: int) -> Dict[str, Any]:
     """ONE ``run_daily_backtest`` config for the members. Never mutates or shares a member's config (every nested
     value is deep-copied: a stored-row rebuild shares its ``experts``/``settings`` dicts with its source).
