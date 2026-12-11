@@ -1946,6 +1946,26 @@ member block and engine runtime, panel / provider / store-coverage refusals, the
 screening its own universe off the run's store, a pinned and a refused gated live member), plus the updated refusal
 tests in `test_multi_expert_resolver_live.py` and `test_multi_expert_config.py`.
 
+## Task 11c: Review fixes for Task 11b (DONE)
+
+- **Notes in the results.** `run_daily_backtest` sets `results["multi_expert"] = multi_expert.member_results(config)`
+  on any run carrying the block: one row per member (`instance_id`, `label`, `class`, `source`, `notes`), so the
+  pinned manifest digest and the screener panel (relative path + fingerprint) are in what the run returns. The
+  per-member `results["screener_gate"]` record also names the `panel` (the run-level single-expert record is
+  unchanged). Task 14's `member_attribution` EXTENDS these rows; it never replaces the notes.
+- **Broker filter.** Live drops the screen's symbols the broker cannot trade (`JobManager` ->
+  `account.filter_supported_symbols` -> the broker's `symbols_exist`, Alpaca `get_asset(...).tradable` TODAY). The
+  backtest has no point-in-time tradability list (`BacktestAccount.symbols_exist` = has bars), so nothing is
+  reproduced: a classic live screener member's notes say so (`BROKER_FILTER_NOTE`). Live FactorRanker never calls
+  the filter, so its notes do not carry it.
+- **Public StockScreener accessors** (`ba2_providers`): `resolved_settings` (a copy) and `symbol_universe`, read by
+  `_live_classic_screen` instead of `_settings` / `_symbol_universe`. Read-only; no selection changes.
+- **Key guard.** `LIVE_SCREEN_UNMAPPED` lists the `StockScreener._DEFAULTS` keys the mapping does not carry, with the
+  reason (`screener_provider`, `universe_mode`). `_live_classic_screen` refuses a resolved key that is neither mapped
+  nor listed; `test_every_stockscreener_default_key_is_mapped_or_known_unmapped` fails on a new `_DEFAULTS` key.
+- **FactorRanker cadence.** Its notes state that live screens through StockScreener at its own live cadence while the
+  replay reads the newest weekly metric-store scan visible at each decision.
+
 ---
 
 ## Task 12: Shared wash-trade retry (one function, live and backtest)
@@ -2337,6 +2357,7 @@ Handler (inside the `with` block, after `results["analysis_failures"] = ...`):
 ```python
             if "multi_expert" in config:
                 from app.services.backtest.multi_expert import member_attribution
+                # EXTENDS the Task 11c rows (member_results: id, label, class, source, notes); never drops the notes
                 results["multi_expert"] = member_attribution(engine, account, config)
 ```
 `member_attribution(engine, account, config)` in `multi_expert.py`:

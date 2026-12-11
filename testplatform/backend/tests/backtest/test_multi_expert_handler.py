@@ -91,6 +91,30 @@ def test_the_members_share_reaches_the_run():
     assert results_fingerprint(quarter)["sha256"] != results_fingerprint(full)["sha256"]
 
 
+def test_each_members_notes_reach_the_run_results():
+    """What the resolver noted per member (the pinned manifest digest, the screener panel, ...) is in what
+    ``run_daily_backtest`` returns: ``results["multi_expert"]["members"]``, one row per member in spec order."""
+    from app.services.backtest.daily_backtest_handler import run_daily_backtest
+    from app.services.backtest.multi_expert import member_results
+    from tests.backtest.fixtures.e2e_support import hermetic_providers
+    cfg = _spec_for([_ed_config()], [(100.0, 0, 1)])
+    notes = ["wheel: its live market_condition_profile 'ohlcv-v1' reads manifest sha256:abc",
+             "wheel: replayed through the daily panel screener_panels/fp (fingerprint fp, criteria live-daily-v2)"]
+    cfg["multi_expert"]["members"][0]["notes"] = list(notes)
+    with hermetic_providers():
+        results = run_daily_backtest(copy.deepcopy(cfg))
+    assert results["multi_expert"] == member_results(cfg)
+    row = results["multi_expert"]["members"][0]
+    assert (row["instance_id"], row["class"], row["notes"]) == (1, "FMPEarningsDrift", notes)
+
+
+def test_a_plain_single_expert_run_has_no_multi_expert_results():
+    from app.services.backtest.daily_backtest_handler import run_daily_backtest
+    from tests.backtest.fixtures.e2e_support import hermetic_providers
+    with hermetic_providers():
+        assert "multi_expert" not in run_daily_backtest(_ed_config())
+
+
 class _Captured(Exception):
     pass
 

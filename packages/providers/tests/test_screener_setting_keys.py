@@ -92,3 +92,16 @@ def test_the_launchers_builtin_base_states_the_floors_off():
     carry explicit zeros), so a genome is backtested AND deployed with the floors off."""
     assert SCREENER_OFF_VALUES["price_min"] == 0 and SCREENER_OFF_VALUES["volume_min"] == 0
     assert SCREENER_OFF_VALUES["float_min"] == 0 and SCREENER_OFF_VALUES["volume_max"] == 0
+
+
+def test_the_resolved_settings_and_symbol_universe_are_public_read_only_views():
+    """What a replay reads to rebuild a live screen (multi-expert Task 11c): the settings the screener screens on and its
+    parsed symbol universe, through public accessors. A caller's mutation never reaches the screener."""
+    st = StockScreener({"screener_market_cap_min": 5e9, "screener_symbol_universe": "msft, AAPL"})
+    got = st.resolved_settings
+    assert set(got) == set(StockScreener._DEFAULTS)
+    assert got["screener_market_cap_min"] == 5_000_000_000 and got["screener_price_min"] == 20.0
+    got["screener_market_cap_min"] = 1
+    assert st.resolved_settings["screener_market_cap_min"] == 5_000_000_000
+    assert st.symbol_universe == frozenset({"MSFT", "AAPL"})
+    assert StockScreener({}).symbol_universe is None

@@ -642,14 +642,36 @@ def resolve_live_member(spec: MultiExpertSpec, member: MemberSpec) -> ResolvedMe
 _SCREENER_TRIAL_KEYS = ("enabled_instruments", "screener_runtime", "screener_universe_guard",
                         "screener_static_universe")
 
+#: ``StockScreener._DEFAULTS`` keys the live-screen mapping (``normalize_screener_settings``) does NOT carry, each with
+#: the reason. Every other default key must map onto the metric store's vocabulary: ``_live_classic_screen`` refuses a
+#: resolved key that is neither (a new live screener setting must be classified, never silently dropped), and
+#: ``test_every_stockscreener_default_key_is_mapped_or_known_unmapped`` fails when ``_DEFAULTS`` gains one.
+LIVE_SCREEN_UNMAPPED = {
+    "screener_provider": "not a filter: the replay simulates the FMP screener only; any other provider is refused",
+    "universe_mode": "read only on StockScreener's historical as_of path, never by a live screen",
+}
+
+#: The broker filter live applies after the screen and the replay cannot (classic members' notes).
+BROKER_FILTER_NOTE = ("live drops the symbols the broker cannot trade after the screen (JobManager: "
+                      "account.filter_supported_symbols, i.e. the broker's symbols_exist TODAY); the replay does not: "
+                      "the backtest has no point-in-time broker tradability list (its account knows only which symbols "
+                      "have bars)")
+
+
+def live_screen_key_maps(key: str) -> bool:
+    """True when the live ``StockScreener`` setting ``key`` is carried onto the metric store's vocabulary by
+    ``normalize_screener_settings`` (the mapping ``_live_classic_screen`` applies)."""
+    from ba2_providers.screener.metric_store import normalize_screener_settings
+    return bool(normalize_screener_settings({key: 0}))
+
 
 def _live_classic_screen(decoded: Dict[str, Any], where: str) -> Tuple[Dict[str, Any], Optional[List[str]], List[str]]:
     """The live screen of a CLASSIC member as the backtest vocabulary: ``(base_settings, restriction, notes)``.
 
     Read through live's OWN reader: ``StockScreener(expert.settings)`` is exactly what ``JobManager.
-    _execute_screener_analysis`` constructs, so its resolved ``_settings`` (stored value coerced to the default's type,
-    ``StockScreener._DEFAULTS`` for an absent one) and its parsed ``screener_symbol_universe`` are what live screens
-    on. The ``screener_*`` names are mapped onto the metric store's by ``normalize_screener_settings`` -- the inverse
+    _execute_screener_analysis`` constructs, so its ``resolved_settings`` (stored value coerced to the default's type,
+    ``StockScreener._DEFAULTS`` for an absent one) and its parsed ``symbol_universe`` are what live screens on. A
+    resolved key neither mapped nor in ``LIVE_SCREEN_UNMAPPED`` refuses. The ``screener_*`` names are mapped onto the metric store's by ``normalize_screener_settings`` -- the inverse
     of the deploy's ``deploy_parity.live_settings_from_universe`` prefixing. Keys that do NOT round-trip:
       * ``screener_provider``: the simulation reproduces the FMP screener only; any other provider refuses.
       * ``screener_symbol_universe`` (live) <-> ``universe_restriction`` (backtest): reversed here; the deploy never
@@ -663,15 +685,20 @@ def _live_classic_screen(decoded: Dict[str, Any], where: str) -> Tuple[Dict[str,
         live = StockScreener(dict(decoded))
     except ValueError as e:          # StockScreener's strict readers (wheel keys, flags): unreadable live settings
         raise MultiExpertRefused(f"{where}: its screener settings cannot be read the way live reads them: {e}") from e
-    eff = dict(live._settings)                       # what live screens on (the live reader's own resolution)
+    eff = live.resolved_settings                     # what live screens on (the live reader's own resolution; a copy)
+    unclassified = sorted(k for k in eff if k not in LIVE_SCREEN_UNMAPPED and not live_screen_key_maps(k))
+    if unclassified:
+        raise MultiExpertRefused(f"{where}: live StockScreener setting(s) {unclassified} are neither mapped onto the "
+                                 f"metric store's vocabulary nor listed in LIVE_SCREEN_UNMAPPED; classify them before "
+                                 f"a live screen can be replayed")
     if eff["screener_provider"] != "fmp":
         raise MultiExpertRefused(f"{where}: screener_provider is {eff['screener_provider']!r}; the backtest simulates "
                                  f"the FMP screener only (criteria live-daily-v2)")
-    notes: List[str] = []
+    notes: List[str] = [f"{where}: {BROKER_FILTER_NOTE}"]
     dv = decoded["screener_dollar_volume_min"] if "screener_dollar_volume_min" in decoded else None
     if dv not in (None, "None") and float(dv) > 0:
         notes.append(f"{where}: screener_dollar_volume_min={dv} is not applied: live StockScreener never reads it")
-    restriction = sorted(live._symbol_universe) if live._symbol_universe is not None else None
+    restriction = sorted(live.symbol_universe) if live.symbol_universe is not None else None
     return normalize_screener_settings(eff), restriction, notes
 
 
@@ -738,6 +765,9 @@ def _resolve_live_screener(spec: MultiExpertSpec, rec: Dict[str, Any], cfg: Dict
     notes: List[str] = []
     if bypass:
         base, restriction = _live_bypass_screen(cls, decoded, rec["instance_id"]), None
+        notes.append(f"{where}: cadence differs: live {name} screens through StockScreener at its own live cadence "
+                     f"(today's FMP screen at each of its runs); the replay reads the newest weekly metric-store scan "
+                     f"visible at each decision")
         if base.get("dollar_volume_min"):
             notes.append(f"{where}: screener_dollar_volume_min={base['dollar_volume_min']} applies in the backtest's "
                          f"store gate; live FactorRanker screens through StockScreener, which never reads it")
@@ -1035,6 +1065,16 @@ def _member_block(m: ResolvedMember, extra_notes: List[str]) -> Dict[str, Any]:
             "priority": m.spec.priority, "symbols": list(m.symbols), "uses_options": m.uses_options,
             "member_config": copy.deepcopy({k: m.config[k] for k in PER_MEMBER_KEYS if k in m.config}),
             "live": copy.deepcopy(m.live), "notes": list(m.notes) + list(extra_notes)}
+
+
+def member_results(config: Dict[str, Any]) -> Dict[str, Any]:
+    """``results["multi_expert"]`` (set by ``run_daily_backtest`` on any run carrying the block): one row per member in
+    spec order -- its id, label, class, source and the resolver's NOTES (the pinned market-condition manifest digest,
+    the screener panel and its fingerprint, the dropped equity cap, the approximations a live member runs under), so
+    what the run returns states what it was replayed on. Task 14's attribution extends these rows."""
+    return {"members": [{"instance_id": b["instance_id"], "label": b["label"], "class": b["class"],
+                         "source": copy.deepcopy(b["source"]), "notes": list(b["notes"])}
+                        for b in config["multi_expert"]["members"]]}
 
 
 def build_run_config(spec: MultiExpertSpec, members: List[ResolvedMember], *, backtest_id: int) -> Dict[str, Any]:

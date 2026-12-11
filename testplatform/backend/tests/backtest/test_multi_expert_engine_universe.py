@@ -293,11 +293,13 @@ def test_screener_gate_results_are_per_member_on_a_multi_member_run():
     class _Engine:
         _screen_gate = None
         _members = {7: _MemberRuntime(7, "A", frozenset({"SYN"}),
-                                      {"criteria_version": "live-daily-v2", "panel_fingerprint": "fp"}, _Gate()),
+                                      {"criteria_version": "live-daily-v2", "panel": "screener_panels/fp",
+                                       "panel_fingerprint": "fp"}, _Gate()),
                     8: _MemberRuntime(8, "B", frozenset({"ALT"}), None)}
     rec = screener_gate_results(_Engine(), {"multi_expert": {"members": [{}, {}]}})
-    assert rec == {"members": {"7": {"label": "A", "criteria_version": "live-daily-v2", "panel_fingerprint": "fp",
-                                     "behaviour": "post-fix", "no_price_candidate_decisions": 2}}}
+    assert rec == {"members": {"7": {"label": "A", "criteria_version": "live-daily-v2", "panel": "screener_panels/fp",
+                                     "panel_fingerprint": "fp", "behaviour": "post-fix",
+                                     "no_price_candidate_decisions": 2}}}
 
     class _Single:
         _screen_gate = _Gate()

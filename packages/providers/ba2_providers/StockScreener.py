@@ -259,6 +259,19 @@ class StockScreener:
         # The wheel criteria (raises ValueError on an impossible avg_volume_days / flag: never a silent default).
         self._wheel = wf.wheel_settings(self._settings, sort_metric=self._settings["screener_sort_metric"])
 
+    @property
+    def resolved_settings(self) -> Dict[str, Any]:
+        """A COPY of the settings this screener screens on: every ``_DEFAULTS`` key, the stored value coerced to the
+        default's type, the default for an absent one, an unknown sort metric already replaced. Read-only: a caller's
+        mutation never reaches the screener (a replay of a live screen reads it, multi-expert plan Task 11c)."""
+        return dict(self._settings)
+
+    @property
+    def symbol_universe(self) -> Optional[frozenset]:
+        """The parsed ``screener_symbol_universe`` (canonical symbols) the screen is restricted to, or None when
+        unrestricted. Immutable."""
+        return self._symbol_universe
+
     def _identity_filters(self) -> Dict[str, Any]:
         """The settings that identify a screen for the replay recorder: the wheel keys only when they differ from OFF,
         so a screen with them off records the SAME identity as before they existed."""

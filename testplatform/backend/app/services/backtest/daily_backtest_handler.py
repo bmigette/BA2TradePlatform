@@ -1345,6 +1345,9 @@ def run_daily_backtest(
             _sg_rec = screener_gate_results(engine, config)
             if _sg_rec is not None:
                 results["screener_gate"] = _sg_rec
+            if "multi_expert" in config:   # optional block: present only on a multi-expert run (any member count)
+                from app.services.backtest.multi_expert import member_results
+                results["multi_expert"] = member_results(config)     # each member's resolver notes
             results.update(_car_trade_thresholds_for_experts(config))
             if basis_report is not None:
                 # Recorded on the result: what was judged, and every symbol that could NOT be (never ok).
@@ -1367,6 +1370,7 @@ def screener_gate_results(engine: Any, config: Dict[str, Any]) -> Optional[Dict[
     members = getattr(engine, "_members", None)
     if members is not None:
         per = {str(iid): {"label": m.label, "criteria_version": m.screener_runtime["criteria_version"],
+                          "panel": m.screener_runtime.get("panel"),
                           "panel_fingerprint": m.screener_runtime.get("panel_fingerprint"), "behaviour": "post-fix",
                           **(m.screen_gate.diagnostics() if m.screen_gate is not None else {})}
                for iid, m in members.items() if m.screener_runtime and m.screener_runtime.get("criteria_version")}

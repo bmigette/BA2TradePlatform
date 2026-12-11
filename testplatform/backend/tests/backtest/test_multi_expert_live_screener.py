@@ -150,6 +150,7 @@ def test_a_live_screener_member_selects_per_bar_what_a_stored_row_with_its_setti
     assert m.symbols == tuple(cfg["enabled_instruments"]) and cfg["screener_universe_guard"] == "refuse"
     assert 0 < len(m.symbols) < 40                                   # the screen narrowed the 40-name world
     assert any("daily panel" in n for n in m.notes)
+    assert any("filter_supported_symbols" in n and "the replay does not" in n for n in m.notes)
     row = _stored_row_config(world, spec)
     assert cfg["enabled_instruments"] == row["enabled_instruments"]
     # THE parity: the gate the engine builds from each runtime selects the same names at every decision
@@ -190,6 +191,54 @@ def test_a_live_screener_member_merges_into_a_two_member_run_with_its_gate_in_it
     got = _screened_symbols_for_bar(mr.screener_runtime, datetime.fromisoformat(spec.end + "T00:00:00"),
                                     mr.screened_cache, intraday=False, gate=mr.screen_gate, wheel=mr.wheel_gate)
     assert got and set(got) <= set(live.symbols)
+
+
+def test_the_live_screener_members_panel_and_fingerprint_reach_the_run_results(world, tmp_path):
+    """The panel a live screener member was replayed on is named (relative path + fingerprint) in what the run returns:
+    its notes in ``results["multi_expert"]`` and its own ``results["screener_gate"]`` record."""
+    from app.services.backtest.daily_backtest_handler import screener_gate_results
+    from app.services.backtest.daily_engine import _MemberRuntime
+    from app.services.backtest.multi_expert import ResolvedMember, build_run_config, member_results
+    from tests.backtest.test_multi_expert_resolver_row import _cfg
+    spec, live = _classic_live(world, tmp_path)
+    row_cfg = _cfg(enabled_instruments=["S01"], execution_interval="1d", ohlcv_history_source="fmp",
+                   start_date=spec.start, end_date=spec.end, account_settings=dict(RUN["account_settings"]))
+    row = ResolvedMember(spec=spec.members[0], class_name="FMPRating", config=row_cfg, symbols=("S01",),
+                         uses_options=False)
+    cfg = build_run_config(spec, [row, live], backtest_id=1)
+    panel = live.config["screener_runtime"]["panel"]
+    assert panel and os.path.normcase(os.path.join(str(world["cache"]), panel)) == os.path.normcase(str(world["panel"]))
+    rec = member_results(cfg)
+    assert [m["instance_id"] for m in rec["members"]] == [1, 2]
+    assert rec["members"][1]["notes"] == cfg["multi_expert"]["members"][1]["notes"]
+    assert any(panel in n and "fingerprint mefp" in n for n in rec["members"][1]["notes"])
+
+    mr = _MemberRuntime.build(cfg["multi_expert"]["members"][1], _FakePS(dict(world["world"].open_now)), cfg)
+
+    class _Engine:
+        _screen_gate = None
+        _members = {2: mr}
+    gate = screener_gate_results(_Engine(), cfg)["members"]["2"]
+    assert gate["panel"] == panel and gate["panel_fingerprint"] == "mefp"
+
+
+def test_every_stockscreener_default_key_is_mapped_or_known_unmapped():
+    """A new ``StockScreener._DEFAULTS`` key fails here until it is mapped onto the metric store's vocabulary
+    (``normalize_screener_settings``) or listed, with its reason, in ``LIVE_SCREEN_UNMAPPED``."""
+    from ba2_providers.StockScreener import StockScreener
+    from app.services.backtest.multi_expert import LIVE_SCREEN_UNMAPPED, live_screen_key_maps
+    for key in StockScreener._DEFAULTS:
+        assert live_screen_key_maps(key) != (key in LIVE_SCREEN_UNMAPPED), key   # exactly one of the two
+    assert set(LIVE_SCREEN_UNMAPPED) <= set(StockScreener._DEFAULTS)            # no stale entry
+    assert all(reason.strip() for reason in LIVE_SCREEN_UNMAPPED.values())
+
+
+def test_an_unclassified_live_screener_setting_refuses(world, tmp_path, monkeypatch):
+    from ba2_providers.StockScreener import StockScreener
+    from app.services.backtest.multi_expert import MultiExpertRefused
+    monkeypatch.setattr(StockScreener, "_DEFAULTS", {**StockScreener._DEFAULTS, "screener_new_knob": 0})
+    with pytest.raises(MultiExpertRefused, match=r"\['screener_new_knob'\].*LIVE_SCREEN_UNMAPPED"):
+        _classic_live(world, tmp_path)
 
 
 def test_a_live_screener_member_on_a_window_the_panel_does_not_cover_refuses(world, tmp_path):
@@ -282,6 +331,8 @@ def test_a_live_screener_factorranker_screens_its_own_universe_off_the_runs_stor
         if all(((int(s[1:]) + k) % 20) + 1 < 3 for k in range(len(weekly["scans"])))}
     assert {r["key"]: r["value_str"] for r in m.live["setting_rows"]}["screener_store"] == weekly["store"]
     assert any("never read live" in n for n in m.notes)
+    assert any("cadence differs" in n and "live cadence" in n and "weekly metric-store scan" in n for n in m.notes)
+    assert not any("filter_supported_symbols" in n for n in m.notes)       # live FactorRanker never calls it
     resolver = wire_backtest_seams()
     with backtest_trading_db("me-fr-screen"):
         seed_account_definition(1, {})
@@ -373,6 +424,10 @@ def test_a_live_gated_member_is_pinned_to_the_newest_local_snapshot_covering_the
     assert market_condition_pins(cfg) == (["ohlcv-v1"], {"ohlcv-v1": good})
     notes = cfg["multi_expert"]["members"][-1]["notes"]
     assert any(good in n and "newest local snapshot" in n for n in notes)
+    # ... and reaches what the run returns (results["multi_expert"], built from the config by the handler)
+    from app.services.backtest.multi_expert import member_results
+    rec = member_results(cfg)["members"][-1]
+    assert rec["label"] == "wheel" and any(good in n for n in rec["notes"])
 
 
 def test_a_live_gated_member_without_a_covering_local_snapshot_refuses_with_the_warm_commands(mc_cache):
