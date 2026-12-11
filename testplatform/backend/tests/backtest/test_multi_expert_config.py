@@ -71,6 +71,100 @@ def test_a_member_with_another_run_fact_refuses(key, value):
         build_run_config(spec, members, backtest_id=1)
 
 
+def test_a_mismatch_refusal_names_the_key_the_member_and_what_to_set():
+    """A real run refused with only "the run's is None": every refusal must name the key, the member and both values."""
+    from app.services.backtest.multi_expert import MultiExpertRefused, build_run_config
+    spec, members = _members(_cfg(subtype="daily_expert"), _cfg(subtype="daily_expert"))
+    with pytest.raises(MultiExpertRefused) as e:
+        build_run_config(spec, members, backtest_id=1)
+    msg = str(e.value)
+    assert "member-1 (backtest 11)" in msg and "its subtype is 'daily_expert'" in msg
+    assert "the run block's subtype is None (the run block does not set it)" in msg
+    assert "set run.subtype to 'daily_expert'" in msg
+
+
+def test_an_account_settings_refusal_names_each_value():
+    from app.services.backtest.multi_expert import MultiExpertRefused, build_run_config
+    b = _cfg()
+    b["account_settings"] = {**b["account_settings"], "slippage_bps": 5.0, "spread_bps": 9.0}
+    spec, members = _members(_cfg(), b)
+    with pytest.raises(MultiExpertRefused) as e:
+        build_run_config(spec, members, backtest_id=1)
+    msg = str(e.value)
+    assert "wheel (live C:/x/db.sqlite instance 5)" in msg
+    assert "slippage_bps: member 5.0, run 0.0" in msg and "spread_bps: member 9.0, run (absent)" in msg
+
+
+def _sourced(cfgs, sources, run_over=None, uses_options=None):
+    """A spec whose members have the given ``sources`` ("bt" or "live") over ``cfgs``; a live member gets a
+    ``live`` record (what ``resolve_live_member`` returns), a stored one None."""
+    from app.services.backtest.multi_expert import ResolvedMember, parse_spec
+    from tests.backtest.test_multi_expert_spec import _spec
+    raw = _spec()
+    raw["run"].update(run_over or {})
+    raw["members"] = [{"source": ({"backtest": {"id": 10 + i}} if kind == "bt"
+                                  else {"live": {"db": "C:/x/db.sqlite", "instance_id": 10 + i}}),
+                       "virtual_equity_pct": 30, "overalloc_min_res_pct": 0, "priority": 1, "label": f"M{i}"}
+                      for i, kind in enumerate(sources, start=1)]
+    spec = parse_spec(raw)
+    members = []
+    for i, (m, cfg, kind) in enumerate(zip(spec.members, cfgs, sources)):
+        cfg = {**cfg, "account_settings": {k: v for k, v in cfg["account_settings"].items() if k != "equity_cap"}}
+        members.append(ResolvedMember(spec=m, class_name=cfg["experts"][0]["class"], config=cfg,
+                                      symbols=tuple(cfg["enabled_instruments"]),
+                                      uses_options=bool(uses_options and uses_options[i]),
+                                      live=({"decoded": {}} if kind == "live" else None)))
+    return spec, members
+
+
+def test_unanimous_stored_row_keys_absent_from_the_run_block_are_derived():
+    """``subtype`` / ``stress_spread_bps`` / ``intraday_basis_exclusions`` (and an option row's parquet root and
+    risk-free rate) are row facts an operator cannot know: absent from the run block and equal on every stored-row
+    member, the run takes them; a LIVE member (which carries the run block's) gets the derived value too."""
+    from app.services.backtest.multi_expert import build_run_config, derive_run_keys
+    a = _cfg(subtype="daily_expert", stress_spread_bps=13.5)
+    b = _cfg(subtype="daily_expert", stress_spread_bps=13.5, enabled_instruments=["NVDA"])
+    live = _cfg(enabled_instruments=["TSLA"])              # what resolve_live_member builds: the run block's keys only
+    spec, members = _sourced([a, b, live], ["bt", "bt", "live"])
+    spec2, members2, derived, notes = derive_run_keys(spec, members)
+    assert derived == {"subtype": "daily_expert", "stress_spread_bps": 13.5}
+    assert spec2.run["subtype"] == "daily_expert" and "subtype" not in spec.run      # the input spec is untouched
+    assert members2[2].config["subtype"] == "daily_expert" and "subtype" not in members[2].config
+    assert members2[0] is members[0] and members2[1] is members[1]                  # stored rows unchanged
+    assert any("run.subtype = 'daily_expert' was derived" in n and "M1, M2" in n for n in notes)
+    cfg = build_run_config(spec2, members2, backtest_id=1)                          # no refusal now
+    assert cfg["subtype"] == "daily_expert" and cfg["stress_spread_bps"] == 13.5
+
+
+def test_a_derivable_key_the_run_block_sets_is_never_overridden():
+    from app.services.backtest.multi_expert import MultiExpertRefused, build_run_config, derive_run_keys
+    spec, members = _sourced([_cfg(stress_spread_bps=13.5), _cfg(stress_spread_bps=13.5)], ["bt", "bt"],
+                             run_over={"stress_spread_bps": 25.0})
+    spec2, members2, derived, notes = derive_run_keys(spec, members)
+    assert derived == {} and notes == [] and spec2.run["stress_spread_bps"] == 25.0
+    with pytest.raises(MultiExpertRefused, match="its stress_spread_bps is 13.5, but the run block's"):
+        build_run_config(spec2, members2, backtest_id=1)
+
+
+def test_stored_rows_that_disagree_on_a_derivable_key_refuse_with_each_value():
+    from app.services.backtest.multi_expert import MultiExpertRefused, derive_run_keys
+    spec, members = _sourced([_cfg(subtype="daily_expert"), _cfg(), _cfg()], ["bt", "bt", "live"])
+    with pytest.raises(MultiExpertRefused) as e:
+        derive_run_keys(spec, members)
+    msg = str(e.value)
+    assert "disagree on subtype" in msg
+    assert "M1 (backtest 11) has 'daily_expert'" in msg and "M2 (backtest 12) has None" in msg
+    assert "M3" not in msg                                     # a live member states no row fact
+
+
+def test_option_keys_are_derived_from_option_members_only():
+    from app.services.backtest.multi_expert import derive_run_keys
+    spec, members = _sourced([_cfg(options_risk_free_rate=0.045), _cfg(options_risk_free_rate=0.01)], ["bt", "bt"],
+                             uses_options=[True, False])
+    _s, _m, derived, _n = derive_run_keys(spec, members)
+    assert derived == {"options_risk_free_rate": 0.045}          # the equity member's copy is inert, not compared
+
+
 def test_a_member_with_other_account_settings_refuses():
     from app.services.backtest.multi_expert import MultiExpertRefused, build_run_config
     b = _cfg()

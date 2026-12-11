@@ -157,3 +157,132 @@ def test_a_missing_stored_row_refuses():
                                     "overalloc_min_res_pct": 0.0, "priority": 1}]})
     with pytest.raises(MultiExpertRefused, match="backtest 7 not found"):
         resolve_members(spec, _Db())
+
+
+# --- run_multi_expert orchestration with a stubbed engine (Task 16b) -----------------------------------------------
+
+def _stub_results(cfg):
+    """A results dict of the shape ``assemble_report`` reads, for a stubbed ``run_daily_backtest``."""
+    rows = [{"instance_id": b["instance_id"], "label": b["label"], "class": b["class"], "source": b["source"],
+             "notes": list(b["notes"]), "pnl": 0.0, "trades": 0, "avg_capital_in_use": None,
+             "peak_capital_in_use": None} for b in cfg["multi_expert"]["members"]]
+    curve = [{"date": "2025-01-02", "equity": 100000.0}]
+    return {"total_return": 0.0, "max_drawdown": 0.0, "annualized_return": 0.0, "final_equity": 100000.0,
+            "total_trades": 0, "equity_curve": curve, "drawdown_curve": [],
+            "multi_expert": {"members": rows, "conflicts": [], "shared_symbols": [], "margin_events": [],
+                             "account_pnl": 0.0, "sum_member_pnl": 0.0, "unattributed_pnl_residual": 0.0,
+                             "residual_components": {}, "residual_note": ""}}
+
+
+def _stubbed(monkeypatch, n_members, run=None, uses_options=False):
+    """``run_multi_expert`` on ``n_members`` stored rows of ``_cfg()`` with ``run_daily_backtest`` = ``run``
+    (default: ``_stub_results``). Returns (raw spec, list of the configs it ran)."""
+    from app.services.backtest import multi_expert as ME
+    from tests.backtest.test_multi_expert_resolver_row import _cfg
+    from tests.backtest.test_multi_expert_spec import RUN
+    raw = {"start": "2025-01-02", "end": "2025-06-30", "initial_cash": 100000.0, "margin_factor": 1.0,
+           "run": copy.deepcopy(RUN),
+           "members": [{"source": {"backtest": {"id": 20 + i}}, "label": f"M{i}", "virtual_equity_pct": 30.0,
+                        "overalloc_min_res_pct": 0.0, "priority": 1} for i in range(1, n_members + 1)]}
+    ran = []
+
+    def resolve(spec, db):
+        out = []
+        for s in spec.members:
+            c = _cfg(enabled_instruments=[f"S{s.index}"])
+            c["account_settings"] = {k: v for k, v in c["account_settings"].items() if k != "equity_cap"}
+            if uses_options:
+                c["options_cache_db"] = "C:/o/a.sqlite"
+            out.append(ME.ResolvedMember(spec=s, class_name="FMPRating", config=c, symbols=(f"S{s.index}",),
+                                         uses_options=uses_options))
+        return out
+
+    def default_run(cfg):
+        ran.append(cfg)
+        return _stub_results(cfg)
+
+    monkeypatch.setattr(ME, "resolve_members", resolve)
+    monkeypatch.setattr("app.services.backtest.daily_backtest_handler.run_daily_backtest", run or default_run)
+    return raw, ran
+
+
+def test_a_one_member_spec_runs_once_and_says_so(monkeypatch):
+    from app.services.backtest import multi_expert as ME
+    raw, ran = _stubbed(monkeypatch, 1)
+    report = ME.run_multi_expert(raw, db=None)
+    assert len(ran) == 1                                          # combined only; the solo run would be the same job
+    assert report["standalone"]["note"] == ME.ONE_MEMBER_STANDALONE_NOTE
+    assert ME.ONE_MEMBER_STANDALONE_NOTE in report["notes"]
+    assert report["standalone"]["gap"] == {"total_return": 0.0, "profit": 0.0, "max_drawdown": 0.0,
+                                           "annualized_return": 0.0}
+    assert not set(ME.MULTI_MEMBER_NOTES) & set(report["notes"])
+
+
+def test_a_multi_member_report_states_the_per_member_caveats(monkeypatch):
+    from app.services.backtest import multi_expert as ME
+    raw, ran = _stubbed(monkeypatch, 2)
+    report = ME.run_multi_expert(raw, db=None)
+    assert len(ran) == 3
+    text = " ".join(report["notes"])
+    assert "own warm-up and universe" in text and "union of the universes" in text
+    assert "undecidable_symbol_days counts per member" in text
+    assert ME.OPTION_CONFLICT_NOTE not in report["notes"]          # no option member
+    raw, _ran = _stubbed(monkeypatch, 2, uses_options=True)
+    raw["run"]["options_cache_db"] = "C:/o/a.sqlite"
+    report = ME.run_multi_expert(raw, db=None)
+    assert ME.OPTION_CONFLICT_NOTE in report["notes"] and "no own-room comparison" in ME.OPTION_CONFLICT_NOTE
+
+
+def test_derived_run_keys_are_in_the_report(monkeypatch):
+    from app.services.backtest import multi_expert as ME
+    raw, ran = _stubbed(monkeypatch, 2)
+    real_resolve = ME.resolve_members
+
+    def resolve(spec, db):
+        return [ME.ResolvedMember(spec=m.spec, class_name=m.class_name, config={**m.config, "subtype": "daily_expert"},
+                                  symbols=m.symbols, uses_options=False) for m in real_resolve(spec, db)]
+    monkeypatch.setattr(ME, "resolve_members", resolve)
+    report = ME.run_multi_expert(raw, db=None)
+    assert report["spec"]["derived_run_keys"] == {"subtype": "daily_expert"}
+    assert any(n.startswith("run.subtype = 'daily_expert' was derived") for n in report["notes"])
+    assert all(cfg["subtype"] == "daily_expert" for cfg in ran)
+
+
+def test_overlapping_runs_restore_the_logging_level_only_when_the_last_ends(monkeypatch):
+    """``logging.disable`` is process-global: A starts, B starts, A ends, B ends. With a per-run save/restore, A's
+    exit re-enabled INFO under B and B's exit restored A's INFO-disabled level for good."""
+    import logging
+    import threading
+    from app.services.backtest import multi_expert as ME
+    b_started, a_done = threading.Event(), threading.Event()
+    seen = {}
+
+    def run(cfg):
+        me = threading.current_thread().name
+        if me == "A" and cfg["backtest_id"] == ME.MULTI_EXPERT_BACKTEST_ID:
+            assert b_started.wait(10)
+        if me == "B" and cfg["backtest_id"] == ME.MULTI_EXPERT_BACKTEST_ID:
+            b_started.set()
+            assert a_done.wait(10)
+            seen["under_b_after_a"] = logging.root.manager.disable
+        return _stub_results(cfg)
+
+    raw, _ran = _stubbed(monkeypatch, 1, run=run)
+    prior = logging.root.manager.disable
+    errors = []
+
+    def go():
+        try:
+            ME.run_multi_expert(copy.deepcopy(raw), db=None)
+        except Exception as e:  # noqa: BLE001 -- surfaced by the assertion below
+            errors.append(e)
+
+    a, b = threading.Thread(target=go, name="A"), threading.Thread(target=go, name="B")
+    a.start()
+    b.start()
+    a.join(20)
+    a_done.set()
+    b.join(20)
+    assert not errors, errors
+    assert seen["under_b_after_a"] >= logging.INFO               # A's exit left B quiet
+    assert logging.root.manager.disable == prior                 # B's exit restored the level before both

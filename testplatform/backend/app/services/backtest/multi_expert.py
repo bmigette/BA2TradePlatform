@@ -9,6 +9,7 @@ import logging
 import math
 import os
 import re
+import threading
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import date
@@ -894,8 +895,22 @@ def _run_view(spec: MultiExpertSpec) -> Dict[str, Any]:
             ESTIMATES_SOURCE_KEY: spec.run["estimates_source"]}
 
 
+def _who(m: ResolvedMember) -> str:
+    """A member as a refusal names it: its label and its source."""
+    src = m.spec.source
+    if "backtest" in src:
+        return f"{m.spec.label} (backtest {src['backtest']['id']})"
+    return f"{m.spec.label} (live {src['live']['db']} instance {src['live']['instance_id']})"
+
+
+def _shown(d: Dict[str, Any], key: str) -> str:
+    return repr(d[key]) if key in d else "(absent)"
+
+
 def _check_member_matches_run(spec: MultiExpertSpec, m: ResolvedMember) -> None:
-    where = m.spec.label
+    """Every refusal names the member (label + source), the key, the member's value and the run block's, and what to
+    put in the run block."""
+    where = _who(m)
     window = (str(m.config["start_date"])[:10], str(m.config["end_date"])[:10])
     if window != (spec.start, spec.end):
         raise MultiExpertRefused(f"{where}: its config runs on the window {window}, the spec's is "
@@ -906,15 +921,71 @@ def _check_member_matches_run(spec: MultiExpertSpec, m: ResolvedMember) -> None:
         try:
             mine, run = _resolved(key, m.config), _resolved(key, run_view)
         except (KeyError, ValueError) as e:
-            raise MultiExpertRefused(f"{where}: {key} cannot be resolved: {e}") from e
+            raise MultiExpertRefused(f"{where}: its {key} cannot be resolved: {e}") from e
         if mine != run:
-            raise MultiExpertRefused(f"{where}: {key} is {mine!r}, the run's is {run!r}; members on "
-                                     f"different data sources cannot share one account")
+            unset = " (the run block does not set it)" if key not in spec.run else ""
+            raise MultiExpertRefused(
+                f"{where}: its {key} is {mine!r}, but the run block's {key} is {run!r}{unset}; set run.{key} to "
+                f"{mine!r} if every member runs on it (members on different data sources cannot share one account)")
     acct = {k: v for k, v in m.config["account_settings"].items() if k != "starting_cash"}
     want = {k: v for k, v in spec.run["account_settings"].items() if k != "starting_cash"}
     if acct != want:
-        diff = sorted(k for k in set(acct) | set(want) if acct.get(k) != want.get(k))
-        raise MultiExpertRefused(f"{where}: account settings differ from the run's on {diff}")
+        diff = sorted(k for k in set(acct) | set(want) if (k in acct) != (k in want) or acct[k] != want[k])
+        raise MultiExpertRefused(
+            f"{where}: its account_settings differ from the run block's on {diff} ("
+            + "; ".join(f"{k}: member {_shown(acct, k)}, run {_shown(want, k)}" for k in diff)
+            + "); make run.account_settings equal the member's (equity_cap excepted: a run has none)")
+
+
+#: Run-block keys that are a stored row's own facts, which an operator cannot reasonably know (its job subtype, its
+#: stress spread, its intraday basis exclusions). Absent from the run block, ``derive_run_keys`` takes each from the
+#: stored-row members when they ALL agree, and the report says so; when they disagree, it refuses with every value.
+DERIVABLE_RUN_KEYS = ("subtype", "stress_spread_bps", "intraday_basis_exclusions")
+#: The same for an OPTION stored row's option data facts (compared for option members only).
+DERIVABLE_OPTION_KEYS = ("options_parquet_root", "options_risk_free_rate")
+
+
+def derive_run_keys(spec: MultiExpertSpec, members: List[ResolvedMember]
+                    ) -> Tuple[MultiExpertSpec, List[ResolvedMember], Dict[str, Any], List[str]]:
+    """``(spec, members, derived, notes)``: each ``DERIVABLE_*`` key the run block does NOT set, taken from the
+    stored-row members (option members only for an option key) when every one of them states the same value, and
+    different from what the run reads with the key absent. The returned spec's run block carries it; a LIVE member
+    (whose config copies the run block, ``resolve_live_member``) gets it too. Neither input is mutated; a stored-row
+    member is returned as is. Stored rows that disagree refuse, naming each member's value: one account runs on one
+    value. A key the run block sets is never touched (``_check_member_matches_run`` then compares it)."""
+    from dataclasses import replace
+    run_view = _run_view(spec)
+    derived: Dict[str, Any] = {}
+    notes: List[str] = []
+    for key in DERIVABLE_RUN_KEYS + DERIVABLE_OPTION_KEYS:
+        if key in spec.run:
+            continue
+        option_key = key in DERIVABLE_OPTION_KEYS
+        pool = [m for m in members if "backtest" in m.spec.source and (m.uses_options or not option_key)]
+        if not pool:
+            continue
+        values = [(m, _resolved(key, m.config)) for m in pool]
+        if any(v != values[0][1] for _m, v in values):
+            raise MultiExpertRefused(
+                f"the stored-row members disagree on {key} and the run block does not set it: "
+                + ", ".join(f"{_who(m)} has {v!r}" for m, v in values)
+                + f"; one account runs on one {key}, so these rows cannot share a run")
+        value = values[0][1]
+        if value == _resolved(key, run_view):
+            continue
+        derived[key] = copy.deepcopy(value)
+        notes.append(f"run.{key} = {value!r} was derived: the spec's run block does not set it and every stored-row "
+                     f"member{' using options' if option_key else ''} ({', '.join(m.spec.label for m in pool)}) has it")
+    if not derived:
+        return spec, list(members), {}, []
+    out = []
+    for m in members:
+        if m.live is None:
+            out.append(m)
+            continue
+        extra = {k: copy.deepcopy(v) for k, v in derived.items() if k not in DERIVABLE_OPTION_KEYS or m.uses_options}
+        out.append(replace(m, config={**m.config, **extra}) if extra else m)
+    return replace(spec, run={**copy.deepcopy(spec.run), **derived}), out, derived, notes
 
 
 def _member_pins(m: ResolvedMember) -> Dict[str, Any]:
@@ -1301,6 +1372,26 @@ STANDALONE_NOTE = ("Each member run ALONE on the full initial cash at its own sl
                    "sharing one account changed (cash and buying power, reserves, priority, and the shared equity base "
                    "every slice is a percent of -- two TRADING members always interact through it).")
 
+#: A one-member spec: the solo run would be the combined run again (same member, same config), so it is not run.
+ONE_MEMBER_STANDALONE_NOTE = ("One member: the standalone run IS the combined run (the same member on the same config), "
+                              "so it was not run a second time; the standalone figures are the combined run's and the "
+                              "gap is 0 by construction.")
+
+#: Stated on every report of more than one member.
+MULTI_MEMBER_NOTES = (
+    "The standalone solo runs use each member's own warm-up and universe; the combined run uses the longest warm-up "
+    "and the union of the universes.",
+    "results intraday_clock.undecidable_symbol_days counts per member on a run of more than one member (a symbol-day "
+    "is counted once for each member's entry pass, against the run's union universe): it overcounts and is a "
+    "diagnostic only.",
+)
+
+#: Stated when any member trades options.
+OPTION_CONFLICT_NOTE = ("Option conflict records (stage 'option') carry no own-room comparison: an option entry "
+                        "submits as it sizes, so it cannot be sized a second time on the member's own room. Such a "
+                        "record means 'cut or refused for capital while the account clamped the member', not 'its own "
+                        "room would have funded more'.")
+
 #: The figures the report states for a run and compares in the gap.
 SUMMARY_KEYS = ("total_return", "max_drawdown", "annualized_return", "profit", "final_equity", "total_trades")
 GAP_KEYS = ("total_return", "profit", "max_drawdown", "annualized_return")
@@ -1357,11 +1448,13 @@ def _run_summary(results: Dict[str, Any], initial: float) -> Dict[str, Any]:
 
 
 def assemble_report(spec: MultiExpertSpec, members: List[ResolvedMember], combined: Dict[str, Any],
-                    solo: List[Dict[str, Any]]) -> Dict[str, Any]:
-    """The report of one multi-expert run: the spec (total share, oversubscribed), the combined account (curve,
-    drawdown, CAR, profit), each member's attribution (P&L, trades, capital in use) with its share/reserve/priority,
-    the conflict log, the symbols two members held at once, the margin events, the P&L reconciliation, the standalone
-    sum with its gap, and every note (``STANDING_NOTES`` + each member's resolver notes). Pure."""
+                    solo: List[Dict[str, Any]], *, derived: Optional[Dict[str, Any]] = None,
+                    run_notes: Tuple[str, ...] = ()) -> Dict[str, Any]:
+    """The report of one multi-expert run: the spec (total share, oversubscribed, the run keys derived from the
+    members), the combined account (curve, drawdown, CAR, profit), each member's attribution (P&L, trades, capital in
+    use) with its share/reserve/priority, the conflict log, the symbols two members held at once, the margin events,
+    the P&L reconciliation, the standalone sum with its gap, and every note (``STANDING_NOTES``, the run-level
+    ``run_notes``, the multi-member / option notes that apply, and each member's resolver notes). Pure."""
     me = combined["multi_expert"]
     by_id = {m.spec.index: m.spec for m in members}
     rows = []
@@ -1373,7 +1466,13 @@ def assemble_report(spec: MultiExpertSpec, members: List[ResolvedMember], combin
     summed["total_trades"] = sum(int(r["total_trades"]) for r in solo)
     combined_summary = {**_run_summary(combined, spec.initial_cash), "equity_curve": combined["equity_curve"],
                         "drawdown_curve": combined["drawdown_curve"]}
-    notes: List[str] = list(STANDING_NOTES)
+    notes: List[str] = list(STANDING_NOTES) + list(run_notes)
+    if len(members) > 1:
+        notes.extend(MULTI_MEMBER_NOTES)
+    else:
+        notes.append(ONE_MEMBER_STANDALONE_NOTE)
+    if any(m.uses_options for m in members):
+        notes.append(OPTION_CONFLICT_NOTE)
     for row in me["members"]:
         for n in row["notes"]:
             if n not in notes:
@@ -1381,7 +1480,7 @@ def assemble_report(spec: MultiExpertSpec, members: List[ResolvedMember], combin
     return {
         "spec": {"start": spec.start, "end": spec.end, "initial_cash": spec.initial_cash,
                  "margin_factor": spec.margin_factor, "total_share_pct": spec.total_share_pct,
-                 "oversubscribed": spec.oversubscribed,
+                 "oversubscribed": spec.oversubscribed, "derived_run_keys": copy.deepcopy(derived or {}),
                  "members": [{"instance_id": m.index, "label": m.label, "source": copy.deepcopy(m.source),
                               "virtual_equity_pct": m.virtual_equity_pct,
                               "overalloc_min_res_pct": m.overalloc_min_res_pct, "priority": m.priority}
@@ -1398,27 +1497,54 @@ def assemble_report(spec: MultiExpertSpec, members: List[ResolvedMember], combin
                         for m, r in zip(members, solo)],
             "sum": summed,
             "gap": {k: round(combined_summary[k] - summed[k], 2) for k in GAP_KEYS},
-            "note": STANDALONE_NOTE},
+            "note": STANDALONE_NOTE if len(members) > 1 else ONE_MEMBER_STANDALONE_NOTE},
         "notes": notes,
     }
 
 
+#: ``_quiet_info_logging``: INFO is off while at least one multi-expert run is in flight. ``logging.disable`` is
+#: process-global, so overlapping runs (the serve master runs jobs as threads) share ONE saved level and a count; the
+#: level is restored only when the LAST run ends (a per-run save/restore could leave INFO off server-wide).
+_QUIET_LOCK = threading.Lock()
+_QUIET_STATE = {"depth": 0, "prior": logging.NOTSET}
+
+
+@contextmanager
+def _quiet_info_logging() -> Iterator[None]:
+    """INFO (and below) disabled for the block; a standalone run logs 10x+ slower. Never lowers a level someone else
+    already disabled; the prior level comes back when the last overlapping run leaves."""
+    with _QUIET_LOCK:
+        if _QUIET_STATE["depth"] == 0:
+            _QUIET_STATE["prior"] = logging.root.manager.disable
+            logging.disable(max(logging.INFO, _QUIET_STATE["prior"]))
+        _QUIET_STATE["depth"] += 1
+    try:
+        yield
+    finally:
+        with _QUIET_LOCK:
+            _QUIET_STATE["depth"] -= 1
+            if _QUIET_STATE["depth"] == 0:
+                logging.disable(_QUIET_STATE["prior"])
+
+
 def run_multi_expert(raw_spec: Dict[str, Any], *, db: Any) -> Dict[str, Any]:
-    """Resolve the members, run the combined account, run each member alone at its slice, and assemble the report.
-    INFO logging is off for the runs (a standalone run logs 10x+ slower) and restored afterwards."""
+    """Resolve the members, derive the run keys they all state (``derive_run_keys``), run the combined account, run
+    each member alone at its slice, and assemble the report. A ONE-member spec is not run twice: its standalone run
+    is the combined run (``ONE_MEMBER_STANDALONE_NOTE``). INFO logging is off for the runs (``_quiet_info_logging``)."""
     from dataclasses import replace
 
     from app.services.backtest.daily_backtest_handler import run_daily_backtest
     spec = parse_spec(raw_spec)
     members = resolve_members(spec, db)
-    prior = logging.root.manager.disable
-    logging.disable(logging.INFO)
-    try:
+    spec, members, derived, derived_notes = derive_run_keys(spec, members)
+    with _quiet_info_logging():
         combined = run_daily_backtest(build_run_config(spec, members, backtest_id=MULTI_EXPERT_BACKTEST_ID))
-        solo = []
-        for k, m in enumerate(members, start=1):
-            alone = replace(spec, members=(m.spec,))
-            solo.append(run_daily_backtest(build_run_config(alone, [m], backtest_id=MULTI_EXPERT_BACKTEST_ID + k)))
-    finally:
-        logging.disable(prior)
-    return assemble_report(spec, members, combined, solo)
+        if len(members) == 1:
+            solo = [combined]
+        else:
+            solo = []
+            for k, m in enumerate(members, start=1):
+                alone = replace(spec, members=(m.spec,))
+                solo.append(run_daily_backtest(build_run_config(alone, [m],
+                                                                backtest_id=MULTI_EXPERT_BACKTEST_ID + k)))
+    return assemble_report(spec, members, combined, solo, derived=derived, run_notes=tuple(derived_notes))
