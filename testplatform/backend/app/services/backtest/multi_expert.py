@@ -7,9 +7,11 @@ from __future__ import annotations
 import copy
 import math
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date
-from typing import Any, Dict, Tuple
+from typing import Any, Dict, List, Optional, Tuple
+
+from app.services.backtest.rerun_handler import rebuild_config_for_backtest
 
 
 class MultiExpertRefused(ValueError):
@@ -177,3 +179,71 @@ def parse_spec(raw: Dict[str, Any]) -> MultiExpertSpec:
             label=_label(m, i, where)))
     return MultiExpertSpec(start=start.isoformat(), end=end.isoformat(), initial_cash=initial_cash,
                            margin_factor=1.0, run=copy.deepcopy(run), members=tuple(members))
+
+
+@dataclass
+class ResolvedMember:
+    spec: MemberSpec
+    class_name: str
+    config: Dict[str, Any]                     # a COMPLETE single-expert run config on the spec window
+    symbols: Tuple[str, ...]
+    uses_options: bool
+    live: Optional[Dict[str, Any]] = None      # LiveMemberRecord as a dict, live sources only
+    notes: List[str] = field(default_factory=list)
+
+
+def _single_expert_class(cfg: Dict[str, Any], where: str) -> str:
+    from app.services.backtest.daily_backtest_handler import _SUPPORTED_EXPERTS
+    experts = cfg["experts"]
+    if len(experts) != 1:
+        raise MultiExpertRefused(f"{where}: a member must be a row with exactly one expert, this one has "
+                                 f"{len(experts)}")
+    spec = experts[0]
+    name = spec["class"] if isinstance(spec, dict) else spec
+    if name not in _SUPPORTED_EXPERTS:
+        raise MultiExpertRefused(f"{where}: expert class {name!r} is not backtestable "
+                                 f"(supported: {sorted(_SUPPORTED_EXPERTS)})")
+    return name
+
+
+def resolve_backtest_member(spec: MultiExpertSpec, member: MemberSpec, bt: Any, *, db: Any) -> ResolvedMember:
+    """Rebuild a stored row through the SAME reconstruction /rerun uses (``rebuild_config_for_backtest``), so the
+    row's stored pins still beat the genome. An optimization-derived row is rebuilt on the spec window; a standalone
+    row can only be re-run on its own window (the re-run path allows no override there), so another window refuses.
+
+    The row's ``equity_cap`` is dropped (a multi-expert run has no cap; design "Parity with live") and the member's
+    notes say so. ``_ga_trial`` is EXPECTED on an optimization-derived rebuild (``_build_daily_trial_config`` stamps
+    it on every optimizer config, the stored-row re-run included; the run-config builder drops it); on a standalone
+    rebuild it can only mean the config did not come from the stored row, so it refuses."""
+    from app.services.backtest.daily_backtest_handler import strategy_uses_options
+    where = f"{member.label} (backtest {bt.id})"
+    if not bt.optimization_id:
+        stored = (str(bt.start_date)[:10], str(bt.end_date)[:10])
+        if stored != (spec.start, spec.end):
+            raise MultiExpertRefused(f"{where}: a standalone row can only be re-run on its own window {stored}, "
+                                     f"the spec asks {(spec.start, spec.end)}")
+    try:
+        if bt.optimization_id:
+            cfg = rebuild_config_for_backtest(bt, db, window=(spec.start, spec.end))
+        else:
+            cfg = rebuild_config_for_backtest(bt, db)
+    except (KeyError, ValueError) as e:       # the re-run path's own "cannot re-run" refusals
+        raise MultiExpertRefused(f"{where}: the row cannot be rebuilt through the re-run path: {e}") from e
+    if cfg.get("_ga_trial") and not bt.optimization_id:   # optional flag: absent on a standalone rebuild
+        raise MultiExpertRefused(f"{where}: the rebuilt standalone config carries _ga_trial (an optimizer "
+                                 f"config); not a replayable stored row")
+    name = _single_expert_class(cfg, where)
+    symbols = tuple(cfg["enabled_instruments"] or ())
+    if not symbols:
+        raise MultiExpertRefused(f"{where}: the rebuilt row has an empty universe (enabled_instruments)")
+    uses_options = bool(cfg.get("options_cache_db")) or strategy_uses_options(cfg)
+    if uses_options and "options_cache_db" not in spec.run:
+        raise MultiExpertRefused(f"{where}: an option member needs the run block's option data keys "
+                                 f"(options_cache_db, ...); the spec's run block has none")
+    notes: List[str] = []
+    acct = dict(cfg["account_settings"])       # a copy: the optimizer config may share its stored block's dict
+    if acct.pop("equity_cap", None) is not None:
+        notes.append(f"{where}: its equity_cap was dropped (multi-expert runs have no cap; design 'Parity with live')")
+    cfg = {**cfg, "account_settings": acct}
+    return ResolvedMember(spec=member, class_name=name, config=cfg, symbols=symbols, uses_options=uses_options,
+                          notes=notes)
