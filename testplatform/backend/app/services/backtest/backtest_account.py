@@ -4757,14 +4757,15 @@ class BacktestAccount(AccountInterface, OptionsAccountInterface):
         # Read the OPEN transactions' (id, tp, sl) into plain tuples immediately (safe for both the
         # store objects and the flag-off session-loaded rows — plain columns, no lazy load).
         opened = [
-            (t.id, t.take_profit, t.stop_loss, t.side, t.expert_id)
+            (t.id, t.take_profit, t.stop_loss, t.side, t.expert_id,
+             getattr(t, "asset_class", AssetClass.EQUITY) == AssetClass.EQUITY)
             for t in transactions_where(status=TransactionStatus.OPENED)
             if only_txn_ids is None or t.id in only_txn_ids
         ]
 
         filled_any = False
         _min_dt = datetime.min.replace(tzinfo=timezone.utc)
-        for txn_id, tp, sl, declared_side, expert_id in opened:
+        for txn_id, tp, sl, declared_side, expert_id, is_equity in opened:
             if not tp and not sl:
                 continue
             # Use the account's cache-safe order accessor (as refresh_orders does) — never the
@@ -4785,8 +4786,9 @@ class BacktestAccount(AccountInterface, OptionsAccountInterface):
             if entry is None or abs(net) < 1e-9:
                 continue
             is_long = net > 0
-            if declared_side is not None and is_long != (declared_side == OrderDirection.BUY):
-                # Net sign contradicts the declared side: refused on a shared book, logged otherwise
+            if is_equity and declared_side is not None and is_long != (declared_side == OrderDirection.BUY):
+                # Net sign contradicts the declared side (equity only: an option txn's net mixes legs):
+                # refused on a shared book, logged otherwise
                 # (the single-expert path below continues exactly as before).
                 self._bracket_side_mismatch(txn_id, expert_id, entry.symbol, declared_side, net)
             held = abs(net)
