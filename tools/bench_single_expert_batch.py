@@ -121,6 +121,12 @@ def _pooled(paths):
 
 def _compare(base_paths, tip_paths):
     (base, nb), (tip, nt) = _pooled(base_paths), _pooled(tip_paths)
+    if not base or set(base) != set(tip):
+        print(f"REFUSED: the two sides measured different workloads (base {sorted(base)}, tip {sorted(tip)})")
+        return 1
+    if nb != nt:
+        print(f"REFUSED: {nb} base file(s) vs {nt} tip file(s); interleave equal counts so process offsets balance")
+        return 1
     ok = True
     for name in sorted(set(base) & set(tip)):
         b, t = statistics.median(base[name]), statistics.median(tip[name])
