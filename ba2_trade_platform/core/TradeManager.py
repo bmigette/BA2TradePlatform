@@ -24,6 +24,12 @@ from ba2_common.core.replay.decision_record import (
 from ba2_common.core.washtrade import (
     went_out_as_contended_complex, was_rejected_as_washtrade, stamp_rejection,
     is_closing_order, retry_locked_order, washtrade_expiry_reason)
+# Wash-trade lock lifetime and WARNING threshold. ONE definition, shared with the backtest's
+# retry: they live in ba2_common.core.washtrade (see the WHY there and docs/WASHTRADE-LOCK.md).
+from ba2_common.core.washtrade import (
+    WASHTRADE_LOCK_MAX_AGE_HOURS as _WASHTRADE_LOCK_MAX_AGE_HOURS,
+    WASHTRADE_LOCK_WARN_AGE_HOURS as _WASHTRADE_LOCK_WARN_AGE_HOURS,
+)
 # ONE constant, TWO readers: the OCO stop leg places its limit this far through the stop,
 # and _force_close_breached_stops below decides a stop was jumped by the same number. See
 # the constant's own comment in AlpacaAccount for why they can never be allowed to drift.
@@ -95,13 +101,6 @@ def _reset_benchmark_regime_cache() -> None:
     """Forget the cached regime / failure / warning day (tests, and a clean start)."""
     _BENCHMARK_REGIME_CACHE.update({"session": None, "regime": None, "retry_after": None,
                                     "failures": 0, "failure": None, "feed_warned_day": None})
-
-# Wash-trade lock lifetime and WARNING threshold. ONE definition, shared with the backtest's
-# retry: they live in ba2_common.core.washtrade (see the WHY there and docs/WASHTRADE-LOCK.md).
-from ba2_common.core.washtrade import (  # noqa: E402
-    WASHTRADE_LOCK_MAX_AGE_HOURS as _WASHTRADE_LOCK_MAX_AGE_HOURS,
-    WASHTRADE_LOCK_WARN_AGE_HOURS as _WASHTRADE_LOCK_WARN_AGE_HOURS,
-)
 
 # Grace period before a WAITING transaction whose entry looks dead is actually failed.
 # A transaction and its entry order are written by two separate statements, so a verdict
