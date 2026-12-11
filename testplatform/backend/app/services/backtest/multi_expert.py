@@ -4,8 +4,11 @@ spec -> members (resolver) -> ONE run config with a ``multi_expert`` block -> ru
 Every behaviour this adds to the engine/account is gated on MORE THAN ONE member; a one-member run is today's run."""
 from __future__ import annotations
 
+import copy
 import math
+import os
 from dataclasses import dataclass
+from datetime import date
 from typing import Any, Dict, Tuple
 
 
@@ -95,7 +98,35 @@ def _source(m: Dict[str, Any], where: str) -> Dict[str, Any]:
         if not _positive_int(body["instance_id"]):
             raise MultiExpertRefused(f"{where}: source live instance_id must be a positive integer, "
                                      f"got {body['instance_id']!r}")
-    return {kind: dict(body)}
+    return {kind: copy.deepcopy(body)}
+
+
+def _source_identity(src: Dict[str, Any]) -> Tuple[Any, ...]:
+    """Two members with the same identity would replay ONE expert twice on the book (a live db path is normalised,
+    so ``C:/x/db.sqlite`` and ``c:/x/sub/../db.sqlite`` are the same source on Windows)."""
+    kind = next(iter(src))
+    body = src[kind]
+    if kind == "backtest":
+        return ("backtest", body["id"])
+    return ("live", os.path.normcase(os.path.abspath(body["db"])), body["instance_id"])
+
+
+def _iso_date(raw: Any, what: str) -> date:
+    if not isinstance(raw, str):
+        raise MultiExpertRefused(f"the spec's {what} must be an ISO date string (YYYY-MM-DD), got {raw!r}")
+    try:
+        return date.fromisoformat(raw)
+    except ValueError:
+        raise MultiExpertRefused(f"the spec's {what} is not a valid ISO date (YYYY-MM-DD): {raw!r}") from None
+
+
+def _label(m: Dict[str, Any], i: int, where: str) -> str:
+    if "label" not in m:
+        return f"member-{i}"
+    raw = m["label"]
+    if not isinstance(raw, str) or not raw.strip():
+        raise MultiExpertRefused(f"{where}: label must be a non-empty string, got {raw!r}")
+    return raw
 
 
 def parse_spec(raw: Dict[str, Any]) -> MultiExpertSpec:
@@ -105,6 +136,9 @@ def parse_spec(raw: Dict[str, Any]) -> MultiExpertSpec:
     for key in SPEC_KEYS:
         if key not in raw:
             raise MultiExpertRefused(f"the spec has no {key!r}")
+    start, end = _iso_date(raw["start"], "start"), _iso_date(raw["end"], "end")
+    if start >= end:
+        raise MultiExpertRefused(f"the spec's start {raw['start']!r} must be before its end {raw['end']!r}")
     run = raw["run"]
     if not isinstance(run, dict):
         raise MultiExpertRefused(f"the spec's 'run' must be an object, got {run!r}")
@@ -121,11 +155,17 @@ def parse_spec(raw: Dict[str, Any]) -> MultiExpertSpec:
     if not isinstance(raw["members"], list) or not raw["members"]:
         raise MultiExpertRefused(f"the spec's members must be a non-empty list, got {raw['members']!r}")
     members = []
+    seen: Dict[Tuple[Any, ...], int] = {}
     for i, m in enumerate(raw["members"], start=1):
         where = f"member {i}"
         if not isinstance(m, dict):
             raise MultiExpertRefused(f"{where}: must be an object, got {m!r}")
         src = _source(m, where)
+        ident = _source_identity(src)
+        if ident in seen:
+            raise MultiExpertRefused(f"{where}: its source {src!r} repeats member {seen[ident]}'s; one expert cannot "
+                                     f"be two members of one book")
+        seen[ident] = i
         for key in ("virtual_equity_pct", "overalloc_min_res_pct", "priority"):
             if key not in m:
                 raise MultiExpertRefused(f"{where}: no {key!r}")
@@ -134,6 +174,6 @@ def parse_spec(raw: Dict[str, Any]) -> MultiExpertSpec:
             virtual_equity_pct=_pct(m["virtual_equity_pct"], f"{where} virtual_equity_pct"),
             overalloc_min_res_pct=_pct(m["overalloc_min_res_pct"], f"{where} overalloc_min_res_pct"),
             priority=_priority(m["priority"], f"{where} priority"),
-            label=str(m["label"]) if "label" in m else f"member-{i}"))
-    return MultiExpertSpec(start=str(raw["start"]), end=str(raw["end"]), initial_cash=initial_cash,
-                           margin_factor=1.0, run=dict(run), members=tuple(members))
+            label=_label(m, i, where)))
+    return MultiExpertSpec(start=start.isoformat(), end=end.isoformat(), initial_cash=initial_cash,
+                           margin_factor=1.0, run=copy.deepcopy(run), members=tuple(members))

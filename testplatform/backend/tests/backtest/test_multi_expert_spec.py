@@ -112,3 +112,68 @@ def test_a_source_must_carry_exactly_its_kinds_fields(source):
     raw["members"][1]["source"] = source
     with pytest.raises(MultiExpertRefused, match="member 2.*source"):
         parse_spec(raw)
+
+
+def test_a_repeated_backtest_source_refuses_naming_both_members():
+    from app.services.backtest.multi_expert import MultiExpertRefused, parse_spec
+    raw = _spec()
+    raw["members"][1]["source"] = {"backtest": {"id": 11}}
+    with pytest.raises(MultiExpertRefused, match="member 2.*member 1"):
+        parse_spec(raw)
+
+
+def test_a_repeated_live_source_refuses_after_path_normalisation(tmp_path):
+    import os
+    from app.services.backtest.multi_expert import MultiExpertRefused, parse_spec
+    raw = _spec()
+    db = str(tmp_path / "db.sqlite")
+    other = os.path.join(str(tmp_path), "sub", "..", "db.sqlite")
+    if os.name == "nt":
+        other = other.upper()
+    raw["members"][0]["source"] = {"live": {"db": db, "instance_id": 5}}
+    raw["members"][1]["source"] = {"live": {"db": other, "instance_id": 5}}
+    with pytest.raises(MultiExpertRefused, match="member 2.*member 1"):
+        parse_spec(raw)
+
+
+def test_the_same_live_db_with_another_instance_is_not_a_repeat(tmp_path):
+    from app.services.backtest.multi_expert import parse_spec
+    raw = _spec()
+    db = str(tmp_path / "db.sqlite")
+    raw["members"][0]["source"] = {"live": {"db": db, "instance_id": 4}}
+    raw["members"][1]["source"] = {"live": {"db": db, "instance_id": 5}}
+    assert len(parse_spec(raw).members) == 2
+
+
+@pytest.mark.parametrize("over", [{"start": "2025-13-01"}, {"end": "not-a-date"}, {"start": 20250102},
+                                  {"start": "2025-06-30", "end": "2025-01-02"},
+                                  {"start": "2025-06-30", "end": "2025-06-30"}])
+def test_an_invalid_or_inverted_window_refuses(over):
+    from app.services.backtest.multi_expert import MultiExpertRefused, parse_spec
+    with pytest.raises(MultiExpertRefused, match="start|end"):
+        parse_spec(_spec(**over))
+
+
+def test_the_window_is_kept_as_iso_dates():
+    from app.services.backtest.multi_expert import parse_spec
+    spec = parse_spec(_spec())
+    assert (spec.start, spec.end) == ("2025-01-02", "2025-06-30")
+
+
+def test_the_run_block_and_sources_never_alias_the_callers_dicts():
+    from app.services.backtest.multi_expert import parse_spec
+    raw = _spec()
+    spec = parse_spec(raw)
+    raw["run"]["account_settings"]["slippage_bps"] = 99.0
+    raw["members"][0]["source"]["backtest"]["id"] = 999
+    assert spec.run["account_settings"]["slippage_bps"] == 0.0
+    assert spec.members[0].source == {"backtest": {"id": 11}}
+
+
+@pytest.mark.parametrize("label", [5, None, ["x"], ""])
+def test_a_non_string_or_empty_label_refuses(label):
+    from app.services.backtest.multi_expert import MultiExpertRefused, parse_spec
+    raw = _spec()
+    raw["members"][1]["label"] = label
+    with pytest.raises(MultiExpertRefused, match="member 2.*label"):
+        parse_spec(raw)
