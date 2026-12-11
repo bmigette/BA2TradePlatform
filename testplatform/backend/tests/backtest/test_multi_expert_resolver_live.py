@@ -189,6 +189,32 @@ def test_resolve_live_member_builds_a_single_expert_config_on_the_spec_window(tm
     assert "TODAY's settings" in notes and "DISABLED" in notes and "priority" in notes
 
 
+@pytest.mark.parametrize("rows,noted", [((), True),
+                                        (({"key": "allow_automated_trade_opening", "value_json": False},), True),
+                                        (({"key": "allow_automated_trade_opening", "value_json": True},), False)])
+def test_a_live_member_without_automated_entries_says_it_only_manages(tmp_path, rows, noted):
+    """Live: a classic instance whose allow_automated_trade_opening is off (absent = the interface default, False)
+    places no entries. The replay matches that, and says so in the member's notes (never silently)."""
+    from app.services.backtest.multi_expert import resolve_live_member
+    db = _live_db(tmp_path, extra_settings=rows)
+    spec = _live_spec(db)
+    notes = " | ".join(resolve_live_member(spec, spec.members[1]).notes)
+    assert ("entries disabled on the live instance" in notes) is noted
+    if noted:
+        assert "only manage positions" in notes and "allow_automated_trade_opening" in notes
+
+
+def test_a_bypass_live_member_gets_no_entries_disabled_note(tmp_path):
+    """A bypass expert (FactorRanker) never reads allow_automated_trade_opening (live or backtest): no note."""
+    from app.services.backtest.multi_expert import resolve_live_member
+    db = _live_db(tmp_path, cls="FactorRanker", with_ruleset=False,
+                  extra_settings=[{"key": "universe_source", "value_str": "static"},
+                                  {"key": "instrument_selection_method", "value_str": "expert"}])
+    spec = _live_spec(db)
+    notes = " | ".join(resolve_live_member(spec, spec.members[1]).notes)
+    assert "entries disabled" not in notes
+
+
 def test_an_option_member_without_option_data_refuses(tmp_path):
     from app.services.backtest.multi_expert import MultiExpertRefused, resolve_live_member
     db = _live_db(tmp_path, enter_actions={"a": {"action_type": "sell_cash_secured_put"}})

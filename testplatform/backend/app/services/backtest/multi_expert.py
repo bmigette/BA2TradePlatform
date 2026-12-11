@@ -462,6 +462,17 @@ def _body_names_option(body: Optional[Dict[str, Any]]) -> bool:
 _CREDENTIAL_KEY = re.compile(r"(?:api_key|apikey|secret|password|passwd|credentials?|(?:^|_)token)$", re.IGNORECASE)
 
 
+def _automated_opening_allowed(decoded: Dict[str, Any], definitions: Dict[str, Any]) -> bool:
+    """``allow_automated_trade_opening`` as live reads it (``get_setting_with_interface_default``: the stored value
+    unless None/"None", else the declared default, False). A classic expert with it off places no entries live, so
+    the replay places none either (its rows are copied verbatim); the caller notes it, never silently."""
+    key = "allow_automated_trade_opening"
+    value = decoded[key] if key in decoded else None
+    if value is None or value == "None":
+        value = definitions[key]["default"]
+    return bool(value)
+
+
 def read_live_instance(db_path: str, instance_id: int) -> Dict[str, Any]:
     """One live ExpertInstance, its RAW setting rows and its rule bodies, read READ-ONLY from a trade DB file.
 
@@ -547,6 +558,9 @@ def read_live_instance(db_path: str, instance_id: int) -> Dict[str, Any]:
         if method != "static":
             raise MultiExpertRefused(f"{where}: instrument_selection_method is {method!r}, so its live universe does "
                                      f"not come from enabled_instruments; v1 replays a static universe only")
+        if not _automated_opening_allowed(decoded, definitions):
+            notes.append(f"{where}: entries disabled on the live instance (allow_automated_trade_opening is off): it "
+                         f"will only manage positions")
     record["decoded"] = decoded
     record["notes"] = notes
     return record
@@ -809,7 +823,8 @@ def build_run_config(spec: MultiExpertSpec, members: List[ResolvedMember], *, ba
     cfg["enabled_instruments"] = sorted({s for m in members for s in m.config["enabled_instruments"]})
     cfg["warmup_days"] = max(int(m.config["warmup_days"]) for m in members)
     cfg["experts"] = [copy.deepcopy(m.config["experts"][0]) for m in members]
-    cfg.update(market_condition_profiles=profiles, market_condition_manifests=manifests)
+    cfg.update(market_condition_profiles=_in_setting_order(profiles, cfg["experts"]),
+               market_condition_manifests=manifests)
     if any(m.config.get("benchmark_regime_gates") for m in members):    # optional launcher flag
         cfg["benchmark_regime_gates"] = True
     guards = {m.config["screener_universe_guard"] for m in members
@@ -829,14 +844,28 @@ def build_run_config(spec: MultiExpertSpec, members: List[ResolvedMember], *, ba
     return cfg
 
 
+def _in_setting_order(profiles: List[str], experts: List[Dict[str, Any]]) -> List[str]:
+    """The unioned profiles in the order the seam reads them from the run's expert SETTINGS
+    (``seam_wiring.market_condition_profile_setting``: first appearance across ``experts``), then any the settings do
+    not name. The seam compares that setting list with ``market_condition_profiles`` IN ORDER, so a live member (whose
+    profile is in its raw rows, not in ``experts[i].settings``) listed before the stored member pinning the same
+    profiles must not reorder them. A different SET is left as is: the seam refuses it, and so does the read-back."""
+    from app.services.backtest.seam_wiring import market_condition_profile_setting
+    has_setting, named = market_condition_profile_setting({"experts": experts})
+    if not has_setting:
+        return profiles
+    return [p for p in named if p in profiles] + [p for p in profiles if p not in named]
+
+
 def _refuse_unreadable_merged_pins(cfg: Dict[str, Any]) -> None:
-    """The merged config must read back as exactly the unioned pins (e.g. a legacy-key member next to a
+    """The merged config must read back as exactly the unioned pins, order aside (e.g. a legacy-key member next to a
     setting member would contradict at the seam): refuse it now, naming the cause, not mid-run."""
     from app.services.backtest.seam_wiring import market_condition_pins
     try:
         profiles, manifests = market_condition_pins(cfg, required=False)
     except (KeyError, ValueError) as e:
         raise MultiExpertRefused(f"the merged market-condition pins do not read back: {e}") from e
-    if (profiles, manifests) != (cfg["market_condition_profiles"], cfg["market_condition_manifests"]):
+    # ORDER-INSENSITIVE: the pins are a set of (profile, digest); the order of the profile list decides nothing.
+    if (sorted(profiles), manifests) != (sorted(cfg["market_condition_profiles"]), cfg["market_condition_manifests"]):
         raise MultiExpertRefused(f"the merged market-condition pins read back as {profiles!r}/{manifests!r}, not "
                                  f"{cfg['market_condition_profiles']!r}/{cfg['market_condition_manifests']!r}")

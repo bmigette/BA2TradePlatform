@@ -285,6 +285,45 @@ def test_a_live_member_reads_the_pinned_snapshot_and_its_notes_name_the_digest()
     assert row_notes == []
 
 
+@pytest.mark.parametrize("live_first", [True, False])
+def test_a_live_member_sharing_a_stored_members_profiles_merges_in_either_order(live_first):
+    """Task 10 review fix: the stored member's SETTING lists its profiles in its own order; the union used to list them
+    in first-appearance order, so a live member listed first produced a profile list the seam read back in a different
+    order and the run was falsely refused. The merged list now follows the settings' order; the read-back compares
+    (profile, digest) pins order-insensitively."""
+    from app.services.backtest.multi_expert import build_run_config
+    live = {"class_name": "FMPRating", "decoded": {"market_condition_profile": "ohlcv-v1"}}
+    row = _cfg(experts=[{"class": "FMPRating", "settings": {"market_condition_profile": "ta-structure-v1,ohlcv-v1"}}],
+               market_condition_profiles=["ta-structure-v1", "ohlcv-v1"],
+               market_condition_manifests={"ta-structure-v1": DIGEST_B, "ohlcv-v1": DIGEST_A})
+    live_cfg = _cfg(enabled_instruments=["NVDA"])
+    pair, lives = ((live_cfg, row), [live, None]) if live_first else ((row, live_cfg), [None, live])
+    spec, members = _members(*pair, live=lives)
+    cfg = build_run_config(spec, members, backtest_id=1)
+    assert sorted(cfg["market_condition_profiles"]) == ["ohlcv-v1", "ta-structure-v1"]
+    assert cfg["market_condition_manifests"] == {"ta-structure-v1": DIGEST_B, "ohlcv-v1": DIGEST_A}
+    from app.services.backtest.seam_wiring import market_condition_pins
+    assert market_condition_pins(cfg) == (cfg["market_condition_profiles"], cfg["market_condition_manifests"])
+
+
+def test_a_merged_pin_that_reads_back_differently_still_refuses(monkeypatch):
+    """The order-insensitive read-back still refuses a REAL mismatch (another profile set or another digest)."""
+    from app.services.backtest import multi_expert as M
+    from app.services.backtest import seam_wiring
+    spec, members = _members(_cfg(**_mc("ohlcv-v1", DIGEST_A)),
+                             _cfg(**_mc("ta-structure-v1", DIGEST_B), enabled_instruments=["NVDA"]))
+    cfg = M.build_run_config(spec, members, backtest_id=1)
+    for fake in ((["ohlcv-v1"], {"ohlcv-v1": DIGEST_A}),
+                 (["ta-structure-v1", "ohlcv-v1"], {"ohlcv-v1": DIGEST_B, "ta-structure-v1": DIGEST_B})):
+        monkeypatch.setattr(seam_wiring, "market_condition_pins", lambda c, required=True, _f=fake: _f)
+        with pytest.raises(M.MultiExpertRefused, match="read back as"):
+            M._refuse_unreadable_merged_pins(cfg)
+    monkeypatch.setattr(seam_wiring, "market_condition_pins",
+                        lambda c, required=True: (["ta-structure-v1", "ohlcv-v1"],
+                                                  {"ta-structure-v1": DIGEST_B, "ohlcv-v1": DIGEST_A}))
+    M._refuse_unreadable_merged_pins(cfg)          # the same pins in another order: accepted
+
+
 def test_the_option_history_source_is_compared_through_the_resolved_store():
     """``option_history_source`` is read by ``resolve_options_store`` only: an option member naming the vendor matches a
     run that names the same store; a different vendor refuses on ``options_store``."""
