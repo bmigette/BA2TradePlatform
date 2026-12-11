@@ -11,6 +11,9 @@ from dataclasses import dataclass, field
 from datetime import date
 from typing import Any, Dict, List, Optional, Tuple
 
+from ba2_common.core.estimates_source import ESTIMATES_SOURCE_KEY
+from ba2_common.core.ohlcv_history import OHLCV_HISTORY_SOURCE_KEY
+
 from app.services.backtest.rerun_handler import rebuild_config_for_backtest
 
 
@@ -247,3 +250,214 @@ def resolve_backtest_member(spec: MultiExpertSpec, member: MemberSpec, bt: Any, 
     cfg = {**cfg, "account_settings": acct}
     return ResolvedMember(spec=member, class_name=name, config=cfg, symbols=symbols, uses_options=uses_options,
                           notes=notes)
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# Live members (plan Task 8): one ExpertInstance read READ-ONLY from a trade DB file, with its CURRENT settings.
+# ---------------------------------------------------------------------------------------------------------------------
+
+def _read_only_engine(src: "Path") -> Any:
+    """A SQLAlchemy engine over ``src`` that cannot write: the SQLite URI ``mode=ro`` (the file is opened read-only by
+    the OS call, and a missing file is an error, never created) plus ``PRAGMA query_only`` on every connection. No
+    ``create_all``, no migration, no pool that outlives ``dispose()``."""
+    import sqlite3
+    from urllib.parse import quote
+    from sqlalchemy import create_engine
+    from sqlalchemy.pool import NullPool
+    uri = f"file:{quote(src.as_posix(), safe='/:')}?mode=ro"
+
+    def connect() -> sqlite3.Connection:
+        con = sqlite3.connect(uri, uri=True, check_same_thread=False)
+        con.execute("PRAGMA query_only = ON")
+        return con
+    return create_engine("sqlite://", creator=connect, poolclass=NullPool)
+
+
+def _refuse_unreadable_rows(rows: List[Any], definitions: Dict[str, Any], where: str) -> None:
+    """``decode_setting_rows`` reads an unreadable bool as False (one WARNING) and an unparsable legacy int as None, so
+    one bad row cannot take a live expert down. A replay must not run on a value nobody chose: refuse instead. A bool
+    is read through ``coerce_bool``, the SAME reader as live, so the legacy ``"1"`` spelling reads True (parity review
+    2026-09-07), and only a spelling nothing can mean refuses."""
+    from ba2_common.core.interfaces.ExtendableSettingsInterface import coerce_bool
+    for r in rows:
+        kind = definitions.get(r.key, {}).get("type")
+        if kind == "bool":
+            try:
+                coerce_bool(r.value_json)
+            except ValueError as e:
+                raise MultiExpertRefused(f"{where}: its bool setting {r.key!r} cannot be read ({e}); live reads it "
+                                         f"as False with a warning, a replay refuses to guess") from e
+        elif kind == "int" and r.value_float is None and r.value_str not in (None, "None"):
+            try:
+                int(r.value_str)
+            except ValueError:
+                raise MultiExpertRefused(f"{where}: its int setting {r.key!r} holds {r.value_str!r}, which is not "
+                                         f"an integer") from None
+
+
+def _bypass_universe_source(cls: Any, decoded: Dict[str, Any], instance_id: int) -> str:
+    """A bypass expert's static-vs-screener choice through the CLASS'S OWN resolver (FactorRanker's
+    ``_resolve_universe_source``: an explicit ``instrument_selection_method`` static/screener beats ``universe_source``),
+    called on a settings-only view, so the replay can never read the precedence differently from live."""
+    from ba2_common.core.interfaces.ExtendableSettingsInterface import ExtendableSettingsInterface
+    resolve = getattr(cls, "_resolve_universe_source", None)
+    if resolve is None:
+        raise MultiExpertRefused(f"live instance {instance_id}: bypass expert {cls.__name__} has no "
+                                 f"_resolve_universe_source; cannot tell whether its universe is rebuildable")
+    view_type = type("_LiveSettingsView", (), {
+        "get_merged_settings_definitions": staticmethod(cls.get_merged_settings_definitions),
+        "get_setting_with_interface_default": ExtendableSettingsInterface.get_setting_with_interface_default})
+    view = view_type()
+    view.settings, view.id = decoded, instance_id
+    return str(resolve(view)).lower()
+
+
+def _classic_universe_method(cls: Any, decoded: Dict[str, Any]) -> str:
+    """Where a classic expert's live universe comes from, read as ``MarketExpertInterface.get_enabled_instruments``
+    reads it: ``screener``/``dynamic`` always, ``expert`` only for a class that ``can_recommend_instruments``; anything
+    else (``static``, unset) is the ``enabled_instruments`` list."""
+    ism = decoded.get("instrument_selection_method")
+    if ism in ("screener", "dynamic"):
+        return ism
+    if ism == "expert" and cls.get_expert_properties().get("can_recommend_instruments", False):
+        return ism
+    return "static"
+
+
+def _body_names_option(body: Optional[Dict[str, Any]]) -> bool:
+    """True when any action of any rule in a ``ruleset_export_body`` is an option action. The action type is read the
+    way ``TradeActionEvaluator`` reads it (``action_type`` else ``type``)."""
+    from ba2_common.core.types import is_option_action
+    for rule in (body or {}).get("rules") or ():
+        for action in (rule.get("actions") or {}).values():
+            if isinstance(action, dict) and is_option_action(action.get("action_type") or action.get("type")):
+                return True
+    return False
+
+
+def read_live_instance(db_path: str, instance_id: int) -> Dict[str, Any]:
+    """One live ExpertInstance, its RAW setting rows and its rule bodies, read READ-ONLY from a trade DB file.
+
+    Rows are copied verbatim (the backtest decodes them with the expert's own reader, as live does); rules travel as
+    ``ruleset_export_body`` dicts (the shape ``RulesImporter`` consumes), read through the ruleset->rule LINK ordered
+    by ``order_index`` -- the same query ``db.ruleset_event_actions`` runs live (the link decides which pass a rule
+    runs on, not the rule's own subtype; the order is precedence, first match wins). The record is a deep-copied
+    snapshot: the settings are frozen at the values the DB holds NOW. Refuses anything that cannot be rebuilt."""
+    import importlib
+    from pathlib import Path
+    from sqlmodel import Session, select
+    from ba2_common.core.interfaces.ExtendableSettingsInterface import decode_setting_rows
+    from ba2_common.core.models import EventAction, ExpertInstance, ExpertSetting, Ruleset, RulesetEventActionLink
+    from ba2_common.core.rule_order import resolve_order_indices
+    from ba2_common.core.rules_export_import import ruleset_export_body
+    from app.services.backtest.daily_backtest_handler import _SUPPORTED_EXPERTS
+
+    src = Path(db_path).resolve()
+    where = f"live instance {instance_id} ({src})"
+    if not src.is_file():
+        raise MultiExpertRefused(f"{where}: no such trade DB file")
+    notes: List[str] = []
+    engine = _read_only_engine(src)
+    try:
+        with Session(engine) as s:
+            inst = s.get(ExpertInstance, instance_id)
+            if inst is None:
+                raise MultiExpertRefused(f"{where}: no such instance in that DB")
+            if inst.expert not in _SUPPORTED_EXPERTS:
+                raise MultiExpertRefused(f"{where}: expert class {inst.expert!r} is not backtestable "
+                                         f"(supported: {sorted(_SUPPORTED_EXPERTS)})")
+            cls = getattr(importlib.import_module(_SUPPORTED_EXPERTS[inst.expert]), inst.expert)
+            definitions = cls.get_merged_settings_definitions()
+            rows = s.exec(select(ExpertSetting).where(ExpertSetting.instance_id == instance_id)
+                          .order_by(ExpertSetting.id)).all()
+            raw_rows = copy.deepcopy([{"key": r.key, "value_str": r.value_str, "value_json": r.value_json,
+                                       "value_float": r.value_float} for r in rows])
+            _refuse_unreadable_rows(rows, definitions, where)
+            try:
+                decoded = copy.deepcopy(decode_setting_rows(rows, definitions))
+            except Exception as e:  # noqa: BLE001 -- any decode failure is "unreadable settings": refuse loudly
+                raise MultiExpertRefused(f"{where}: its settings cannot be read ({type(e).__name__}: {e})") from e
+
+            def body(rid: Optional[int], slot: str) -> Optional[Dict[str, Any]]:
+                if rid is None:
+                    return None
+                rs = s.get(Ruleset, rid)
+                if rs is None:
+                    raise MultiExpertRefused(f"{where}: its {slot} ruleset {rid} is missing")
+                links = s.exec(select(RulesetEventActionLink, EventAction)
+                               .join(EventAction, RulesetEventActionLink.eventaction_id == EventAction.id)
+                               .where(RulesetEventActionLink.ruleset_id == rid)
+                               .order_by(RulesetEventActionLink.order_index)).all()
+                out = copy.deepcopy(ruleset_export_body(rs, [(link.order_index, rule) for link, rule in links]))
+                try:
+                    _orders, warning = resolve_order_indices(out["rules"], out["name"])
+                except ValueError as e:
+                    raise MultiExpertRefused(f"{where}: its {slot} ruleset {rid} has an unreadable rule order: "
+                                             f"{e}") from e
+                if warning:      # tied indices: the import keeps the order this DB returned them in
+                    notes.append(f"{where}: {slot} ruleset {rid}: {warning}")
+                return out
+
+            bypass = bool(getattr(cls, "bypasses_classic_rm", False))
+            enter = body(inst.enter_market_ruleset_id, "enter")
+            if enter is None and not bypass:
+                raise MultiExpertRefused(f"{where}: no enter ruleset; a classic expert cannot enter without one")
+            record = {"instance_id": inst.id, "class_name": inst.expert, "alias": inst.alias,
+                      "live_enabled": bool(inst.enabled), "live_priority": int(inst.priority),
+                      "live_virtual_equity_pct": float(inst.virtual_equity_pct),
+                      "setting_rows": raw_rows, "enter_ruleset": enter,
+                      "open_positions_ruleset": body(inst.open_positions_ruleset_id, "open-positions")}
+    finally:
+        engine.dispose()
+    if bypass:
+        source = _bypass_universe_source(cls, decoded, instance_id)
+        if source == "screener":
+            raise MultiExpertRefused(f"{where}: a screener-universe {inst.expert} cannot be rebuilt in v1 (its universe "
+                                     f"comes from the live screener, not from a stored list)")
+    else:
+        method = _classic_universe_method(cls, decoded)
+        if method != "static":
+            raise MultiExpertRefused(f"{where}: instrument_selection_method is {method!r}, so its live universe does "
+                                     f"not come from enabled_instruments; v1 replays a static universe only")
+    record["decoded"] = decoded
+    record["notes"] = notes
+    return record
+
+
+def resolve_live_member(spec: MultiExpertSpec, member: MemberSpec) -> ResolvedMember:
+    """A live member as a COMPLETE single-expert run config on the spec window. Live instances carry no run facts, so
+    data sources, account settings and seed come from the spec's run block; the expert's own settings travel as its
+    raw rows in ``live`` (decoded by the expert's reader at seeding, exactly as live) and ``experts[0].settings`` is
+    empty. The member runs with TODAY's settings for the whole window; the notes say so."""
+    from ba2_common.core.interfaces.MarketExpertInterface import enabled_instruments_config
+    from app.services.backtest.daily_backtest_handler import derive_warmup_days
+    if "live" not in member.source:
+        raise MultiExpertRefused(f"{member.label}: source {member.source!r} is not a live source")
+    src = member.source["live"]
+    rec = read_live_instance(src["db"], src["instance_id"])
+    where = f"{member.label} (live instance {rec['instance_id']})"
+    symbols = tuple(sorted(enabled_instruments_config(rec["decoded"])))
+    if not symbols:
+        raise MultiExpertRefused(f"{where}: its enabled_instruments is empty; nothing to replay")
+    uses_options = _body_names_option(rec["enter_ruleset"]) or _body_names_option(rec["open_positions_ruleset"])
+    if uses_options and "options_cache_db" not in spec.run:
+        raise MultiExpertRefused(f"{where}: an option member needs the run block's option data keys "
+                                 f"(options_cache_db, ...); the spec's run block has none")
+    cfg = {"start_date": spec.start, "end_date": spec.end, "enabled_instruments": list(symbols),
+           "experts": [{"class": rec["class_name"], "settings": {}}],
+           "warmup_days": derive_warmup_days([{"class": rec["class_name"]}]),
+           "account_settings": copy.deepcopy(spec.run["account_settings"]), "seed": spec.run["seed"],
+           "execution_interval": spec.run["execution_interval"],
+           OHLCV_HISTORY_SOURCE_KEY: spec.run["ohlcv_history_source"],
+           ESTIMATES_SOURCE_KEY: spec.run["estimates_source"],
+           **{k: copy.deepcopy(spec.run[k]) for k in RUN_OPTIONAL_KEYS if k in spec.run}}
+    notes = [f"{where}: a live member runs with TODAY's settings and rules for the whole window "
+             f"{spec.start}..{spec.end}"]
+    if not rec["live_enabled"]:
+        notes.append(f"{where}: the instance is DISABLED in its DB; replayed as enabled")
+    if rec["live_priority"] != member.priority or rec["live_virtual_equity_pct"] != member.virtual_equity_pct:
+        notes.append(f"{where}: live priority/share ({rec['live_priority']}, {rec['live_virtual_equity_pct']}%) "
+                     f"differ from the spec's ({member.priority}, {member.virtual_equity_pct}%); the spec's are used")
+    notes.extend(rec["notes"])
+    return ResolvedMember(spec=member, class_name=rec["class_name"], config=cfg, symbols=symbols,
+                          uses_options=uses_options, live=rec, notes=notes)
