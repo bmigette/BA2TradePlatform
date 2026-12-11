@@ -353,3 +353,38 @@ def test_a_db_that_keeps_changing_under_the_raw_copy_is_refused(tmp_path, snapsh
         M.read_live_instance(db, 5)
     assert _listing(tmp_path / "live") == before
     assert list(snapshot_tmp.iterdir()) == []
+
+
+@pytest.mark.parametrize("key,dropped", [
+    ("token_budget", False), ("max_tokens", False), ("tokenizer", False), ("secret_sauce_weight", False),
+    ("stocktwits_oauth_token", True), ("token", True), ("finnhub_api_key", True), ("APIKEY", True),
+    ("client_secret", True), ("broker_passwd", True), ("credentials", True), ("credential", True)])
+def test_the_credential_match_is_the_key_ending_not_a_substring(key, dropped):
+    from app.services.backtest.multi_expert import _CREDENTIAL_KEY
+    assert bool(_CREDENTIAL_KEY.search(key)) is dropped
+
+
+def test_a_setting_that_merely_mentions_token_travels(tmp_path):
+    from app.services.backtest.multi_expert import resolve_live_member
+    db = _live_db(tmp_path, extra_settings=[{"key": "token_budget", "value_float": 4000.0},
+                                            {"key": "stocktwits_oauth_token", "value_str": "sk-NOPE"}])
+    spec = _live_spec(db)
+    rm = resolve_live_member(spec, spec.members[1])
+    keys = {r["key"] for r in rm.live["setting_rows"]}
+    assert "token_budget" in keys and "stocktwits_oauth_token" not in keys
+    assert "sk-NOPE" not in repr(rm.live)
+
+
+def test_a_locked_db_file_refuses_naming_the_path(tmp_path, snapshot_tmp, monkeypatch):
+    """Windows: the app's lock makes the raw copy raise PermissionError; that is a refusal, never a raw exception."""
+    import shutil
+
+    from app.services.backtest import multi_expert as M
+    db = _live_db(tmp_path / "live")
+
+    def locked(src, dst, *a, **k):
+        raise PermissionError(13, "The process cannot access the file", str(src))
+    monkeypatch.setattr(shutil, "copyfile", locked)
+    with pytest.raises(M.MultiExpertRefused, match="cannot copy .*live.sqlite.*PermissionError"):
+        M.read_live_instance(db, 5)
+    assert list(snapshot_tmp.iterdir()) == []

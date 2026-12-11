@@ -312,7 +312,9 @@ def _snapshot_into(src: "Path", dst: "Path", where: str) -> None:
     * A -wal AND a -shm exist (an app has the DB open): the SQLite ONLINE BACKUP API from a ``mode=ro`` +
       ``query_only`` source connection, in ONE step (``pages=-1``). One step is one read transaction: a WAL reader sees
       one committed snapshot (committed WAL frames included, an open transaction never) and does not block the writer.
-      The ro connection uses the existing -wal/-shm and creates nothing. A raw file copy is NOT used here: a checkpoint
+      The ro connection uses the existing -wal/-shm and creates or deletes no file. It is still a WAL reader, not an
+      inert observer: it maps the -shm (the wal-index) and, when that index needs recovery, may rewrite its header,
+      as any reader of the open DB would. The DB file and the -wal are never written. A raw file copy is NOT used here: a checkpoint
       (and the WAL restart after it) between copying the main file and the -wal yields a main/-wal pair from two
       different moments, which is corruption, not a snapshot.
     * Otherwise (no live WAL connection, e.g. a cleanly closed app): a ``mode=ro`` open would CREATE -wal/-shm next to
@@ -349,6 +351,9 @@ def _snapshot_into(src: "Path", dst: "Path", where: str) -> None:
                     shutil.copyfile(_sibling(src, suffix), _sibling(dst, suffix))
                 except FileNotFoundError:       # a sibling vanished mid-copy: the state check below retries
                     pass
+                except OSError as e:            # e.g. PermissionError: the app holds a Windows lock on the file
+                    raise MultiExpertRefused(f"{where}: cannot copy {_sibling(src, suffix)} for the snapshot "
+                                             f"({type(e).__name__}: {e})") from e
         if _files_state(src) == before:
             try:
                 con = sqlite3.connect(dst)
@@ -368,7 +373,8 @@ def _snapshot_into(src: "Path", dst: "Path", where: str) -> None:
 @contextmanager
 def _live_snapshot(src: "Path", where: str) -> Iterator[Any]:
     """A read-only engine over a consistent temp COPY of the trade DB ``src`` (``_snapshot_into``); the temp dir is
-    removed afterwards, refusal or not. The live DB and its directory are only ever read."""
+    removed afterwards, refusal or not. No file is created or deleted next to the live DB and the DB file is never
+    written (an open DB's -shm may see the wal-index header update any WAL reader makes; see ``_snapshot_into``)."""
     import shutil
     import tempfile
     from pathlib import Path
@@ -451,7 +457,9 @@ def _body_names_option(body: Optional[Dict[str, Any]]) -> bool:
 
 #: A setting KEY that names a credential. Such rows are dropped from a live member, never copied: no backtestable
 #: expert defines one (credentials are app settings, e.g. ``finnhub_api_key``), so dropping cannot change a decision.
-_CREDENTIAL_KEY = re.compile(r"api_key|apikey|token|secret|password|passwd|credential", re.IGNORECASE)
+#: The key EQUALS or ENDS WITH the credential word (``api_key``, ``broker_password``, ``client_secret``,
+#: ``stocktwits_oauth_token``); a word merely containing it (``token_budget``, ``max_tokens``) is a setting, kept.
+_CREDENTIAL_KEY = re.compile(r"(?:api_key|apikey|secret|password|passwd|credentials?|(?:^|_)token)$", re.IGNORECASE)
 
 
 def read_live_instance(db_path: str, instance_id: int) -> Dict[str, Any]:
