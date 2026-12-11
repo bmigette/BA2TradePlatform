@@ -2616,6 +2616,35 @@ from `testplatform/` (or the installed `ba2-test`). The report must be written. 
 
 ---
 
+## Task 16b: Review follow-ups before final verification (done 2026-12-11)
+
+Collected from the Task 14-16 reviews and the first real CLI run. No version bumps; single-expert/GA paths unchanged
+(every change is gated on a multi-expert block or lives in `multi_expert.py` / the tests).
+
+1. **Refusal text.** Every run-block refusal names the member (label + source), the key, both values and what to set
+   (`_check_member_matches_run`; account settings list member vs run per key). **Derived keys**
+   (`derive_run_keys`, called by `run_multi_expert` after resolving): `subtype`, `stress_spread_bps`,
+   `intraday_basis_exclusions` (and, for option members, `options_parquet_root`, `options_risk_free_rate`) absent
+   from the run block are taken from the stored-row members when ALL agree; a live member gets the value too; the
+   report states them in `spec.derived_run_keys` and `notes`. Disagreement refuses with every member's value. A key
+   the run block sets is compared, never overridden. Doc example updated to the minimal run block.
+2. **Logging.** `_quiet_info_logging`: a module lock + refcount around `logging.disable`; the prior level comes back
+   when the LAST overlapping run ends (test: two threads, A starts, B starts, A ends, B ends).
+3. **`_capital_clamp`.** `_get_actual_available_balance` is inside a try: any error is `clamp_unreadable`.
+4. **Fill cuts.** Drained once more after the bar loop (every exit path); a cut with no owning member is labelled
+   `member: "(unattributed)"` with an `unattributed` reason and a WARNING.
+5. **Notes.** Option conflict records carry no own-room comparison (when a member trades options); solo runs use each
+   member's own warm-up/universe (combined: max/union); `undecidable_symbol_days` overcounts per member.
+6. **One member.** The standalone run is the combined run: run once, stated in the report and the standalone note.
+7. **Config-key guard.** The AST scanner follows aliases (locals assigned from the config, copies, `**` spreads, and
+   parameters of scanned functions a config is passed to) to a fixed point; documented as best-effort. It found no
+   new key (one false alias, `seam_wiring.named_field_leaves_in.walk`, listed with its reason).
+8. **Live members.** `RulesImporter` warnings go to the member's notes (WARNING), on the run's own copy of the block
+   (`run_daily_backtest` deep-copies the `multi_expert` block).
+9. **TradeManager.** The second `ba2_common.core.washtrade` import folded into the top block (pure move).
+
+---
+
 ## Task 17: Final verification, benchmark, versions
 
 **Step 1: Golden and regression set** (one at a time; all PASS):
