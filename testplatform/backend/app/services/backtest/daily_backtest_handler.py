@@ -20,6 +20,7 @@ in the separate per-run ``ba2_common.core.db`` sqlite (``backtest_trading_db``).
 """
 from __future__ import annotations
 
+import copy
 import logging
 import os
 import pathlib
@@ -1212,7 +1213,12 @@ def run_daily_backtest(
         account.set_delisting_terminals(_delisting_terminals_for(config))
         resolver.register_account(account_id, account)
 
-        experts = _build_experts(config, resolver, account_id)
+        if "multi_expert" in config:   # optional block: present only on a multi-expert run (any member count)
+            experts = _build_member_experts(config, resolver, account_id)
+            if len(config["multi_expert"]["members"]) > 1:
+                account.enable_shared_book()
+        else:
+            experts = _build_experts(config, resolver, account_id)
 
         # Route the expert's OHLCV fetches (LiveProviderBundle.ohlcv / price_at_date) through the
         # memoized provider too. The expert self-clamps (it passes end_date=as_of), so the memo's
@@ -1719,6 +1725,102 @@ def _build_experts(
         out.append(_build_one_expert(config, spec, idx, resolver, account_id,
                                      virtual_equity_pct=100.0, priority=1, extra_overrides={}))
     return out
+
+
+# ---------------------------------------------------------------------------
+# Multi-expert members (plan 2026-12-10, Task 10)
+# ---------------------------------------------------------------------------
+
+def member_order(blocks: List[Dict[str, Any]]) -> List[int]:
+    """Instance ids in the order members run on each bar: descending priority (live ``ExpertPriority``), ties by
+    spec position = instance id. Live has NO tie-break (equal priorities process concurrently); spec order is the
+    deterministic stand-in and the report says so."""
+    return [b["instance_id"] for b in sorted(blocks, key=lambda b: (-int(b["priority"]), int(b["instance_id"])))]
+
+
+def _build_member_experts(config: Dict[str, Any], resolver: Any,
+                          account_id: int) -> List[Tuple[Any, int, Dict[str, Any], Optional[int]]]:
+    """The multi-expert counterpart of ``_build_experts``: one seeded instance per member (share, reserve, priority,
+    enabled), returned in ``member_order``. Seeded in spec order, so instance id = spec position.
+
+    ONE member: seeds exactly what ``_build_experts`` would (same config, id 1), with the member's share and priority
+    and its reserve row (0.0 on a parity run, which ``overalloc_reserved_by_others`` excludes as its own).
+    MORE than one: each stored-row member is built from its OWN config view (the run config overlaid by its
+    ``member_config``: rules, schedule, screener), with its OWN universe as ``enabled_instruments`` (a bypass expert
+    seeds its universe setting from it; the run level carries the union)."""
+    from ba2_common.core.interfaces.MarketExpertInterface import OVERALLOC_MIN_RES_PCT
+    blocks = config["multi_expert"]["members"]
+    multi = len(blocks) > 1
+    built: Dict[int, Tuple[Any, int, Dict[str, Any], Optional[int]]] = {}
+    for b in blocks:
+        if b["live"] is not None:
+            t = _build_live_member_expert(b, resolver, account_id)
+        else:
+            member_cfg = config
+            extra: Dict[str, Any] = {}
+            if multi:
+                member_cfg = {**config, **copy.deepcopy(b["member_config"]),
+                              "enabled_instruments": list(b["symbols"])}
+                # The run level carries no schedule on a >1-member run: each member's own goes into its settings,
+                # where the engine's _entry_schedule/_manage_schedule read it (the same keys a deploy writes).
+                if member_cfg.get("run_schedule_override"):       # optional per-member key
+                    extra["execution_schedule_enter_market"] = member_cfg["run_schedule_override"]
+                if member_cfg.get("manage_schedule_override"):    # optional per-member key
+                    extra["execution_schedule_open_positions"] = member_cfg["manage_schedule_override"]
+            t = _build_one_expert(member_cfg, member_cfg["experts"][0], b["instance_id"], resolver, account_id,
+                                  virtual_equity_pct=float(b["virtual_equity_pct"]), priority=int(b["priority"]),
+                                  extra_overrides=extra)
+        t[0].save_settings({OVERALLOC_MIN_RES_PCT: (float(b["overalloc_min_res_pct"]), "float")})
+        built[b["instance_id"]] = t
+    return [built[iid] for iid in member_order(blocks)]
+
+
+def _build_live_member_expert(block: Dict[str, Any], resolver: Any,
+                              account_id: int) -> Tuple[Any, int, Dict[str, Any], Optional[int]]:
+    """A LIVE member: its rules imported as-is (live link order), its setting rows copied verbatim (so its
+    per-symbol ``enabled_instruments`` dict travels whole), its settings resolved by its own reader exactly as live
+    resolves them (``resolve_all_settings``). No backtest-forced settings: the live values stand."""
+    import importlib
+
+    from ba2_common.core.db import add_instance
+    from ba2_common.core.models import ExpertSetting
+    from ba2_common.core.rules_export_import import RulesImporter
+    from app.services.backtest.backtest_db import seed_expert_instance
+    from app.services.backtest.default_rulesets import seed_enter_long_ruleset
+
+    live = block["live"]
+    name = live["class_name"]
+    iid = int(block["instance_id"])
+    cls = getattr(importlib.import_module(_SUPPORTED_EXPERTS[name]), name)
+    bypass = bool(getattr(cls, "bypasses_classic_rm", False))
+
+    def imported(body: Optional[Dict[str, Any]], slot: str) -> Optional[int]:
+        if body is None:
+            return None
+        rid, warnings = RulesImporter.import_ruleset({"ruleset": copy.deepcopy(body)})
+        for w in warnings:
+            logger.info(f"multi-expert live member {iid} ({name}) {slot} ruleset: {w}")
+        return rid
+
+    enter_id = imported(live["enter_ruleset"], "enter")
+    if enter_id is None:
+        if not bypass:      # read_live_instance refuses this; re-checked so a hand-built block cannot slip past
+            raise ValueError(f"live member {iid} ({name}): a classic expert has no enter ruleset")
+        # The ExpertInstance FK is non-nullable; a bypass expert never evaluates it (as _build_one_expert).
+        enter_id = seed_enter_long_ruleset(name=f"backtest-live-bypass-{name}-{iid}")
+    open_id = imported(live["open_positions_ruleset"], "open-positions")
+    seeded = seed_expert_instance(account_id=account_id, expert_class_name=name, enter_market_ruleset_id=enter_id,
+                                  open_positions_ruleset_id=open_id,
+                                  virtual_equity_pct=float(block["virtual_equity_pct"]),
+                                  instance_id=iid, priority=int(block["priority"]))
+    for row in live["setting_rows"]:
+        add_instance(ExpertSetting(instance_id=seeded, **copy.deepcopy(row)))
+    expert = cls(seeded)
+    settings = expert.resolve_all_settings()
+    if not bypass:
+        assert_backtestable_risk_mode(name, settings)
+    resolver.register_expert(seeded, expert)
+    return (expert, seeded, settings, None if bypass else enter_id)
 
 
 def new_job_expert_settings(class_name: str, settings: Dict[str, Any]) -> Dict[str, Any]:
