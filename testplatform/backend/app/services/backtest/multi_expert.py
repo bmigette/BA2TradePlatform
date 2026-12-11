@@ -34,6 +34,11 @@ RUN_OPTIONAL_KEYS = ("options_cache_db", "options_store", "options_parquet_root"
                      "intraday_basis_exclusions")
 #: A member's source is exactly one of these kinds, carrying exactly these fields.
 SOURCE_KINDS = {"backtest": ("id",), "live": ("db", "instance_id")}
+#: Run-block keys read ONLY by the live-member resolver (plan Task 11b): the BACKTEST data a live SCREENER member is
+#: replayed on. Live settings carry no store or panel; absent, the canonical local metric store
+#: (``SCREENER_STORE_DIR``) and this machine's newest complete daily panel are used (what the launcher resolves for a
+#: new job) and the member's notes name both. Never copied into a member's config.
+RUN_SCREENER_KEYS = ("screener_store", "screener_panel")
 
 
 @dataclass(frozen=True)
@@ -156,6 +161,9 @@ def parse_spec(raw: Dict[str, Any]) -> MultiExpertSpec:
     for key in RUN_REQUIRED_KEYS:
         if key not in run:
             raise MultiExpertRefused(f"the spec's run block has no {key!r}")
+    for key in RUN_SCREENER_KEYS:
+        if key in run and (not isinstance(run[key], str) or not run[key].strip()):
+            raise MultiExpertRefused(f"the spec's run block {key} must be a non-empty path, got {run[key]!r}")
     if not _is_number(raw["margin_factor"]) or float(raw["margin_factor"]) != 1.0:
         raise MultiExpertRefused(
             f"margin_factor={raw['margin_factor']!r}: the backtest account is UNLEVERED (operator decision 2026-09-08); "
@@ -444,6 +452,16 @@ def _classic_universe_method(cls: Any, decoded: Dict[str, Any]) -> str:
     return "static"
 
 
+#: Live universe methods a replay cannot reproduce, and why (plan Task 11b keeps refusing these two).
+_UNREPLAYABLE_METHODS = {
+    "dynamic": "live picks its symbols with an AI (LLM) selection at each run (JobManager DYNAMIC expansion); the "
+               "backtest has no record of those picks and no point-in-time way to repeat them",
+    "expert": "the class surfaces its own symbols live from its data feed (JobManager EXPERT expansion); the backtest "
+              "trades a PRELOADED universe and has no rule for the superset live could reach, so names live would "
+              "trade would be silently missing",
+}
+
+
 def _body_names_option(body: Optional[Dict[str, Any]]) -> bool:
     """True when any action of any rule in a ``ruleset_export_body`` is an option action. The action type is read the
     way ``TradeActionEvaluator`` reads it (``action_type`` else ``type``)."""
@@ -549,19 +567,17 @@ def read_live_instance(db_path: str, instance_id: int) -> Dict[str, Any]:
                       "setting_rows": raw_rows, "enter_ruleset": enter,
                       "open_positions_ruleset": body(inst.open_positions_ruleset_id, "open-positions")}
     if bypass:
-        source = _bypass_universe_source(cls, decoded, instance_id)
-        if source == "screener":
-            raise MultiExpertRefused(f"{where}: a screener-universe {inst.expert} cannot be rebuilt in v1 (its universe "
-                                     f"comes from the live screener, not from a stored list)")
+        method = "screener" if _bypass_universe_source(cls, decoded, instance_id) == "screener" else "static"
     else:
         method = _classic_universe_method(cls, decoded)
-        if method != "static":
-            raise MultiExpertRefused(f"{where}: instrument_selection_method is {method!r}, so its live universe does "
-                                     f"not come from enabled_instruments; v1 replays a static universe only")
+        if method in _UNREPLAYABLE_METHODS:
+            raise MultiExpertRefused(f"{where}: instrument_selection_method is {method!r}: "
+                                     f"{_UNREPLAYABLE_METHODS[method]}")
         if not _automated_opening_allowed(decoded, definitions):
             notes.append(f"{where}: entries disabled on the live instance (allow_automated_trade_opening is off): it "
                          f"will only manage positions")
     record["decoded"] = decoded
+    record["universe_method"] = method          # "static" | "screener" (plan Task 11b)
     record["notes"] = notes
     return record
 
@@ -578,9 +594,13 @@ def resolve_live_member(spec: MultiExpertSpec, member: MemberSpec) -> ResolvedMe
     src = member.source["live"]
     rec = read_live_instance(src["db"], src["instance_id"])
     where = f"{member.label} (live instance {rec['instance_id']})"
-    symbols = tuple(sorted(enabled_instruments_config(rec["decoded"])))
-    if not symbols:
-        raise MultiExpertRefused(f"{where}: its enabled_instruments is empty; nothing to replay")
+    screener = rec["universe_method"] == "screener"
+    if screener:
+        symbols = ()                       # the member's screen decides them below
+    else:
+        symbols = tuple(sorted(enabled_instruments_config(rec["decoded"])))
+        if not symbols:
+            raise MultiExpertRefused(f"{where}: its enabled_instruments is empty; nothing to replay")
     uses_options = _body_names_option(rec["enter_ruleset"]) or _body_names_option(rec["open_positions_ruleset"])
     if uses_options and "options_cache_db" not in spec.run:
         raise MultiExpertRefused(f"{where}: an option member needs the run block's option data keys "
@@ -601,8 +621,177 @@ def resolve_live_member(spec: MultiExpertSpec, member: MemberSpec) -> ResolvedMe
         notes.append(f"{where}: live priority/share ({rec['live_priority']}, {rec['live_virtual_equity_pct']}%) "
                      f"differ from the spec's ({member.priority}, {member.virtual_equity_pct}%); the spec's are used")
     notes.extend(rec["notes"])
+    if screener:
+        rec = copy.deepcopy(rec)
+        screened, screen_notes = _resolve_live_screener(spec, rec, cfg, where)
+        cfg.update(screened)
+        symbols = tuple(cfg["enabled_instruments"])
+        notes.extend(screen_notes)
     return ResolvedMember(spec=member, class_name=rec["class_name"], config=cfg, symbols=symbols,
                           uses_options=uses_options, live=rec, notes=notes)
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# Live SCREENER members (plan Task 11b): the live screen rebuilt as the backtest gate a stored row with the same
+# settings runs on, through the SAME launch preparation and trial-config assembly (no second mapping).
+# ---------------------------------------------------------------------------------------------------------------------
+
+#: The keys ``_build_daily_trial_config`` writes for a screener run that belong to the MEMBER (its gate, its loaded
+#: universe, its guard); everything else of that trial config is ignored (the live member's rules, settings and run
+#: facts come from its DB rows and the spec).
+_SCREENER_TRIAL_KEYS = ("enabled_instruments", "screener_runtime", "screener_universe_guard",
+                        "screener_static_universe")
+
+
+def _live_classic_screen(decoded: Dict[str, Any], where: str) -> Tuple[Dict[str, Any], Optional[List[str]], List[str]]:
+    """The live screen of a CLASSIC member as the backtest vocabulary: ``(base_settings, restriction, notes)``.
+
+    Read through live's OWN reader: ``StockScreener(expert.settings)`` is exactly what ``JobManager.
+    _execute_screener_analysis`` constructs, so its resolved ``_settings`` (stored value coerced to the default's type,
+    ``StockScreener._DEFAULTS`` for an absent one) and its parsed ``screener_symbol_universe`` are what live screens
+    on. The ``screener_*`` names are mapped onto the metric store's by ``normalize_screener_settings`` -- the inverse
+    of the deploy's ``deploy_parity.live_settings_from_universe`` prefixing. Keys that do NOT round-trip:
+      * ``screener_provider``: the simulation reproduces the FMP screener only; any other provider refuses.
+      * ``screener_symbol_universe`` (live) <-> ``universe_restriction`` (backtest): reversed here; the deploy never
+        writes it (an exported restriction is backtest-only), so a live list is the operator's own.
+      * ``screener_dollar_volume_min``: live StockScreener never reads it (the simulation refuses it as backtest-only);
+        not applied, as live, and noted when non-zero.
+      * ``universe_mode`` (StockScreener): read only on its historical as_of path, never live; not applied."""
+    from ba2_providers.StockScreener import StockScreener
+    from ba2_providers.screener.metric_store import normalize_screener_settings
+    try:
+        live = StockScreener(dict(decoded))
+    except ValueError as e:          # StockScreener's strict readers (wheel keys, flags): unreadable live settings
+        raise MultiExpertRefused(f"{where}: its screener settings cannot be read the way live reads them: {e}") from e
+    eff = dict(live._settings)                       # what live screens on (the live reader's own resolution)
+    if eff["screener_provider"] != "fmp":
+        raise MultiExpertRefused(f"{where}: screener_provider is {eff['screener_provider']!r}; the backtest simulates "
+                                 f"the FMP screener only (criteria live-daily-v2)")
+    notes: List[str] = []
+    dv = decoded["screener_dollar_volume_min"] if "screener_dollar_volume_min" in decoded else None
+    if dv not in (None, "None") and float(dv) > 0:
+        notes.append(f"{where}: screener_dollar_volume_min={dv} is not applied: live StockScreener never reads it")
+    restriction = sorted(live._symbol_universe) if live._symbol_universe is not None else None
+    return normalize_screener_settings(eff), restriction, notes
+
+
+def _live_bypass_screen(cls: Any, decoded: Dict[str, Any], instance_id: int) -> Dict[str, Any]:
+    """A BYPASS (FactorRanker) member's screen settings, read by the class's OWN translator
+    (``FactorRanker._metric_store_settings``) on a settings-only view -- the exact dict its backtest universe
+    resolution (``_screen_universe`` on the metric store) passes to the store gate."""
+    from ba2_common.core.interfaces.ExtendableSettingsInterface import ExtendableSettingsInterface
+    translate = getattr(cls, "_metric_store_settings", None)
+    if translate is None:
+        raise MultiExpertRefused(f"live instance {instance_id}: bypass expert {cls.__name__} has no "
+                                 f"_metric_store_settings; its screen cannot be rebuilt")
+    view_type = type("_LiveSettingsView", (), {
+        "get_merged_settings_definitions": staticmethod(cls.get_merged_settings_definitions),
+        "get_setting_with_interface_default": ExtendableSettingsInterface.get_setting_with_interface_default})
+    view = view_type()
+    view.settings, view.id, view.logger = decoded, instance_id, logger
+    return translate(view)
+
+
+def _require_store_covers(store: str, cfg: Dict[str, Any], where: str) -> None:
+    """The weekly metric store a bypass member screens on must serve every decision of the window: a scan dated on or
+    before the start, and one fresh enough for the end (``metric_store.check_scan_freshness``, the reader's own rule).
+    Refuses naming the store, its history source and the scans it has."""
+    from ba2_providers.screener import metric_store as ms
+    from app.services.backtest.history_source import load_job_store
+    try:
+        df = load_job_store(store, cfg)
+    except (ValueError, RuntimeError, OSError) as e:
+        raise MultiExpertRefused(f"{where}: metric store {store} cannot be read for this run: {e}") from e
+    days = ms.scan_dates(df, store_key=store) if not df.empty else []
+    start, end = str(cfg["start_date"])[:10], str(cfg["end_date"])[:10]
+    what = (f"metric store {store} (history {ms.store_history_source(store)}, scans "
+            f"{days[0] + '..' + days[-1] if days else 'none'})")
+    if not days or days[0] > start:
+        raise MultiExpertRefused(f"{where}: {what} has no scan on or before the window start {start}; build it from "
+                                 f"an earlier date (ba2-test build-screener-metrics --store {store} --start <date>)")
+    try:
+        ms.check_scan_freshness(end, days[-1], days)
+    except ms.MetricStoreStaleError as e:
+        raise MultiExpertRefused(f"{where}: {what} does not reach the window end {end}: {e}") from e
+
+
+def _resolve_live_screener(spec: MultiExpertSpec, rec: Dict[str, Any], cfg: Dict[str, Any],
+                           where: str) -> Tuple[Dict[str, Any], List[str]]:
+    """The screener keys of a live screener member (``_SCREENER_TRIAL_KEYS``) and its notes. ``rec`` is the member's
+    own copy; a bypass member's ``screener_store`` row is pointed at the run's store (live never reads it: a live
+    FactorRanker screens through StockScreener).
+
+    ONE construction with a stored row: ``screener_launch.build_screener_launch`` (the launcher/API's launch step:
+    the base settings, the daily panel's coverage of window + warm-up, the static universe, the hermetic cache check)
+    then ``_build_hoisted_state`` + ``_build_daily_trial_config`` (the re-run path's trial assembly: the gate runtime,
+    the per-trial candidate bound, the universe guard). The live settings are the launch's BASE with no genes, so the
+    gate a stored row with the same screener settings runs is the gate this member runs."""
+    import importlib
+    from ba2_common.config import SCREENER_STORE_DIR
+    from app.services.backtest import screener_launch as sl
+    from app.services.backtest.daily_backtest_handler import _SUPPORTED_EXPERTS
+    from app.services.strategy_optimization_handler import _build_daily_trial_config, _build_hoisted_state
+    name = rec["class_name"]
+    cls = getattr(importlib.import_module(_SUPPORTED_EXPERTS[name]), name)
+    bypass = bool(getattr(cls, "bypasses_classic_rm", False))
+    decoded = rec["decoded"]
+    notes: List[str] = []
+    if bypass:
+        base, restriction = _live_bypass_screen(cls, decoded, rec["instance_id"]), None
+        if base.get("dollar_volume_min"):
+            notes.append(f"{where}: screener_dollar_volume_min={base['dollar_volume_min']} applies in the backtest's "
+                         f"store gate; live FactorRanker screens through StockScreener, which never reads it")
+    else:
+        base, restriction, notes = _live_classic_screen(decoded, where)
+    store = spec.run["screener_store"] if "screener_store" in spec.run else SCREENER_STORE_DIR
+    if not os.path.isdir(store):
+        raise MultiExpertRefused(f"{where}: screener metric store {store} does not exist (set the spec's run "
+                                 f"screener_store, or build it: ba2-test build-screener-metrics --store {store} ...)")
+    if bypass:
+        _require_store_covers(store, cfg, where)
+    req = sl.ScreenerLaunchRequest(
+        store=store, start=spec.start, end=spec.end, interval=spec.run["execution_interval"],
+        history_source=spec.run["ohlcv_history_source"], base_settings=base, scr_opt={},
+        cadence_days=7,                                       # the launcher's; no gate of a live member reads it
+        bypass=bypass, panel=spec.run["screener_panel"] if "screener_panel" in spec.run else None,
+        universe_restriction=restriction)
+    try:
+        launch = sl.build_screener_launch(req, emit=lambda msg: logger.info("multi_expert %s: %s", where, msg))
+    except sl.ScreenerLaunchRefused as e:
+        raise MultiExpertRefused(f"{where}: its live screen cannot be replayed: {e.body}") from e
+    block = {**copy.deepcopy(cfg), "initial_capital": spec.initial_cash, "backtest_id": 0,
+             "enabled_instruments": list(launch.enabled_instruments), "screener_opt": launch.screener_opt,
+             "screener_universe_rule": launch.universe_rule}
+    try:
+        trial = _build_daily_trial_config(block, {}, _build_hoisted_state(block), option_trade_records=True,
+                                          stored_row=True)
+    except (ValueError, RuntimeError, KeyError) as e:
+        raise MultiExpertRefused(f"{where}: its live screen cannot be replayed: {type(e).__name__}: {e}") from e
+    out = {k: copy.deepcopy(trial[k]) for k in _SCREENER_TRIAL_KEYS if k in trial and trial[k] is not None}
+    if not out["enabled_instruments"]:
+        raise MultiExpertRefused(f"{where}: its live screen selects no symbol over {spec.start}..{spec.end}")
+    rt = out["screener_runtime"]
+    gate = (f"daily panel {rt['panel']} (fingerprint {rt['panel_fingerprint']}, criteria {rt['criteria_version']})"
+            if rt.get("criteria_version") else f"weekly metric store {rt['store']}")
+    notes.append(f"{where}: live instrument_selection_method screener replayed through the {gate}; "
+                 f"{len(out['enabled_instruments'])} symbols loaded"
+                 + (f", restricted to its screener_symbol_universe ({len(restriction)} symbols)" if restriction else ""))
+    if bypass:
+        _point_bypass_store(rec, rt["store"], where, notes)
+    return out, notes
+
+
+def _point_bypass_store(rec: Dict[str, Any], store: str, where: str, notes: List[str]) -> None:
+    """A bypass member reads its universe off its OWN ``screener_store`` setting in a backtest (as a stored row's
+    trial config pushes it): point that row at the run's store. Live never reads the setting (live FactorRanker
+    screens through StockScreener), so nothing the live instance decides on changes."""
+    old = rec["decoded"]["screener_store"] if "screener_store" in rec["decoded"] else None
+    rec["setting_rows"] = [r for r in rec["setting_rows"] if r["key"] != "screener_store"]
+    rec["setting_rows"].append({"key": "screener_store", "value_str": store, "value_json": None, "value_float": None})
+    rec["decoded"]["screener_store"] = store
+    if old != store:
+        notes.append(f"{where}: its screener_store setting ({old!r}, never read live) is replayed as the run's store "
+                     f"{store}")
 
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -719,16 +908,19 @@ def _member_pins(m: ResolvedMember) -> Dict[str, Any]:
 
 
 def _union_market_conditions(pins: List[Tuple[ResolvedMember, Dict[str, Any]]]
-                             ) -> Tuple[List[str], Dict[str, str], Dict[int, List[str]]]:
-    """Profiles in first-appearance order; each profile's ONE manifest digest; notes per member (by instance id).
+                             ) -> Tuple[List[str], Dict[str, str], Dict[int, List[str]], Dict[str, List[ResolvedMember]]]:
+    """Profiles in first-appearance order; each profile's ONE manifest digest; notes per member (by instance id); and
+    the profiles ONLY live members name, which nobody pins (``{profile: [live members]}``; ``_pin_live_profiles``
+    resolves a local snapshot for each).
 
     * Two digests for one profile refuse (two snapshots cannot serve one reader).
     * A STORED-ROW member naming a profile must pin its digest ITSELF: it never silently inherits another member's
-      snapshot (the row was scored on the snapshot it pinned, or on none; either way not on someone else's).
+      snapshot (the row was scored on the snapshot it pinned, or on none; either way not on someone else's), nor one
+      resolved for a live member.
     * A LIVE member pins no digest (live computes conditions; it has no snapshot): it reads the snapshot another member
-      pins for that profile, and its notes name the digest it inherited. No member pinning it refuses (v1), as does
-      any profile pinned by nobody: without a pinned snapshot the run would compute conditions on a miss, which
-      ``seam_wiring`` only LOGS outside a GA trial."""
+      pins for that profile, and its notes name the digest it inherited. When no member pins it, the profile is
+      returned for ``_pin_live_profiles`` (plan Task 11b). Without a pinned snapshot the run would compute conditions on
+      a miss, which ``seam_wiring`` only LOGS outside a GA trial."""
     profiles: List[str] = []
     manifests: Dict[str, str] = {}
     pinned_by: Dict[str, str] = {}
@@ -745,6 +937,8 @@ def _union_market_conditions(pins: List[Tuple[ResolvedMember, Dict[str, Any]]]
                                          f"snapshot")
             manifests[profile], pinned_by[profile] = digest, m.spec.label
     notes: Dict[int, List[str]] = {}
+    live_unpinned: Dict[str, List[ResolvedMember]] = {}
+    stored_unpinned: List[str] = []
     for m, p in pins:
         for profile in p["market_condition_profiles"]:
             if p["market_condition_manifests"].get(profile):
@@ -755,19 +949,83 @@ def _union_market_conditions(pins: List[Tuple[ResolvedMember, Dict[str, Any]]]
                         f"{m.spec.label}: names market-condition profile {profile!r} but pins no manifest for it "
                         f"itself; it would silently inherit {pinned_by[profile]}'s {manifests[profile]!r}. Pin the "
                         f"snapshot the row was scored on")
-                continue                                  # refused below: nobody pins it
+                stored_unpinned.append(profile)
+                continue
             if profile not in manifests:
-                raise MultiExpertRefused(
-                    f"{m.spec.label}: the live instance's market_condition_profile names {profile!r}; live pins no "
-                    f"market-condition manifest and no other member pins one, so v1 cannot replay its gates")
+                live_unpinned.setdefault(profile, []).append(m)
+                continue
             notes.setdefault(m.spec.index, []).append(
                 f"{m.spec.label}: its live market_condition_profile {profile!r} reads manifest "
                 f"{manifests[profile]!r}, inherited from {pinned_by[profile]} (live pins no snapshot)")
-    unpinned = [p for p in profiles if p not in manifests]
-    if unpinned:
-        raise MultiExpertRefused(f"market-condition profile(s) {unpinned!r} have no pinned manifest; a multi-expert "
-                                 f"run reads published snapshots only (tools/warm_market_conditions.py)")
-    return profiles, {p: manifests[p] for p in profiles}, notes
+    if stored_unpinned:
+        raise MultiExpertRefused(f"market-condition profile(s) {sorted(set(stored_unpinned))!r} have no pinned manifest; "
+                                 f"a multi-expert run reads published snapshots only (tools/warm_market_conditions.py)")
+    return profiles, manifests, notes, live_unpinned
+
+
+def _pin_live_profiles(spec: MultiExpertSpec, live_unpinned: Dict[str, List[ResolvedMember]],
+                       universe: List[str], notes: Dict[int, List[str]]) -> Dict[str, str]:
+    """``{profile: digest}`` for every profile only live members name (plan Task 11b): the NEWEST manifest of this
+    machine's market-condition store (``MarketConditionStore.list_manifests``) that the run's seam will accept -- built
+    from the run's OHLCV history, its calculator accepted by this registry, covering every symbol of the run's
+    ``universe`` (the seam checks the run's union, ``market_condition_universe``) and serving the spec window's rows
+    (``missing_coverage`` / ``window_coverage_problems``, the seam's own checks). Each live member's notes name the
+    digest. None covering refuses with the commands that build one; nothing is built here."""
+    from ba2_common import config as bc
+    from ba2_common.core.market_condition_reader import (MappedMarketConditionReader, missing_coverage,
+                                                          window_coverage_problems)
+    from ba2_common.core.market_condition_source import source_profile_for_history
+    from ba2_common.core.market_condition_store import MarketConditionStore
+    from app.services.backtest.price_source import _is_intraday
+    history = spec.run["ohlcv_history_source"]
+    want_source = source_profile_for_history(history)
+    intraday = _is_intraday(spec.run["execution_interval"])
+    store = MarketConditionStore(bc.CACHE_FOLDER)
+    out: Dict[str, str] = {}
+    for profile, members in live_unpinned.items():
+        labels = ", ".join(m.spec.label for m in members)
+        tried: List[str] = []
+        for digest in reversed(store.list_manifests(profile)):         # newest first
+            try:
+                reader = MappedMarketConditionReader(bc.CACHE_FOLDER, digest, profile)
+            except Exception as e:  # noqa: BLE001 -- any unreadable/mismatched manifest is "not this one", named below
+                tried.append(f"{digest}: {type(e).__name__}: {e}")
+                continue
+            source = reader.manifest.get("source_profile")
+            if source != want_source:
+                tried.append(f"{digest}: built from {source!r}, the run's history needs {want_source!r}")
+                continue
+            missing = missing_coverage(reader, universe)
+            if missing:
+                tried.append(f"{digest}: does not cover {len(missing)} of the {len(universe)} symbols "
+                             f"({', '.join(missing[:10])}{', ...' if len(missing) > 10 else ''})")
+                continue
+            problems = window_coverage_problems(reader, universe, spec.start, spec.end, intraday=intraday)
+            if problems:
+                tried.append(f"{digest}: does not serve {spec.start}..{spec.end}: {'; '.join(problems[:3])}")
+                continue
+            out[profile] = digest
+            for m in members:
+                notes.setdefault(m.spec.index, []).append(
+                    f"{m.spec.label}: its live market_condition_profile {profile!r} reads manifest {digest!r}, the "
+                    f"newest local snapshot covering the run's {len(universe)} symbols over {spec.start}..{spec.end} "
+                    f"(live pins no snapshot)")
+            break
+        if profile not in out:
+            uf = f"me-{profile}-universe.txt"
+            raise MultiExpertRefused(
+                f"{labels}: its live market_condition_profile {profile!r} needs a published snapshot covering the run's "
+                f"{len(universe)} symbols over {spec.start}..{spec.end}, and no manifest under "
+                f"{os.path.join(bc.CACHE_FOLDER, 'market_conditions', profile)} does"
+                + (": " + " | ".join(tried) if tried else " (there is none)") +
+                f". Build one (write the symbols one per line to {uf}: {' '.join(universe)}):\n"
+                f"  python tools/warm_market_conditions.py plan --profile {profile} --universe-file {uf} "
+                f"--start {spec.start} --end {spec.end} --ohlcv-history-source {history} --out me-{profile}-plan.json\n"
+                f"  python tools/warm_market_conditions.py build --plan me-{profile}-plan.json --cache-only "
+                f"--ohlcv-history-source {history} --print-digest\n"
+                f"  python tools/warm_market_conditions.py prepare-host --manifest <digest> "
+                f"--ohlcv-history-source {history}")
+    return out
 
 
 def _member_block(m: ResolvedMember, extra_notes: List[str]) -> Dict[str, Any]:
@@ -797,7 +1055,11 @@ def build_run_config(spec: MultiExpertSpec, members: List[ResolvedMember], *, ba
         raise MultiExpertRefused("a multi-expert run needs at least one member")
     for m in members:
         _check_member_matches_run(spec, m)
-    profiles, manifests, mc_notes = _union_market_conditions([(m, _member_pins(m)) for m in members])
+    profiles, manifests, mc_notes, live_unpinned = _union_market_conditions([(m, _member_pins(m)) for m in members])
+    if live_unpinned:
+        # The universe the seam checks every pin against: the run's (the union on a >1-member run).
+        universe = sorted({str(s).upper() for m in members for s in m.config["enabled_instruments"]})
+        manifests.update(_pin_live_profiles(spec, live_unpinned, universe, mc_notes))
     blocks = [_member_block(m, mc_notes.get(m.spec.index, [])) for m in members]
     if len(members) == 1:
         m = members[0]
@@ -806,6 +1068,12 @@ def build_run_config(spec: MultiExpertSpec, members: List[ResolvedMember], *, ba
         cfg.update(backtest_id=backtest_id, seed=spec.run["seed"], initial_capital=spec.initial_cash)
         cfg["account_settings"]["starting_cash"] = spec.initial_cash
         cfg["multi_expert"] = {"members": blocks}
+        if m.live is not None and profiles:
+            # A live member's profile is a raw setting row, not a config key: state the resolved pins (a stored row's
+            # own keys pass through untouched above).
+            cfg.update(market_condition_profiles=list(profiles),
+                       market_condition_manifests={p: manifests[p] for p in profiles})
+            _refuse_unreadable_merged_pins(cfg)
         return cfg
     run_view = _run_view(spec)
     cfg: Dict[str, Any] = {"start_date": spec.start, "end_date": spec.end, "backtest_id": backtest_id,
@@ -826,7 +1094,7 @@ def build_run_config(spec: MultiExpertSpec, members: List[ResolvedMember], *, ba
     cfg["warmup_days"] = max(int(m.config["warmup_days"]) for m in members)
     cfg["experts"] = [copy.deepcopy(m.config["experts"][0]) for m in members]
     cfg.update(market_condition_profiles=_in_setting_order(profiles, cfg["experts"]),
-               market_condition_manifests=manifests)
+               market_condition_manifests={p: manifests[p] for p in profiles})
     if any(m.config.get("benchmark_regime_gates") for m in members):    # optional launcher flag
         cfg["benchmark_regime_gates"] = True
     cfg["multi_expert"] = {"members": blocks}

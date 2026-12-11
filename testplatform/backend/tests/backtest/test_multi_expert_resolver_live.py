@@ -126,22 +126,22 @@ def test_an_unreadable_bool_setting_refuses(tmp_path):
         read_live_instance(db, 5)
 
 
-def test_a_live_screener_factorranker_refuses(tmp_path):
-    from app.services.backtest.multi_expert import MultiExpertRefused, read_live_instance
+def test_a_live_screener_factorranker_is_read_as_a_screener_member(tmp_path):
+    """Plan Task 11b: a screener-universe FactorRanker is replayed (its universe is rebuilt from the metric store by
+    ``resolve_live_member``); the record says which universe method it has."""
+    from app.services.backtest.multi_expert import read_live_instance
     db = _live_db(tmp_path, cls="FactorRanker",
                   extra_settings=[{"key": "universe_source", "value_str": "screener"}])
-    with pytest.raises(MultiExpertRefused, match="screener"):
-        read_live_instance(db, 5)
+    assert read_live_instance(db, 5)["universe_method"] == "screener"
 
 
-def test_a_factorranker_switched_to_screener_by_selection_method_refuses(tmp_path):
+def test_a_factorranker_switched_to_screener_by_selection_method_is_a_screener_member(tmp_path):
     """FactorRanker's own precedence: an explicit instrument_selection_method static/screener beats universe_source."""
-    from app.services.backtest.multi_expert import MultiExpertRefused, read_live_instance
+    from app.services.backtest.multi_expert import read_live_instance
     db = _live_db(tmp_path, cls="FactorRanker",
                   extra_settings=[{"key": "universe_source", "value_str": "static"},
                                   {"key": "instrument_selection_method", "value_str": "screener"}])
-    with pytest.raises(MultiExpertRefused, match="screener"):
-        read_live_instance(db, 5)
+    assert read_live_instance(db, 5)["universe_method"] == "screener"
 
 
 def test_a_static_factorranker_without_an_enter_ruleset_is_read(tmp_path):
@@ -153,11 +153,21 @@ def test_a_static_factorranker_without_an_enter_ruleset_is_read(tmp_path):
     assert rec["enter_ruleset"] is None and rec["class_name"] == "FactorRanker"
 
 
-@pytest.mark.parametrize("method", ["screener", "dynamic"])
-def test_a_classic_member_whose_live_universe_is_not_its_static_list_refuses(tmp_path, method):
+def test_a_classic_screener_member_is_read_as_a_screener_member(tmp_path):
+    from app.services.backtest.multi_expert import read_live_instance
+    db = _live_db(tmp_path, extra_settings=[{"key": "instrument_selection_method", "value_str": "screener"}])
+    assert read_live_instance(db, 5)["universe_method"] == "screener"
+    assert read_live_instance(_live_db(tmp_path / "s"), 5)["universe_method"] == "static"
+
+
+@pytest.mark.parametrize("cls,method,why", [("FMPRating", "dynamic", "AI"),
+                                            ("FMPSenateTraderCopy", "expert", "PRELOADED universe")])
+def test_a_classic_member_whose_live_universe_cannot_be_replayed_refuses(tmp_path, cls, method, why):
+    """``dynamic`` (an LLM picks the symbols) and ``expert`` (the class surfaces its own names from its feed) have no
+    point-in-time reproduction: refused, saying why."""
     from app.services.backtest.multi_expert import MultiExpertRefused, read_live_instance
-    db = _live_db(tmp_path, extra_settings=[{"key": "instrument_selection_method", "value_str": method}])
-    with pytest.raises(MultiExpertRefused, match=f"instrument_selection_method.*{method}"):
+    db = _live_db(tmp_path, cls=cls, extra_settings=[{"key": "instrument_selection_method", "value_str": method}])
+    with pytest.raises(MultiExpertRefused, match=f"instrument_selection_method is '{method}'.*{why}"):
         read_live_instance(db, 5)
 
 

@@ -155,7 +155,7 @@ All of these are flagged in the PR.
    engine both call it (one function, two callers). `_find_opposing_working_order` reads through `trade_store`, so the
    backtest's in-memory book is visible to it. Live behaviour is unchanged (the live wash-trade tests are the guard).
    The backtest retries right after the fill pass, so a re-submitted order fills one bar later than its blocker.
-6. **v1 refusals**: a live FactorRanker with `universe_source == "screener"` (its universe cannot be rebuilt); a
+6. **v1 refusals**: a live FactorRanker with `universe_source == "screener"` (lifted by Task 11b); a
    standalone stored row whose window differs from the spec; a row with more than one expert; `_ga_trial` set.
 7. **Equity cap.** A stored row's `equity_cap` is dropped (the design says no cap). The report notes each one.
 
@@ -1866,6 +1866,85 @@ which comes from their own member config through `_build_one_expert`.
 Expected: PASS.
 
 **Step 4: Commit.** Message: `feat(multi-expert): per-member universe and screener gate in the engine (>1 member only)`
+
+---
+
+## Task 11 review fix (DONE)
+
+- On a >1-member run each member's screener gate and guard is evaluated (and counted) on every bar the member runs a
+  pass, ENTRY or MANAGE, and for every expert type (classic, bypass, basket): exactly the bars and experts on which a
+  single-expert run evaluates its run-level gate in `_bar_universes`. Only a classic member's entry pass reads the
+  result.
+- A >1-member config that still carries a run-level `screener_runtime`, `screener_universe_guard` or
+  `screener_static_universe` is refused by the engine (they are per member there and would be silently ignored).
+- `results["screener_gate"]` is per member on a >1-member run (`{"members": {id: {"label", ...}}}`),
+  through `daily_backtest_handler.screener_gate_results` (the single-expert shape is unchanged).
+- A stored FactorRanker member seeds its OWN symbols as `enabled_instruments` (its static universe), not the run's union.
+
+---
+
+## Task 11b: Live screener members and live gated members (owner decision 2026-12-11, DONE)
+
+A whole live account can now be replayed: v1 refused both of these.
+
+**Live screener members.** `read_live_instance` records `universe_method` (`static` | `screener`): a classic expert with
+`instrument_selection_method = screener`, or a FactorRanker whose own `_resolve_universe_source` says `screener`.
+Still refused, with the reason: `dynamic` (an LLM picks the symbols at each run; no record, no point-in-time
+reproduction) and `expert` (Senate Copy/Weight surface their own names from their feed; the backtest trades a
+PRELOADED universe and has no rule for the superset live could reach).
+
+`resolve_live_member` -> `_resolve_live_screener` builds the member exactly as a stored screener row is built, with
+no second mapping:
+1. The live screen, read the way live reads it. Classic: `StockScreener(expert.settings)` (what
+   `JobManager._execute_screener_analysis` constructs), its resolved `_settings` mapped onto the metric-store
+   vocabulary by `metric_store.normalize_screener_settings` (the inverse of the deploy's
+   `deploy_parity.live_settings_from_universe` prefixing). FactorRanker: its own `_metric_store_settings` translator.
+2. `screener_launch.build_screener_launch` with those as the BASE settings and no genes (classic: the live-simulation
+   daily panel, `live-daily-v2`; FactorRanker: its weekly store gate), i.e. base completeness, panel coverage of the
+   window + 260-day warm-up, the static universe, the hermetic OHLCV cache check.
+3. `_build_hoisted_state` + `_build_daily_trial_config` (the re-run path's assembly) give the member its
+   `screener_runtime`, its candidate-bounded `enabled_instruments`, `screener_universe_guard` ("refuse") and
+   `screener_static_universe`. Only those keys are taken (`_SCREENER_TRIAL_KEYS`); the live rules, rows and run
+   facts are unchanged.
+4. FactorRanker: its `screener_store` row is pointed at the run's store (a backtest FactorRanker screens off that
+   setting; live never reads it, it screens through StockScreener) and the notes say so.
+
+Data: the spec's run block may name `screener_store` and `screener_panel` (`RUN_SCREENER_KEYS`, resolver-only, never
+copied into a member config). Absent: `SCREENER_STORE_DIR` and this machine's newest complete panel (the launcher's
+rule); the member's notes name the panel fingerprint. Coverage is checked up front and refused naming the member:
+the panel (`panel_problems`, with the `ba2-test prewarm --screener-panel` command), the OHLCV cache (the uncached
+symbols), and for FactorRanker the weekly store (`_require_store_covers`: a scan on/before the start and a fresh
+one at the end, naming the store, its history source and its scan range).
+
+Keys that do NOT round-trip between the deploy (BT -> live) and this reverse mapping (none changes what live does):
+
+| Key | Forward (deploy) | Reverse (replay) |
+|---|---|---|
+| `screener_provider` | not written (FMP default) | not `fmp` refuses (the simulation is of the FMP screener) |
+| `universe_restriction` / `screener_symbol_universe` | never exported (deploy clears the live list) | a live list becomes the restriction (live reads it) |
+| `dollar_volume_min` | carried as `screener_dollar_volume_min` | live StockScreener never reads it: not applied (noted when > 0); FactorRanker's store gate does apply it in the backtest (noted) |
+| `screener_cadence_days` | exported in the universe block, no live setting | unused: neither the panel gate nor FactorRanker's store read reads it (the request states the launcher's 7) |
+| store / panel / criteria version / `excluded_instruments` | backtest data only | from the spec run block or this machine |
+| StockScreener `universe_mode` | n/a | read only on its historical path, never live |
+
+Known approximations, unchanged from stored rows: a live FactorRanker screens through the live StockScreener, its
+backtest through the weekly store; live drops broker-unsupported symbols after the screen (`filter_supported_symbols`),
+the backtest does not.
+
+**Live members gated on a market-condition profile.** `_union_market_conditions` no longer refuses a profile only
+live members name: it returns it, and `_pin_live_profiles` pins the NEWEST manifest of this machine's store
+(`MarketConditionStore.list_manifests`) that the run's seam will accept: same source profile as the run's history,
+calculator accepted, every symbol of the RUN's universe covered (the seam checks the union) and the spec window
+served (`missing_coverage` / `window_coverage_problems`). Each live member's notes name the digest. A profile another
+member pins is still inherited (with a note). None covering refuses, listing why each local manifest was rejected
+and the exact `tools/warm_market_conditions.py plan / build / prepare-host` commands (nothing is built in the run).
+A stored row naming a profile it does not pin is still refused, also when a live member's resolved snapshot exists.
+A one-member live run states the resolved pins in its config.
+
+Tests: `tests/backtest/test_multi_expert_live_screener.py` (per-bar parity with a stored row through `PanelGate`, the
+member block and engine runtime, panel / provider / store-coverage refusals, the restriction, a FactorRanker member
+screening its own universe off the run's store, a pinned and a refused gated live member), plus the updated refusal
+tests in `test_multi_expert_resolver_live.py` and `test_multi_expert_config.py`.
 
 ---
 

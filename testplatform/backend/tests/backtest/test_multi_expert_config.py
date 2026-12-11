@@ -246,11 +246,16 @@ def test_a_profile_without_a_pinned_manifest_refuses(n):
         build_run_config(spec, members[:n], backtest_id=1)
 
 
-def test_a_live_member_with_a_market_condition_profile_nobody_pins_refuses():
+def test_a_live_member_with_a_market_condition_profile_nobody_pins_and_no_local_snapshot_refuses(tmp_path, monkeypatch):
+    """Plan Task 11b: no member pins the profile and this machine has no covering snapshot: refused with the commands
+    that build one (nothing is built in the run)."""
+    import ba2_common.config as bc
     from app.services.backtest.multi_expert import MultiExpertRefused, build_run_config
+    monkeypatch.setattr(bc, "CACHE_FOLDER", str(tmp_path / "cache"))        # an empty cache: never the real one
     live = {"class_name": "FMPRating", "decoded": {"market_condition_profile": "ohlcv-v1"}}
     spec, members = _members(_cfg(), _cfg(enabled_instruments=["NVDA"]), live=[None, live])
-    with pytest.raises(MultiExpertRefused, match="market_condition_profile"):
+    with pytest.raises(MultiExpertRefused, match=r"(?s)market_condition_profile 'ohlcv-v1'.*warm_market_conditions\.py plan "
+                                                 r"--profile ohlcv-v1"):
         build_run_config(spec, members, backtest_id=1)
     with pytest.raises(MultiExpertRefused, match="market_condition_profile"):      # alone, too
         build_run_config(spec, members[1:], backtest_id=1)
