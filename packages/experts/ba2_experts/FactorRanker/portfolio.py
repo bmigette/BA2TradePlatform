@@ -220,8 +220,10 @@ class FactorPortfolioManager:
         if getattr(self.account, "shared_by_experts", False):
             # A SHARED BOOK (multi-expert backtest): the ledger nets EVERY expert's shares per symbol, so it cannot say
             # how many are THIS expert's -- reading it made a rebalance sell another expert's position. Sum this
-            # expert's own transactions instead, which is exactly the live rule below. A single-expert account never
-            # sets the flag, so its fast ledger path (and its results) are untouched.
+            # expert's own transactions instead. The QUANTITY rule is the live one (Transaction.get_current_open_qty:
+            # filled qty, signed), but the transaction SET differs: here it is the backtest snapshot
+            # (opened_position_snapshot, OPENED only), live it is open_transactions(include_waiting=True). A
+            # single-expert account never sets the flag, so its fast ledger path (and its results) are untouched.
             ledger = None
         held: Dict[str, float] = {}
         if ledger is not None:

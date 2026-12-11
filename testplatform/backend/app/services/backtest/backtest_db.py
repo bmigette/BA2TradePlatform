@@ -225,6 +225,7 @@ def seed_expert_instance(
     open_positions_ruleset_id: Optional[int] = None,
     virtual_equity_pct: float = 100.0,
     instance_id: Optional[int] = None,
+    priority: int = 1,
 ) -> int:
     """Insert an ``ExpertInstance`` row for a backtest expert and return its id.
 
@@ -243,6 +244,8 @@ def seed_expert_instance(
         open_positions_ruleset_id: optional open-positions ruleset id (v1: usually None).
         virtual_equity_pct: the expert's share of the account equity (default 100%).
         instance_id: optional explicit PK (so callers can pin the id); auto-assigned if None.
+        priority: the expert's ``ExpertInstance.priority`` (higher runs first). The default 1 is the
+            column's own default, so a caller that omits it seeds exactly what it seeded before.
 
     Returns:
         the ExpertInstance row id.
@@ -256,6 +259,7 @@ def seed_expert_instance(
         expert=expert_class_name,
         enabled=True,
         virtual_equity_pct=float(virtual_equity_pct),
+        priority=int(priority),
         enter_market_ruleset_id=int(enter_market_ruleset_id),
         open_positions_ruleset_id=(
             int(open_positions_ruleset_id) if open_positions_ruleset_id is not None else None

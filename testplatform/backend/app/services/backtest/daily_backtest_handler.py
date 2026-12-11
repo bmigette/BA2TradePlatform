@@ -1465,6 +1465,236 @@ def _run_facts(config: Dict[str, Any],
     )
 
 
+def _is_trade_rules(rules) -> bool:
+    return any(isinstance(r, dict) and isinstance(r.get("actions"), list)
+               for r in (rules or []))
+
+
+def _seed_enter_for(config: Dict[str, Any], nm: str) -> int:
+    """Seed the ENTER ruleset named ``nm`` from ``config``'s rules and return its id. Lifted verbatim from
+    ``_build_experts`` (multi-expert backtest, design 2026-12-10): ``config`` is the run config on a single-expert
+    run and the member's own config view on a multi-expert run."""
+    from app.services.backtest.default_rulesets import (
+        seed_enter_long_ruleset,
+        seed_enter_long_short_ruleset,
+        seed_entry_ruleset_from_rules,
+        seed_ruleset_from_tree,
+    )
+
+    # UNIFIED RULE MODEL (migration 028): ``entry_rules``/``exit_rules`` carrying TradeRule
+    # lists (rows with an ``actions`` LIST) seed their rulesets 1:1 — one EventAction per rule,
+    # all actions + continue_processing verbatim, no implicit base gates (builders/converters
+    # make bullish+flat explicit). The LEGACY shapes (buy_tree/sell_tree condition trees, the
+    # flat entry-bracket list, single-action exit rows) keep working through the historical
+    # seeding path until every caller is migrated.
+    buy_tree = config.get("buy_tree")
+    entry_rules = config.get("entry_rules")
+    enable_short = bool(config.get("enable_short"))
+    # Pure-option ENTRY (legacy path): when set, the enter_market ruleset fires this option
+    # action directly (no equity leg) — the engine submits it directly, because the fired
+    # rule's actions are all option actions (per-entry ``trade_cycle.entry_route``, E1).
+    # On the unified model an option entry is just an entry rule whose action is the option.
+    entry_action = config.get("entry_action")
+
+    if _is_trade_rules(entry_rules):
+        return seed_entry_ruleset_from_rules(entry_rules, name=nm)
+    # entry_rules == [] (present, non-None, but every rule pruned) is a REAL decision on
+    # the GA-optimizer path -- decode_params only ever emits `[]` when the Strategy has an
+    # actual unified-model entry_rules template that the genome pruned down to nothing
+    # (every buy-N branch disabled), never as a stand-in for "not configured". That must
+    # seed a ruleset with ZERO entry rules, not silently fall through to the generic
+    # "bullish+flat -> buy" default below -- `if ... or entry_rules:` treated `[]` as
+    # falsy, so a fully-pruned genome got quietly re-armed with an unrelated default
+    # ruleset, corrupting both the GA's fitness signal for that individual AND the
+    # persisted top-N re-run (real trades recorded against a genome that had explicitly
+    # disabled every entry path).
+    #
+    # The standalone/API path's entry_rules is a DIFFERENT thing (an optional entry-time
+    # TP/SL bracket riding ON TOP of buy_tree, "absent/empty means no bracket" -- see the
+    # field's comment in _build_config) and always co-occurs with a real buy_tree/
+    # entry_action there, so gate on their absence to keep that path's `[]` meaning
+    # unchanged.
+    if entry_rules == [] and not buy_tree:
+        # ``and not entry_action`` USED TO BE PART OF THIS GUARD, and it was the sharper
+        # half of the same bug (2026-09-02 review, V4). On an OPTION run ``entry_action`` is
+        # always truthy -- it is carried run-level for every option key -- so a genome that
+        # pruned every member of its entry group fell through to the branch below and got
+        # RE-ARMED with ``entry_action`` on a bare permissive gate: the run traded a
+        # strategy the genome had explicitly switched off, corrupting both its fitness and
+        # the persisted top-N re-run. The empty list is the genome's decision on this path
+        # whether or not an option template exists, so honour it -- and say so, loudly,
+        # because "this individual has no entry path" is a real result that should never
+        # again be indistinguishable from a re-armed default.
+        if entry_action:
+            logger.error(
+                f"_seed_enter({nm!r}): entry_rules is EXPLICITLY EMPTY (every rule pruned) "
+                f"while a run-level entry_action is present. Seeding a ruleset with ZERO "
+                f"entry rules -- the run-level option entry_action is NOT used to re-arm "
+                f"this individual. It will take no entries by construction."
+            )
+        return seed_entry_ruleset_from_rules(entry_rules, name=nm)
+    if buy_tree or entry_action or entry_rules:
+        return seed_ruleset_from_tree(buy_tree, name=nm, enable_short=enable_short,
+                                      entry_action=entry_action, entry_actions=entry_rules)
+    # Nothing configured at all (no buy_tree/entry_action/entry_rules -- entry_rules is
+    # None here, i.e. this Strategy has no unified-model template): the legacy "bullish +
+    # flat -> buy" convenience default for a bare-minimum standalone/API backtest. On the
+    # GA-optimizer path this should be UNREACHABLE (every optimized Strategy has a real
+    # entry_rules template by the time it reaches here) -- log loudly if it ever fires so a
+    # similar silent-fallback bug can't hide again the way the entry_rules==[] one did.
+    logger.warning(
+        f"_seed_enter({nm!r}): no buy_tree/entry_action/entry_rules configured -- "
+        "falling back to the generic bullish+flat default ruleset. Expected for a bare "
+        "standalone/API backtest; NOT expected on the GA-optimizer path."
+    )
+    return (seed_enter_long_short_ruleset(name=nm) if enable_short
+            else seed_enter_long_ruleset(name=nm))
+
+
+def _seed_exit_for(config: Dict[str, Any], nm: str) -> Optional[int]:
+    """Seed the OPEN_POSITIONS ruleset named ``nm`` from ``config``'s rules (None when it has none). Lifted
+    verbatim from ``_build_experts``; see ``_seed_enter_for`` (whose comment explains the rule shapes)."""
+    from app.services.backtest.default_rulesets import (
+        seed_exit_ruleset_from_rules,
+        seed_open_positions_ruleset,
+    )
+
+    exit_rules = config.get("exit_rules")
+    entry_rules = config.get("entry_rules")
+
+    if _is_trade_rules(exit_rules):
+        return seed_exit_ruleset_from_rules(exit_rules, name=nm)
+    if exit_rules == [] and entry_rules is not None:
+        # Same reasoning as _seed_enter: on the GA-optimizer path an explicitly empty
+        # exit_rules (alongside a present entry_rules, i.e. this trial IS on the unified-
+        # model path) means "every exit rule pruned", not "not configured" -- seed an
+        # empty OPEN_POSITIONS ruleset rather than silently returning None (no exit
+        # management at all is still a real, distinct outcome the fitness should see).
+        return seed_exit_ruleset_from_rules(exit_rules, name=nm)
+    return seed_open_positions_ruleset(exit_rules, name=nm) if exit_rules else None
+
+
+def _build_one_expert(config: Dict[str, Any], spec: Any, idx: int, resolver: Any, account_id: int, *,
+                      virtual_equity_pct: float, priority: int,
+                      extra_overrides: Dict[str, Any]) -> Tuple[Any, int, Dict[str, Any], Optional[int]]:
+    """ONE expert of ``config``: seed its row (share, priority), construct it, persist its settings, register it.
+    ``config`` is the run config for a single-expert run and the MEMBER's own config view for a multi-expert run
+    (its rules, schedule and run facts). ``extra_overrides`` are merged into the spec's settings BEFORE
+    ``_expert_decision_settings`` (empty on every single-expert run).
+
+    Returns the ``(expert_instance, expert_instance_id, settings_dict, ruleset_id)`` tuple described on
+    ``_build_experts``."""
+    import importlib
+
+    from app.services.backtest.backtest_db import seed_expert_instance
+    from app.services.backtest.default_rulesets import seed_enter_long_ruleset
+
+    if isinstance(spec, dict):
+        class_name = spec["class"]
+        overrides = {**(spec.get("settings", {}) or {}), **extra_overrides}
+    else:
+        class_name = spec
+        overrides = dict(extra_overrides)
+
+    module_path = _SUPPORTED_EXPERTS[class_name]
+    module = importlib.import_module(module_path)
+    expert_cls = getattr(module, class_name)
+
+    # BYPASS expert (piece 1b): an expert that declares ``bypasses_classic_rm`` does NOT
+    # use the enter/exit ruleset or the classic RM. For it we seed NO enter ruleset and
+    # enable NO RM gates — it rebalances to target weights via its own
+    # FactorPortfolioManager (the engine routes its analyze_as_of targets there directly).
+    bypass = bool(getattr(expert_cls, "bypasses_classic_rm", False))
+
+    # LIVE-PARITY (gap #4): the LIVE RM-skip decision keys off
+    # ``expert_uses_risk_manager`` (WorkerQueue.py:1473), while the backtest routes off
+    # ``bypasses_classic_rm``. For the LOCKED parity scope (classic-RM + bypass only) these two
+    # signals MUST agree — a self-executing expert (uses_risk_manager=False) must also declare
+    # bypasses_classic_rm, and vice-versa. Fail loud if they diverge, so a future expert that
+    # sets only one flag can't silently run a different policy in backtest vs live.
+    from ba2_common.core.utils import expert_uses_risk_manager
+    self_executes = not expert_uses_risk_manager(expert_cls)
+    if bypass != self_executes:
+        raise ValueError(
+            f"Expert '{class_name}' has inconsistent RM-routing flags: "
+            f"bypasses_classic_rm={bypass} but expert_uses_risk_manager="
+            f"{not self_executes}. Backtest routes on bypasses_classic_rm while live's RM-skip "
+            f"keys off expert_uses_risk_manager — they must agree (set both). See "
+            f"docs/plans/2026-07-02-live-backtest-engine-unification.md gap #4.")
+
+    if bypass:
+        ruleset_id: Optional[int] = None
+        expert_id = seed_expert_instance(
+            account_id=account_id,
+            expert_class_name=class_name,
+            # The ExpertInstance FK is non-nullable; seed a ruleset row to satisfy it even
+            # though the engine never evaluates it for a bypass expert.
+            enter_market_ruleset_id=seed_enter_long_ruleset(
+                name=f"backtest-bypass-{class_name}-{idx}"
+            ),
+            virtual_equity_pct=virtual_equity_pct,
+            priority=priority,
+            instance_id=idx,
+        )
+    else:
+        ruleset_id = _seed_enter_for(config, f"backtest-enter-{class_name}-{idx}")
+        open_ruleset_id = _seed_exit_for(config, f"backtest-open-positions-{class_name}-{idx}")
+        expert_id = seed_expert_instance(
+            account_id=account_id,
+            expert_class_name=class_name,
+            enter_market_ruleset_id=ruleset_id,
+            open_positions_ruleset_id=open_ruleset_id,
+            virtual_equity_pct=virtual_equity_pct,
+            priority=priority,
+            instance_id=idx,
+        )
+
+    # The expert's declared decision settings: its own defaults + payload overrides.
+    decision_settings = _expert_decision_settings(expert_cls, overrides)
+
+    # LOCKED parity scope: refuse a Smart-RM (agentic) classic-path expert — no faithful
+    # backtest emulation exists (bypass experts skip the RM entirely, so smart is moot there).
+    if not bypass:
+        assert_backtestable_risk_mode(class_name, decision_settings)
+
+    expert = expert_cls(expert_id)
+    if bypass:
+        # No RM gates: a bypass expert never goes through TradeRiskManagement. It DOES need
+        # its own universe (FactorRanker resolves it from the ``enabled_instruments``
+        # setting), so seed that from the run's universe; persist the decision settings so
+        # any self.settings read on the rebalance path matches the engine's _process dict.
+        bypass_settings: Dict[str, Any] = {
+            "enabled_instruments": (
+                {sym: {} for sym in config["enabled_instruments"]},
+                "json",
+            ),
+        }
+        for k, v in decision_settings.items():
+            bypass_settings[k] = (v, _setting_type(v))
+        expert.save_settings(bypass_settings)
+    else:
+        # Persist the decision settings, THEN force the RM trade-permission gates so they
+        # ALWAYS win. These are backtest INVARIANTS: a backtest simulates automated trading,
+        # so opening/modification must be enabled and buys allowed. The interface defaults
+        # (and the UI settings panel) default these to False — and decision_settings carries
+        # whatever the payload sent — so applying the gates AFTER the merge is essential.
+        # Applying them BEFORE (the previous order) let a form-sent
+        # allow_automated_trade_opening=False overwrite the gate and silently drop EVERY
+        # order -> 0 trades for any UI-started backtest. enable_sell follows enable_short.
+        gate_settings: Dict[str, Any] = {}
+        for k, v in decision_settings.items():
+            gate_settings[k] = (v, _setting_type(v))
+        # THE ONE TABLE (ba2_common.core.deploy_parity). Written here and READ BY THE
+        # EXPORT PAYLOAD, so a gate forced onto a trial's expert cannot be added here
+        # without the deploy carrying it to the live ExpertInstance -- the review's V3.
+        for k, v in forced_expert_settings(_run_facts(config, decision_settings)).items():
+            gate_settings[k] = (v, _setting_type(v))
+        expert.save_settings(gate_settings)
+
+    resolver.register_expert(expert_id, expert)
+    return (expert, expert_id, decision_settings, ruleset_id)
+
+
 def _build_experts(
     config: Dict[str, Any], resolver: Any, account_id: int
 ) -> List[Tuple[Any, int, Dict[str, Any], int]]:
@@ -1484,208 +1714,10 @@ def _build_experts(
     defaults from ``get_settings_definitions`` (these are the expert's OWN defaults — not the
     host adding hidden config — so the no-defaults rule is honoured).
     """
-    import importlib
-
-    from app.services.backtest.backtest_db import seed_expert_instance
-    from app.services.backtest.default_rulesets import (
-        seed_enter_long_ruleset,
-        seed_enter_long_short_ruleset,
-        seed_entry_ruleset_from_rules,
-        seed_exit_ruleset_from_rules,
-        seed_open_positions_ruleset,
-        seed_ruleset_from_tree,
-    )
-
-    # UNIFIED RULE MODEL (migration 028): ``entry_rules``/``exit_rules`` carrying TradeRule
-    # lists (rows with an ``actions`` LIST) seed their rulesets 1:1 — one EventAction per rule,
-    # all actions + continue_processing verbatim, no implicit base gates (builders/converters
-    # make bullish+flat explicit). The LEGACY shapes (buy_tree/sell_tree condition trees, the
-    # flat entry-bracket list, single-action exit rows) keep working through the historical
-    # seeding path until every caller is migrated.
-    buy_tree = config.get("buy_tree")
-    exit_rules = config.get("exit_rules")
-    entry_rules = config.get("entry_rules")
-    enable_short = bool(config.get("enable_short"))
-    # Pure-option ENTRY (legacy path): when set, the enter_market ruleset fires this option
-    # action directly (no equity leg) — the engine submits it directly, because the fired
-    # rule's actions are all option actions (per-entry ``trade_cycle.entry_route``, E1).
-    # On the unified model an option entry is just an entry rule whose action is the option.
-    entry_action = config.get("entry_action")
-
-    def _is_trade_rules(rules) -> bool:
-        return any(isinstance(r, dict) and isinstance(r.get("actions"), list)
-                   for r in (rules or []))
-
-    def _seed_enter(nm: str) -> int:
-        if _is_trade_rules(entry_rules):
-            return seed_entry_ruleset_from_rules(entry_rules, name=nm)
-        # entry_rules == [] (present, non-None, but every rule pruned) is a REAL decision on
-        # the GA-optimizer path -- decode_params only ever emits `[]` when the Strategy has an
-        # actual unified-model entry_rules template that the genome pruned down to nothing
-        # (every buy-N branch disabled), never as a stand-in for "not configured". That must
-        # seed a ruleset with ZERO entry rules, not silently fall through to the generic
-        # "bullish+flat -> buy" default below -- `if ... or entry_rules:` treated `[]` as
-        # falsy, so a fully-pruned genome got quietly re-armed with an unrelated default
-        # ruleset, corrupting both the GA's fitness signal for that individual AND the
-        # persisted top-N re-run (real trades recorded against a genome that had explicitly
-        # disabled every entry path).
-        #
-        # The standalone/API path's entry_rules is a DIFFERENT thing (an optional entry-time
-        # TP/SL bracket riding ON TOP of buy_tree, "absent/empty means no bracket" -- see the
-        # field's comment in _build_config) and always co-occurs with a real buy_tree/
-        # entry_action there, so gate on their absence to keep that path's `[]` meaning
-        # unchanged.
-        if entry_rules == [] and not buy_tree:
-            # ``and not entry_action`` USED TO BE PART OF THIS GUARD, and it was the sharper
-            # half of the same bug (2026-09-02 review, V4). On an OPTION run ``entry_action`` is
-            # always truthy -- it is carried run-level for every option key -- so a genome that
-            # pruned every member of its entry group fell through to the branch below and got
-            # RE-ARMED with ``entry_action`` on a bare permissive gate: the run traded a
-            # strategy the genome had explicitly switched off, corrupting both its fitness and
-            # the persisted top-N re-run. The empty list is the genome's decision on this path
-            # whether or not an option template exists, so honour it -- and say so, loudly,
-            # because "this individual has no entry path" is a real result that should never
-            # again be indistinguishable from a re-armed default.
-            if entry_action:
-                logger.error(
-                    f"_seed_enter({nm!r}): entry_rules is EXPLICITLY EMPTY (every rule pruned) "
-                    f"while a run-level entry_action is present. Seeding a ruleset with ZERO "
-                    f"entry rules -- the run-level option entry_action is NOT used to re-arm "
-                    f"this individual. It will take no entries by construction."
-                )
-            return seed_entry_ruleset_from_rules(entry_rules, name=nm)
-        if buy_tree or entry_action or entry_rules:
-            return seed_ruleset_from_tree(buy_tree, name=nm, enable_short=enable_short,
-                                          entry_action=entry_action, entry_actions=entry_rules)
-        # Nothing configured at all (no buy_tree/entry_action/entry_rules -- entry_rules is
-        # None here, i.e. this Strategy has no unified-model template): the legacy "bullish +
-        # flat -> buy" convenience default for a bare-minimum standalone/API backtest. On the
-        # GA-optimizer path this should be UNREACHABLE (every optimized Strategy has a real
-        # entry_rules template by the time it reaches here) -- log loudly if it ever fires so a
-        # similar silent-fallback bug can't hide again the way the entry_rules==[] one did.
-        logger.warning(
-            f"_seed_enter({nm!r}): no buy_tree/entry_action/entry_rules configured -- "
-            "falling back to the generic bullish+flat default ruleset. Expected for a bare "
-            "standalone/API backtest; NOT expected on the GA-optimizer path."
-        )
-        return (seed_enter_long_short_ruleset(name=nm) if enable_short
-                else seed_enter_long_ruleset(name=nm))
-
-    def _seed_exit(nm: str) -> Optional[int]:
-        if _is_trade_rules(exit_rules):
-            return seed_exit_ruleset_from_rules(exit_rules, name=nm)
-        if exit_rules == [] and entry_rules is not None:
-            # Same reasoning as _seed_enter: on the GA-optimizer path an explicitly empty
-            # exit_rules (alongside a present entry_rules, i.e. this trial IS on the unified-
-            # model path) means "every exit rule pruned", not "not configured" -- seed an
-            # empty OPEN_POSITIONS ruleset rather than silently returning None (no exit
-            # management at all is still a real, distinct outcome the fitness should see).
-            return seed_exit_ruleset_from_rules(exit_rules, name=nm)
-        return seed_open_positions_ruleset(exit_rules, name=nm) if exit_rules else None
-
     out: List[Tuple[Any, int, Dict[str, Any], int]] = []
     for idx, spec in enumerate(config["experts"], start=1):
-        if isinstance(spec, dict):
-            class_name = spec["class"]
-            overrides = spec.get("settings", {}) or {}
-        else:
-            class_name = spec
-            overrides = {}
-
-        module_path = _SUPPORTED_EXPERTS[class_name]
-        module = importlib.import_module(module_path)
-        expert_cls = getattr(module, class_name)
-
-        # BYPASS expert (piece 1b): an expert that declares ``bypasses_classic_rm`` does NOT
-        # use the enter/exit ruleset or the classic RM. For it we seed NO enter ruleset and
-        # enable NO RM gates — it rebalances to target weights via its own
-        # FactorPortfolioManager (the engine routes its analyze_as_of targets there directly).
-        bypass = bool(getattr(expert_cls, "bypasses_classic_rm", False))
-
-        # LIVE-PARITY (gap #4): the LIVE RM-skip decision keys off
-        # ``expert_uses_risk_manager`` (WorkerQueue.py:1473), while the backtest routes off
-        # ``bypasses_classic_rm``. For the LOCKED parity scope (classic-RM + bypass only) these two
-        # signals MUST agree — a self-executing expert (uses_risk_manager=False) must also declare
-        # bypasses_classic_rm, and vice-versa. Fail loud if they diverge, so a future expert that
-        # sets only one flag can't silently run a different policy in backtest vs live.
-        from ba2_common.core.utils import expert_uses_risk_manager
-        self_executes = not expert_uses_risk_manager(expert_cls)
-        if bypass != self_executes:
-            raise ValueError(
-                f"Expert '{class_name}' has inconsistent RM-routing flags: "
-                f"bypasses_classic_rm={bypass} but expert_uses_risk_manager="
-                f"{not self_executes}. Backtest routes on bypasses_classic_rm while live's RM-skip "
-                f"keys off expert_uses_risk_manager — they must agree (set both). See "
-                f"docs/plans/2026-07-02-live-backtest-engine-unification.md gap #4.")
-
-        if bypass:
-            ruleset_id: Optional[int] = None
-            expert_id = seed_expert_instance(
-                account_id=account_id,
-                expert_class_name=class_name,
-                # The ExpertInstance FK is non-nullable; seed a ruleset row to satisfy it even
-                # though the engine never evaluates it for a bypass expert.
-                enter_market_ruleset_id=seed_enter_long_ruleset(
-                    name=f"backtest-bypass-{class_name}-{idx}"
-                ),
-                instance_id=idx,
-            )
-        else:
-            ruleset_id = _seed_enter(f"backtest-enter-{class_name}-{idx}")
-            open_ruleset_id = _seed_exit(f"backtest-open-positions-{class_name}-{idx}")
-            expert_id = seed_expert_instance(
-                account_id=account_id,
-                expert_class_name=class_name,
-                enter_market_ruleset_id=ruleset_id,
-                open_positions_ruleset_id=open_ruleset_id,
-                instance_id=idx,
-            )
-
-        # The expert's declared decision settings: its own defaults + payload overrides.
-        decision_settings = _expert_decision_settings(expert_cls, overrides)
-
-        # LOCKED parity scope: refuse a Smart-RM (agentic) classic-path expert — no faithful
-        # backtest emulation exists (bypass experts skip the RM entirely, so smart is moot there).
-        if not bypass:
-            assert_backtestable_risk_mode(class_name, decision_settings)
-
-        expert = expert_cls(expert_id)
-        if bypass:
-            # No RM gates: a bypass expert never goes through TradeRiskManagement. It DOES need
-            # its own universe (FactorRanker resolves it from the ``enabled_instruments``
-            # setting), so seed that from the run's universe; persist the decision settings so
-            # any self.settings read on the rebalance path matches the engine's _process dict.
-            bypass_settings: Dict[str, Any] = {
-                "enabled_instruments": (
-                    {sym: {} for sym in config["enabled_instruments"]},
-                    "json",
-                ),
-            }
-            for k, v in decision_settings.items():
-                bypass_settings[k] = (v, _setting_type(v))
-            expert.save_settings(bypass_settings)
-        else:
-            # Persist the decision settings, THEN force the RM trade-permission gates so they
-            # ALWAYS win. These are backtest INVARIANTS: a backtest simulates automated trading,
-            # so opening/modification must be enabled and buys allowed. The interface defaults
-            # (and the UI settings panel) default these to False — and decision_settings carries
-            # whatever the payload sent — so applying the gates AFTER the merge is essential.
-            # Applying them BEFORE (the previous order) let a form-sent
-            # allow_automated_trade_opening=False overwrite the gate and silently drop EVERY
-            # order -> 0 trades for any UI-started backtest. enable_sell follows enable_short.
-            gate_settings: Dict[str, Any] = {}
-            for k, v in decision_settings.items():
-                gate_settings[k] = (v, _setting_type(v))
-            # THE ONE TABLE (ba2_common.core.deploy_parity). Written here and READ BY THE
-            # EXPORT PAYLOAD, so a gate forced onto a trial's expert cannot be added here
-            # without the deploy carrying it to the live ExpertInstance -- the review's V3.
-            for k, v in forced_expert_settings(_run_facts(config, decision_settings)).items():
-                gate_settings[k] = (v, _setting_type(v))
-            expert.save_settings(gate_settings)
-
-        resolver.register_expert(expert_id, expert)
-        out.append((expert, expert_id, decision_settings, ruleset_id))
-
+        out.append(_build_one_expert(config, spec, idx, resolver, account_id,
+                                     virtual_equity_pct=100.0, priority=1, extra_overrides={}))
     return out
 
 

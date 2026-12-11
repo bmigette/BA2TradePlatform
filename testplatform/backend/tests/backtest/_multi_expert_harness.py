@@ -68,9 +68,9 @@ def build(members: List[Dict[str, Any]], bars: Dict[str, list], *, start: dateti
         else:
             enter_id = seed_enter_long_ruleset(name=f"me-enter-{iid}")
             open_id = seed_open_positions_ruleset(m["exit_rules"], name=f"me-exit-{iid}") if m.get("exit_rules") else None
-        # Task 5 adds ``priority=m["priority"]`` here (seed_expert_instance has no priority keyword yet).
         seed_expert_instance(account_id=account_id, expert_class_name=m["label"], enter_market_ruleset_id=enter_id,
-                             open_positions_ruleset_id=open_id, virtual_equity_pct=m["pct"], instance_id=iid)
+                             open_positions_ruleset_id=open_id, virtual_equity_pct=m["pct"], instance_id=iid,
+                             priority=m["priority"])
         expert = m["factory"](iid, ps)
         settings = {"allow_automated_trade_opening": (True, "bool"), "enable_buy": (True, "bool"),
                     "overalloc_min_res_pct": (float(m["reserve"]), "float")}
