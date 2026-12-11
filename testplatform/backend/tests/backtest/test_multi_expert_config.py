@@ -468,6 +468,11 @@ _NOT_A_RUN_CONFIG = {
     ("backtest_account.py", "cfg"): "the account settings (self._cfg), compared whole as account_settings",
     ("multi_expert.py", "cfg"): "the builder itself (reads keys generically to classify them)",
 }
+#: (file, function, name) aliases the alias tracking finds that hold something else; each with the reason.
+_NOT_A_RUN_CONFIG_ALIAS = {
+    ("seam_wiring.py", "walk", "node"): "named_field_leaves_in's recursive walker: every NESTED value of the config "
+                                        "(rule trees), reading their 'field'/'id', never a run-level key",
+}
 #: Modules OUTSIDE app/services/backtest that the engine/handler hand the run config to.
 _PACKAGE_READERS = ("ba2_common.core.ohlcv_history", "ba2_common.core.estimates_source")
 
@@ -528,47 +533,139 @@ def _loop_bindings(scope, consts):
 
 
 def _scoped_nodes(tree):
-    """(node, innermost enclosing function or the module) for every node of ``tree``."""
+    """(node, enclosing scopes) for every node of ``tree``: the module first, then each enclosing function, the
+    innermost last."""
     import ast
 
-    def walk(node, scope):
+    def walk(node, chain):
         for child in ast.iter_child_nodes(node):
-            inner = child if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)) else scope
+            inner = chain + (child,) if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)) else chain
             yield child, inner
             yield from walk(child, inner)
-    yield from walk(tree, tree)
+    yield from walk(tree, (tree,))
+
+
+#: Wrappers whose result is the run config again (``dict(config)``, ``copy.deepcopy(config)``, ...).
+_COPY_CALLS = frozenset({"dict", "copy", "deepcopy", "copy.copy", "copy.deepcopy"})
+
+
+def _params(fn):
+    return [a.arg for a in fn.args.posonlyargs + fn.args.args]
+
+
+def _run_config_reads_many(files):
+    """Every key read off a run config across ``files`` [(path, modname)]: ``x["k"]``, ``x.get/pop/setdefault("k")``
+    and ``"k" in x``, where ``x`` is a run-config expression (``_RUN_CONFIG_EXPRS``) or an ALIAS of one.
+
+    Aliases (to a fixed point, across the scanned files): a local assigned from a run config (``payload = config``,
+    ``c = dict(config)`` / ``copy.deepcopy(config)``, ``t = {**config, "k": v}``), and a PARAMETER of a function in the
+    scanned files that some call passes a run config to (``helper(config)`` -> ``def helper(trial_config)``; a callee
+    is matched by name, a method call skips ``self``/``cls``). An alias holds in the function that binds it and in
+    the functions nested in it.
+
+    BEST EFFORT, not a proof. Not followed: ``f(**config)`` (the callee reads parameters, not keys); a config stored
+    on an attribute other than ``self.config`` / ``self._config``, in a container, or returned; a callee outside the
+    scanned files (whole-dict consumers: the package-side readers are scanned explicitly, ``_PACKAGE_READERS``); a
+    callee whose name no scanned function has. Returns (keys, unresolved): unresolved lists the reads whose key is
+    not static."""
+    import ast
+    parsed = []
+    index = {}
+    for path, modname in files:
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        nodes = list(_scoped_nodes(tree))
+        parsed.append((path, modname, tree, nodes))
+        for node, _chain in nodes:
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                index.setdefault(node.name, []).append((path, node))
+    aliases = {}                                              # id(function or module node) -> {name}
+
+    def is_config(expr, chain, path):
+        text = ast.unparse(expr)
+        if text in _RUN_CONFIG_EXPRS and (path.name, text) not in _NOT_A_RUN_CONFIG:
+            return True
+        return (isinstance(expr, ast.Name)
+                and any(expr.id in aliases.get(id(scope), ()) and (path.name, scope_name(scope), expr.id)
+                        not in _NOT_A_RUN_CONFIG_ALIAS for scope in chain))
+
+    def scope_name(scope):
+        return getattr(scope, "name", "<module>")
+
+    def holds_config(value, chain, path):
+        if is_config(value, chain, path):
+            return True
+        if (isinstance(value, ast.Call) and ast.unparse(value.func) in _COPY_CALLS and value.args
+                and is_config(value.args[0], chain, path)):
+            return True
+        return isinstance(value, ast.Dict) and any(k is None and is_config(v, chain, path)
+                                                   for k, v in zip(value.keys, value.values))
+
+    def add(scope, name):
+        bucket = aliases.setdefault(id(scope), set())
+        if name in bucket:
+            return False
+        bucket.add(name)
+        return True
+
+    changed = True
+    while changed:
+        changed = False
+        for path, _modname, _tree, nodes in parsed:
+            for node, chain in nodes:
+                if isinstance(node, (ast.Assign, ast.AnnAssign)) and node.value is not None:
+                    targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+                    if (len(targets) == 1 and isinstance(targets[0], ast.Name)
+                            and holds_config(node.value, chain, path)):
+                        changed |= add(chain[-1], targets[0].id)
+                elif isinstance(node, ast.Call):
+                    callee = node.func.id if isinstance(node.func, ast.Name) else (
+                        node.func.attr if isinstance(node.func, ast.Attribute) else None)
+                    if callee not in index:
+                        continue
+                    passed = [(i, None) for i, a in enumerate(node.args)
+                              if not isinstance(a, ast.Starred) and is_config(a, chain, path)]
+                    passed += [(None, kw.arg) for kw in node.keywords
+                               if kw.arg is not None and is_config(kw.value, chain, path)]
+                    for _p, fn in index[callee] if passed else ():
+                        params = _params(fn)
+                        skip = 1 if (isinstance(node.func, ast.Attribute) and params[:1] in (["self"], ["cls"])) else 0
+                        for pos, kw in passed:
+                            name = (params[pos + skip] if pos is not None and pos + skip < len(params)
+                                    else kw if kw in params else None)
+                            if name is not None:
+                                changed |= add(fn, name)
+    keys, unresolved = set(), []
+    for path, modname, tree, nodes in parsed:
+        consts = _module_constants(tree, modname)
+        bindings = {}
+        for node, chain in nodes:
+            scope = chain[-1]
+            if id(scope) not in bindings:
+                bindings[id(scope)] = _loop_bindings(scope, consts) if scope is not tree else {}
+            loops = bindings[id(scope)]
+            if isinstance(node, ast.Subscript) and not isinstance(node.slice, ast.Slice):
+                holder, key = node.value, node.slice
+            elif (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                  and node.func.attr in ("get", "pop", "setdefault") and node.args):
+                holder, key = node.func.value, node.args[0]
+            elif (isinstance(node, ast.Compare) and len(node.ops) == 1
+                  and isinstance(node.ops[0], (ast.In, ast.NotIn))):
+                holder, key = node.comparators[0], node.left
+            else:
+                continue
+            if not is_config(holder, chain, path):
+                continue
+            vals = _str_values(key, {**consts, **loops})
+            if vals is None:
+                unresolved.append(f"{path.name}:{node.lineno} {ast.unparse(holder)}[{ast.unparse(key)}]")
+            else:
+                keys |= vals
+    return keys, unresolved
 
 
 def _run_config_reads(path, modname):
-    """Every key read off a run-config expression in ``path``: ``x["k"]``, ``x.get/pop/setdefault("k")`` and
-    ``"k" in x``. Returns (keys, unresolved) where unresolved lists the reads whose key is not static."""
-    import ast
-    tree = ast.parse(path.read_text(encoding="utf-8"))
-    consts = _module_constants(tree, modname)
-    bindings = {}
-    keys, unresolved = set(), []
-    for node, scope in _scoped_nodes(tree):
-        if id(scope) not in bindings:
-            bindings[id(scope)] = _loop_bindings(scope, consts) if scope is not tree else {}
-        loops = bindings[id(scope)]
-        if isinstance(node, ast.Subscript) and not isinstance(node.slice, ast.Slice):
-            holder, key = node.value, node.slice
-        elif (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
-              and node.func.attr in ("get", "pop", "setdefault") and node.args):
-            holder, key = node.func.value, node.args[0]
-        elif (isinstance(node, ast.Compare) and len(node.ops) == 1 and isinstance(node.ops[0], (ast.In, ast.NotIn))):
-            holder, key = node.comparators[0], node.left
-        else:
-            continue
-        expr = ast.unparse(holder)
-        if expr not in _RUN_CONFIG_EXPRS or (path.name, expr) in _NOT_A_RUN_CONFIG:
-            continue
-        vals = _str_values(key, {**consts, **loops})
-        if vals is None:
-            unresolved.append(f"{path.name}:{node.lineno} {expr}[{ast.unparse(key)}]")
-        else:
-            keys |= vals
-    return keys, unresolved
+    """``_run_config_reads_many`` on one file."""
+    return _run_config_reads_many([(path, modname)])
 
 
 def test_every_run_config_key_the_engine_reads_is_classified():
@@ -581,11 +678,7 @@ def test_every_run_config_key_the_engine_reads_is_classified():
     root = Path(M.__file__).parent
     files = [(p, f"app.services.backtest.{p.stem}") for p in sorted(root.glob("*.py"))]
     files += [(Path(importlib.import_module(m).__file__), m) for m in _PACKAGE_READERS]
-    keys, unresolved = set(), []
-    for path, modname in files:
-        k, u = _run_config_reads(path, modname)
-        keys |= k
-        unresolved += u
+    keys, unresolved = _run_config_reads_many(files)
     assert not unresolved, f"run-config reads with a non-static key (classify or make static): {unresolved}"
     assert {"execution_interval", "option_history_source", "car_min_trades_per_year"} <= keys   # the scan sees them
     assert not (keys - M.CLASSIFIED_RUN_KEYS), sorted(keys - M.CLASSIFIED_RUN_KEYS)
@@ -633,8 +726,10 @@ def test_a_multi_expert_run_the_snapshot_does_not_cover_is_refused(ps, tmp_path,
 
 
 def test_the_key_scanner_sees_every_read_shape(tmp_path):
-    """The guard's scanner itself: subscripts, .get/.pop, ``in``, module constants, scoped loop variables, and a
-    non-static key reported (never silently skipped)."""
+    """The guard's scanner itself: subscripts, .get/.pop, ``in``, module constants, scoped loop variables, a
+    non-static key reported (never silently skipped), and ALIASES: a local assigned from a config (plain, a copy, a
+    ``**`` spread), a parameter a config is passed to (function and method), nested functions; a parameter of the
+    same NAME that no call passes a config to is not one."""
     src = tmp_path / "probe_mod.py"
     src.write_text(
         'K = "const_key"\n'
@@ -647,7 +742,27 @@ def test_the_key_scanner_sees_every_read_shape(tmp_path):
         '            config.pop(key)\n'
         '        return config["literal"], [cfg.get(k) for k in ("comp_key",)]\n'
         'def g(config, name):\n'
-        '    return config[name]\n', encoding="utf-8")
+        '    return config[name]\n'
+        'def h(config):\n'
+        '    payload = config\n'
+        '    c = dict(config)\n'
+        '    t = {**config, "x": 1}\n'
+        '    d = copy.deepcopy(payload)\n'
+        '    helper(payload, other={})\n'
+        '    E2().m(t)\n'
+        '    def inner():\n'
+        '        return payload["nested_key"]\n'
+        '    return payload["alias_key"], c.get("copy_key"), "spread_key" in t, d["deep_key"]\n'
+        'def helper(trial_config, other):\n'
+        '    return trial_config["param_key"], other["not_a_config_either"]\n'
+        'class E2:\n'
+        '    def m(self, job):\n'
+        '        self._use(job)\n'
+        '    def _use(self, x):\n'
+        '        return x["method_param_key"]\n'
+        'def unrelated(payload):\n'
+        '    return payload["never_passed_a_config"]\n', encoding="utf-8")
     keys, unresolved = _run_config_reads(src, "probe_mod")
-    assert keys == {"const_key", "in_key", "loop_a", "loop_b", "literal", "comp_key"}
+    assert keys == {"const_key", "in_key", "loop_a", "loop_b", "literal", "comp_key", "nested_key",
+                    "alias_key", "copy_key", "spread_key", "deep_key", "param_key", "method_param_key"}
     assert unresolved == ["probe_mod.py:11 config[name]"]
