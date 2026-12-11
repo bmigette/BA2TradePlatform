@@ -4,7 +4,6 @@
 data sources that every member must agree on, unions for data preparation, and each member's own rules/schedule in
 its ``multi_expert`` block. A ONE-member run passes the member's config through unchanged (strict parity)."""
 import copy
-import re
 from pathlib import Path
 
 import pytest
@@ -241,23 +240,210 @@ def test_a_profile_without_a_pinned_manifest_refuses(n):
         build_run_config(spec, members[:n], backtest_id=1)
 
 
-def test_a_live_member_with_a_market_condition_profile_refuses():
+def test_a_live_member_with_a_market_condition_profile_nobody_pins_refuses():
     from app.services.backtest.multi_expert import MultiExpertRefused, build_run_config
     live = {"class_name": "FMPRating", "decoded": {"market_condition_profile": "ohlcv-v1"}}
     spec, members = _members(_cfg(), _cfg(enabled_instruments=["NVDA"]), live=[None, live])
     with pytest.raises(MultiExpertRefused, match="market_condition_profile"):
         build_run_config(spec, members, backtest_id=1)
+    with pytest.raises(MultiExpertRefused, match="market_condition_profile"):      # alone, too
+        build_run_config(spec, members[1:], backtest_id=1)
+
+
+def test_a_stored_row_never_inherits_another_members_manifest():
+    """Review fix (Task 9): a row naming a profile WITHOUT its own digest used to read the other member's snapshot
+    silently. It refuses now, in either member order."""
+    from app.services.backtest.multi_expert import MultiExpertRefused, build_run_config
+    pinned, unpinned = _cfg(**_mc("ohlcv-v1", DIGEST_A)), _cfg(**_mc("ohlcv-v1", None), enabled_instruments=["NVDA"])
+    for pair in ((pinned, unpinned), (unpinned, pinned)):
+        spec, members = _members(*pair)
+        with pytest.raises(MultiExpertRefused, match="pins no manifest for it itself"):
+            build_run_config(spec, members, backtest_id=1)
+
+
+def test_a_stored_row_pinning_the_same_digest_itself_merges():
+    from app.services.backtest.multi_expert import build_run_config
+    spec, members = _members(_cfg(**_mc("ohlcv-v1", DIGEST_A)),
+                             _cfg(**_mc("ohlcv-v1", DIGEST_A), enabled_instruments=["NVDA"]))
+    cfg = build_run_config(spec, members, backtest_id=1)
+    assert cfg["market_condition_manifests"] == {"ohlcv-v1": DIGEST_A}
+    assert all(b["notes"] == [] for b in cfg["multi_expert"]["members"])
+
+
+def test_a_live_member_reads_the_pinned_snapshot_and_its_notes_name_the_digest():
+    """Live pins no snapshot (it computes conditions); a live member reads the snapshot a stored-row member pins for
+    the same profile, and its member block says which digest it inherited from whom."""
+    from app.services.backtest.multi_expert import build_run_config
+    live = {"class_name": "FMPRating", "decoded": {"market_condition_profile": "ohlcv-v1"}}
+    spec, members = _members(_cfg(enabled_instruments=["NVDA"]), _cfg(**_mc("ohlcv-v1", DIGEST_A)),
+                             live=[live, None])
+    cfg = build_run_config(spec, members, backtest_id=1)
+    assert cfg["market_condition_profiles"] == ["ohlcv-v1"]
+    assert cfg["market_condition_manifests"] == {"ohlcv-v1": DIGEST_A}
+    live_notes, row_notes = (b["notes"] for b in cfg["multi_expert"]["members"])
+    assert len(live_notes) == 1 and DIGEST_A in live_notes[0] and "wheel" in live_notes[0]
+    assert row_notes == []
+
+
+def test_the_option_history_source_is_compared_through_the_resolved_store():
+    """``option_history_source`` is read by ``resolve_options_store`` only: an option member naming the vendor matches a
+    run that names the same store; a different vendor refuses on ``options_store``."""
+    from app.services.backtest.multi_expert import MultiExpertRefused, build_run_config, parse_spec
+    raw = _spec()
+    raw["run"].update(options_cache_db="C:/o/a.sqlite", options_store="thetadata")
+    spec = parse_spec(raw)
+
+    def members(source):
+        _, ms = _members(_cfg(options_cache_db="C:/o/a.sqlite", option_history_source=source), _cfg(),
+                         uses_options=[True, False])
+        return [type(m)(spec=s, class_name=m.class_name, config=m.config, symbols=m.symbols,
+                        uses_options=m.uses_options) for m, s in zip(ms, spec.members)]
+    cfg = build_run_config(spec, members("thetadata"), backtest_id=1)
+    assert cfg["options_store"] == "thetadata" and "option_history_source" not in cfg
+    with pytest.raises(MultiExpertRefused, match="options_store"):
+        build_run_config(spec, members("alphavantage"), backtest_id=1)
+
+
+def test_a_one_member_run_keeps_its_own_name_and_a_merged_run_has_none():
+    from app.services.backtest.multi_expert import FIXED_KEYS, build_run_config
+    assert "name" not in FIXED_KEYS
+    spec, members = _members(_cfg(name="row-7"), _cfg(name="row-8", enabled_instruments=["NVDA"]))
+    assert build_run_config(spec, members[:1], backtest_id=1)["name"] == "row-7"
+    assert "name" not in build_run_config(spec, members, backtest_id=1)
+
+
+#: The expressions that hold a RUN config where the engine/handler/their helpers read it (verified 2026-12-11:
+#: ``config`` everywhere, ``self.config`` in the engine, ``cfg`` in the handler/seam helpers, ``job_config`` in the
+#: package-side source resolvers). ``run_config`` / ``self._config`` are listed so a rename cannot slip past.
+_RUN_CONFIG_EXPRS = frozenset({"config", "cfg", "run_config", "job_config", "self.config", "self._config"})
+#: (file, expression) pairs where that NAME holds something else; each with the reason.
+_NOT_A_RUN_CONFIG = {
+    ("monte_carlo.py", "cfg"): "the Monte-Carlo settings dict (run_monte_carlo's cfg)",
+    ("rerun_handler.py", "cfg"): "an optimization_config (the job request), not the run config",
+    ("screener_job_request.py", "cfg"): "an optimization_config (the job request), not the run config",
+    ("backtest_account.py", "cfg"): "the account settings (self._cfg), compared whole as account_settings",
+    ("multi_expert.py", "cfg"): "the builder itself (reads keys generically to classify them)",
+}
+#: Modules OUTSIDE app/services/backtest that the engine/handler hand the run config to.
+_PACKAGE_READERS = ("ba2_common.core.ohlcv_history", "ba2_common.core.estimates_source")
+
+
+def _str_values(node, consts):
+    """The string(s) ``node`` evaluates to statically: a literal, a tuple/list/set of literals, or a constant name."""
+    import ast
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return {node.value}
+    if isinstance(node, (ast.Tuple, ast.List, ast.Set)):
+        out = set()
+        for elt in node.elts:
+            vals = _str_values(elt, consts)
+            if vals is None:
+                return None
+            out |= vals
+        return out
+    if isinstance(node, ast.Name) and node.id in consts:
+        return consts[node.id]
+    return None
+
+
+def _module_constants(tree, modname):
+    """Module-level string / string-tuple constants, including ones imported by name (resolved by importing their
+    source module, never the scanned module itself)."""
+    import ast
+    import importlib
+    consts = {}
+    for node in tree.body:
+        if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
+            vals = _str_values(node.value, consts)
+            if vals is not None:
+                consts[node.targets[0].id] = vals
+        elif isinstance(node, ast.ImportFrom) and node.module and node.level == 0:
+            for alias in node.names:
+                name = alias.asname or alias.name
+                if not name.isupper() and not name.endswith("_KEY") and not name.endswith("_KEYS"):
+                    continue
+                value = getattr(importlib.import_module(node.module), alias.name, None)
+                if isinstance(value, str):
+                    consts[name] = {value}
+                elif isinstance(value, (tuple, list, frozenset, set)) and all(isinstance(v, str) for v in value):
+                    consts[name] = set(value)
+    return consts
+
+
+def _loop_bindings(scope, consts):
+    """Loop / comprehension variables bound to a static string collection (``for key in ("a", "b")``) inside ONE
+    function (its nested functions included): a name is resolved in the scope that binds it, never file-wide."""
+    import ast
+    out = {}
+    for node in ast.walk(scope):
+        if isinstance(node, (ast.For, ast.comprehension)) and isinstance(node.target, ast.Name):
+            vals = _str_values(node.iter, consts)
+            if vals is not None:
+                out.setdefault(node.target.id, set()).update(vals)
+    return out
+
+
+def _scoped_nodes(tree):
+    """(node, innermost enclosing function or the module) for every node of ``tree``."""
+    import ast
+
+    def walk(node, scope):
+        for child in ast.iter_child_nodes(node):
+            inner = child if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)) else scope
+            yield child, inner
+            yield from walk(child, inner)
+    yield from walk(tree, tree)
+
+
+def _run_config_reads(path, modname):
+    """Every key read off a run-config expression in ``path``: ``x["k"]``, ``x.get/pop/setdefault("k")`` and
+    ``"k" in x``. Returns (keys, unresolved) where unresolved lists the reads whose key is not static."""
+    import ast
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    consts = _module_constants(tree, modname)
+    bindings = {}
+    keys, unresolved = set(), []
+    for node, scope in _scoped_nodes(tree):
+        if id(scope) not in bindings:
+            bindings[id(scope)] = _loop_bindings(scope, consts) if scope is not tree else {}
+        loops = bindings[id(scope)]
+        if isinstance(node, ast.Subscript) and not isinstance(node.slice, ast.Slice):
+            holder, key = node.value, node.slice
+        elif (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+              and node.func.attr in ("get", "pop", "setdefault") and node.args):
+            holder, key = node.func.value, node.args[0]
+        elif (isinstance(node, ast.Compare) and len(node.ops) == 1 and isinstance(node.ops[0], (ast.In, ast.NotIn))):
+            holder, key = node.comparators[0], node.left
+        else:
+            continue
+        expr = ast.unparse(holder)
+        if expr not in _RUN_CONFIG_EXPRS or (path.name, expr) in _NOT_A_RUN_CONFIG:
+            continue
+        vals = _str_values(key, {**consts, **loops})
+        if vals is None:
+            unresolved.append(f"{path.name}:{node.lineno} {expr}[{ast.unparse(key)}]")
+        else:
+            keys |= vals
+    return keys, unresolved
 
 
 def test_every_run_config_key_the_engine_reads_is_classified():
     """Fail-loud guard: a NEW run-level key must be classified (agree / union / per-member / fixed / dropped) before
-    a multi-expert run can carry it, or it would silently fall off the run level."""
+    a multi-expert run can carry it, or it would silently fall off the run level. Scans EVERY module of the backtest
+    package plus the package-side readers the handler hands the config to, through the AST (literal keys, module
+    constants such as OPTION_HISTORY_SOURCE_KEY, loop variables over literal key tuples, ``in`` checks)."""
+    import importlib
     from app.services.backtest import multi_expert as M
     root = Path(M.__file__).parent
-    keys = set()
-    for name in ("daily_engine.py", "daily_backtest_handler.py", "results.py", "options_store.py",
-                 "seam_wiring.py", "intraday_basis_preflight.py", "backtest_account.py"):
-        keys |= set(re.findall(r'config(?:\.get\(|\[)"([A-Za-z_0-9]+)"', (root / name).read_text(encoding="utf-8")))
+    files = [(p, f"app.services.backtest.{p.stem}") for p in sorted(root.glob("*.py"))]
+    files += [(Path(importlib.import_module(m).__file__), m) for m in _PACKAGE_READERS]
+    keys, unresolved = set(), []
+    for path, modname in files:
+        k, u = _run_config_reads(path, modname)
+        keys |= k
+        unresolved += u
+    assert not unresolved, f"run-config reads with a non-static key (classify or make static): {unresolved}"
+    assert {"execution_interval", "option_history_source", "car_min_trades_per_year"} <= keys   # the scan sees them
     assert not (keys - M.CLASSIFIED_RUN_KEYS), sorted(keys - M.CLASSIFIED_RUN_KEYS)
 
 
@@ -300,3 +486,24 @@ def test_a_multi_expert_run_the_snapshot_does_not_cover_is_refused(ps, tmp_path,
         {k: v for k, v in base.items() if k != "multi_expert"} | {"enabled_instruments": ["AAA", "BBB"]},
         ps) is not None
     clear_window_coverage_cache()
+
+
+def test_the_key_scanner_sees_every_read_shape(tmp_path):
+    """The guard's scanner itself: subscripts, .get/.pop, ``in``, module constants, scoped loop variables, and a
+    non-static key reported (never silently skipped)."""
+    src = tmp_path / "probe_mod.py"
+    src.write_text(
+        'K = "const_key"\n'
+        'class E:\n'
+        '    def f(self, config, cfg, other):\n'
+        '        a = self.config.get(K)\n'
+        '        b = "in_key" in cfg\n'
+        '        c = other["not_a_config"]\n'
+        '        for key in ("loop_a", "loop_b"):\n'
+        '            config.pop(key)\n'
+        '        return config["literal"], [cfg.get(k) for k in ("comp_key",)]\n'
+        'def g(config, name):\n'
+        '    return config[name]\n', encoding="utf-8")
+    keys, unresolved = _run_config_reads(src, "probe_mod")
+    assert keys == {"const_key", "in_key", "loop_a", "loop_b", "literal", "comp_key"}
+    assert unresolved == ["probe_mod.py:11 config[name]"]
