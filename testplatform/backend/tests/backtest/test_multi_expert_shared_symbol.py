@@ -58,7 +58,9 @@ def _sells_on(txn_id, account):
 
 def _assert_never_oversold(expert_id, symbol, account):
     """Across ALL of ``expert_id``'s ``symbol`` transactions, the filled orders in creation (id) order never take the
-    expert's own running position below zero: it only ever sold shares it had bought itself."""
+    expert's own running position below zero: it only ever sold shares it had bought itself. Ordering by order id
+    assumes no SELL is created before a BUY that fills earlier (true for these stubs: each SELL is created after the
+    BUY it reduces has filled)."""
     from ba2_common.core.trade_store import orders_where, transactions_where
     txn_ids = {t.id for t in transactions_where(expert_id=expert_id, symbol=symbol)}
     orders = sorted((o for o in orders_where(account_id=account.id) if o.transaction_id in txn_ids and o.filled_qty),
@@ -143,8 +145,9 @@ class _RotateBypass(MarketExpertInterface):
                               details="stub", raw_outputs={"targets": {sym: 0.30}, "book": {"universe_size": 2}})
 
 
-@pytest.mark.xfail(strict=True, reason="FactorRanker reads the account-wide ledger in a backtest; Task 4 fixes it")
 def test_a_factorranker_rebalance_sell_never_sells_another_members_shares():
+    # Proves the engine's BYPASS-manager path (FactorPortfolioManager on a stub expert), not the real FactorRanker
+    # handler wiring (the enabled_instruments/decision settings daily_backtest_handler saves for bypass experts).
     flat = [100.0] * len(DAYS)
     members = [
         {"instance_id": 321, "label": "FR", "symbols": ["AAPL", "MSFT"], "pct": 50.0, "reserve": 0.0, "priority": 1,
@@ -154,8 +157,7 @@ def test_a_factorranker_rebalance_sell_never_sells_another_members_shares():
          "factory": lambda i, ps: _BuyOnce(i, ps, "AAPL")},
     ]
     engine, account, _ps, ctx = H.build(members, {"AAPL": H.bar_rows(DAYS, flat), "MSFT": H.bar_rows(DAYS, flat)},
-                                        start=START, end=END, account_id=321, shared_book=False, multi_block=False)
-    account.shared_by_experts = True      # Task 4 replaces this line with shared_book=True
+                                        start=START, end=END, account_id=321, shared_book=True, multi_block=False)
     try:
         engine.run()
         b = _txn(322, "AAPL")

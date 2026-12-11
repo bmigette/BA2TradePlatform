@@ -217,6 +217,12 @@ class FactorPortfolioManager:
                 )
 
         ledger = getattr(self.account, "_positions", None)
+        if getattr(self.account, "shared_by_experts", False):
+            # A SHARED BOOK (multi-expert backtest): the ledger nets EVERY expert's shares per symbol, so it cannot say
+            # how many are THIS expert's -- reading it made a rebalance sell another expert's position. Sum this
+            # expert's own transactions instead, which is exactly the live rule below. A single-expert account never
+            # sets the flag, so its fast ledger path (and its results) are untouched.
+            ledger = None
         held: Dict[str, float] = {}
         if ledger is not None:
             # Backtest: read signed qty for each expert-owned symbol from the in-memory ledger.

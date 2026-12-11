@@ -627,6 +627,15 @@ class BacktestAccount(AccountInterface, OptionsAccountInterface):
     supports_trading = True
     supports_options = True
 
+    #: A SHARED book: several experts trade this ONE account (multi-expert backtest, design 2026-12-10). False on
+    #: every single-expert run, and every reader below is gated on it, so that run's code path is exactly what it was.
+    #: Class-level so engine doubles built with __new__ read False too.
+    shared_by_experts: bool = False
+
+    def enable_shared_book(self) -> None:
+        """Mark this account as shared by more than one expert (set once, before the first bar)."""
+        self.shared_by_experts = True
+
     def __init__(
         self,
         id: int,
