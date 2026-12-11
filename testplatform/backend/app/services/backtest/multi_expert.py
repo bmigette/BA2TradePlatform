@@ -1274,3 +1274,151 @@ def _refuse_unreadable_merged_pins(cfg: Dict[str, Any]) -> None:
     if (sorted(profiles), manifests) != (sorted(cfg["market_condition_profiles"]), cfg["market_condition_manifests"]):
         raise MultiExpertRefused(f"the merged market-condition pins read back as {profiles!r}/{manifests!r}, not "
                                  f"{cfg['market_condition_profiles']!r}/{cfg['market_condition_manifests']!r}")
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# The report (plan Task 15): the combined account, each member's share of it, the conflict log, and the standalone sum.
+# ---------------------------------------------------------------------------------------------------------------------
+
+#: The synthetic backtest id of a multi-expert run (``tools/rerun_stored_row.py`` uses 900_000_000 + row). No Backtest
+#: row is written and the trading DB is not persisted (``build_run_config`` never sets ``persist_trading_db``). The
+#: combined run takes this id, the k-th standalone run this id + k.
+MULTI_EXPERT_BACKTEST_ID = 970_000_000
+
+#: Stated on every report, whatever the members.
+STANDING_NOTES = (
+    "Live members run with TODAY's settings for the whole window (no settings history).",
+    "Option rails (max_deployment_pct, ...) measure the WHOLE account, not a member's slice (live behaviour).",
+    "Equal priorities: live processes them concurrently; this run orders them by spec position.",
+    "No equity cap: slices are a percent of the real, compounding account equity; per-member figures are "
+    "attribution. A stored row's equity_cap is dropped (its member notes say so).",
+    "Leverage is not simulated (margin_factor 1.0); a levered live account is modelled by initial_cash.",
+)
+
+#: What the standalone sum is, on the report.
+STANDALONE_NOTE = ("Each member run ALONE on the full initial cash at its own slice (share, reserve, priority as in "
+                   "the spec); the sum adds each run's P&L to the initial cash, date by date. gap = combined - sum: what "
+                   "sharing one account changed (cash and buying power, reserves, priority, and the shared equity base "
+                   "every slice is a percent of -- two TRADING members always interact through it).")
+
+#: The figures the report states for a run and compares in the gap.
+SUMMARY_KEYS = ("total_return", "max_drawdown", "annualized_return", "profit", "final_equity", "total_trades")
+GAP_KEYS = ("total_return", "profit", "max_drawdown", "annualized_return")
+
+
+def resolve_members(spec: MultiExpertSpec, db: Any) -> List[ResolvedMember]:
+    """Each spec member resolved from its source: a stored row through the host DB session ``db`` (the re-run path),
+    a live instance read-only from its trade DB. Refuses a stored row that does not exist."""
+    from app.models.backtest import Backtest
+    out = []
+    for m in spec.members:
+        if "backtest" in m.source:
+            bt_id = int(m.source["backtest"]["id"])
+            bt = db.query(Backtest).filter(Backtest.id == bt_id).first()
+            if bt is None:
+                raise MultiExpertRefused(f"{m.label}: backtest {bt_id} not found")
+            out.append(resolve_backtest_member(spec, m, bt, db=db))
+        else:
+            out.append(resolve_live_member(spec, m))
+    return out
+
+
+def standalone_sum(initial: float, curves: List[List[Dict[str, Any]]]) -> Dict[str, Any]:
+    """The members' standalone equity curves summed as P&L on ONE initial cash: on the union of their dates, each
+    curve forward-filled and ``initial`` before its first point, ``equity = initial + sum(curve - initial)``. With the
+    combined run's figures: total return, max drawdown (``results._drawdown_curve``), annualised return and profit,
+    rounded as the run's results are. Pure."""
+    from app.services.backtest.results import _annualized_return, _drawdown_curve, _years_spanned
+    dates = sorted({str(p["date"]) for c in curves for p in c})
+    by_date = [{str(p["date"]): float(p["equity"]) for p in c} for c in curves]
+    last = [float(initial)] * len(curves)
+    curve = []
+    for d in dates:
+        for k, points in enumerate(by_date):
+            if d in points:
+                last[k] = points[d]
+        curve.append({"date": d, "equity": float(initial) + sum(v - float(initial) for v in last)})
+    final = curve[-1]["equity"] if curve else float(initial)
+    drawdown = _drawdown_curve(curve)
+    return {"equity_curve": curve,
+            "total_return": round((final - initial) / initial * 100.0, 2),
+            "max_drawdown": round(min((p["drawdown"] for p in drawdown), default=0.0), 2),
+            "annualized_return": round(_annualized_return(initial, final, _years_spanned(curve)), 2),
+            "profit": round(final - initial, 2),
+            "final_equity": round(final, 2)}
+
+
+def _run_summary(results: Dict[str, Any], initial: float) -> Dict[str, Any]:
+    """One run's headline figures (``annualized_return`` is the CAR; ``profit`` = final equity - initial cash)."""
+    return {"total_return": results["total_return"], "max_drawdown": results["max_drawdown"],
+            "annualized_return": results["annualized_return"],
+            "profit": round(results["final_equity"] - initial, 2), "final_equity": results["final_equity"],
+            "total_trades": results["total_trades"]}
+
+
+def assemble_report(spec: MultiExpertSpec, members: List[ResolvedMember], combined: Dict[str, Any],
+                    solo: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """The report of one multi-expert run: the spec (total share, oversubscribed), the combined account (curve,
+    drawdown, CAR, profit), each member's attribution (P&L, trades, capital in use) with its share/reserve/priority,
+    the conflict log, the symbols two members held at once, the margin events, the P&L reconciliation, the standalone
+    sum with its gap, and every note (``STANDING_NOTES`` + each member's resolver notes). Pure."""
+    me = combined["multi_expert"]
+    by_id = {m.spec.index: m.spec for m in members}
+    rows = []
+    for row in me["members"]:
+        s = by_id[row["instance_id"]]
+        rows.append({**row, "virtual_equity_pct": s.virtual_equity_pct,
+                     "overalloc_min_res_pct": s.overalloc_min_res_pct, "priority": s.priority})
+    summed = standalone_sum(spec.initial_cash, [r["equity_curve"] for r in solo])
+    summed["total_trades"] = sum(int(r["total_trades"]) for r in solo)
+    combined_summary = {**_run_summary(combined, spec.initial_cash), "equity_curve": combined["equity_curve"],
+                        "drawdown_curve": combined["drawdown_curve"]}
+    notes: List[str] = list(STANDING_NOTES)
+    for row in me["members"]:
+        for n in row["notes"]:
+            if n not in notes:
+                notes.append(n)
+    return {
+        "spec": {"start": spec.start, "end": spec.end, "initial_cash": spec.initial_cash,
+                 "margin_factor": spec.margin_factor, "total_share_pct": spec.total_share_pct,
+                 "oversubscribed": spec.oversubscribed,
+                 "members": [{"instance_id": m.index, "label": m.label, "source": copy.deepcopy(m.source),
+                              "virtual_equity_pct": m.virtual_equity_pct,
+                              "overalloc_min_res_pct": m.overalloc_min_res_pct, "priority": m.priority}
+                             for m in spec.members]},
+        "combined": combined_summary,
+        "members": rows,
+        "conflicts": list(me["conflicts"]),
+        "shared_symbols": list(me["shared_symbols"]),
+        "margin_events": list(me["margin_events"]),
+        "reconciliation": {k: me[k] for k in ("account_pnl", "sum_member_pnl", "unattributed_pnl_residual",
+                                              "residual_components", "residual_note")},
+        "standalone": {
+            "members": [{"instance_id": m.spec.index, "label": m.spec.label, **_run_summary(r, spec.initial_cash)}
+                        for m, r in zip(members, solo)],
+            "sum": summed,
+            "gap": {k: round(combined_summary[k] - summed[k], 2) for k in GAP_KEYS},
+            "note": STANDALONE_NOTE},
+        "notes": notes,
+    }
+
+
+def run_multi_expert(raw_spec: Dict[str, Any], *, db: Any) -> Dict[str, Any]:
+    """Resolve the members, run the combined account, run each member alone at its slice, and assemble the report.
+    INFO logging is off for the runs (a standalone run logs 10x+ slower) and restored afterwards."""
+    from dataclasses import replace
+
+    from app.services.backtest.daily_backtest_handler import run_daily_backtest
+    spec = parse_spec(raw_spec)
+    members = resolve_members(spec, db)
+    prior = logging.root.manager.disable
+    logging.disable(logging.INFO)
+    try:
+        combined = run_daily_backtest(build_run_config(spec, members, backtest_id=MULTI_EXPERT_BACKTEST_ID))
+        solo = []
+        for k, m in enumerate(members, start=1):
+            alone = replace(spec, members=(m.spec,))
+            solo.append(run_daily_backtest(build_run_config(alone, [m], backtest_id=MULTI_EXPERT_BACKTEST_ID + k)))
+    finally:
+        logging.disable(prior)
+    return assemble_report(spec, members, combined, solo)
