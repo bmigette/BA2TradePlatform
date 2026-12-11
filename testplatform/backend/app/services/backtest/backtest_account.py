@@ -299,6 +299,14 @@ class OptionLotBasisMismatch(RuntimeError):
     named type lets an aborted trial be classified rather than read as a generic crash."""
 
 
+class BracketSideMismatch(RuntimeError):
+    """A transaction's NET filled quantity points the other way from its DECLARED side (a LONG over-sold
+    to net short, or a SHORT over-covered to net long). ``_apply_bracket_exits`` would otherwise arm the
+    opposite-side stop and quietly cover the excess, hiding the ledger bug that produced it. Raised on a
+    SHARED book only (multi-expert: one member sold another's shares); a single-expert run logs and keeps
+    its historical behaviour so GA results do not move."""
+
+
 class StaleMarkToMarket(RuntimeError):
     """The mark-to-market memo served a value the current book no longer produces.
 
@@ -4749,14 +4757,14 @@ class BacktestAccount(AccountInterface, OptionsAccountInterface):
         # Read the OPEN transactions' (id, tp, sl) into plain tuples immediately (safe for both the
         # store objects and the flag-off session-loaded rows — plain columns, no lazy load).
         opened = [
-            (t.id, t.take_profit, t.stop_loss)
+            (t.id, t.take_profit, t.stop_loss, t.side, t.expert_id)
             for t in transactions_where(status=TransactionStatus.OPENED)
             if only_txn_ids is None or t.id in only_txn_ids
         ]
 
         filled_any = False
         _min_dt = datetime.min.replace(tzinfo=timezone.utc)
-        for txn_id, tp, sl in opened:
+        for txn_id, tp, sl, declared_side, expert_id in opened:
             if not tp and not sl:
                 continue
             # Use the account's cache-safe order accessor (as refresh_orders does) — never the
@@ -4777,6 +4785,10 @@ class BacktestAccount(AccountInterface, OptionsAccountInterface):
             if entry is None or abs(net) < 1e-9:
                 continue
             is_long = net > 0
+            if declared_side is not None and is_long != (declared_side == OrderDirection.BUY):
+                # Net sign contradicts the declared side: refused on a shared book, logged otherwise
+                # (the single-expert path below continues exactly as before).
+                self._bracket_side_mismatch(txn_id, expert_id, entry.symbol, declared_side, net)
             held = abs(net)
             close_side = OrderDirection.SELL if is_long else OrderDirection.BUY
             # SL first (conservative on a straddle), then TP.
@@ -4841,6 +4853,20 @@ class BacktestAccount(AccountInterface, OptionsAccountInterface):
                     c["stop_loss" if leg == "SL" else "take_profit"] += 1
                 break  # SL-first: at most one bracket close per txn per bar
         return filled_any
+
+    def _bracket_side_mismatch(self, txn_id, expert_id, symbol, declared_side, net) -> None:
+        """A bracket's net fill sign contradicts its transaction's declared side. On a SHARED book
+        raise (a corrupt shared ledger must not continue); on a single-expert run log ERROR once per
+        transaction and return, so the caller keeps its historical (net-sign) behaviour."""
+        side = getattr(declared_side, "value", declared_side)
+        msg = (f"bracket on transaction {txn_id} (expert {expert_id}, {symbol}): declared side {side} "
+               f"but net filled qty is {net:g}; the bracket would close the other way")
+        if self.shared_by_experts:
+            raise BracketSideMismatch(msg)
+        logged = self.__dict__.setdefault("_bracket_side_mismatch_logged", set())
+        if txn_id not in logged:
+            logged.add(txn_id)
+            logger.error(f"[backtest] {msg} (single-expert run: continuing with the net-sign close)")
 
     # ---------------------------------------------------------------------------------------------
     # The ENTRY'S OWN FILL BAR (review 2026-11-09)

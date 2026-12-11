@@ -807,6 +807,17 @@ filled quantity per transaction).
 
 ---
 
+## Task 4b: A bracket whose net contradicts its transaction's side is loud (review finding, DONE)
+
+`BacktestAccount._apply_bracket_exits` picks the close side from the NET fill sign, so an over-sold LONG got a BUY_STOP
+that silently bought the oversell back (it masked the Task 3 FactorRanker bug). It now compares the net sign with
+`Transaction.side` (BUY = long, SELL = short). On a mismatch `_bracket_side_mismatch` raises `BracketSideMismatch`
+(txn, expert, symbol, side, net) on a shared book; a single-expert run logs ERROR once per transaction and keeps the
+old net-sign close, so goldens do not move. `net == 0` and a declared side of None are unchanged. Tests:
+`tests/backtest/test_bracket_direction_guard.py` (6).
+
+---
+
 ## Task 5: Seeding carries priority; extract `_build_one_expert` (pure refactor)
 
 **Files:**
