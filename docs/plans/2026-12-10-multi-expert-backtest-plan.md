@@ -2701,5 +2701,66 @@ Expected: exit 0 (rule 2 passes on the TEST_APP_VERSION bump).
 - the boundary-checklist reminder (push between jobs; the TEST bump re-syncs workers when a master on the new code
   serves them).
 
+### Task 17 results (2026-12-11)
+
+**Benchmark** (synthetic workload, `tools/bench_single_expert_batch.py`, 15 runs per invocation, each tree's own
+copy of the script with its own `packages/*` on PYTHONPATH; 598 orders per run on both sides; the machine was in its
+slow state, ~1.7-1.9 s/run). Base = throwaway detached worktree of 5acba38f.
+
+| Invocation | base median (min) | tip median (min) |
+|---|---|---|
+| round 1 (base first): 1 | 1.753 (1.662) | 1.852 (1.706) |
+| round 1: 2 | 1.802 (1.722) | 1.873 (1.740) |
+| round 1: 3 | 1.883 (1.821) | 1.839 (1.725) |
+| round 2 (tip first): 4 | 1.692 (1.672) | 1.711 (1.691) |
+| round 2: 5 | 1.715 (1.681) | 1.708 (1.681) |
+| round 2: 6 | 1.694 (1.680) | 1.702 (1.684) |
+
+`--compare` output:
+```
+round 1 (1-3):  synthetic  base 1.813s (3 files, 45 runs)  tip 1.849s (3 files, 45 runs)  median delta +2.00%  FAIL  (min delta +2.64%)
+round 2 (4-6):  synthetic  base 1.704s (3 files, 45 runs)  tip 1.708s (3 files, 45 runs)  median delta +0.24%  PASS  (min delta +0.50%)
+pooled (1-6):   synthetic  base 1.754s (6 files, 90 runs)  tip 1.771s (6 files, 90 runs)  median delta +0.96%  PASS  (min delta +1.13%)
+```
+Round 1 is the drift case the script's NOISE note describes: the base alone drifted 1.75 -> 1.80 -> 1.88 s across
+the round (+7 %), so its verdict at the 2.00 % edge is not a measurement of the code. Round 2 (order reversed) and the
+pooled 6+6 pass. Cross-check by cProfile (5 synthetic runs per tree, same process shape): total tottime 19.52 s base
+vs 19.65 s tip (+0.66 %), no function exists only on the tip's hot path, and the largest single increase is +0.03 s of
+SQLAlchemy attribute reads (+17k of 4.06M calls: the new `shared_by_experts` / multi-expert `None` checks). Verdict:
+within +-2 %; the single-expert path pays only the attribute checks. The trial (stored-row) workload was not run: it
+needs a goal2027 row from the test-platform host DB plus its data cache, and tests/benchmarks here never open a real DB.
+
+**Determinism.** `test_multi_expert_report.py::test_the_same_two_member_spec_twice_gives_a_byte_identical_report`:
+ED (40 %, priority 1) + InsiderCluster (50 %, reserve 10, priority 2), both trading, through `run_multi_expert`
+twice; the `json.dumps(sort_keys=True)` bytes are equal. PASS.
+
+**Suites** (one pytest process at a time; every failure re-run on the base tree):
+- `testplatform/backend tests/backtest/` (test venv): 3325 passed, 29 skipped, 2 failed. NEW: one.
+  `test_basket_undecidable_member.py::test_every_named_broad_handler_in_the_engine_reraises_the_run_ending_refusals`
+  flagged the Task 16b `_capital_clamp` handler (`except Exception` around `_get_actual_available_balance`), which
+  swallowed run-ending refusals into `clamp_unreadable`. FIXED: the handler calls `_reraise_option_basis_refusal(e)`
+  first, as every broad handler in the engine does; new test
+  `test_multi_expert_conflicts.py::test_a_run_ending_refusal_from_the_actual_balance_still_ends_the_run`. The other
+  failure (`test_schedule_weekday_shared.py::test_the_ui_saves_real_booleans`, no `langgraph`) fails on base too.
+  `tests/test_flag_off_golden_names.py` + `tests/test_launcher_multi_expert.py`: 7 passed.
+- Repo-root live tests that import `TradeManager` / `AccountInterface` / `washtrade` (63 files, main clone's
+  `.venv`, this worktree's `pytest.ini` pins its packages): 2430 passed, 0 failed.
+- `packages/common/tests`: 7060 passed, 7 failed. All pre-existing (fail on base): `test_replay_retention` x4
+  (clock), `test_split_basis_*` local-FMP-cache x2. Plus
+  `test_replay_service_decision_drops.py` (a writer-thread timing race on `queue_maxsize=1`): failed in the full run
+  and in 1 of 7 isolated tip runs, passed 6/6 on base; `core/replay` and every module the test imports are
+  identical in both trees, so this is a flake, not a change.
+- `packages/experts/tests -k factorranker`: 216 passed.
+- `packages/providers/tests`: 2350 passed, 3 failed, all failing on base too
+  (`test_metric_store_read_staleness::test_daily_engine_reader_shares_the_rule` x2,
+  `test_split_basis_refetch::test_a_drifted_file_is_REPORTED_by_the_live_refresh_and_not_refetched`).
+
+**Versions:** TEST_APP_VERSION 2026.12.0212 -> 0213; ba2_common 2026.12.00058 -> 00059; ba2_experts 2026.12.00026 ->
+00027; ba2_providers 2026.12.00030 -> 00031 (Task 11c's StockScreener accessors); APP_VERSION 2026.12.1321 -> 1322.
+`required_package_versions.py` and `ga_neutral_package_paths.py` unchanged. `tools/check_package_versions.py --base
+origin/dev`: OK. Rule 0: each version.py equals its pyproject and every minimum stays below its package version.
+Rule 1: all three changed packages bump `PACKAGE_VERSION`. Rule 2: the shipped changes are non-neutral, and
+`TEST_APP_VERSION` is bumped in the same diff. Rule 3: the neutral allowlist is not edited.
+
 **Follow-up (out of scope):** a test-platform UI backtest type over `run_multi_expert` (design "Where it runs"),
 followed by the share optimizer.

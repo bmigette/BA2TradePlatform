@@ -286,3 +286,39 @@ def test_overlapping_runs_restore_the_logging_level_only_when_the_last_ends(monk
     assert not errors, errors
     assert seen["under_b_after_a"] >= logging.INFO               # A's exit left B quiet
     assert logging.root.manager.disable == prior                 # B's exit restored the level before both
+
+
+# --- determinism (Task 17) -----------------------------------------------------------------------------------------
+
+def test_the_same_two_member_spec_twice_gives_a_byte_identical_report(monkeypatch):
+    """ED (40 %, priority 1) + InsiderCluster (50 %, reserve 10, priority 2), both trading, through
+    ``run_multi_expert`` twice: the serialized reports (combined, members, conflicts, standalone, notes) are equal
+    byte for byte."""
+    import json
+
+    from app.services.backtest import multi_expert as ME
+    from app.services.backtest.seam_wiring import wire_backtest_seams
+    from tests.backtest.fixtures.e2e_support import hermetic_providers
+    from tests.backtest.test_multi_expert_handler import _ed_config, _ic_config, _run_block
+    wire_backtest_seams()
+    ed, ic = _ed_config(), _ic_config()
+    raw = {"start": str(ed["start_date"])[:10], "end": str(ed["end_date"])[:10],
+           "initial_cash": ed["account_settings"]["starting_cash"], "margin_factor": 1.0, "run": _run_block(ed),
+           "members": [{"source": {"backtest": {"id": 601}}, "label": "ED", "virtual_equity_pct": 40.0,
+                        "overalloc_min_res_pct": 0.0, "priority": 1},
+                       {"source": {"backtest": {"id": 602}}, "label": "IC", "virtual_equity_pct": 50.0,
+                        "overalloc_min_res_pct": 10.0, "priority": 2}]}
+
+    def resolve(spec, _db):
+        return [ME.ResolvedMember(spec=s, class_name=c["experts"][0]["class"], config=copy.deepcopy(c),
+                                  symbols=tuple(c["enabled_instruments"]), uses_options=False)
+                for s, c in zip(spec.members, (ed, ic))]
+
+    monkeypatch.setattr(ME, "resolve_members", resolve)
+    with hermetic_providers():
+        first = ME.run_multi_expert(copy.deepcopy(raw), db=None)
+        second = ME.run_multi_expert(copy.deepcopy(raw), db=None)
+    assert first["combined"]["total_trades"] > 0
+    assert all(m["trades"] > 0 for m in first["members"]), [(m["label"], m["trades"]) for m in first["members"]]
+    a, b = (json.dumps(r, sort_keys=True, default=str).encode() for r in (first, second))
+    assert a == b

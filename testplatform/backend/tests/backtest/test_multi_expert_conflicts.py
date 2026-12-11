@@ -248,6 +248,29 @@ def test_an_unreadable_actual_balance_is_unreadable_not_raised():
         ctx.__exit__(None, None, None)
 
 
+
+def test_a_run_ending_refusal_from_the_actual_balance_still_ends_the_run():
+    """The observer's broad handler turns a READ error into ``clamp_unreadable`` but, like every broad handler in the
+    engine, re-raises the run-ending refusals (``_reraise_option_basis_refusal``: StaleAnchorPrice, split basis)."""
+    import importlib
+    from ba2_common.core.knowability import StaleAnchorPrice
+    MEI = importlib.import_module("ba2_common.core.interfaces.MarketExpertInterface")
+
+    class _Clamped:
+        def _available_balance_breakdown(self, **_k):
+            return MEI.ExpertBalance(virtual=100.0, used=0.0, available=10.0)
+
+        def _get_actual_available_balance(self, *_a, **_k):
+            raise StaleAnchorPrice("anchor 1.0 is not the decision price")
+
+    engine, _account, _ps, ctx = _build([_member(A_ID, "A", "SYNA", 50.0, 2), _member(B_ID, "B", "SYNB", 50.0, 1)],
+                                        689)
+    try:
+        with pytest.raises(StaleAnchorPrice):
+            engine._capital_clamp(_Clamped(), B_ID)
+    finally:
+        ctx.__exit__(None, None, None)
+
 def test_a_fill_cut_left_after_the_last_bar_is_still_drained():
     """The bar loop drains the cuts at step 5; a cut queued after that (any later exit path: the last bar, a break)
     is drained once more when the loop ends, never lost."""

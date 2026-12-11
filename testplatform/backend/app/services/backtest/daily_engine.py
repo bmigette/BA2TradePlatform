@@ -2503,6 +2503,7 @@ class DailyBacktestEngine:
         try:
             cash = expert._get_actual_available_balance(self.account, expert_id=expert_id)
         except Exception as e:  # noqa: BLE001 -- observation only: its policy lets a non-OSError propagate
+            _reraise_option_basis_refusal(e)        # a run-ending refusal still ends the run; only a read error is unreadable
             return self._clamp_unreadable(expert_id, f"the account's actual balance is unreadable: "
                                                      f"{type(e).__name__}: {e}")
         try:
