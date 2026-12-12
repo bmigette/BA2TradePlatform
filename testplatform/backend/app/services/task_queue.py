@@ -977,6 +977,41 @@ def init_wf_task_queue(max_workers: int = 1):
     return _wf_task_queue
 
 
+# Dedicated MULTI-EXPERT queue (app.services.multi_expert_runs): ONE worker, subprocess mode. A run
+# must never execute inside the serve master: run_multi_expert turns INFO logging off process-wide
+# (logging.disable) for hours, which would silence every GA job's log. The child process
+# (multi_expert_worker.py) runs the handler and writes the row and the task itself. One run at a
+# time: the single worker is fixed, not configurable.
+MULTI_EXPERT_TASK_TYPE = "multi_expert"
+_multi_expert_task_queue: Optional[TaskQueueService] = None
+
+
+def _new_multi_expert_queue() -> TaskQueueService:
+    return TaskQueueService(max_workers=1, task_types=[MULTI_EXPERT_TASK_TYPE],
+                            name="MultiExpertTaskQueue", use_subprocess=True,
+                            worker_script="multi_expert_worker.py")
+
+
+def get_multi_expert_task_queue() -> TaskQueueService:
+    """Get the dedicated multi-expert task queue instance."""
+    global _multi_expert_task_queue
+    if _multi_expert_task_queue is None:
+        _multi_expert_task_queue = _new_multi_expert_queue()
+    return _multi_expert_task_queue
+
+
+def init_multi_expert_task_queue():
+    """Initialize and start the dedicated multi-expert task queue (one worker, subprocess mode)."""
+    import os
+    global _multi_expert_task_queue
+    _multi_expert_task_queue = _new_multi_expert_queue()
+    if os.getenv('PYTEST_CURRENT_TEST') is None:
+        _multi_expert_task_queue.start()
+    else:
+        logger.info("Test mode detected - skipping multi-expert task queue worker startup")
+    return _multi_expert_task_queue
+
+
 # Dedicated OHLCV task queue — isolated so it can be resized without affecting
 # training jobs, backtests, or other task types.
 _ohlcv_task_queue: Optional[TaskQueueService] = None

@@ -1,0 +1,344 @@
+"""Multi-expert backtests launched from the UI: create / run / cancel / delete a ``MultiExpertRun``,
+and the read-only views of live trade DBs the launch form offers (plan
+docs/plans/2026-12-12-multi-expert-ui-plan.md, Task 1).
+
+* ``create_run`` validates the spec with ``parse_spec`` FIRST: a refusal raises ``MultiExpertRefused``
+  and nothing is inserted or queued. Then the row (status ``pending``) and its ``multi_expert`` task.
+* ``handle_multi_expert`` is the task handler. It runs in the CHILD process ``multi_expert_worker.py``
+  (the multi-expert queue is subprocess mode, one worker): ``run_multi_expert`` turns INFO logging off
+  process-wide and must never run inside the serve master. It stores the report (the dict
+  ``assemble_report`` returns, JSON-normalised the way the CLI writes it) or the error text.
+* ``live_instances`` / ``live_dbs`` serve the launch form: instances of a live trade DB through the
+  module's read-only SNAPSHOT (``multi_expert._live_snapshot``; the live DB is never written), and the
+  known trade DB files.
+
+Imported only by the serve master (router, startup recovery) and the run's child process: never by
+the GA trial path, the engine or a worker.
+"""
+from __future__ import annotations
+
+import copy
+import json
+import logging
+import os
+import traceback
+from datetime import datetime
+from typing import Any, Dict, List, Optional
+
+from app.services.backtest import multi_expert as M
+from app.services.backtest.multi_expert import MultiExpertRefused
+
+logger = logging.getLogger(__name__)
+
+#: A run of several members can take hours (each member also runs alone); the queue does not
+#: enforce the timeout, it is recorded on the task for the operator.
+_TASK_TIMEOUT_SECONDS = 7 * 24 * 3600
+
+#: Optional extra live trade DBs for ``live_dbs``: paths separated by ``os.pathsep``.
+LIVE_DBS_ENV = "BA2_MULTI_EXPERT_LIVE_DBS"
+
+
+class MultiExpertRunError(ValueError):
+    """An operation on a run that its state does not allow (cancel a finished run, delete a running one)."""
+
+
+# --------------------------------------------------------------------------------- create
+
+
+def _queue(name: str, run_id: int) -> str:
+    from app.services.task_queue import MULTI_EXPERT_TASK_TYPE, get_multi_expert_task_queue
+    return get_multi_expert_task_queue().queue_task(
+        task_type=MULTI_EXPERT_TASK_TYPE, name=f"Multi-expert {name}", payload={"run_id": run_id},
+        description=f"multi-expert backtest {name} (run {run_id})", max_retries=0,
+        timeout_seconds=_TASK_TIMEOUT_SECONDS)
+
+
+def create_run(db, name: Any, spec: Any):
+    """Validate (``parse_spec``; ``MultiExpertRefused`` on a refusal, nothing created), insert the row
+    (status pending) and queue its task. A failure to queue marks the row failed with the reason and
+    re-raises."""
+    from app.models.multi_expert_run import MultiExpertRun
+    if not isinstance(name, str) or not name.strip():
+        raise MultiExpertRefused(f"the run needs a non-empty name, got {name!r}")
+    parsed = M.parse_spec(spec)
+    row = MultiExpertRun(name=name.strip(), status="pending", spec=copy.deepcopy(spec),
+                         window_start=parsed.start, window_end=parsed.end,
+                         initial_cash=parsed.initial_cash, member_count=len(parsed.members),
+                         member_labels=[m.label for m in parsed.members],
+                         total_share_pct=parsed.total_share_pct, oversubscribed=parsed.oversubscribed,
+                         created_at=datetime.now())
+    db.add(row)
+    db.commit()
+    db.refresh(row)
+    try:
+        row.task_id = _queue(row.name, row.id)
+    except Exception as e:
+        logger.error(f"multi-expert run {row.id}: could not queue its task: {e}", exc_info=True)
+        row.status = "failed"
+        row.error = f"could not queue the run's task ({type(e).__name__}: {e})"
+        row.finished_at = datetime.now()
+        db.commit()
+        raise
+    db.commit()
+    db.refresh(row)
+    return row
+
+
+# --------------------------------------------------------------------------------- task state
+
+
+def task_state(task_id: Optional[str]) -> Optional[str]:
+    """The task-queue status of ``task_id`` (None: no task, or its row is gone)."""
+    if not task_id:
+        return None
+    from app.models.database import SessionLocal
+    from app.models.task_queue import TaskQueue
+    s = SessionLocal()
+    try:
+        r = s.query(TaskQueue.status).filter(TaskQueue.task_id == task_id).first()
+        return r[0] if r else None
+    finally:
+        s.close()
+
+
+#: Task states in which the queue (or its child process) still owns the run.
+_TASK_LIVE = ("queued", "pending", "running")
+
+
+def is_interrupted(row, task: Optional[str]) -> bool:
+    """The row says pending/running but no task will ever finish it (the worker process died, the
+    server restarted under it, or the task was stopped/cancelled outside this API)."""
+    from app.models.multi_expert_run import MULTI_EXPERT_ACTIVE
+    return row.status in MULTI_EXPERT_ACTIVE and task not in _TASK_LIVE
+
+
+def _transition(run_id: int, from_states, **values) -> bool:
+    """Set ``values`` on run ``run_id`` only while its status is one of ``from_states`` (one UPDATE,
+    so a concurrent cancel and a finishing child cannot both win). True when the row changed."""
+    from app.models.database import SessionLocal
+    from app.models.multi_expert_run import MultiExpertRun
+    s = SessionLocal()
+    try:
+        n = (s.query(MultiExpertRun)
+             .filter(MultiExpertRun.id == run_id, MultiExpertRun.status.in_(list(from_states)))
+             .update(values, synchronize_session=False))
+        s.commit()
+        return n == 1
+    finally:
+        s.close()
+
+
+def mark_failed_if_active(run_id: int, error: str) -> bool:
+    """Fail a pending/running run with ``error`` (the worker's last resort when the handler itself
+    crashed). True when the row changed."""
+    from app.models.multi_expert_run import MULTI_EXPERT_ACTIVE
+    return _transition(run_id, MULTI_EXPERT_ACTIVE, status="failed", error=error,
+                       finished_at=datetime.now())
+
+
+# --------------------------------------------------------------------------------- the handler
+
+
+def _headline(report: Dict[str, Any]) -> Dict[str, Any]:
+    """The list's headline columns, read from the report (every key is always present)."""
+    c = report["combined"]
+    gap = report["standalone"]["gap"]
+    return {"total_return": c["total_return"], "max_drawdown": c["max_drawdown"],
+            "annualized_return": c["annualized_return"], "profit": c["profit"],
+            "final_equity": c["final_equity"], "total_trades": c["total_trades"],
+            "gap_total_return": gap["total_return"], "gap_profit": gap["profit"],
+            "gap_max_drawdown": gap["max_drawdown"], "gap_annualized_return": gap["annualized_return"]}
+
+
+def _fail(run_id: int, error: str) -> Dict[str, Any]:
+    if not _transition(run_id, ("running",), status="failed", error=error, finished_at=datetime.now()):
+        logger.warning(f"multi-expert run {run_id}: failed ({error.splitlines()[0]}) but it is no longer "
+                       f"running (cancelled or deleted meanwhile); the failure is not stored")
+    return {"status": "failed", "error": error}
+
+
+def handle_multi_expert(task_id: str, payload: Dict[str, Any]) -> Dict[str, Any]:
+    """Run one ``MultiExpertRun`` (``payload["run_id"]``): ``run_multi_expert`` on its spec with a host
+    DB session (stored-row members), then the report and the headline figures on the row, or the
+    error text (a refusal as ``REFUSED: <message>``, anything else with its traceback). Runs in the
+    child process only. Returns the task result (``status`` completed / failed / cancelled)."""
+    from app.models.database import SessionLocal
+    from app.models.multi_expert_run import MultiExpertRun
+    run_id = int(payload["run_id"])
+    db = SessionLocal()
+    try:
+        row = db.query(MultiExpertRun).filter(MultiExpertRun.id == run_id).first()
+        if row is None:
+            return {"status": "failed", "error": f"multi-expert run {run_id} not found"}
+        if row.status != "pending":
+            return {"status": "failed",
+                    "error": f"multi-expert run {run_id} is {row.status}, not pending; not run again"}
+        spec = copy.deepcopy(row.spec)
+        name = row.name
+        db.rollback()       # release the read transaction before the hours-long run
+        if not _transition(run_id, ("pending",), status="running", started_at=datetime.now(), error=None):
+            return {"status": "cancelled", "run_id": run_id}
+        logger.info(f"multi-expert run {run_id} ({name!r}) started (task {task_id}, pid {os.getpid()})")
+        try:
+            report = M.run_multi_expert(spec, db=db)
+        except MultiExpertRefused as e:
+            return _fail(run_id, f"REFUSED: {e}")
+        except Exception as e:
+            logger.error(f"multi-expert run {run_id} failed: {e}", exc_info=True)
+            return _fail(run_id, f"{type(e).__name__}: {e}\n\n{traceback.format_exc()}")
+    finally:
+        db.close()
+    try:
+        # The CLI writes json.dump(report, default=str): the stored report is that same document.
+        report = json.loads(json.dumps(report, default=str))
+        values = {"status": "completed", "report": report, "finished_at": datetime.now(), "error": None,
+                  **_headline(report)}
+    except Exception as e:
+        logger.error(f"multi-expert run {run_id}: the report cannot be stored: {e}", exc_info=True)
+        return _fail(run_id, f"the run finished but its report cannot be stored "
+                             f"({type(e).__name__}: {e})\n\n{traceback.format_exc()}")
+    if not _transition(run_id, ("running",), **values):
+        logger.warning(f"multi-expert run {run_id} finished but is no longer running (cancelled or "
+                       f"deleted meanwhile); its report is not stored")
+        return {"status": "cancelled", "run_id": run_id}
+    logger.info(f"multi-expert run {run_id} completed: total_return {values['total_return']}%")
+    return {"status": "completed", "run_id": run_id}
+
+
+# --------------------------------------------------------------------------------- cancel / delete / recover
+
+
+def cancel_run(db, row):
+    """Cancel a pending or running run: its task is cancelled (the queue terminates the child
+    process), and the row becomes ``cancelled``. A run that already finished is refused."""
+    from app.models.multi_expert_run import MULTI_EXPERT_ACTIVE
+    from app.services.task_queue import get_multi_expert_task_queue
+    if row.status not in MULTI_EXPERT_ACTIVE:
+        raise MultiExpertRunError(f"multi-expert run {row.id} is {row.status}, not pending or running")
+    if task_state(row.task_id) in _TASK_LIVE:
+        get_multi_expert_task_queue().cancel_task(row.task_id)
+    if not _transition(row.id, MULTI_EXPERT_ACTIVE, status="cancelled", finished_at=datetime.now()):
+        logger.warning(f"multi-expert run {row.id} finished while being cancelled")
+    db.refresh(row)
+    return row
+
+
+def delete_run(db, row) -> None:
+    """Delete a finished run (completed / failed / cancelled). A pending or running run is refused:
+    cancel it first."""
+    from app.models.multi_expert_run import MULTI_EXPERT_ACTIVE
+    if row.status in MULTI_EXPERT_ACTIVE:
+        raise MultiExpertRunError(f"multi-expert run {row.id} is {row.status}; cancel it before deleting it")
+    db.delete(row)
+    db.commit()
+
+
+def recover_interrupted(db) -> int:
+    """Startup: a pending/running run whose task no longer runs (the server stopped under it) is
+    marked failed with that reason. A run whose task is still queued keeps waiting."""
+    from app.models.multi_expert_run import MULTI_EXPERT_ACTIVE, MultiExpertRun
+    n = 0
+    for row in db.query(MultiExpertRun).filter(MultiExpertRun.status.in_(list(MULTI_EXPERT_ACTIVE))).all():
+        task = task_state(row.task_id)
+        if not is_interrupted(row, task):
+            continue
+        row.error = (f"interrupted: the server stopped while the run was {row.status} (its task is "
+                     f"{task or 'gone'}); launch it again")
+        row.status = "failed"
+        row.finished_at = datetime.now()
+        n += 1
+    if n:
+        db.commit()
+    return n
+
+
+# --------------------------------------------------------------------------------- live trade DBs
+
+
+def live_dbs() -> Dict[str, Any]:
+    """The known live trade DB files: dev (``BA2_HOME/trade/db.sqlite``), prod
+    (``~/Documents/ba2_trade_platform-prod/db.sqlite``) and each path in ``BA2_MULTI_EXPERT_LIVE_DBS``
+    (``os.pathsep``-separated). ``dbs``: the ones that exist (deduplicated); ``missing``: the
+    candidates that do not, so nothing is dropped silently."""
+    from ba2_common.config import TRADE_DIR
+    candidates = [("dev", os.path.join(TRADE_DIR, "db.sqlite")),
+                  ("prod", os.path.join(os.path.expanduser("~"), "Documents", "ba2_trade_platform-prod",
+                                        "db.sqlite"))]
+    extra = os.environ[LIVE_DBS_ENV] if LIVE_DBS_ENV in os.environ else ""
+    for i, p in enumerate([p.strip() for p in extra.split(os.pathsep) if p.strip()], start=1):
+        candidates.append((f"{LIVE_DBS_ENV}[{i}]", p))
+    dbs: List[Dict[str, str]] = []
+    missing: List[Dict[str, str]] = []
+    seen = set()
+    for label, path in candidates:
+        full = os.path.abspath(os.path.expanduser(path))
+        key = os.path.normcase(full)
+        if key in seen:
+            continue
+        seen.add(key)
+        (dbs if os.path.isfile(full) else missing).append({"label": label, "path": full})
+    return {"dbs": dbs, "missing": missing}
+
+
+def live_instances(db_path: str) -> Dict[str, Any]:
+    """Every ExpertInstance of the live trade DB ``db_path``, read through ONE read-only snapshot copy
+    (``multi_expert._live_snapshot``): id, alias, class, enabled, account, share
+    (``virtual_equity_pct``), reserve and priority as live stores them, and whether the backtest
+    supports the class. No setting other than the reserve is read, so no credential can be returned.
+
+    The reserve is the expert setting ``overalloc_min_res_pct`` decoded by the shared reader with its
+    built-in definition; absent or None reads as 0.0, as live reads it
+    (``overalloc_reserved_by_others``), and ``overallocMinResPctStored`` says whether a value is
+    stored. ``backtestable`` covers the class only: the member resolver's other refusals (universe
+    method, rulesets, entries off, ...) surface when the run resolves its members.
+
+    Raises ``MultiExpertRefused`` for a path that is not an existing file or a DB whose instances
+    cannot be read."""
+    from pathlib import Path
+    from sqlalchemy.exc import SQLAlchemyError
+    from sqlmodel import Session, select
+    from ba2_common.core.interfaces.ExtendableSettingsInterface import decode_setting_rows
+    from ba2_common.core.interfaces.MarketExpertInterface import (MarketExpertInterface,
+                                                                  OVERALLOC_MIN_RES_PCT)
+    from ba2_common.core.models import AccountDefinition, ExpertInstance, ExpertSetting
+    from app.services.backtest.daily_backtest_handler import _SUPPORTED_EXPERTS
+
+    if not isinstance(db_path, str) or not db_path.strip():
+        raise MultiExpertRefused(f"db must be the path of a live trade DB file, got {db_path!r}")
+    src = Path(db_path.strip()).expanduser().resolve()
+    if not src.is_file():
+        raise MultiExpertRefused(f"{src}: no such trade DB file")
+    where = f"trade DB {src}"
+    MarketExpertInterface._ensure_builtin_settings()
+    reserve_def = {OVERALLOC_MIN_RES_PCT: MarketExpertInterface._builtin_settings[OVERALLOC_MIN_RES_PCT]}
+    out: List[Dict[str, Any]] = []
+    with M._live_snapshot(src, where) as engine:
+        try:
+            with Session(engine) as s:
+                accounts = {a.id: a for a in s.exec(select(AccountDefinition)).all()}
+                reserves: Dict[int, List[Any]] = {}
+                for r in s.exec(select(ExpertSetting).where(ExpertSetting.key == OVERALLOC_MIN_RES_PCT)
+                                .order_by(ExpertSetting.id)).all():
+                    reserves.setdefault(r.instance_id, []).append(r)
+                for inst in s.exec(select(ExpertInstance).order_by(ExpertInstance.id)).all():
+                    stored = decode_setting_rows(reserves.get(inst.id, []), reserve_def)[OVERALLOC_MIN_RES_PCT]
+                    acct = accounts.get(inst.account_id)
+                    supported = inst.expert in _SUPPORTED_EXPERTS
+                    out.append({
+                        "id": inst.id, "alias": inst.alias, "expertClass": inst.expert,
+                        "enabled": bool(inst.enabled), "accountId": inst.account_id,
+                        "accountName": acct.name if acct is not None else None,
+                        "accountProvider": acct.provider if acct is not None else None,
+                        "virtualEquityPct": float(inst.virtual_equity_pct),
+                        "overallocMinResPct": 0.0 if stored is None else float(stored),
+                        "overallocMinResPctStored": stored is not None,
+                        "priority": int(inst.priority),
+                        "backtestable": supported,
+                        "refusal": None if supported else (
+                            f"expert class {inst.expert!r} is not backtestable "
+                            f"(supported: {sorted(_SUPPORTED_EXPERTS)})"),
+                    })
+        except SQLAlchemyError as e:
+            raise MultiExpertRefused(f"{where}: its expert instances cannot be read "
+                                     f"({type(e).__name__}: {e})") from e
+    return {"db": str(src), "instances": out}
