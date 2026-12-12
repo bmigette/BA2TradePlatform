@@ -102,6 +102,13 @@ def reconcile_walk_forward_tables(bind) -> bool:
     return _reconcile(bind, "034", "034_add_walk_forward_runs.py")
 
 
+def reconcile_multi_expert_tables(bind) -> bool:
+    """Run migration 035's idempotent upgrade on ``bind`` (SQLite only): the ``multi_expert_runs``
+    table. Called by the serve master on start (app.main), NOT by ``init_db()``: workers and the CLI
+    never use the table. True when it changed something."""
+    return _reconcile(bind, "035", "035_add_multi_expert_runs.py")
+
+
 def _reconcile(bind, number: str, filename: str) -> bool:
     if bind.dialect.name != "sqlite":
         return False
