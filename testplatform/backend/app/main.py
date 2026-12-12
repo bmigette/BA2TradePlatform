@@ -281,7 +281,7 @@ async def startup_event():
     from app.services.task_queue import init_task_queue, get_task_queue, init_ohlcv_task_queue, get_ohlcv_task_queue, init_training_task_queue, get_training_task_queue, init_backtest_task_queue, get_backtest_task_queue, init_rerun_task_queue, get_rerun_task_queue
     # Main queue: lightweight I/O tasks only (datasets, news)
     init_task_queue(max_workers=4, exclude_task_types=['ohlcv_cache_fetch', 'training_job', 'backtest', 'rerun_backtest',
-                                                       'walk_forward'])
+                                                       'walk_forward', 'multi_expert'])
     logger.info("Main task queue initialized with 4 workers (excludes ohlcv, training, backtest)")
 
     # Register task handlers on the main queue
@@ -358,6 +358,18 @@ async def startup_event():
     get_wf_task_queue().register_handler('walk_forward', handle_walk_forward)
     logger.info("Walk-forward task queue initialized")
 
+    # Dedicated MULTI-EXPERT queue (app.services.multi_expert_runs): ONE worker, subprocess mode. A run
+    # executes in a child process (multi_expert_worker.py), never in this master: run_multi_expert
+    # turns INFO logging off process-wide. Its table is reconciled here (migration 035), not in init_db.
+    from app.models.database import engine as _engine, reconcile_multi_expert_tables
+    from app.services.task_queue import (MULTI_EXPERT_TASK_TYPE, init_multi_expert_task_queue,
+                                         get_multi_expert_task_queue)
+    from app.services.multi_expert_runs import handle_multi_expert
+    reconcile_multi_expert_tables(_engine)
+    init_multi_expert_task_queue()
+    get_multi_expert_task_queue().register_handler(MULTI_EXPERT_TASK_TYPE, handle_multi_expert)
+    logger.info("Multi-expert task queue initialized with 1 worker (subprocess mode)")
+
     # Recover interrupted jobs (crashed while running)
     recover_interrupted_jobs()
     try:
@@ -372,6 +384,18 @@ async def startup_event():
             logger.warning(f"{_n} walk-forward run(s) interrupted by the restart marked 'error' (resumable)")
     except Exception as e:  # noqa: BLE001 -- startup must not die on it; logged loudly with the traceback
         logger.error(f"walk-forward recovery failed: {e}", exc_info=True)
+    try:
+        from app.models.database import SessionLocal as _SL
+        from app.services.multi_expert_runs import recover_interrupted as _me_recover
+        _db = _SL()
+        try:
+            _n = _me_recover(_db)
+        finally:
+            _db.close()
+        if _n:
+            logger.warning(f"{_n} multi-expert run(s) interrupted by the restart marked 'failed'")
+    except Exception as e:  # noqa: BLE001 -- startup must not die on it; logged loudly with the traceback
+        logger.error(f"multi-expert recovery failed: {e}", exc_info=True)
 
     # NOTE: DB cleanup (clear_completed_results) is NOT run on startup — it can
     # take minutes on large databases and block the server from starting.
@@ -484,6 +508,7 @@ async def global_exception_handler(request, exc):
 from app.api import datasets, jobs, workers, dashboard, models, backtests, ml, settings, websocket, tasks, indicator_collections, tools, target_sets, strategies, admin, cache, experts, rules, ruleset_meta, data_build
 from app.api import ml_search as ml_search_api
 from app.api import walk_forward as walk_forward_api
+from app.api import multi_expert as multi_expert_api
 
 app.include_router(datasets.router, prefix="/api/datasets", tags=["datasets"])
 app.include_router(tools.router, prefix="/api/tools", tags=["tools"])
@@ -512,6 +537,7 @@ app.include_router(experts.router, tags=["experts"])
 # ruleset_meta carries its own /api prefix -> /api/ruleset/vocabulary, /api/ruleset/exit-presets
 app.include_router(ruleset_meta.router, tags=["ruleset-meta"])
 app.include_router(walk_forward_api.router)
+app.include_router(multi_expert_api.router)
 
 # Additional routers (will be added as we build features)
 # from app.api import models, backtests, profiles, providers, settings
