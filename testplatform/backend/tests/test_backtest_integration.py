@@ -48,6 +48,13 @@ class MockTrainedModel:
     normalization_params: Optional[Dict[str, Any]] = None
     prediction_mode: str = "shift"
     threshold: float = 0.5
+    training_date_range: Optional[Dict[str, Any]] = None  # mirrors TrainedModel; unknown for the fixture
+
+
+# _IN_SAMPLE_NOTE: run_backtest refuses a model with no recorded training end date unless
+# strategy_params['allow_in_sample'] is True (ensure_out_of_sample, fa942acf). The xception
+# fixture's training window was never recorded, and these tests check backtest MECHANICS
+# (signals -> trades, TP/SL, equity curve), not out-of-sample validity, so each run opts in.
 
 
 @pytest.fixture
@@ -128,6 +135,7 @@ class TestBacktestIntegration:
         from app.services.backtest_handler import run_backtest
 
         strategy_params = {
+            'allow_in_sample': True,  # see _IN_SAMPLE_NOTE
             'initial_tp_percent': 5.0,
             'initial_sl_percent': 2.0,
         }
@@ -184,6 +192,7 @@ class TestBacktestIntegration:
         from app.services.backtest_handler import run_backtest
 
         strategy_params = {
+            'allow_in_sample': True,  # see _IN_SAMPLE_NOTE
             'initial_tp_percent': 2.0,  # 2% take profit
             'initial_sl_percent': 1.0,  # 1% stop loss
         }
@@ -225,6 +234,7 @@ class TestBacktestIntegration:
         from app.services.backtest_handler import run_backtest
 
         strategy_params = {
+            'allow_in_sample': True,  # see _IN_SAMPLE_NOTE
             'initial_tp_percent': 3.0,
             'initial_sl_percent': 1.5,
         }
@@ -261,6 +271,7 @@ class TestBacktestIntegration:
 
         initial_capital = 10000.0
         strategy_params = {
+            'allow_in_sample': True,  # see _IN_SAMPLE_NOTE
             'initial_tp_percent': 5.0,
             'initial_sl_percent': 2.0,
         }
@@ -301,7 +312,7 @@ class TestBacktestIntegration:
         """Test that no trades are opened when no conditions are provided."""
         from app.services.backtest_handler import run_backtest
 
-        strategy_params = {}
+        strategy_params = {'allow_in_sample': True}  # see _IN_SAMPLE_NOTE
 
         results = run_backtest(
             model=test_model,
@@ -361,6 +372,7 @@ class TestMLStrategyConditions:
         }
 
         strategy_params = {
+            'allow_in_sample': True,  # see _IN_SAMPLE_NOTE
             'initial_tp_percent': 5.0,
             'initial_sl_percent': 2.0,
         }
@@ -418,6 +430,7 @@ class TestMLStrategyConditions:
         }
 
         strategy_params = {
+            'allow_in_sample': True,  # see _IN_SAMPLE_NOTE
             'initial_tp_percent': 5.0,
             'initial_sl_percent': 2.0,
         }

@@ -158,6 +158,11 @@ def create_mock_model_and_files(tmpdir: Path, feature_columns: list, seq_len: in
         'modelParams': model_params
     }
     mock_model.normalization_params = norm_params
+    # No training window: the model is untrained and its normalization is fitted on the same
+    # synthetic dates the tests backtest, so it cannot be out of sample. run_backtest refuses
+    # that unless strategy_params['allow_in_sample'] is True (ensure_out_of_sample, fa942acf);
+    # these tests check backtest mechanics, so every run opts in.
+    mock_model.training_date_range = None
 
     return mock_model, model_path, norm_params, valid_columns
 
@@ -219,7 +224,7 @@ class TestBacktestRunner:
                 model=mock_model,
                 pred_df=df.copy(),
                 exec_df=df.copy(),
-                strategy_params={},
+                strategy_params={'allow_in_sample': True},  # see create_mock_model_and_files
                 initial_capital=10000.0,
                 position_sizing_type="fixed",
                 position_sizing_value=1000.0,
@@ -302,7 +307,7 @@ class TestBacktestRunner:
                 model=mock_model,
                 pred_df=df.copy(),
                 exec_df=df.copy(),
-                strategy_params={},
+                strategy_params={'allow_in_sample': True},  # see create_mock_model_and_files
                 initial_capital=10000.0,
                 position_sizing_type="fixed",
                 position_sizing_value=1000.0,
@@ -386,7 +391,7 @@ class TestBacktestRunner:
                 model=mock_model,
                 pred_df=df.copy(),
                 exec_df=df.copy(),
-                strategy_params={},
+                strategy_params={'allow_in_sample': True},  # see create_mock_model_and_files
                 initial_capital=10000.0,
                 buy_entry_conditions=buy_entry_conditions,
                 sell_entry_conditions=sell_entry_conditions,
@@ -475,7 +480,7 @@ class TestBacktestRunner:
                 model=mock_model,
                 pred_df=df.copy(),
                 exec_df=df.copy(),
-                strategy_params={},
+                strategy_params={'allow_in_sample': True},  # see create_mock_model_and_files
                 initial_capital=10000.0,
                 buy_entry_conditions=buy_entry_conditions,
                 exit_conditions=exit_conditions
@@ -524,7 +529,7 @@ class TestBacktestRunner:
                 model=mock_model,
                 pred_df=df.copy(),
                 exec_df=df.copy(),
-                strategy_params={},
+                strategy_params={'allow_in_sample': True},  # see create_mock_model_and_files
                 initial_capital=initial_capital,
                 buy_entry_conditions=buy_entry_conditions,
                 exit_conditions=exit_conditions
@@ -577,7 +582,7 @@ class TestBacktestEdgeCases:
                 model=mock_model,
                 pred_df=df.copy(),
                 exec_df=df.copy(),
-                strategy_params={},
+                strategy_params={'allow_in_sample': True},  # see create_mock_model_and_files
                 initial_capital=10000.0,
                 buy_entry_conditions=None,  # No conditions
                 sell_entry_conditions=None,
@@ -621,7 +626,7 @@ class TestBacktestEdgeCases:
                 model=mock_model,
                 pred_df=df.copy(),
                 exec_df=df.copy(),
-                strategy_params={},
+                strategy_params={'allow_in_sample': True},  # see create_mock_model_and_files
                 initial_capital=10000.0,
                 buy_entry_conditions=buy_entry_conditions,
                 exit_conditions=[]
@@ -657,7 +662,7 @@ class TestBacktestEdgeCases:
                 model=mock_model,
                 pred_df=df.copy(),
                 exec_df=df.copy(),
-                strategy_params={},
+                strategy_params={'allow_in_sample': True},  # see create_mock_model_and_files
                 initial_capital=10000.0,
                 buy_entry_conditions={"operator": "AND", "conditions": [{"field": "model:probability_1", "comparison": ">", "value": 0.5}]},
                 exit_conditions=[]
