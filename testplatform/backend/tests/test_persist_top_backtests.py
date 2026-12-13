@@ -547,4 +547,6 @@ def test_a_remote_attempt_gets_the_remaining_export_budget_not_1800s(monkeypatch
     monkeypatch.setattr(_worker_client, "run_trial_full",
                         lambda w, tc, fm, timeout=None: seen.setdefault("t", timeout) and {"ok": True})
     mod._remote_then_local(_FAKE_WORKER, {"name": "TOP1"}, "sharpe", deadline=_t.monotonic() + 7200)
-    assert 7100 < seen["t"] <= 7200
+    # 1e-6 of float slack: on Windows time.monotonic() ticks every 15.6 ms, so both reads often return
+    # the SAME m, and (m + 7200) - m rounds to 7200.000000000001 for about a quarter of all m.
+    assert 7100 < seen["t"] <= 7200 + 1e-6
