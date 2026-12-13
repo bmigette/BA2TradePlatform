@@ -1,16 +1,6 @@
 // Walk-forward API (/api/walk-forward). Backend: testplatform/backend/app/api/walk_forward.py.
 import { API_BASE } from './config';
-
-/** The JSON error body's `detail` string (a refusal's own message), else status + body text. */
-async function errorText(r: Response): Promise<string> {
-  const text = await r.text();
-  try {
-    const detail = JSON.parse(text)?.detail;
-    if (typeof detail === 'string' && detail) return detail;
-    if (detail) return JSON.stringify(detail);
-  } catch { /* not JSON */ }
-  return `${r.status} ${text}`;
-}
+import { errorText } from './apiError';
 
 async function get<T>(path: string): Promise<T> {
   const r = await fetch(`${API_BASE}${path}`);
