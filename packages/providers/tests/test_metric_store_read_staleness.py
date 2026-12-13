@@ -93,20 +93,10 @@ def test_coarser_store_cadence_widens_the_limit():
         ms.check_scan_freshness("2026-06-01", "2026-03-01", dates)
 
 
-@pytest.mark.parametrize("intraday", [False, True])
-def test_daily_engine_reader_shares_the_rule(tmp_path, intraday):
-    from datetime import datetime
-    from app.services.backtest.daily_engine import _screened_symbols_for_bar
-    store = str(tmp_path / "s")
-    ms.write_partitions(store, _store(False))
-    rt = {"store": store, "settings": {}}
-    assert _screened_symbols_for_bar(rt, datetime(2026, 6, 30, 10, 0), None, intraday=intraday) != []
-    # Monday 09:35 right after the Saturday scan (2026-06-27): visible, never stale
-    assert _screened_symbols_for_bar(rt, datetime(2026, 6, 29, 9, 35), None, intraday=intraday) != []
-    with pytest.raises(ms.MetricStoreStaleError):
-        _screened_symbols_for_bar(rt, datetime(2026, 9, 26, 10, 0), None, intraday=intraday)
-    assert _screened_symbols_for_bar(rt, datetime(2025, 12, 1), None, intraday=intraday) == []
-    assert _screened_symbols_for_bar(None, datetime(2026, 9, 26), None, intraday=intraday) is None
+# The daily-engine reader (``_screened_symbols_for_bar``) shares this rule; that check imports the
+# testplatform backend (``app.services.backtest``), which a packages/* test cannot (the backend depends on
+# this package, not the reverse), so it lives in testplatform/backend/tests/backtest/
+# test_single_bt_screener_metric_store.py::test_daily_engine_reader_shares_the_staleness_rule.
 
 
 # ---- the freshness rule composed with the dev visibility selector (Saturday scans, 5-minute clock) ----

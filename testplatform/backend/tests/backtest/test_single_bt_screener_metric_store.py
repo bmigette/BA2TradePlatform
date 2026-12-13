@@ -178,3 +178,34 @@ def test_per_bar_gate_filters_on_price_max_point_in_time(tmp_path):
     icache = {}
     assert _screened_symbols_for_bar(rt, datetime(2024, 2, 1, 10, 0, tzinfo=timezone.utc), icache, intraday=True) == []
     assert _screened_symbols_for_bar(rt, datetime(2024, 2, 2, 10, 0, tzinfo=timezone.utc), icache, intraday=True) == ["A"]
+
+
+def _weekly_store(tmp_path) -> str:
+    """Weekly Saturday scans 2026-01-03 .. 2026-06-27, four symbols that all pass empty settings."""
+    rows = []
+    for d in pd.date_range("2026-01-03", "2026-06-27", freq="7D").strftime("%Y-%m-%d"):
+        for i, s in enumerate(("AAA", "BBB", "CCC", "DDD")):
+            rows.append({"date": d, "symbol": s, "market_cap": 2e9 + i * 1e9, "price": 20.0 + i,
+                         "close": 20.0 + i, "volume": 1e6, "relative_volume": 1.5,
+                         "price_drop_pct": 5.0, "weinstein_stage": 2.0, "momentum_12_1": 0.1,
+                         "sector": "T"})
+    store = str(tmp_path / "s")
+    ms.write_partitions(store, pd.DataFrame(rows))
+    ms.clear_store_memo()
+    return store
+
+
+@pytest.mark.parametrize("intraday", [False, True])
+def test_daily_engine_reader_shares_the_staleness_rule(tmp_path, intraday):
+    """The per-bar engine gate refuses a stale store with the SAME rule every metric_store reader uses
+    (``ms.check_scan_freshness``, 3bb23e69): inside the 14-day grace window it screens, past it it raises
+    ``MetricStoreStaleError``. Moved here from packages/providers/tests/test_metric_store_read_staleness.py,
+    which cannot import the backend."""
+    rt = {"store": _weekly_store(tmp_path), "settings": {}}
+    assert _screened_symbols_for_bar(rt, datetime(2026, 6, 30, 10, 0), None, intraday=intraday) != []
+    # Monday 09:35 right after the Saturday scan (2026-06-27): visible, never stale
+    assert _screened_symbols_for_bar(rt, datetime(2026, 6, 29, 9, 35), None, intraday=intraday) != []
+    with pytest.raises(ms.MetricStoreStaleError):
+        _screened_symbols_for_bar(rt, datetime(2026, 9, 26, 10, 0), None, intraday=intraday)
+    assert _screened_symbols_for_bar(rt, datetime(2025, 12, 1), None, intraday=intraday) == []
+    assert _screened_symbols_for_bar(None, datetime(2026, 9, 26), None, intraday=intraday) is None
