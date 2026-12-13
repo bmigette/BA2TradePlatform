@@ -1356,7 +1356,9 @@ def _recorded_settings_of(on, tmp_path_root):
 
 @pytest.mark.parametrize("name", sorted(CASES))
 def test_recorded_settings_are_the_full_resolved_instance_settings(name, tmp_path):
-    from ba2_common.core.replay.settings_record import INSTANCE_KEY_PREFIX, redact_settings
+    from ba2_common.core.replay.schemas import SCHEMA_VERSION
+    from ba2_common.core.replay.settings_record import (
+        FULL_SETTINGS_SCHEMA_VERSION, INSTANCE_KEY_PREFIX, redact_settings)
 
     root = tmp_path / name
     on = _run(CASES[name], capture_root=root)
@@ -1380,7 +1382,10 @@ def test_recorded_settings_are_the_full_resolved_instance_settings(name, tmp_pat
     assert recorded[f"{INSTANCE_KEY_PREFIX}account_id"] == 1
     assert recorded[f"{INSTANCE_KEY_PREFIX}enter_market_ruleset_id"] == 5
     assert recorded[f"{INSTANCE_KEY_PREFIX}open_positions_ruleset_id"] == 6
-    assert record.schema_version == 2
+    # Written at the CURRENT schema (3 since db7fa2b4), which is at/after the first schema whose
+    # recorded settings are the full resolved settings (2, d7c44bd9).
+    assert record.schema_version == SCHEMA_VERSION
+    assert record.schema_version >= FULL_SETTINGS_SCHEMA_VERSION
 
 
 @pytest.mark.parametrize("name", sorted(CASES))
