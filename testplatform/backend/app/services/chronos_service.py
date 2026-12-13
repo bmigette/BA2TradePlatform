@@ -264,11 +264,23 @@ def run_chronos_inference(
                 prediction_length=prediction_length,
             )
 
-        # Extract median forecast (middle quantile)
-        # forecast shape: (batch, num_quantiles, prediction_length)
-        forecast_np = forecast.numpy()
-        num_quantiles = forecast_np.shape[1]
-        median_idx = num_quantiles // 2
+        # Chronos-Bolt returns one tensor (batch, num_quantiles, prediction_length); Chronos-2
+        # returns a list with one (n_variates, num_quantiles, prediction_length) tensor per input
+        # series. The contexts here are univariate, so stack variate 0 of each element.
+        if isinstance(forecast, list):
+            if len(forecast) != len(batch_contexts):
+                raise ValueError(
+                    f"Chronos returned {len(forecast)} forecasts for {len(batch_contexts)} contexts")
+            forecast_np = np.stack([f[0].numpy() for f in forecast])
+        else:
+            forecast_np = forecast.numpy()
+        # Median = the 0.5 quantile level of this pipeline (not assumed to sit in the middle)
+        if 0.5 not in pipeline.quantiles:
+            raise ValueError(f"Chronos pipeline has no 0.5 quantile level: {pipeline.quantiles}")
+        median_idx = list(pipeline.quantiles).index(0.5)
+        if forecast_np.shape[1] != len(pipeline.quantiles):
+            raise ValueError(
+                f"Chronos forecast has {forecast_np.shape[1]} quantiles, pipeline declares {len(pipeline.quantiles)}")
 
         for i, t in enumerate(batch_indices):
             # Use first-step forecast median
