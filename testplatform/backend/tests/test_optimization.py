@@ -29,6 +29,7 @@ pytestmark = pytest.mark.skipif(
     not _ml_available(), reason="darts not installed (job_handler.ML_AVAILABLE is False)")
 
 import platform
+import re
 import numpy as np
 
 # Add backend to path
@@ -49,7 +50,7 @@ IS_MAC = platform.system() == "Darwin"
 
 
 @pytest.fixture(scope="module")
-def test_db():
+def test_db(tmp_path_factory):
     """Set up test database with a real dataset."""
     from app.models.database import engine, Base, SessionLocal
     import app.models  # noqa: F401 - Register all models
@@ -61,6 +62,21 @@ def test_db():
     import pandas as pd
     from datetime import datetime
     df = pd.read_csv(TEST_DATA_PATH)
+    # The fixture was built by the legacy statement generator (create_statement_features, v1, no
+    # longer called), which added the fiscal date of each lookback quarter as a STRING column
+    # ('is_q0_date', 'bs_q1_date', ...). The current generator (create_statement_features_v2)
+    # emits numeric *_days_old columns instead, and training normalizes every non-excluded column
+    # as a number, so these strings fail min-max scaling ("str - str"). Train on a copy without them.
+    legacy_date_cols = [c for c in df.columns if re.fullmatch(r'[a-z]+_q\d+_date', c)]
+    if not legacy_date_cols:
+        raise AssertionError("fixture no longer has the legacy *_q<n>_date columns; drop this workaround")
+    non_numeric = [c for c in df.columns if c != 'Date' and c not in legacy_date_cols
+                   and not pd.api.types.is_numeric_dtype(df[c])]
+    if non_numeric:
+        raise AssertionError(f"unexpected non-numeric fixture columns: {non_numeric}")
+    df = df.drop(columns=legacy_date_cols)
+    data_path = str(tmp_path_factory.mktemp("optimization_data") / "AAPL_1h_test_numeric.csv")
+    df.to_csv(data_path, index=False)
 
     from app.models.dataset import Dataset, DatasetStatus
     dataset = Dataset(
@@ -71,7 +87,7 @@ def test_db():
         end_date=datetime(2024, 6, 30),
         rows_count=len(df),
         status=DatasetStatus.READY.value,
-        file_path=TEST_DATA_PATH,
+        file_path=data_path,
     )
     db.add(dataset)
     db.commit()
