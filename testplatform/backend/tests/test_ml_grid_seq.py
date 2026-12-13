@@ -18,6 +18,29 @@ from app.services import ml_holdout as HO
 from app.services import ml_models_seq as MS
 from app.services import ml_panel as P
 
+
+
+def _darts_outside_pin():
+    """The reason the installed Darts cannot run a darts cell here, or None. requirements.txt pins Darts to the
+    tested range (0c2d3882: DartsAdapter uses Darts internals and its checkpoint layout). Below it, e.g. 0.44.1 with
+    torch >= 2.6 and Lightning 2.6, ``load_from_checkpoint`` of the best epoch fails on torch's weights_only default
+    (``UnpicklingError: Unsupported global ... QuantileRegression``); 0.48 loads it through its safe-globals registry."""
+    import darts
+    from packaging.version import Version
+    req = (Path(__file__).resolve().parents[1] / "requirements.txt").read_text(encoding="utf-8")
+    m = re.search(r"^darts>=([0-9.]+),<([0-9.]+)", req, re.M)
+    if m is None:
+        raise AssertionError("requirements.txt no longer pins darts as >=X,<Y; update _darts_outside_pin")
+    lo, hi, have = Version(m.group(1)), Version(m.group(2)), Version(darts.__version__)
+    if lo <= have < hi:
+        return None
+    return f"installed darts {have} is outside the pinned range >={lo},<{hi} of requirements.txt (environment)"
+
+
+_DARTS_SKIP = _darts_outside_pin()
+# Only the tests that TRAIN a darts cell; the darts validation / refusal tests keep running.
+needs_pinned_darts = pytest.mark.skipif(_DARTS_SKIP is not None, reason=str(_DARTS_SKIP))
+
 FIRST_G, LAST_G = date(2018, 7, 2), date(2020, 12, 31)
 CUT = date(2020, 6, 30)                          # the end of the first test block
 
@@ -183,6 +206,8 @@ def tsai_run(world, tmp_path_factory):
 
 @pytest.fixture(scope="module")
 def darts_run(world, tmp_path_factory):
+    if _DARTS_SKIP is not None:
+        pytest.skip(_DARTS_SKIP)
     out = tmp_path_factory.mktemp("darts_run")
     res = grun([darts_cell(world)], out, world)
     return out, res, G.read_results(out / "results.jsonl")
@@ -380,6 +405,7 @@ def test_a_darts_cell_runs_through_the_grid_on_the_daily_store_frame(darts_run, 
     assert pred["score"].between(0.0, 1.0).all()                              # P(up) of the deciles
 
 
+@needs_pinned_darts
 def test_darts_trains_on_series_that_end_before_validation_and_predicts_scorable_rows_only(world, tmp_path, monkeypatch):
     seen = []
     real = MS.DartsAdapter.fit
@@ -396,6 +422,7 @@ def test_darts_trains_on_series_that_end_before_validation_and_predicts_scorable
         assert len(np.unique(Xt.series_start[Xt.rows])) == len(GSYMS)         # one series per symbol
 
 
+@needs_pinned_darts
 def test_darts_drops_the_validation_rows_of_a_series_listed_too_late_to_train_on(world, tmp_path, monkeypatch):
     """A symbol listed shortly before the validation slice (XLC in a 2016-2018 window) has no full training window but
     has validation windows: its validation rows are dropped (the adapter needs the same series in both), counted in
@@ -457,6 +484,7 @@ def test_the_epoch_cap_limits_a_cells_epochs(world, tmp_path):
     assert all(b["epochs_run"] == 3 for b in G.read_results(out2 / "results.jsonl")[0]["blocks"])
 
 
+@needs_pinned_darts
 def test_every_block_releases_its_adapter(world, tmp_path, monkeypatch):
     calls = []
     real = MS._SequenceAdapter.release
@@ -656,6 +684,7 @@ def test_a_common_market_shock_leaves_the_rel_return_scores_unchanged(world, tmp
     assert G.read_results(out / "results.jsonl")[0]["blocks"][0]["target_series"] == "market_neutral"
 
 
+@needs_pinned_darts
 def test_the_quantile_kind_keeps_the_own_return_series(world, tmp_path, monkeypatch):
     seen = []
     real = S.daily_sequence_data
