@@ -65,7 +65,13 @@ def backtest(db):
     db.add(bt)
     db.commit()
     db.refresh(bt)
-    return bt
+    yield bt
+    # ``gate_engine`` is session-scoped and the ``db`` fixture's rollback cannot undo a COMMIT: left
+    # behind, this FMPRating row showed up in every later list query of the same session
+    # (test_backtests_api_filters.py::test_list_filter_by_expert asserts the exact FMPRating set).
+    db.rollback()
+    db.delete(bt)
+    db.commit()
 
 
 def _render(bt):
