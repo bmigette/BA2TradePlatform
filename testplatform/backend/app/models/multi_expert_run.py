@@ -51,6 +51,10 @@ class MultiExpertRun(Base):
     # A failed run's reason (a refusal's message, or the exception and its traceback).
     error = Column(Text, nullable=True)
     task_id = Column(String(64), nullable=True)
+    # The pid of the run's child process (multi_expert_worker.py), written by the child itself while it
+    # runs and cleared when it ends: a restarted master terminates a recorded orphan before it starts
+    # the queue (multi_expert_runs.terminate_orphan_workers).
+    worker_pid = Column(Integer, nullable=True)
     created_at = Column(DateTime(timezone=True), server_default=func.now())
     started_at = Column(DateTime(timezone=True), nullable=True)
     finished_at = Column(DateTime(timezone=True), nullable=True)

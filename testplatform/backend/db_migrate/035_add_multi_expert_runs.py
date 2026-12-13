@@ -2,7 +2,7 @@
 Migration 035: add the `multi_expert_runs` table (multi-expert backtests launched from the UI).
 
 One row per run: its name, the spec (JSON), status, the headline figures copied from the report, the
-error text of a failed run, the task-queue task id, the timestamps and the full report (JSON, the
+error text of a failed run, the task-queue task id, the run's child pid while it runs, the timestamps and the full report (JSON, the
 dict `assemble_report` returns). See app.models.multi_expert_run.
 
 Every starting state converges on the same schema, idempotently: no table (created), a table from an
@@ -41,6 +41,7 @@ _COLUMNS = [
     ("gap_annualized_return", "FLOAT"),
     ("error", "TEXT"),
     ("task_id", "VARCHAR(64)"),
+    ("worker_pid", "INTEGER"),
     ("created_at", "DATETIME DEFAULT CURRENT_TIMESTAMP"),
     ("started_at", "DATETIME"),
     ("finished_at", "DATETIME"),

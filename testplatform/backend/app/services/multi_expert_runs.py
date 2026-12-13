@@ -38,6 +38,18 @@ _TASK_TIMEOUT_SECONDS = 7 * 24 * 3600
 LIVE_DBS_ENV = "BA2_MULTI_EXPERT_LIVE_DBS"
 
 
+#: The child's script name: a recorded pid is only ever terminated when its command line names this
+#: script AND the run's task id (``terminate_orphan_workers``).
+WORKER_SCRIPT = "multi_expert_worker.py"
+
+#: Seconds to wait for an orphan worker to exit after terminate (then after kill).
+_ORPHAN_EXIT_TIMEOUT_SECONDS = 15.0
+
+#: Set when a recorded orphan worker survived termination at startup: no new run may start beside it
+#: (one run at a time), so ``create_run`` refuses with this reason until the master restarts.
+_queue_blocked: Optional[str] = None
+
+
 class MultiExpertRunError(ValueError):
     """An operation on a run that its state does not allow (cancel a finished run, delete a running one)."""
 
@@ -58,6 +70,8 @@ def create_run(db, name: Any, spec: Any):
     (status pending) and queue its task. A failure to queue marks the row failed with the reason and
     re-raises."""
     from app.models.multi_expert_run import MultiExpertRun
+    if _queue_blocked:
+        raise MultiExpertRefused(f"multi-expert runs are blocked until the server restarts: {_queue_blocked}")
     if not isinstance(name, str) or not name.strip():
         raise MultiExpertRefused(f"the run needs a non-empty name, got {name!r}")
     parsed = M.parse_spec(spec)
@@ -196,6 +210,139 @@ def mark_failed_if_active(run_id: int, error: str) -> bool:
     from app.models.multi_expert_run import MULTI_EXPERT_ACTIVE
     return _transition(run_id, MULTI_EXPERT_ACTIVE, status="failed", error=error,
                        finished_at=datetime.now())
+
+
+# --------------------------------------------------------------------------------- the child's pid
+
+
+def record_worker_pid(run_id: int, task_id: str, pid: int) -> bool:
+    """The child records its own pid on its pending/running run (the row of ``task_id``), so a restarted
+    master can terminate it if it outlives the master. True when the row changed."""
+    from app.models.database import SessionLocal
+    from app.models.multi_expert_run import MULTI_EXPERT_ACTIVE, MultiExpertRun
+    s = SessionLocal()
+    try:
+        n = (s.query(MultiExpertRun)
+             .filter(MultiExpertRun.id == run_id, MultiExpertRun.task_id == task_id,
+                     MultiExpertRun.status.in_(list(MULTI_EXPERT_ACTIVE)))
+             .update({"worker_pid": pid}, synchronize_session=False))
+        s.commit()
+        return n == 1
+    finally:
+        s.close()
+
+
+def clear_worker_pid(run_id: int, pid: int) -> None:
+    """The child forgets its pid on the way out (only its own: a row carrying another pid is left)."""
+    from app.models.database import SessionLocal
+    from app.models.multi_expert_run import MultiExpertRun
+    s = SessionLocal()
+    try:
+        (s.query(MultiExpertRun).filter(MultiExpertRun.id == run_id, MultiExpertRun.worker_pid == pid)
+         .update({"worker_pid": None}, synchronize_session=False))
+        s.commit()
+    finally:
+        s.close()
+
+
+def _our_worker(pid: int, task_id: Optional[str]):
+    """The ``psutil.Process`` of ``pid`` when it IS this run's worker: its command line names
+    ``WORKER_SCRIPT`` and carries ``task_id`` as an argument. None for a pid that is gone, is this
+    process, cannot be inspected or runs anything else (never killed)."""
+    import psutil
+    if not task_id or pid == os.getpid():
+        return None
+    try:
+        proc = psutil.Process(pid)
+        cmd = proc.cmdline()
+    except psutil.NoSuchProcess:
+        return None
+    except psutil.AccessDenied:
+        logger.warning(f"multi-expert: pid {pid} cannot be inspected (access denied); it is not "
+                       f"terminated (only a verified worker of task {task_id} is)")
+        return None
+    script = any(os.path.basename(a) == WORKER_SCRIPT for a in cmd)
+    return proc if script and task_id in cmd else None
+
+
+def _still_running(proc) -> bool:
+    import psutil
+    try:
+        return proc.is_running() and proc.status() != psutil.STATUS_ZOMBIE
+    except psutil.NoSuchProcess:
+        return False
+
+
+def terminate_orphan_workers() -> List[str]:
+    """Master startup, BEFORE the multi-expert queue starts: a run's recorded child that outlived the
+    previous master (a hard kill skips the shutdown hook) is terminated (then killed), so it can
+    neither run beside a new run nor write its late outcome. A pid is only touched when
+    ``_our_worker`` verifies it (script name + the run's task id); any other recorded pid is
+    forgotten. Returns the survivors (described); the caller blocks the queue on any."""
+    import psutil
+    from app.models.database import SessionLocal
+    from app.models.multi_expert_run import MultiExpertRun
+    s = SessionLocal()
+    try:
+        rows = (s.query(MultiExpertRun.id, MultiExpertRun.task_id, MultiExpertRun.worker_pid)
+                .filter(MultiExpertRun.worker_pid.isnot(None)).all())
+    finally:
+        s.close()
+    survivors: List[str] = []
+    for run_id, task_id, pid in rows:
+        proc = _our_worker(pid, task_id)
+        if proc is not None:
+            logger.warning(f"multi-expert run {run_id}: its worker pid {pid} (task {task_id}) outlived the "
+                           f"previous server; terminating it")
+            try:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=_ORPHAN_EXIT_TIMEOUT_SECONDS)
+                except psutil.TimeoutExpired:
+                    logger.warning(f"multi-expert run {run_id}: worker pid {pid} ignored terminate; killing it")
+                    proc.kill()
+                    proc.wait(timeout=_ORPHAN_EXIT_TIMEOUT_SECONDS)
+            except psutil.NoSuchProcess:
+                pass
+            except (psutil.AccessDenied, psutil.TimeoutExpired) as e:
+                logger.error(f"multi-expert run {run_id}: worker pid {pid} could not be terminated "
+                             f"({type(e).__name__}: {e})")
+            if _still_running(proc):
+                survivors.append(f"orphan worker pid {pid} of run {run_id} (task {task_id}) survived "
+                                 f"termination")
+                continue
+        clear_worker_pid(run_id, pid)
+    return survivors
+
+
+def block_queue(reason: str) -> None:
+    """No new run may start (``create_run`` refuses with ``reason``) until the master restarts."""
+    global _queue_blocked
+    _queue_blocked = reason
+
+
+def stop_queue_for_shutdown(queue) -> int:
+    """Master shutdown: stop the multi-expert queue (its running child is terminated) and fail the
+    run(s) that child was running, saying so. A run still queued keeps waiting for the next master.
+    Returns how many runs were failed."""
+    from app.models.database import SessionLocal
+    from app.models.multi_expert_run import MULTI_EXPERT_ACTIVE, MultiExpertRun
+    running = list(queue._active_processes)
+    queue.stop()
+    if not running:
+        return 0
+    s = SessionLocal()
+    try:
+        ids = [r[0] for r in s.query(MultiExpertRun.id).filter(MultiExpertRun.task_id.in_(running)).all()]
+    finally:
+        s.close()
+    n = 0
+    for run_id in ids:
+        if _transition(run_id, MULTI_EXPERT_ACTIVE, status="failed", finished_at=datetime.now(),
+                       error="interrupted: the server shut down and terminated the run's worker process; "
+                             "launch it again"):
+            n += 1
+    return n
 
 
 # --------------------------------------------------------------------------------- the handler

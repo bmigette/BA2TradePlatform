@@ -520,3 +520,155 @@ def test_a_run_whose_task_still_runs_is_left_alone(client, db):
     item = next(x for x in client.get("/api/multi-expert/runs").json()["runs"] if x["id"] == d["id"])
     assert item["status"] == "running"
     client.post(f"/api/multi-expert/runs/{d['id']}/cancel")
+
+
+# ------------------------------------------------------------------ orphan children (review finding 2)
+
+
+def _sleeper(*args):
+    """A process whose command line carries ``args`` (as a worker's carries its script and task id)."""
+    return subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)", *args],
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def _alive(proc):
+    import psutil
+    try:
+        return psutil.Process(proc.pid).status() != psutil.STATUS_ZOMBIE and proc.poll() is None
+    except psutil.NoSuchProcess:
+        return False
+
+
+def test_the_child_records_its_pid_while_it_runs_and_clears_it_after(client, db, monkeypatch):
+    seen = {}
+
+    def fake(raw, *, db):
+        seen["pid"] = _row(_db_for_peek(), run_id).worker_pid
+        return _report()
+    monkeypatch.setattr(M, "run_multi_expert", fake)
+    d = _create(client, "me-pid")
+    run_id = d["id"]
+    _claim(db, d["taskId"])
+    from multi_expert_worker import run_task
+    assert run_task(d["taskId"]) == 0
+    assert seen["pid"] == os.getpid()
+    assert _row(db, run_id).worker_pid is None and _row(db, run_id).status == "completed"
+
+
+def _db_for_peek():
+    from app.models.database import SessionLocal
+    return SessionLocal()
+
+
+def test_a_late_finish_never_overwrites_a_task_that_is_no_longer_running(client, db):
+    from multi_expert_worker import _finish_task
+    d = _create(client, "me-late-finish")
+    t = _task(db, d["taskId"])
+    t.status, t.error_message = "stopped", "Task interrupted by server restart"
+    db.commit()
+    assert _finish_task(d["taskId"], "completed", None, {"status": "completed"}) is False
+    t = _task(db, d["taskId"])
+    assert t.status == "stopped" and t.result is None and t.error_message == "Task interrupted by server restart"
+
+
+def test_the_child_exits_when_its_task_is_no_longer_running(client, db):
+    import threading
+    import time
+    import multi_expert_worker as W
+    d = _create(client, "me-watchdog")
+    _claim(db, d["taskId"])
+    exits, stop = [], threading.Event()
+    th = threading.Thread(target=W._watch_task, args=(d["taskId"], stop, 0.05, exits.append), daemon=True)
+    th.start()
+    time.sleep(0.3)
+    assert exits == []                                  # running: the child keeps going
+    t = _task(db, d["taskId"])
+    t.status = "stopped"                                # a new master recovered it
+    db.commit()
+    th.join(timeout=10)
+    assert exits == [W.EXIT_TASK_NOT_RUNNING]
+    # once the outcome is being written (stop set) the watchdog never exits the process
+    exits2, stop2 = [], threading.Event()
+    stop2.set()
+    W._watch_task(d["taskId"], stop2, 0.01, exits2.append)
+    assert exits2 == []
+
+
+def test_startup_terminates_the_recorded_orphan_worker_of_a_run(client, db):
+    d = _create(client, "me-orphan")
+    proc = _sleeper("multi_expert_worker.py", d["taskId"])
+    try:
+        row = _row(db, d["id"])
+        row.status, row.worker_pid = "running", proc.pid
+        db.commit()
+        assert R.terminate_orphan_workers() == []
+        proc.wait(timeout=30)
+        assert not _alive(proc)
+        assert _row(db, d["id"]).worker_pid is None
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+    client.post(f"/api/multi-expert/runs/{d['id']}/cancel")
+
+
+def test_startup_never_kills_a_process_that_is_not_the_runs_worker(client, db):
+    d = _create(client, "me-not-orphan")
+    other_task = _sleeper("multi_expert_worker.py", "some-other-task")
+    other_script = _sleeper("backtest_worker.py", d["taskId"])
+    try:
+        for proc in (other_task, other_script):
+            row = _row(db, d["id"])
+            row.status, row.worker_pid = "running", proc.pid
+            db.commit()
+            assert R.terminate_orphan_workers() == []
+            assert _alive(proc)
+            assert _row(db, d["id"]).worker_pid is None          # not ours: forgotten, never killed
+    finally:
+        for proc in (other_task, other_script):
+            proc.kill()
+            proc.wait(timeout=30)
+    # a pid that no longer exists is forgotten too
+    row = _row(db, d["id"])
+    row.worker_pid = other_task.pid
+    db.commit()
+    assert R.terminate_orphan_workers() == [] and _row(db, d["id"]).worker_pid is None
+    client.post(f"/api/multi-expert/runs/{d['id']}/cancel")
+
+
+def test_a_blocked_queue_refuses_new_runs_with_the_reason(client, db, monkeypatch):
+    monkeypatch.setattr(R, "_queue_blocked", "orphan worker pid 4242 of run 7 survived termination")
+    before = _counts(db)
+    r = client.post("/api/multi-expert/runs", json={"name": "blocked", "spec": _spec()})
+    assert r.status_code == 400 and "pid 4242" in r.json()["detail"]
+    assert _counts(db) == before
+
+
+def test_shutdown_terminates_the_child_and_fails_its_run(client, db):
+    from app.services.task_queue import _new_multi_expert_queue
+    d = _create(client, "me-shutdown")
+    _claim(db, d["taskId"])
+    row = _row(db, d["id"])
+    row.status = "running"
+    db.commit()
+    q = _new_multi_expert_queue()          # never started: only the child process to stop
+    proc = _sleeper("multi_expert_worker.py", d["taskId"])
+    q._active_processes[d["taskId"]] = proc
+    try:
+        assert R.stop_queue_for_shutdown(q) == 1
+        proc.wait(timeout=30)
+        assert not _alive(proc)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+    row = _row(db, d["id"])
+    assert row.status == "failed" and "shut down" in row.error
+    t = _task(db, d["taskId"])
+    t.status = "failed"
+    db.commit()
+
+
+def test_master_kills_orphans_before_the_queue_starts_and_stops_it_on_shutdown():
+    src = (Path(__file__).resolve().parent.parent / "app" / "main.py").read_text(encoding="utf-8")
+    assert src.index("terminate_orphan_workers()") < src.index("init_multi_expert_task_queue()")
+    shutdown = src[src.index("async def shutdown_event"):]
+    assert "stop_queue_for_shutdown(" in shutdown[:shutdown.index("@app.")]

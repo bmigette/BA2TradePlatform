@@ -364,11 +364,25 @@ async def startup_event():
     from app.models.database import engine as _engine, reconcile_multi_expert_tables
     from app.services.task_queue import (MULTI_EXPERT_TASK_TYPE, init_multi_expert_task_queue,
                                          get_multi_expert_task_queue)
-    from app.services.multi_expert_runs import handle_multi_expert
+    from app.services.multi_expert_runs import block_queue, handle_multi_expert, terminate_orphan_workers
     reconcile_multi_expert_tables(_engine)
-    init_multi_expert_task_queue()
+    # A run's child that outlived the previous master (a hard kill skips the shutdown hook) is
+    # terminated BEFORE the queue starts: a new run must never start beside it (one at a time), and
+    # it must not write its late outcome over what the recovery below records.
+    try:
+        _orphans = terminate_orphan_workers()
+    except Exception as e:  # noqa: BLE001 -- startup must not die on it; the queue stays blocked, loudly
+        logger.error(f"multi-expert orphan check failed: {e}", exc_info=True)
+        _orphans = [f"the orphan worker check failed ({type(e).__name__}: {e})"]
+    if _orphans:
+        block_queue("; ".join(_orphans))
+        logger.error(f"Multi-expert task queue NOT started: {'; '.join(_orphans)}. Stop that process by hand "
+                     f"and restart the server.")
+    else:
+        init_multi_expert_task_queue()
     get_multi_expert_task_queue().register_handler(MULTI_EXPERT_TASK_TYPE, handle_multi_expert)
-    logger.info("Multi-expert task queue initialized with 1 worker (subprocess mode)")
+    if not _orphans:
+        logger.info("Multi-expert task queue initialized with 1 worker (subprocess mode)")
 
     # Recover interrupted jobs (crashed while running)
     recover_interrupted_jobs()
@@ -475,6 +489,16 @@ def _recover_interrupted_optimizations(db, crashed_task_rows) -> None:
 async def shutdown_event():
     """Run on application shutdown"""
     logger.info("Shutting down Deep Learning Financial Forecasting Platform API")
+    # The multi-expert child must not outlive this master (it would run beside the next master's run
+    # and write its late outcome): stop the queue, which terminates it, and fail its run saying so.
+    try:
+        from app.services.multi_expert_runs import stop_queue_for_shutdown
+        from app.services.task_queue import get_multi_expert_task_queue
+        _n = stop_queue_for_shutdown(get_multi_expert_task_queue())
+        if _n:
+            logger.warning(f"{_n} multi-expert run(s) interrupted by the shutdown marked 'failed'")
+    except Exception as e:  # noqa: BLE001 -- shutdown must finish; logged loudly with the traceback
+        logger.error(f"multi-expert queue shutdown failed: {e}", exc_info=True)
 
 
 # Exception handlers
