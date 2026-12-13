@@ -37,6 +37,13 @@ _TASK_TIMEOUT_SECONDS = 7 * 24 * 3600
 #: Optional extra live trade DBs for ``live_dbs``: paths separated by ``os.pathsep``.
 LIVE_DBS_ENV = "BA2_MULTI_EXPERT_LIVE_DBS"
 
+#: ``live_instances`` copies the whole trade DB into a snapshot on every load: a file larger than
+#: this is refused before the copy (prod's trade DB is ~457 MB).
+LIVE_DB_MAX_BYTES = 4 * 1024 ** 3
+
+#: The first 16 bytes of every SQLite 3 database file.
+SQLITE_HEADER = b"SQLite format 3\x00"
+
 
 #: The child's script name: a recorded pid is only ever terminated when its command line names this
 #: script AND the run's task id (``terminate_orphan_workers``).
@@ -478,6 +485,37 @@ def live_dbs() -> Dict[str, Any]:
     return {"dbs": dbs, "missing": missing}
 
 
+def _refuse_unsuitable_live_db(src) -> None:
+    """Before the snapshot copies ``src``: refuse a file that is not a SQLite database (its 16-byte
+    header) or is larger than ``LIVE_DB_MAX_BYTES`` (the message names its size)."""
+    size = src.stat().st_size
+    if size > LIVE_DB_MAX_BYTES:
+        raise MultiExpertRefused(f"{src}: {size:,} bytes, larger than the {LIVE_DB_MAX_BYTES:,}-byte cap "
+                                 f"(LIVE_DB_MAX_BYTES) on the trade DB the form copies; not read")
+    with open(src, "rb") as f:
+        head = f.read(len(SQLITE_HEADER))
+    if head != SQLITE_HEADER:
+        raise MultiExpertRefused(f"{src}: not a SQLite database file (its first {len(SQLITE_HEADER)} bytes are "
+                                 f"{head!r}, expected {SQLITE_HEADER!r}); not read")
+
+
+def _live_number(value: Any, *, integer: bool) -> Optional[Any]:
+    """``value`` as the float (``integer``: the int) live reads it as; None when it is NULL, a bool, not
+    a finite number, or (``integer``) not a whole number."""
+    import math
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        f = float(value)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(f):
+        return None
+    if integer:
+        return int(f) if f == int(f) else None
+    return f
+
+
 def live_instances(db_path: str) -> Dict[str, Any]:
     """Every ExpertInstance of the live trade DB ``db_path``, read through ONE read-only snapshot copy
     (``multi_expert._live_snapshot``): id, alias, class, enabled, account, share
@@ -487,11 +525,14 @@ def live_instances(db_path: str) -> Dict[str, Any]:
     The reserve is the expert setting ``overalloc_min_res_pct`` decoded by the shared reader with its
     built-in definition; absent or None reads as 0.0, as live reads it
     (``overalloc_reserved_by_others``), and ``overallocMinResPctStored`` says whether a value is
-    stored. ``backtestable`` covers the class only: the member resolver's other refusals (universe
-    method, rulesets, entries off, ...) surface when the run resolves its members.
+    stored. ``backtestable`` covers the class and a readable share / priority (NULL or non-numeric:
+    that instance is listed not backtestable with the reason and its value None; the others still
+    list): the member resolver's other refusals (universe method, rulesets, entries off, ...) surface
+    when the run resolves its members.
 
-    Raises ``MultiExpertRefused`` for a path that is not an existing file or a DB whose instances
-    cannot be read."""
+    Raises ``MultiExpertRefused`` for a path that is not an existing file, not a SQLite database (its
+    header), larger than ``LIVE_DB_MAX_BYTES`` (both checked before anything is copied), or a DB
+    whose instances cannot be read."""
     from pathlib import Path
     from sqlalchemy.exc import SQLAlchemyError
     from sqlmodel import Session, select
@@ -506,6 +547,7 @@ def live_instances(db_path: str) -> Dict[str, Any]:
     src = Path(db_path.strip()).expanduser().resolve()
     if not src.is_file():
         raise MultiExpertRefused(f"{src}: no such trade DB file")
+    _refuse_unsuitable_live_db(src)
     where = f"trade DB {src}"
     MarketExpertInterface._ensure_builtin_settings()
     reserve_def = {OVERALLOC_MIN_RES_PCT: MarketExpertInterface._builtin_settings[OVERALLOC_MIN_RES_PCT]}
@@ -521,20 +563,35 @@ def live_instances(db_path: str) -> Dict[str, Any]:
                 for inst in s.exec(select(ExpertInstance).order_by(ExpertInstance.id)).all():
                     stored = decode_setting_rows(reserves.get(inst.id, []), reserve_def)[OVERALLOC_MIN_RES_PCT]
                     acct = accounts.get(inst.account_id)
+                    # A share / priority that is NULL or not a number (an older schema, a hand edit)
+                    # makes THIS instance not backtestable, with the reason; the others still list.
+                    unreadable: List[str] = []
+                    share = _live_number(inst.virtual_equity_pct, integer=False)
+                    if share is None:
+                        unreadable.append(f"virtual_equity_pct {inst.virtual_equity_pct!r}")
+                    priority = _live_number(inst.priority, integer=True)
+                    if priority is None:
+                        unreadable.append(f"priority {inst.priority!r}")
                     supported = inst.expert in _SUPPORTED_EXPERTS
+                    if unreadable:
+                        refusal = (f"instance {inst.id}: {' and '.join(unreadable)} is not a number the "
+                                   f"replay can use; fix it in the live DB")
+                    elif not supported:
+                        refusal = (f"expert class {inst.expert!r} is not backtestable "
+                                   f"(supported: {sorted(_SUPPORTED_EXPERTS)})")
+                    else:
+                        refusal = None
                     out.append({
                         "id": inst.id, "alias": inst.alias, "expertClass": inst.expert,
                         "enabled": bool(inst.enabled), "accountId": inst.account_id,
                         "accountName": acct.name if acct is not None else None,
                         "accountProvider": acct.provider if acct is not None else None,
-                        "virtualEquityPct": float(inst.virtual_equity_pct),
+                        "virtualEquityPct": share,
                         "overallocMinResPct": 0.0 if stored is None else float(stored),
                         "overallocMinResPctStored": stored is not None,
-                        "priority": int(inst.priority),
-                        "backtestable": supported,
-                        "refusal": None if supported else (
-                            f"expert class {inst.expert!r} is not backtestable "
-                            f"(supported: {sorted(_SUPPORTED_EXPERTS)})"),
+                        "priority": priority,
+                        "backtestable": refusal is None,
+                        "refusal": refusal,
                     })
         except SQLAlchemyError as e:
             raise MultiExpertRefused(f"{where}: its expert instances cannot be read "

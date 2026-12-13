@@ -672,3 +672,67 @@ def test_master_kills_orphans_before_the_queue_starts_and_stops_it_on_shutdown()
     assert src.index("terminate_orphan_workers()") < src.index("init_multi_expert_task_queue()")
     shutdown = src[src.index("async def shutdown_event"):]
     assert "stop_queue_for_shutdown(" in shutdown[:shutdown.index("@app.")]
+
+
+# ------------------------------------------------------------------ live_instances guards (review findings 3, 4)
+
+
+def test_live_instances_refuses_a_file_that_is_not_sqlite_before_copying_it(client, tmp_path, monkeypatch):
+    p = tmp_path / "notes.sqlite"
+    p.write_bytes(b"this is not a database, just text that is long enough\n" * 4)
+    monkeypatch.setattr(M, "_live_snapshot", lambda *a, **k: pytest.fail("copied a file that is not SQLite"))
+    r = client.get("/api/multi-expert/live-instances", params={"db": str(p)})
+    assert r.status_code == 400 and "not a SQLite database file" in r.json()["detail"]
+    empty = tmp_path / "empty.sqlite"
+    empty.write_bytes(b"")
+    r = client.get("/api/multi-expert/live-instances", params={"db": str(empty)})
+    assert r.status_code == 400 and "not a SQLite database file" in r.json()["detail"]
+
+
+def test_live_instances_refuses_a_db_larger_than_the_cap_naming_its_size(client, tmp_path, monkeypatch):
+    db = _live_db(tmp_path)
+    size = db.stat().st_size
+    monkeypatch.setattr(R, "LIVE_DB_MAX_BYTES", size - 1)
+    monkeypatch.setattr(M, "_live_snapshot", lambda *a, **k: pytest.fail("copied a DB over the cap"))
+    r = client.get("/api/multi-expert/live-instances", params={"db": str(db)})
+    assert r.status_code == 400
+    detail = r.json()["detail"]
+    assert f"{size:,} bytes" in detail and "LIVE_DB_MAX_BYTES" in detail
+
+
+def test_the_live_db_cap_admits_the_prod_trade_db():
+    assert R.LIVE_DB_MAX_BYTES == 4 * 1024 ** 3 and R.LIVE_DB_MAX_BYTES > 457 * 1024 ** 2
+
+
+def _corrupt_live_db(tmp_path):
+    """The fixture trade DB with a NULL share (an older schema let it be NULL) on instance 5 and a
+    non-numeric priority on instance 6; instance 7 is clean."""
+    import sqlite3
+    db = _live_db(tmp_path)
+    c = sqlite3.connect(db)
+    ddl = c.execute("SELECT sql FROM sqlite_master WHERE name='expertinstance'").fetchone()[0]
+    assert "virtual_equity_pct FLOAT NOT NULL" in ddl
+    c.execute("ALTER TABLE expertinstance RENAME TO ei_old")
+    c.execute(ddl.replace("virtual_equity_pct FLOAT NOT NULL", "virtual_equity_pct FLOAT"))
+    c.execute("INSERT INTO expertinstance SELECT * FROM ei_old")
+    c.execute("DROP TABLE ei_old")
+    c.execute("UPDATE expertinstance SET virtual_equity_pct = NULL WHERE id = 5")
+    c.execute("UPDATE expertinstance SET priority = 'high' WHERE id = 6")
+    c.execute("INSERT INTO expertinstance (id, account_id, expert, enabled, priority, virtual_equity_pct) "
+              "VALUES (7, 1, 'FMPRating', 1, 3, 25.0)")
+    c.commit()
+    c.close()
+    return db
+
+
+def test_live_instances_lists_an_instance_with_an_unreadable_share_or_priority_as_not_backtestable(client, tmp_path):
+    r = client.get("/api/multi-expert/live-instances", params={"db": str(_corrupt_live_db(tmp_path))})
+    assert r.status_code == 200, r.text
+    by_id = {i["id"]: i for i in r.json()["instances"]}
+    assert set(by_id) == {5, 6, 7}
+    a, b, c = by_id[5], by_id[6], by_id[7]
+    assert a["backtestable"] is False and a["virtualEquityPct"] is None and a["priority"] == 4
+    assert "instance 5" in a["refusal"] and "virtual_equity_pct" in a["refusal"] and "None" in a["refusal"]
+    assert b["backtestable"] is False and b["priority"] is None and b["virtualEquityPct"] == 80.0
+    assert "instance 6" in b["refusal"] and "priority" in b["refusal"] and "'high'" in b["refusal"]
+    assert c["backtestable"] is True and c["refusal"] is None and (c["virtualEquityPct"], c["priority"]) == (25.0, 3)
