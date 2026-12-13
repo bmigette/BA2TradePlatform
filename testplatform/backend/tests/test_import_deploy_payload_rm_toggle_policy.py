@@ -40,6 +40,20 @@ def tool(tmp_path):
             os.path.join(_TOOLS_DIR, "import_deploy_payload.py"))
         m = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(m)
+        # The tool's _expert_class imports the LIVE registry (ba2_trade_platform.modules.experts), whose
+        # import pulls TradingAgents -> langgraph: not installed in the test venv nor in CI. For every expert
+        # but TradingAgents the live registry returns the ba2_experts class itself (it delegates), so resolve
+        # through ba2_experts; these tests are about the payload -> settings mapping, not the registry.
+        # Same stand-in as test_gene_to_artefact_audit.py's deploy hop.
+        import ba2_experts
+
+        def _package_expert_class(name):
+            cls = ba2_experts.get_expert_class(name)
+            if cls is None:
+                raise SystemExit(f"expert {name!r} not found in the ba2_experts registry (test stand-in)")
+            return cls
+
+        m._expert_class = _package_expert_class
         SQLModel.metadata.create_all(ba2db.get_engine())
         yield m
     finally:
