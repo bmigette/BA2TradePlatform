@@ -274,13 +274,15 @@ def test_the_dte_gene_moves_the_call_arms_selection_window():
     assert (action["option_dte_min"], action["option_dte_max"]) == (420, 540)
 
 
-# ---- per-ticket premium sizing 0.5-2.0% of sleeve -------------------------------------------
-def test_the_sizing_band_is_the_design_half_to_two_percent():
+# ---- per-ticket premium sizing 0.5-5.0% of sleeve -------------------------------------------
+def test_the_sizing_band_is_the_design_half_to_five_percent():
+    """Design §2 said 0.5-2.0% step 0.25; amendment §9 (10136037, operator decision 2026-09-20) raised the
+    ceiling to 5.0% step 0.5: a 2% ticket on the grid's $20k account cannot buy a 180-540 DTE premium."""
     m = _launcher()
     genes = _space(m)
     for member, prefix in (("O_CONVEXC", "o_convexc"), ("O_CONVEXP", "o_convexp")):
         spec = genes[f"entry:{prefix}-entry:a0:option_sizing"]
-        assert (spec["min"], spec["max"], spec["step"]) == (0.5, 2.0, 0.25), member
+        assert (spec["min"], spec["max"], spec["step"]) == (0.5, 5.0, 0.5), member
 
 
 def test_the_sizing_gene_reaches_the_action():
