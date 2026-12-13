@@ -58,7 +58,9 @@ def _snapshot(launcher, kind):
 def _identity(driver, strat):
     a = driver.resolve_args(driver.build_parser(), _GRID_ARGV)
     cmd = driver.build_cmd(a, _DRIVER, "", "DeterministicScorer", strat, "AAPL", "legacy")
-    tokens = cmd[cmd.index("optimize") + 1:]
+    # discovery_name drops the legacy implicit --estimates-source fmp / --option-history-source thetadata
+    # (added after this baseline, e9b34dfb / 3685731e) so every older job keeps its name; so does this pin.
+    tokens = driver._drop_legacy_implicit(cmd[cmd.index("optimize") + 1:])
     fixed = driver.option_fixed_settings(_LAUNCHER, "DeterministicScorer", strat)
     return _sha({"tokens": tokens, "fixed": fixed})
 
