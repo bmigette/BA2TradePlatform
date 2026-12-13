@@ -151,6 +151,8 @@ SITES = {
      "from app.services.backtest.price_source import evict_memo_if_working_set_changed"): "engine wiring (memo eviction)",
     (f"{ENG}/daily_engine.py", "source-import", "from app.services.backtest.price_source import BacktestCacheMiss"):
         "engine imports an exception type (5 sites)",
+    (f"{ENG}/daily_engine.py", "source-import", "from app.services.backtest.price_source import _worker_log"):
+        "imports the worker's durable LOG writer (first refused entry of a run), not a price",
     (f"{ENG}/daily_engine.py", "price_at_date", "return super().price_at_date(symbol, as_of)"):
         "_BacktestProviderBundle: the daily-clock historical close (identical to the live bundle); intraday goes to the account",
     (f"{ENG}/market_condition_bt.py", "source-import", "from app.services.backtest.price_source import _is_intraday"):
@@ -158,6 +160,8 @@ SITES = {
     (f"{ENG}/intraday_basis_preflight.py", "source-import", "from app.services.backtest.price_source import _is_intraday"):
         "imports the interval classifier (is the run intraday?), not a price",
     (f"{ENG}/seam_wiring.py", "source-import", "from app.services.backtest.price_source import _is_intraday"):
+        "imports the interval classifier (is the run intraday?), not a price",
+    (f"{ENG}/multi_expert.py", "source-import", "from app.services.backtest.price_source import _is_intraday"):
         "imports the interval classifier (is the run intraday?), not a price",
     (f"{ENG}/parity_harness.py", "source-import", "from app.services.backtest.price_source import AsOfPriceSource"):
         "the parity harness builds a price source fixture",
@@ -190,7 +194,9 @@ SITES[("packages/experts/ba2_experts/PullbackReversion.py", "last-element", "spy
 # clock the provider clamps it to finished sessions by default. Counted per file so a NEW read is a review event.
 OHLCV_SITES = {   # (file, first line of the call) -> (count, reason): a new read in an old file is a review event
     ("ba2_trade_platform/modules/experts/TradingAgentsUI.py", "price_data = provider.get_ohlcv_data("): (1, "UI chart history (live)"),
-    ("packages/common/ba2_common/core/TradeConditions.py", "df = _history_ohlcv_provider(self.account).get_ohlcv_data("): (5, "recent high/low, relative volume, realised vol, pullback RSI/SMA200 closes: history of FINISHED sessions (clamped)"),
+    ("packages/common/ba2_common/core/TradeConditions.py", "df = _history_ohlcv_provider(self.account).get_ohlcv_data("): (3, "recent high/low, relative volume, realised vol, pullback RSI/SMA200 closes: history of FINISHED sessions (clamped)"),
+    ("packages/common/ba2_common/core/TradeConditions.py", 'df = provider.get_ohlcv_data(self.instrument_name, interval="1d", end_date=end_date,'): (1, "_finished_measure: the clamped daily frame of FINISHED sessions behind the memoised measures (two of the reads above moved here); the price part of a condition never goes through it"),
+    ("packages/experts/ba2_experts/MLForecast.py", "frame = provider.get_ohlcv_data(symbol, start_date=start, end_date=as_of, lookback_days=ATR_LOOKBACK_DAYS,"): (1, "ATR14 history of completed daily bars (clamped)"),
     ("packages/common/ba2_common/core/backtest_context.py", 'df = prov.get_ohlcv_data(symbol, end_date=as_of, lookback_days=7, interval="1d")'): (1, "the bundle's historical close (see above)"),
     ("packages/common/ba2_common/core/interfaces/MarketDataProviderInterface.py", "df = self.get_ohlcv_data("): (1, "the provider's own implementation"),
     ("packages/experts/ba2_experts/ETFTrend.py", 'histories = {s: provider.get_ohlcv_data(s, end_date=as_of, lookback_days=calendar_days, interval="1d")'): (1, "signal history (completed closes)"),

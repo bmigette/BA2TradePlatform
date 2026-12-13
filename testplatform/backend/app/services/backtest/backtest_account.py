@@ -3120,7 +3120,9 @@ class BacktestAccount(AccountInterface, OptionsAccountInterface):
             if (o.side != OrderDirection.BUY or o.depends_on_order
                     or getattr(o, "asset_class", None) == AssetClass.OPTION):
                 continue
-            remaining = float(o.quantity or 0.0) - float(o.filled_qty or 0.0)
+            # a working order with no fill reported yet has filled nothing; its quantity must be known
+            filled = must_measure(o.filled_qty, f"working BUY order {o.id} filled_qty") if o.filled_qty is not None else 0.0
+            remaining = must_measure(o.quantity, f"working BUY order {o.id} quantity") - filled
             if remaining <= 0:
                 continue
             px = o.limit_price or self.get_instrument_current_price(o.symbol)

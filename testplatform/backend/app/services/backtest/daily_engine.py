@@ -2542,6 +2542,7 @@ class DailyBacktestEngine:
         wanted) or ``entry_refused`` (nothing, where its own room would have funded it). A candidate its own room
         would not fund either is the member's own rules, never a conflict. The second sizing is on fresh transient
         candidates and changes nothing; it runs only while a clamp is in force."""
+        from ba2_common.core.failure_modes import must_measure
         from ba2_common.core.instance_resolver import get_instance_resolver
         from ba2_common.core.TradeRiskManagement import TradeRiskManagement
         expert = get_instance_resolver().get_expert_instance(expert_id)    # the object the RM sized with
@@ -2551,8 +2552,10 @@ class DailyBacktestEngine:
         rm = TradeRiskManagement(indicator_provider=self._indicator_provider, as_of=as_of)
         fresh = [(self._entry_candidate(ev, rec), rec) for _c, ev, _sym, rec in candidates]
         with _own_room(expert):
-            wanted = {c.symbol: float(c.quantity or 0.0) for c in rm.size_candidate_orders(expert_id, fresh)}
-        got = {c.symbol: float(c.quantity or 0.0) for c in funded}
+            # the RM returns FUNDED candidates only, each with its quantity set (size_candidate_orders)
+            wanted = {c.symbol: must_measure(c.quantity, f"own-room sized {c.symbol} quantity")
+                      for c in rm.size_candidate_orders(expert_id, fresh)}
+        got = {c.symbol: must_measure(c.quantity, f"funded {c.symbol} quantity") for c in funded}
         for _c, _ev, sym, _rec in candidates:
             want, have = wanted.get(sym, 0.0), got.get(sym, 0.0)
             if have < want - 1e-9:
