@@ -45,7 +45,7 @@ def test_the_header_states_the_slot_policy_the_prewarm_and_the_pop_pilot():
     assert 'PARALLEL="${PARALLEL:-24}"' in text
     assert "smaps_rollup" in text
     assert "build_shared_arrays.py" in text
-    assert "0 built / 98 opened" in text
+    assert "0 built / 97 opened" in text  # 97 since SPCX left the universe (f2386a76)
     assert "POP=140" in text and "pilot" in text
 
 
