@@ -2865,9 +2865,13 @@ def train_classification_optimization(
                     target_column=target_column,
                     feature_columns=feature_columns,
                     seq_len=current_seq_len,
-                    prediction_horizon=0,  # Target already pre-shifted
+                    # Target already pre-shifted, so 0 -- except multistep, whose labels are the NEXT
+                    # prediction_horizon targets (prepare_split refuses multistep with a horizon < 1).
+                    # Those labels reach prediction_horizon rows further, so the split boundaries purge
+                    # that many more rows.
+                    prediction_horizon=(prediction_horizon if mode == 'multistep' else 0),
                     prediction_mode=mode,
-                    label_horizon=label_horizon,  # purge the boundary rows the pre-shift leaks
+                    label_horizon=label_horizon + (prediction_horizon if mode == 'multistep' else 0),
                     common_dates=common_dates,
                     drop_unlabelled_windows=sparse_target   # only a sparse target (quintile / beats) loses windows
                 )
@@ -2894,7 +2898,7 @@ def train_classification_optimization(
                     f"features={len(valid_feature_columns)}"
                 )
             except Exception as e:
-                logger.error(f"Failed to prepare {mode} data (seq_len={current_seq_len}): {e}")
+                logger.error(f"Failed to prepare {mode} data (seq_len={current_seq_len}): {e}", exc_info=True)
                 continue
 
     if not data_by_mode_and_seqlen:
