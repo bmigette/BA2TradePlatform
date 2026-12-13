@@ -282,12 +282,17 @@ def _write_alpaca(root, sym, df):
     return p
 
 
-def _write_build_manifest(root, events, certify=True, run_id="test-build"):
-    """``events``: {symbol: [[iso date, factor], ...]} -- the splits the Alpaca build APPLIED."""
+def _write_build_manifest(root, events, certify=True, run_id="test-build", store_asof="2024-06-28"):
+    """``events``: {symbol: [[iso date, factor], ...]} -- the splits the Alpaca build APPLIED.
+
+    ``store_asof``: the date the build ran to; ``build.py`` writes it and the market-conditions source requires it
+    since 5f1539e0 (a series ending before it is a delisting). Default = the universe frames' last session, the
+    window end, so no series here reads as a delisting."""
     meta = Path(root) / ALPACA_DIR / "_meta"
     meta.mkdir(parents=True, exist_ok=True)
     (meta / "build_manifest.json").write_text(json.dumps(
-        {"split_table": {"run_id": run_id}, "built_at": "2026-10-21T10:00:00+00:00", "subset": False, "symbols": {s: {"events": {"splits": ev, "spinoffs": []}} for s, ev in events.items()}}),
+        {"split_table": {"run_id": run_id}, "built_at": "2026-10-21T10:00:00+00:00", "store_asof": store_asof,
+         "subset": False, "symbols": {s: {"events": {"splits": ev, "spinoffs": []}} for s, ev in events.items()}}),
         encoding="utf-8")
     (meta / "suspensions.json").write_text(json.dumps(          # the build writes it next to the manifest; the certificate hashes it
         {"build": f"{run_id} built 2026-10-21T10:00:00+00:00", "rule": {}, "symbols": {}, "undecided": {}}), encoding="utf-8")
