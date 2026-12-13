@@ -402,12 +402,19 @@ class TestDeploy:
 
 
 class TestFixLiveSchedulesRefusesSplitRows:
-    def test_split_row_refused_loudly_and_single_gene_row_passes(self):
+    def test_split_row_refused_loudly_and_single_gene_row_passes(self, monkeypatch):
+        # Importing the tool PREPENDS its repo root ($BA2_REPO, default: the MAIN checkout) and that
+        # root's packages/experts to sys.path. Left in place, every later test in the session resolved
+        # `tests` / not-yet-imported modules there: a spawned worker could no longer unpickle
+        # tests.test_local_pool_stall_recovery._sleep_task (BrokenProcessPool). Point the tool at this
+        # checkout and put sys.path back exactly as it was.
+        monkeypatch.setenv("BA2_REPO", os.path.dirname(_TOOLS))
+        saved_path = list(sys.path)
         sys.path.insert(0, _TOOLS)
         try:
             import fix_live_schedules as f
         finally:
-            sys.path.remove(_TOOLS)
+            sys.path[:] = saved_path
         with pytest.raises(ValueError, match="import_deploy_payload"):
             f.refuse_split_time_row(_flat("09:45", "15:30"), 7)
         f.refuse_split_time_row({SCHEDULE_TIME_GENE: "12:00", "schedule:monday": 1}, 7)
