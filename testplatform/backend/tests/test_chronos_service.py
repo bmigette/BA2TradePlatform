@@ -241,6 +241,8 @@ class TestRunChronosInferenceWithMock:
             )
 
         mock_pipeline.predict = mock_predict
+        # Chronos-2's 21 quantile levels; run_chronos_inference reads the median at level 0.5
+        mock_pipeline.quantiles = [0.01, 0.05] + [round(0.1 + 0.05 * i, 2) for i in range(17)] + [0.95, 0.99]
         return mock_pipeline
 
     @patch('app.services.chronos_service.get_pipeline')
