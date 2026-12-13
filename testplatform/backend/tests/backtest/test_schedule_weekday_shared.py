@@ -230,16 +230,27 @@ def test_the_ui_loader_does_not_raise_on_an_invalid_value_and_shows_defaults():
 
 def test_the_ui_saves_real_booleans():
     """``_get_schedule_config`` / the enter-market and open-positions collectors write ``checkbox.value``
-    (a bool) for every day: pin the construction so a future change cannot save strings."""
-    import inspect
-    pytest.importorskip("nicegui", reason=_LIVE_ONLY)
-    from ba2_trade_platform.ui.pages.settings import ExpertSettingsTab
+    (a bool) for every day: pin the construction so a future change cannot save strings.
+
+    A source-text check, so it reads the settings page's SOURCE (ast) instead of importing it: the import
+    pulls the whole live app (nicegui, and TradingAgents -> langgraph via core.utils), which the
+    packages/* test venv and CI do not install. The check itself runs everywhere."""
+    import ast
+    import pathlib
+
+    path = pathlib.Path(__file__).resolve().parents[4] / "ba2_trade_platform" / "ui" / "pages" / "settings.py"
+    source = path.read_text(encoding="utf-8")
+    tab = next(node for node in ast.walk(ast.parse(source))
+               if isinstance(node, ast.ClassDef) and node.name == "ExpertSettingsTab")
+    methods = {node.name: ast.get_source_segment(source, node) for node in tab.body
+               if isinstance(node, ast.FunctionDef)}
+    checked = 0
     for name in ("_get_schedule_config", "_get_enter_market_schedule_config", "_get_open_positions_schedule_config"):
-        fn = getattr(ExpertSettingsTab, name, None)
-        if fn is None:
+        if name not in methods:
             continue
-        source = inspect.getsource(fn)
-        assert "= checkbox.value" in source and "str(checkbox" not in source
+        assert "= checkbox.value" in methods[name] and "str(checkbox" not in methods[name], name
+        checked += 1
+    assert checked, f"no schedule collector found on ExpertSettingsTab in {path}"
 
 
 def test_the_old_coercion_pin_is_gone():
