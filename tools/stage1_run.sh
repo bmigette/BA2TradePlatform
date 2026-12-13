@@ -334,6 +334,8 @@ fi
 # across the setting). Backtest-only: live fills small orders whatever the day's volume.
 # STAGE1_START/END allow explicit shorter pilots (a 2023 start prints LIMITED WINDOW and gets
 # its own discovery identity). A dry-run (pass --dry-run) prints every resolved command.
+# --estimates-source fmp: run_options_matrix refuses a launch without it since e9b34dfb; stage 1
+# always ran on FMP estimates, and discovery_name drops this legacy flag, so names are unchanged.
 exec /opt/ba2worker/ba2-venvs/test/bin/python tools/run_options_matrix.py \
   --profile discovery \
   --launcher /home/debian/ba2-grid/repo/testplatform/ba2test_launcher.py \
@@ -344,6 +346,7 @@ exec /opt/ba2worker/ba2-venvs/test/bin/python tools/run_options_matrix.py \
   --screener-gate-store "$SCREENER_STORE" --max-stock-price 0 \
   --name-suffix="$STAGE1_SUFFIX" \
   --option-size-within-fill-volume \
+  --estimates-source fmp \
   ${FITNESS_ARGS[@]+"${FITNESS_ARGS[@]}"} \
   ${ROBUST_ARGS[@]+"${ROBUST_ARGS[@]}"} \
   ${MC_ARGS[@]+"${MC_ARGS[@]}"} \
