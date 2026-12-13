@@ -93,6 +93,10 @@ def create_run(req: RunRequest, db: Session = Depends(get_db)):
 
 @router.get("/runs")
 def list_runs(db: Session = Depends(get_db)):
+    # A run whose child died hard is settled first (failed with the task's error), so the list never
+    # shows "running" for a run nothing runs.
+    R.reconcile_active()
+    db.rollback()       # a read transaction opened before the reconcile must not hide its writes
     cols = [getattr(MultiExpertRun, c) for c in _LIGHT]
     rows = db.query(*cols).order_by(MultiExpertRun.id.desc()).all()
     return {"runs": [_light(dict(zip(_LIGHT, r))) for r in rows]}
@@ -100,7 +104,11 @@ def list_runs(db: Session = Depends(get_db)):
 
 @router.get("/runs/{run_id}")
 def get_run(run_id: int, db: Session = Depends(get_db)):
-    return _detail(_row(db, run_id))
+    row = _row(db, run_id)
+    if R.reconcile_run(row.id, row.status, row.task_id):
+        db.rollback()   # re-read the settled row in a fresh transaction
+        row = _row(db, run_id)
+    return _detail(row)
 
 
 @router.post("/runs/{run_id}/cancel")

@@ -272,19 +272,27 @@ def test_delete_refuses_an_active_run_and_removes_a_finished_one(client, db):
     assert client.delete(f"/api/multi-expert/runs/{d['id']}").status_code == 404
 
 
-def test_a_run_whose_task_died_is_shown_interrupted_and_recovered_on_start(client, db):
-    d = _create(client, "me-interrupted")
+def _stopped_by_restart(client, db, name):
+    d = _create(client, name)
     t = _task(db, d["taskId"])
     t.status = "stopped"                 # what recover_stuck_tasks writes after a restart
     db.commit()
     row = _row(db, d["id"])
     row.status = "running"
     db.commit()
-    g = client.get(f"/api/multi-expert/runs/{d['id']}").json()
-    assert g["interrupted"] is True and g["taskStatus"] == "stopped" and g["canCancel"] is True
+    return d
+
+
+def test_a_run_whose_task_died_is_recovered_on_start_and_settled_on_read(client, db):
+    d = _stopped_by_restart(client, db, "me-interrupted")
     assert R.recover_interrupted(db) >= 1
     row = _row(db, d["id"])
     assert row.status == "failed" and row.error.startswith("interrupted: the server stopped while the run was running")
+    # the same truth on read, without a restart
+    r = _stopped_by_restart(client, db, "me-interrupted-read")
+    g = client.get(f"/api/multi-expert/runs/{r['id']}").json()
+    assert g["status"] == "failed" and g["taskStatus"] == "stopped" and g["canCancel"] is False
+    assert g["error"].startswith("interrupted: the server stopped while the run was running")
     # a still-queued run keeps waiting
     q = _create(client, "me-still-queued")
     R.recover_interrupted(db)
@@ -450,3 +458,65 @@ def test_a_run_executes_in_a_child_process_through_the_real_queue(client, db, tm
     assert row.error.startswith("REFUSED: ") and "no such trade DB file" in row.error
     assert _task(db, d["taskId"]).status == "failed"
     assert not missing.exists()
+
+
+# ------------------------------------------------------------------ a hard-crashed child (review finding 1)
+
+
+def _crashed(client, db, name, task_status="failed",
+             task_error="Worker process crashed (exit code 3221225477) (output discarded; see the task log)"):
+    """A run whose child died without reaching mark_failed_if_active: the queue's non-zero-exit branch
+    wrote the TASK row only (what an OOM-kill / taskkill / segfault leaves)."""
+    d = _create(client, name)
+    t = _task(db, d["taskId"])
+    t.status, t.error_message = task_status, task_error
+    db.commit()
+    row = _row(db, d["id"])
+    row.status = "running"
+    db.commit()
+    return d
+
+
+def test_the_list_settles_a_run_whose_child_crashed_as_failed_with_the_task_error(client, db):
+    d = _crashed(client, db, "me-crashed-list")
+    item = next(x for x in client.get("/api/multi-expert/runs").json()["runs"] if x["id"] == d["id"])
+    assert item["status"] == "failed"
+    assert "exit code 3221225477" in item["errorSummary"]
+    row = _row(db, d["id"])
+    assert row.status == "failed" and row.finished_at is not None
+    assert "Worker process crashed (exit code 3221225477)" in row.error
+
+
+def test_the_detail_settles_a_run_whose_child_crashed_as_failed(client, db):
+    d = _crashed(client, db, "me-crashed-detail")
+    g = client.get(f"/api/multi-expert/runs/{d['id']}").json()
+    assert g["status"] == "failed" and "exit code 3221225477" in g["error"]
+    assert g["canCancel"] is False and g["canDelete"] is True and g["interrupted"] is False
+
+
+def test_a_run_whose_task_was_cancelled_settles_as_cancelled_not_failed(client, db):
+    d = _crashed(client, db, "me-crashed-cancelled", task_status="cancelled", task_error=None)
+    g = client.get(f"/api/multi-expert/runs/{d['id']}").json()
+    assert g["status"] == "cancelled" and g["error"] is None
+
+
+def test_settling_never_overwrites_a_finished_row(client, db):
+    d = _crashed(client, db, "me-crashed-finished")
+    row = _row(db, d["id"])
+    row.status, row.error = "completed", None
+    db.commit()
+    assert R.reconcile_run(d["id"], "running", d["taskId"]) is False
+    assert client.get(f"/api/multi-expert/runs/{d['id']}").json()["status"] == "completed"
+    assert _row(db, d["id"]).error is None
+
+
+def test_a_run_whose_task_still_runs_is_left_alone(client, db):
+    d = _create(client, "me-alive")
+    _claim(db, d["taskId"])
+    row = _row(db, d["id"])
+    row.status = "running"
+    db.commit()
+    assert client.get(f"/api/multi-expert/runs/{d['id']}").json()["status"] == "running"
+    item = next(x for x in client.get("/api/multi-expert/runs").json()["runs"] if x["id"] == d["id"])
+    assert item["status"] == "running"
+    client.post(f"/api/multi-expert/runs/{d['id']}/cancel")

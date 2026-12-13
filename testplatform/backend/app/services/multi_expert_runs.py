@@ -23,7 +23,7 @@ import logging
 import os
 import traceback
 from datetime import datetime
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from app.services.backtest import multi_expert as M
 from app.services.backtest.multi_expert import MultiExpertRefused
@@ -87,18 +87,25 @@ def create_run(db, name: Any, spec: Any):
 # --------------------------------------------------------------------------------- task state
 
 
-def task_state(task_id: Optional[str]) -> Optional[str]:
-    """The task-queue status of ``task_id`` (None: no task, or its row is gone)."""
+def task_info(task_id: Optional[str]) -> Optional[Tuple[str, Optional[str]]]:
+    """The task-queue ``(status, error_message)`` of ``task_id`` (None: no task, or its row is gone)."""
     if not task_id:
         return None
     from app.models.database import SessionLocal
     from app.models.task_queue import TaskQueue
     s = SessionLocal()
     try:
-        r = s.query(TaskQueue.status).filter(TaskQueue.task_id == task_id).first()
-        return r[0] if r else None
+        r = (s.query(TaskQueue.status, TaskQueue.error_message)
+             .filter(TaskQueue.task_id == task_id).first())
+        return (r[0], r[1]) if r else None
     finally:
         s.close()
+
+
+def task_state(task_id: Optional[str]) -> Optional[str]:
+    """The task-queue status of ``task_id`` (None: no task, or its row is gone)."""
+    info = task_info(task_id)
+    return info[0] if info else None
 
 
 #: Task states in which the queue (or its child process) still owns the run.
@@ -126,6 +133,61 @@ def _transition(run_id: int, from_states, **values) -> bool:
         return n == 1
     finally:
         s.close()
+
+
+def _settled(run_status: str, task: Optional[Tuple[str, Optional[str]]]) -> Tuple[str, Optional[str]]:
+    """What an active run becomes once its task no longer runs: ``(status, error)``. A cancelled task
+    cancels the run; anything else fails it with the reason, the task's own error text included."""
+    if task is None:
+        return "failed", f"interrupted: the run was {run_status} but its task is gone; launch it again"
+    status, err = task
+    if status == "cancelled":
+        return "cancelled", None
+    if status == "stopped":
+        return "failed", (f"interrupted: the server stopped while the run was {run_status} (its task is "
+                          f"stopped); launch it again")
+    if status == "failed":
+        return "failed", (f"the run's worker process ended without finishing the run; its task failed: "
+                          f"{err or 'no error text stored on the task'}")
+    return "failed", (f"interrupted: the run was {run_status} but its task is {status} without having "
+                      f"finished it; launch it again")
+
+
+def reconcile_run(run_id: int, run_status: str, task_id: Optional[str]) -> bool:
+    """Make an active run truthful when its task no longer runs: a child that died hard (OOM-kill,
+    taskkill, segfault) never reaches ``mark_failed_if_active``, the queue only fails the TASK row.
+    The run becomes ``failed`` with the task's error text (``cancelled`` for a cancelled task) through
+    the conditional single UPDATE, so a row that completed / was cancelled meanwhile is never
+    overwritten. Called on every read (list, detail) and at startup. True when the row changed."""
+    from app.models.multi_expert_run import MULTI_EXPERT_ACTIVE
+    if run_status not in MULTI_EXPERT_ACTIVE:
+        return False
+    task = task_info(task_id)
+    if task is not None and task[0] in _TASK_LIVE:
+        return False
+    status, error = _settled(run_status, task)
+    values: Dict[str, Any] = {"status": status, "finished_at": datetime.now()}
+    if status == "failed":
+        values["error"] = error
+    changed = _transition(run_id, MULTI_EXPERT_ACTIVE, **values)
+    if changed:
+        logger.warning(f"multi-expert run {run_id} was {run_status} but its task is "
+                       f"{task[0] if task else 'gone'}: marked {status}"
+                       + (f" ({error.splitlines()[0]})" if error else ""))
+    return changed
+
+
+def reconcile_active() -> int:
+    """``reconcile_run`` on every pending/running run. Returns how many rows changed."""
+    from app.models.database import SessionLocal
+    from app.models.multi_expert_run import MULTI_EXPERT_ACTIVE, MultiExpertRun
+    s = SessionLocal()
+    try:
+        rows = (s.query(MultiExpertRun.id, MultiExpertRun.status, MultiExpertRun.task_id)
+                .filter(MultiExpertRun.status.in_(list(MULTI_EXPERT_ACTIVE))).all())
+    finally:
+        s.close()
+    return sum(1 for run_id, status, task_id in rows if reconcile_run(run_id, status, task_id))
 
 
 def mark_failed_if_active(run_id: int, error: str) -> bool:
@@ -235,21 +297,10 @@ def delete_run(db, row) -> None:
 
 def recover_interrupted(db) -> int:
     """Startup: a pending/running run whose task no longer runs (the server stopped under it) is
-    marked failed with that reason. A run whose task is still queued keeps waiting."""
-    from app.models.multi_expert_run import MULTI_EXPERT_ACTIVE, MultiExpertRun
-    n = 0
-    for row in db.query(MultiExpertRun).filter(MultiExpertRun.status.in_(list(MULTI_EXPERT_ACTIVE))).all():
-        task = task_state(row.task_id)
-        if not is_interrupted(row, task):
-            continue
-        row.error = (f"interrupted: the server stopped while the run was {row.status} (its task is "
-                     f"{task or 'gone'}); launch it again")
-        row.status = "failed"
-        row.finished_at = datetime.now()
-        n += 1
-    if n:
-        db.commit()
-    return n
+    marked failed with that reason (``reconcile_run``). A run whose task is still queued keeps
+    waiting. ``db`` only ends its own read transaction first, so the reconcile's writes are seen."""
+    db.rollback()
+    return reconcile_active()
 
 
 # --------------------------------------------------------------------------------- live trade DBs
