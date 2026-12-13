@@ -104,7 +104,7 @@ __all__ = [
     "overrides_version_for",
 ]
 
-OVERRIDES_VERSION = "2026-12-13.1"
+OVERRIDES_VERSION = "2026-12-13.2"
 
 #: An anchor close may differ from the recorded one by at most this fraction (0.1%).
 ANCHOR_TOLERANCE = 0.001
@@ -210,9 +210,16 @@ BASIS_OVERRIDES: Tuple[BasisOverride, ...] = (
         "before (p10-p90 1.0875-1.1028, the low tail being ex-dividend weeks) / 1.0024 over "
         "the 60 after = 1.0980."),
     BasisOverride(
+        "MMM", date(2024, 4, 1), 1.196, KIND_EXCLUDE_CALENDAR_EVENT, ((_A2020, 150.49),),
+        "The Solventum spin-off row 299/250 = 1.196, added to FMP's calendar after the next "
+        "entry was measured (seen 2026-12-13; the prices did not move: 2020-01-02 still 150.49). "
+        "Replaced by the next entry, so the factor stays the measured x1.1961 (re-measured "
+        "2026-12-13 on the same file: 1.1971 / 1.0009 = 1.1961)."),
+    BasisOverride(
         "MMM", date(2024, 4, 1), 1.1961, KIND_ADD_PRICE_ADJUSTMENT, ((_A2020, 150.49),),
-        "Solventum spin-off, ex 2024-04-01 (03-28 at 1.1968, 04-02 at 1.0024); in FMP prices, "
-        "not in the calendar. r 1.1971 (p10-p90 1.1961-1.1979) before / 1.0009 after = 1.1961."),
+        "Solventum spin-off, ex 2024-04-01 (03-28 at 1.1968, 04-02 at 1.0024); in FMP prices; "
+        "the calendar lacked it when measured (its later 1.196 row is excluded above). "
+        "r 1.1971 (p10-p90 1.1961-1.1979) before / 1.0009 after = 1.1961."),
     BasisOverride(
         "SKM", date(2021, 12, 27), 1.6594, KIND_ADD_PRICE_ADJUSTMENT,
         ((_A2020, 22.5), (date(2021, 12, 15), 26.9)),

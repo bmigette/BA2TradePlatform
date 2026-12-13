@@ -14,7 +14,9 @@ take their nominal ratio.
 
 Part 1 (files not re-fetched):
   TRP   South Bow spin-off, ex 2024-10-02: 1.1007 before / 1.0024 after = x1.098.
-  MMM   Solventum spin-off, ex 2024-04-01: 1.1971 before / 1.0009 after = x1.1961.
+  MMM   Solventum spin-off, ex 2024-04-01: 1.1971 before / 1.0009 after = x1.1961. FMP's
+        calendar later gained the row as 299/250 = 1.196 (seen 2026-12-13): replaced by the
+        measured x1.1961 (exclusion + add), so the factor did not change.
   SKM   the ADR left FMP's basis on 2021-11-30 (calendar 0.607, kept) and came back on
         2021-12-27 (chain re-struck): 1.6494 before / 0.9940 after = x1.6594 on 2021-12-27.
   MTCH  the 2020-07-01 row 1751/500 is IAC's separation ratio: 0.2848 x 3.502 = 0.9974 before.
@@ -74,7 +76,7 @@ def _a(*extra):
 _1 = _a()
 EXPECTED = {
     "TRP": [(date(2024, 10, 2), 1.098, ADD, _1)],
-    "MMM": [(date(2024, 4, 1), 1.1961, ADD, _1)],
+    "MMM": [(date(2024, 4, 1), 1.196, EXCL, _1), (date(2024, 4, 1), 1.1961, ADD, _1)],
     "SKM": [(date(2021, 12, 27), 1.6594, ADD, _a((date(2021, 12, 15), 26.9)))],
     "MTCH": [(date(2020, 7, 1), 3.502, EXCL, _1)],
     "AMC": [(date(2022, 8, 22), 2.0, EXCL, _1), (date(2023, 8, 14), 0.644487, ACK, _1),
@@ -126,7 +128,7 @@ def _cs(y, m, d, r):
 CALENDARS = {
     "TRP": ([_cs(1984, 2, 13, 2.0)], date(2011, 6, 22)),
     "MMM": ([_cs(1972, 6, 16, 2.0), _cs(1987, 6, 16, 2.0), _cs(1994, 4, 11, 2.0),
-             _cs(2003, 9, 30, 2.0)], date(2011, 6, 22)),
+             _cs(2003, 9, 30, 2.0), _cs(2024, 4, 1, 299 / 250)], date(2011, 6, 22)),
     "SKM": ([_cs(1996, 12, 27, 1.03), _cs(1997, 12, 29, 1.03), _cs(1998, 12, 29, 1.03),
              _cs(1999, 7, 13, 1.103), _cs(1999, 12, 29, 1.03), _cs(2021, 11, 30, 0.607)],
             date(2011, 6, 22)),
@@ -210,7 +212,9 @@ SWEEP = [
 #: AMC: hard-to-borrow through the APE period, parity runs 1.5-4% under the spot.
 TOLERANCE = {"AMC": 0.03}
 #: A sweep session the unfixed basis puts beyond 5% (the sessions an override exists for).
-OFF_WITHOUT = {("TRP", date(2020, 6, 1)), ("TRP", date(2024, 9, 3)), ("MMM", date(2022, 6, 1)),
+#: MMM is not here since its calendar gained the 2024-04-01 row: without the overrides it is
+#: refused outright (test_mmm_replaces_the_late_calendar_row_and_keeps_the_measured_factor).
+OFF_WITHOUT = {("TRP", date(2020, 6, 1)), ("TRP", date(2024, 9, 3)),
                ("SKM", date(2020, 7, 1)), ("SKM", date(2021, 12, 15)), ("MTCH", date(2020, 6, 1)),
                ("AMC", date(2022, 6, 1)), ("FCEL", date(2023, 6, 1)), ("GSK", date(2020, 6, 1)),
                ("QGEN", date(2020, 6, 1)), ("LBRDA", date(2021, 6, 1)), ("FTI", date(2020, 6, 1)),
@@ -307,6 +311,18 @@ def test_rtx_replaces_the_spin_row_with_what_the_utx_chain_carries():
     rtx = _resolve("RTX")
     assert rtx.factor(date(2020, 4, 2)) == pytest.approx(1.6963)
     assert rtx.factor(date(2020, 4, 3)) == 1.0
+
+
+def test_mmm_replaces_the_late_calendar_row_and_keeps_the_measured_factor():
+    """The 2024-04-01 299/250 row FMP added later is excluded; the factor stays exactly the
+    measured x1.1961 (MMM backtests from before the calendar change are reproduced)."""
+    mmm = _resolve("MMM")
+    assert mmm.factor(date(2024, 3, 28)) == 1.1961
+    assert mmm.factor(date(2024, 4, 1)) == 1.0
+    assert [(s.date, s.ratio) for s in mmm.splits] == [(date(2024, 4, 1), 1.1961)]
+    # Without the overrides the 1.196 row is "undetectable" (< 1.5, no full-fetch marker).
+    with pytest.raises(SplitBasisRefused, match="undetectable"):
+        _resolve("MMM", overrides=())
 
 
 def test_fti_and_phg_replace_the_vendor_ratio_on_its_own_date():
