@@ -76,10 +76,19 @@ def test_model():
 
 @pytest.fixture
 def test_dataset():
-    """Load the test dataset."""
+    """Load the test dataset, starting at the first ZigZag pivot.
+
+    The xception fixture predates 87b6c63a and still lists ``zigzag_`` among its features.
+    Since 87b6c63a, ffill_sparse_indicators no longer back-fills the first pivot into the
+    leading rows (that wrote a future value into the past), so rows before the first pivot stay
+    NaN and run_backtest refuses NaN inputs. Start where the feature exists.
+    """
     df = pd.read_csv(TEST_DATASET_PATH)
     df['Date'] = pd.to_datetime(df['Date'])
-    return df
+    first_pivot = df['zigzag_'].first_valid_index()
+    if first_pivot is None:
+        raise ValueError("fixture has no zigzag_ pivot at all")
+    return df.loc[first_pivot:].reset_index(drop=True)
 
 
 @pytest.fixture
