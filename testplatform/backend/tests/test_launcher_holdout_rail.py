@@ -1,4 +1,5 @@
-"""The option grid searches 2023-01-01 .. 2025-12-31; 2026 is the reserved holdout.
+"""The option grid searches 2020-01-01 .. 2025-12-31 (start 2023 until 5a9f43b1 moved it to the goal2020
+window on ThetaData); 2026 is the reserved holdout.
 
 Walk-forward validation on 2026 is a separate exercise and is worth nothing if the search has
 already seen the data. The grid driver's default END was ``2026-06-30`` -- six months INSIDE
@@ -40,8 +41,10 @@ def _default(flag):
 # ---------------------------------------------------------------------------
 # 1. The configured window
 # ---------------------------------------------------------------------------
-def test_the_grid_window_is_2023_through_2025():
-    assert _default("--start") == "2023-01-01"
+def test_the_grid_window_is_2020_through_2025():
+    # 5a9f43b1 (thetadata as a real store) moved the default start 2023 -> 2020, the goal2020 window:
+    # ThetaData (floor 2018-09-14) is the only options vendor reaching it, and is now the default store.
+    assert _default("--start") == "2020-01-01"
     assert _default("--end") == "2025-12-31"
 
 

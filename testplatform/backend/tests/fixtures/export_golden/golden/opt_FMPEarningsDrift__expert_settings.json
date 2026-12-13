@@ -16,12 +16,11 @@
    "allow_automated_trade_opening": true,
    "enable_buy": true,
    "allow_automated_trade_modification": true,
-   "enable_sell": false
+   "enable_sell": false,
+   "hold_assigned_stock": false
   }
  },
  "backtest_only": {
-  "hold_assigned_stock": false,
-  "hold_assigned_stock_tags": null,
   "entry_action": null
  },
  "execution": {

@@ -4,6 +4,12 @@ The fixture ``fixtures/spy_regime_golden_baseline.json`` was generated ONCE, on 
 (``python test_spy_regime_opt_in_golden.py --regen``). NEVER regenerate it in a later task: a failing
 test here means the SPY regime gate leaked into a job that did not ask for it.
 
+One deliberate re-baseline (2026-12-13), of the six ``rules_sha`` values ONLY: 987fea27 (owner decision
+2026-11-09, TEST 0187) removed ``option_min_one_contract`` from every option entry and widened the long-premium
+sizing band (``option_sizing_max`` 10 -> 15 on O_LC / O_STRD). The new shas were checked to equal the ORIGINAL
+baseline's rules with exactly those two edits applied; ``exit_rules_sha``, ``genes`` and ``identity`` are the
+original values.
+
 The job identity is the digest of the command tokens ``discovery_name`` hashes (everything after
 ``optimize``, with the job name blank) plus the launcher-fixed option settings. The launcher's absolute
 path and the store env vars are left out on purpose: the golden must hold in any checkout.
@@ -58,7 +64,9 @@ def _snapshot(launcher, kind):
 def _identity(driver, strat):
     a = driver.resolve_args(driver.build_parser(), _GRID_ARGV)
     cmd = driver.build_cmd(a, _DRIVER, "", "DeterministicScorer", strat, "AAPL", "legacy")
-    tokens = cmd[cmd.index("optimize") + 1:]
+    # discovery_name drops the legacy implicit --estimates-source fmp / --option-history-source thetadata
+    # (added after this baseline, e9b34dfb / 3685731e) so every older job keeps its name; so does this pin.
+    tokens = driver._drop_legacy_implicit(cmd[cmd.index("optimize") + 1:])
     fixed = driver.option_fixed_settings(_LAUNCHER, "DeterministicScorer", strat)
     return _sha({"tokens": tokens, "fixed": fixed})
 

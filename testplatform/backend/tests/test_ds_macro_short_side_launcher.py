@@ -335,6 +335,30 @@ def test_explicit_default_settings_helper():
     assert explicit_default_settings(_NoList, {}) == {}
 
 
+#: Runs the REAL importer's main() in a fresh process, with ONE substitution: its _expert_class resolves
+#: through ba2_experts instead of the live registry (ba2_trade_platform.modules.experts), whose import pulls
+#: TradingAgents -> langgraph, installed neither in the test venv nor in CI. For every expert but
+#: TradingAgents the live registry returns the ba2_experts class itself (it delegates), so the deploy is the same.
+_IMPORTER_RUNNER = """
+import importlib.util, sys
+tool_path, payload = sys.argv[1], sys.argv[2]
+spec = importlib.util.spec_from_file_location("import_deploy_payload", tool_path)
+m = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(m)
+import ba2_experts
+
+def _package_expert_class(name):
+    cls = ba2_experts.get_expert_class(name)
+    if cls is None:
+        raise SystemExit(f"expert {name!r} not found in the ba2_experts registry (test stand-in)")
+    return cls
+
+m._expert_class = _package_expert_class
+sys.argv = [tool_path, payload]
+sys.exit(m.main())
+"""
+
+
 def _import(tmp_path, db_file, target, expert_params):
     import subprocess
     worktree = os.path.normpath(os.path.join(os.path.dirname(__file__), "..", "..", ".."))
@@ -348,8 +372,8 @@ def _import(tmp_path, db_file, target, expert_params):
     pf.write_text(json.dumps(payload), encoding="utf-8")
     env = dict(os.environ, BA2_LIVE_DB=db_file, BA2_REPO=worktree, PYTHONPATH=os.pathsep.join(
         os.path.join(worktree, "packages", p) for p in ("common", "providers", "experts")))
-    proc = subprocess.run([sys.executable, os.path.join(worktree, "tools",
-                                                        "import_deploy_payload.py"), str(pf)],
+    proc = subprocess.run([sys.executable, "-c", _IMPORTER_RUNNER,
+                           os.path.join(worktree, "tools", "import_deploy_payload.py"), str(pf)],
                           env=env, capture_output=True, text=True, timeout=300,
                           cwd=str(tmp_path))
     assert proc.returncode == 0, proc.stdout + proc.stderr

@@ -244,7 +244,12 @@ def _jobs(monkeypatch):
     out = {}
     for name, expert, strat, mode in M.planned_jobs(args, "ba2-test", ["DeterministicScorer"],
                                                     args.strategies.split(","), uni):
-        out[name] = shlex.join(M.build_cmd(args, "ba2-test", name, expert, strat, uni, mode))
+        cmd = M.build_cmd(args, "ba2-test", name, expert, strat, uni, mode)
+        # e9b34dfb made every optimize command STATE its estimates source; "--estimates-source fmp" is
+        # the legacy implicit choice the baseline ran with (discovery_name drops it so names do not move).
+        # It must be there exactly once; the rest of the command must equal the baseline byte for byte.
+        assert cmd.count("--estimates-source") == 1 and cmd[cmd.index("--estimates-source") + 1] == "fmp", cmd
+        out[name] = shlex.join(M._drop_legacy_implicit(cmd))
     return out
 
 
