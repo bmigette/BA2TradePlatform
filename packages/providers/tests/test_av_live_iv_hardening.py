@@ -139,9 +139,14 @@ def test_the_default_http_timeout_is_short():
 
 
 # --------------------------------------------------------------------------- item 5: one summary per reason
-def test_refusals_are_summarised_once_per_reason_per_pass(world, pass_token, caplog, monkeypatch):
-    # ba2_common's logger does not propagate (propagate=False): let caplog see it here.
-    monkeypatch.setattr(logging.getLogger("ba2_common"), "propagate", True)
+def test_refusals_are_summarised_once_per_reason_per_pass(world, pass_token, caplog, monkeypatch, request):
+    # ba2_common's logger does not propagate (propagate=False). pytest >= 9.1 attaches caplog's handler to such
+    # loggers itself; older pytest does not. Attach it only when missing (flipping propagate on instead made
+    # pytest 9.1 capture every record twice: once on the logger, once on root).
+    _ba2_logger = logging.getLogger("ba2_common")
+    if caplog.handler not in _ba2_logger.handlers:
+        _ba2_logger.addHandler(caplog.handler)
+        request.addfinalizer(lambda: _ba2_logger.removeHandler(caplog.handler))
     root, _ = world
     live, _ = _live_reader(root, key=None)
     with caplog.at_level(logging.WARNING):
@@ -450,13 +455,18 @@ def test_a_row_from_a_stale_bar_file_is_recomputed_when_the_file_changes(world):
     assert dict(fresh) == dict(mapped.observe("AAA", SESSIONS[3]).by_field())
 
 
-def test_two_concurrent_passes_keep_their_own_refusals_and_summaries(world, monkeypatch, caplog):
+def test_two_concurrent_passes_keep_their_own_refusals_and_summaries(world, monkeypatch, caplog, request):
     """Item 8: an entry and an open-positions pass of one expert share the reader; neither wipes the
     other's refusal memo or flushes the other's summary."""
     from ba2_common.core import market_condition_live as live
 
-    # ba2_common's logger does not propagate (propagate=False): let caplog see it here.
-    monkeypatch.setattr(logging.getLogger("ba2_common"), "propagate", True)
+    # ba2_common's logger does not propagate (propagate=False). pytest >= 9.1 attaches caplog's handler to such
+    # loggers itself; older pytest does not. Attach it only when missing (flipping propagate on instead made
+    # pytest 9.1 capture every record twice: once on the logger, once on root).
+    _ba2_logger = logging.getLogger("ba2_common")
+    if caplog.handler not in _ba2_logger.handlers:
+        _ba2_logger.addHandler(caplog.handler)
+        request.addfinalizer(lambda: _ba2_logger.removeHandler(caplog.handler))
     root, _ = world
     budget = _Grant(ok=False)
     reader, _ = _live_reader(root, budget=budget)
