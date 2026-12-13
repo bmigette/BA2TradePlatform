@@ -96,9 +96,9 @@ export function memberFromLive(db: string, inst: MeLiveInstance): MeMemberForm {
     key: newMemberKey(),
     label: inst.alias?.trim() || `${inst.expertClass}-${inst.id}`,
     source: { live: { db, instance_id: inst.id } },
-    share: String(inst.virtualEquityPct),
+    share: inst.virtualEquityPct == null ? '' : String(inst.virtualEquityPct),
     reserve: String(inst.overallocMinResPct),
-    priority: String(inst.priority),
+    priority: inst.priority == null ? '' : String(inst.priority),
     summary: `${inst.expertClass} · live #${inst.id} · ${acct}${inst.enabled ? '' : ' · disabled live'}`,
   };
 }
@@ -254,6 +254,8 @@ export function buildSpec(f: MeForm): MeSpec {
 // ------------------------------------------------------------------ spec -> form (import, re-run)
 
 const SPEC_KEYS = ['start', 'end', 'initial_cash', 'margin_factor', 'run', 'members'];
+/** The member keys the form carries (multi_expert.parse_spec reads these). */
+const MEMBER_KEYS = ['source', 'label', 'virtual_equity_pct', 'overalloc_min_res_pct', 'priority'];
 
 function str(v: unknown): string {
   return v == null ? '' : typeof v === 'string' ? v : String(v);
@@ -312,6 +314,11 @@ export function formFromSpec(raw: unknown, name = ''): { form: MeForm; warnings:
     if (m === null || typeof m !== 'object' || Array.isArray(m)) throw new Error(`${where} must be an object`);
     const o = m as Record<string, unknown>;
     const source = asSource(o.source, where);
+    const extra = Object.keys(o).filter(k => !MEMBER_KEYS.includes(k));
+    if (extra.length) {
+      const label = typeof o.label === 'string' && o.label.trim() ? ` (${o.label.trim()})` : '';
+      warnings.push(`${where}${label}: not carried over (not member keys): ${extra.join(', ')}`);
+    }
     return {
       key: newMemberKey(), label: str(o.label), source,
       share: str(o.virtual_equity_pct), reserve: str(o.overalloc_min_res_pct), priority: str(o.priority),
@@ -401,6 +408,17 @@ export function fmtMoney(v: number | null | undefined, signed = false): string {
 }
 
 export const ME_ACTIVE: MeStatus[] = ['pending', 'running'];
+
+/** Request sequencing for a page that polls and also acts (cancel): every request takes `next()`, and
+ * its response is applied only while `isLatest` (no request started after it), so a poll answered
+ * after a cancel never puts the stale "running" row back. */
+export function makeSequencer(): { next: () => number; isLatest: (id: number) => boolean } {
+  let latest = 0;
+  return {
+    next: () => { latest += 1; return latest; },
+    isLatest: (id: number) => id === latest,
+  };
+}
 
 // Solid pills (white text), as the walk-forward and optimization tables.
 export const ME_STATUS_STYLES: Record<MeStatus, string> = {

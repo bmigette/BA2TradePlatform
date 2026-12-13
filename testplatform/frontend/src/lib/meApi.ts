@@ -181,8 +181,10 @@ export interface MeLiveInstance {
   accountId: number | null;
   accountName: string | null;
   accountProvider: string | null;
-  priority: number;
-  virtualEquityPct: number;
+  /** null: the live value is NULL or not a number (the instance is then not backtestable; see refusal). */
+  priority: number | null;
+  /** null: the live value is NULL or not a number (the instance is then not backtestable; see refusal). */
+  virtualEquityPct: number | null;
   overallocMinResPct: number;
   /** False: no reserve stored; live reads it as 0. */
   overallocMinResPctStored: boolean;

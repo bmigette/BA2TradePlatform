@@ -2,7 +2,7 @@ import { describe, it, expect } from 'vitest';
 import {
   buildSpec, conflictDetail, conflictFacets, conflictMember, downloadName, emptyForm, filterConflicts, formFromSpec,
   formWarnings, isOversubscribed, memberFromBacktest, memberFromLive, overlayCurves, residualIsMaterial, searchBacktests,
-  sourceKey, standaloneWindowMismatch, thin, totalShare,
+  makeSequencer, sourceKey, standaloneWindowMismatch, thin, totalShare,
 } from './multiExpert';
 import type { MeForm, StoredBacktestRow } from './multiExpert';
 import type { MeConflict, MeLiveInstance, MeSpec } from './meApi';
@@ -105,6 +105,14 @@ describe('formFromSpec', () => {
     expect(() => formFromSpec({ a: 1 })).toThrow(/Not a multi-expert spec/);
     expect(() => formFromSpec({ ...SPEC, members: [{ source: { foo: 1 } }] })).toThrow(/member 1: source must be/);
   });
+
+  it('warns about the per-member keys it does not carry over', () => {
+    const members = [{ ...SPEC.members[0], note: 'x', weight: 2 }, SPEC.members[1]];
+    const { form: f, warnings } = formFromSpec({ ...SPEC, members });
+    expect(warnings).toEqual(['member 1 (DS live): not carried over (not member keys): note, weight']);
+    expect(f.members).toHaveLength(2);
+    expect(formFromSpec(SPEC).warnings).toEqual([]);
+  });
 });
 
 describe('shares', () => {
@@ -137,6 +145,8 @@ describe('members', () => {
     expect(m).toMatchObject({ label: 'wheel', share: '40', reserve: '15', priority: '3',
       source: { live: { db: 'C:\\ba2\\db.sqlite', instance_id: 5 } } });
     expect(memberFromLive('d', { ...inst, alias: null }).label).toBe('DeterministicScorer-5');
+    // an unreadable share / priority (listed not backtestable) prefills an empty field, never 'null'
+    expect(memberFromLive('d', { ...inst, virtualEquityPct: null, priority: null })).toMatchObject({ share: '', priority: '' });
   });
 
   it('identifies a source the way the server does (path case and slashes)', () => {
@@ -230,5 +240,18 @@ describe('report views', () => {
     expect(f.executionInterval).toBe('5min');
     expect(f.estimatesSource).toBe('');
     expect(JSON.parse(f.accountSettings).fill_model).toBe('next_bar_open');
+  });
+});
+
+describe('makeSequencer', () => {
+  it('applies only the response of the latest request', () => {
+    const seq = makeSequencer();
+    const poll = seq.next();
+    const cancel = seq.next();             // the user cancels while the poll is in flight
+    expect(seq.isLatest(poll)).toBe(false);  // the stale "running" poll response is ignored
+    expect(seq.isLatest(cancel)).toBe(true);
+    const nextPoll = seq.next();
+    expect(seq.isLatest(cancel)).toBe(false);
+    expect(seq.isLatest(nextPoll)).toBe(true);
   });
 });

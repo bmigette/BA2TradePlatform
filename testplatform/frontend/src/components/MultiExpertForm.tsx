@@ -126,11 +126,11 @@ function AddLive({ form, onAdd }: { form: MeForm; onAdd: (ms: MeMemberForm[]) =>
                         <td className={th}>{i.expertClass}</td>
                         <td className={th}>{i.accountName ?? (i.accountId != null ? `#${i.accountId}` : '—')}{i.accountProvider ? <span className="text-gray-400"> ({i.accountProvider})</span> : null}</td>
                         <td className={th}>{i.enabled ? 'yes' : 'no'}</td>
-                        <td className={`${th} text-right`}>{i.virtualEquityPct}%</td>
+                        <td className={`${th} text-right`}>{i.virtualEquityPct == null ? '—' : `${i.virtualEquityPct}%`}</td>
                         <td className={`${th} text-right`} title={i.overallocMinResPctStored ? '' : 'no reserve stored: live reads 0'}>
                           {i.overallocMinResPct}%{i.overallocMinResPctStored ? '' : '*'}
                         </td>
-                        <td className={`${th} text-right`}>{i.priority}</td>
+                        <td className={`${th} text-right`}>{i.priority ?? '—'}</td>
                         <td className={`${th} text-[11px]`}>
                           {already ? <span className="text-gray-500">added</span> : !i.backtestable ? <span className="text-red-600">{i.refusal ?? 'not backtestable'}</span> : null}
                         </td>

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
 import { AlertCircle, AlertTriangle, ArrowLeft, Download, Loader2, RefreshCw, Repeat, Square, Trash2, X } from 'lucide-react';
 import {
@@ -9,7 +9,7 @@ import type { MeConflict, MeReport, MeRunDetail, MeSource, MeSummary } from '../
 import { fmtDd, fmtPct } from '../lib/walkForward';
 import {
   CONFLICT_COLUMNS, ME_ACTIVE, conflictDetail, conflictFacets, conflictMember, downloadName, filterConflicts, fmtMoney,
-  overlayCurves, residualIsMaterial, thin,
+  makeSequencer, overlayCurves, residualIsMaterial, thin,
 } from '../lib/multiExpert';
 import type { ConflictFilter } from '../lib/multiExpert';
 import { downloadJson } from '../lib/btExport';
@@ -369,10 +369,16 @@ export default function MultiExpertDetail() {
   const [run, setRun] = useState<MeRunDetail | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  // Only the latest request's response is applied, and no poll starts while an action is in flight:
+  // a poll answered after Cancel must not put the stale "running" row back.
+  const seq = useRef(makeSequencer());
+  const acting = useRef(false);
 
   const load = useCallback(() => {
-    getMeRun(runId).then(r => { setRun(r); setError(null); })
-      .catch(e => setError(e instanceof Error ? e.message : String(e)));
+    if (acting.current) return;
+    const req = seq.current.next();
+    getMeRun(runId).then(r => { if (seq.current.isLatest(req)) { setRun(r); setError(null); } })
+      .catch(e => { if (seq.current.isLatest(req)) setError(e instanceof Error ? e.message : String(e)); });
   }, [runId]);
   useEffect(() => { load(); }, [load]);
 
@@ -386,9 +392,14 @@ export default function MultiExpertDetail() {
   const cancel = async () => {
     if (!run || !window.confirm(`Cancel ${run.name}? Its worker process is terminated.`)) return;
     setBusy(true);
-    try { setRun(await cancelMeRun(run.id)); setError(null); }
-    catch (e) { setError(e instanceof Error ? e.message : String(e)); }
-    finally { setBusy(false); }
+    acting.current = true;
+    const req = seq.current.next();
+    try {
+      const r = await cancelMeRun(run.id);
+      if (seq.current.isLatest(req)) { setRun(r); setError(null); }
+    } catch (e) {
+      if (seq.current.isLatest(req)) setError(e instanceof Error ? e.message : String(e));
+    } finally { acting.current = false; setBusy(false); }
   };
 
   const remove = async () => {
