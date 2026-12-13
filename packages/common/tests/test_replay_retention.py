@@ -11,7 +11,10 @@ from ba2_common.core.replay.context import capture_scope
 from ba2_common.core.replay.schemas import ReplayStatus, SessionRecord
 from ba2_common.core.replay.service import ReplayStore, load_bundle
 
-NOW = datetime(2026, 11, 8, 12, 0, tzinfo=timezone.utc)
+# The WALL clock, not a fixed date: the objects of the "recent" and "live" sessions carry real mtimes (only the old
+# session's are aged) and the prune runs at ``_later()`` = now. A fixed NOW of 2026-11-08 made "recent" (NOW - 2 d)
+# older than the 30-day cutoff from 2026-12-09 on, and four tests failed.
+NOW = datetime.now(timezone.utc).replace(microsecond=0)
 DAY = timedelta(days=1)
 
 
@@ -202,7 +205,8 @@ def test_statistics_report_sessions_objects_bytes_and_dates(world):
     assert stats["sessions"] == 3 and stats["sessions_by_status"] == {"finalized": 2, "open": 1}
     assert stats["objects"] == len(_hashes(world)) and stats["object_bytes"] > 0
     assert stats["total_bytes"] == stats["object_bytes"] + stats["index_bytes"]
-    assert stats["oldest_session"].startswith("2026-09-29") and stats["newest_session"].startswith("2026-11-08")
+    assert stats["oldest_session"].startswith((NOW - 40 * DAY).date().isoformat())
+    assert stats["newest_session"].startswith((NOW - timedelta(hours=1)).date().isoformat())
     assert sum(stats["bytes_by_day"].values()) <= stats["object_bytes"]
 
 

@@ -20,9 +20,14 @@ GA_NEUTRAL_GLOBS = [
     "packages/common/ba2_common/core/tastytrade_symbols.py",
     # the manual portfolio allocator (live page only; no backtest or GA trial calls compute_allocation)
     "packages/common/ba2_common/core/portfolio_allocation.py",
+    # its DB store: imported only by the live app (allocator service/page, portfolio service), never by
+    # the backtest engine or a GA trial. (PositionFetchFailed, which backtest code catches, lives in the
+    # GA-relevant position_fetch.py, not here.)
+    "packages/common/ba2_common/core/portfolio_allocation_store.py",
     "packages/common/tests/test_ibkr_*.py",
-    # PennyMomentumTrader live price fetch (vendor_live_price=fmp): intraday live trader, never run by GA/backtest.
-    "packages/experts/ba2_experts/PennyMomentumTrader/data_gathering.py",
+    # (PennyMomentumTrader/data_gathering.py is deliberately NOT listed, although the GA never runs the
+    # expert: ba2_experts/__init__ imports PennyMomentumTrader, whose __init__ imports data_gathering, so
+    # every GA process executes its module-level code.)
     # (Alpaca history live_fetch / live_topup / corporate_actions are deliberately NOT listed: GA-relevant
     # AlpacaHistoryOHLCVProvider and live_backfill import them, even if lazily and keyless-unreachable; the
     # entry-point guard test_package_versions_entry_points forbids a neutral module behind a GA entry point.)

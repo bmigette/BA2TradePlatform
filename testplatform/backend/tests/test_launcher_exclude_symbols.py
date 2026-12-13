@@ -86,14 +86,19 @@ def test_at_file_dedupes_case_insensitively_first_occurrence():
         os.remove(path)
 
 
-def test_the_committed_data_file_parses_to_exactly_iac():
+def test_the_committed_data_file_parses_to_its_symbol_lines():
     """docs/strategy_research/atr_grid/excluded_symbols.txt -- the actual file the goal2027atr
-    grid launches with (@docs/strategy_research/atr_grid/excluded_symbols.txt)."""
+    grid launches with (@docs/strategy_research/atr_grid/excluded_symbols.txt). The grid owner adds
+    symbols to it (2026-10-01, 2026-12-03), so the test checks the parse, not a frozen list: every
+    symbol line, in file order, with IAC (the original exclusion) first."""
     repo_root = os.path.normpath(os.path.join(_ROOT, "..", ".."))
     data_file = os.path.join(repo_root, "docs", "strategy_research", "atr_grid",
                              "excluded_symbols.txt")
     assert os.path.isfile(data_file)
-    assert mod._resolve_exclude_symbols_arg(f"@{data_file}") == ["IAC"]
+    with open(data_file, encoding="utf-8") as f:
+        lines = [ln.strip() for ln in f if ln.strip() and not ln.strip().startswith("#")]
+    parsed = mod._resolve_exclude_symbols_arg(f"@{data_file}")
+    assert parsed == lines and parsed[0] == "IAC" and len(set(parsed)) == len(parsed)
 
 
 # --------------------------------------------------------------------------- #

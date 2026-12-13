@@ -518,6 +518,7 @@ def test_a_pass_keeps_only_the_last_stop_loss_action(monkeypatch):
     generated in rule order (the market stop continues processing, the catch-all comes after it),
     so the catch-all's stop is the one applied and the market stop is discarded on every bar."""
     from ba2_common.core import utils as U
+    from ba2_common.core import TradeActionEvaluator as TAE
     from ba2_common.core.TradeActionEvaluator import TradeActionEvaluator
     from ba2_common.core.TradeActions import AdjustStopLossAction
     from ba2_common.core.TransactionHelper import TransactionHelper
@@ -525,6 +526,8 @@ def test_a_pass_keeps_only_the_last_stop_loss_action(monkeypatch):
 
     order = SimpleNamespace(id=1, transaction_id=7)
     monkeypatch.setattr(TransactionHelper, "get_entry_order", staticmethod(lambda transaction: order))
+    # the option-position skip (c3d86b0c) reads the order's Transaction from the DB; this stub order is an equity
+    monkeypatch.setattr(TAE, "_is_option_order", lambda _order: False)
     monkeypatch.setattr(U, "log_trade_action_activity", lambda **kwargs: None)
     account = SimpleNamespace(id=91)
     applied = []

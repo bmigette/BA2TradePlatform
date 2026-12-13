@@ -27,7 +27,7 @@ from ba2_common.core import benchmark_regime as _br
 # The established vocabulary for "the broker's position fetch FAILED" — reused rather
 # than re-invented so the engine, the live service, the UI and the conditions all raise
 # and catch the same class. See its docstring for the 2026-07-03 incident.
-from ba2_common.core.portfolio_allocation import PositionFetchFailed
+from ba2_common.core.position_fetch import PositionFetchFailed
 # The earnings-event STAMP CONTRACT (design 2026-08-31 leaps-grid S9): the key paths the
 # ranking expert writes and the two O_ERN timing conditions below read back. Shared with
 # TradeActions, which stamps the event date onto the entry order at submit.

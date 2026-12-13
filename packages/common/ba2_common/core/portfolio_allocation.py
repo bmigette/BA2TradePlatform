@@ -612,18 +612,9 @@ ERROR_HELD_NO_PRICE_FMT = (
     "is understated. Retry the quote, or switch the page to cost basis.")
 
 
-class PositionFetchFailed(RuntimeError):
-    """The broker's position fetch FAILED (``get_positions()`` returned ``None``).
-
-    Distinct from a genuinely flat account (``[]``). Conflating the two on
-    2026-07-03 mass-closed 8 real open transactions during a DNS outage, which is
-    why this is an exception rather than an empty dict.
-
-    It lives in the PURE engine so that the live service
-    (``core/portfolio_allocation_service.py``) and the UI view-model
-    (``ui/utils/portfolio_allocation_view.py``) can raise and catch the same
-    class without either importing the other.
-    """
+# Defined in the GA-relevant ``position_fetch`` module (trade conditions/actions catch it in
+# backtests); re-exported here so allocator callers keep importing it from the engine.
+from ba2_common.core.position_fetch import PositionFetchFailed  # noqa: E402,F401
 
 
 @dataclass

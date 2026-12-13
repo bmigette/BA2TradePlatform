@@ -162,7 +162,7 @@ class TradeAction(ABC):
         Raises:
             PositionFetchFailed: the position book is UNVERIFIED.
         """
-        from ba2_common.core.portfolio_allocation import PositionFetchFailed
+        from ba2_common.core.position_fetch import PositionFetchFailed
 
         try:
             positions = self.account.get_positions()
@@ -221,7 +221,7 @@ class TradeAction(ABC):
             PositionFetchFailed: the transaction-store read failed (an absorbed error); a
                 non-benign error still propagates as itself, as before.
         """
-        from ba2_common.core.portfolio_allocation import PositionFetchFailed
+        from ba2_common.core.position_fetch import PositionFetchFailed
 
         try:
             # transactions_where (inside _own_equity_transactions) is the dual-path equivalent of
@@ -771,7 +771,7 @@ class SellAction(TradeAction):
         Returns:
             TradeActionResult object containing execution results
         """
-        from ba2_common.core.portfolio_allocation import PositionFetchFailed
+        from ba2_common.core.position_fetch import PositionFetchFailed
 
         try:
             try:
@@ -1045,7 +1045,7 @@ class BuyAction(TradeAction):
     def _cover_own_short(self, shorts) -> "TradeActionResult":
         """Buy back (``percent`` of) this expert's short; gated on enable_sell, the permission
         that opened it. A fetch failure refuses, as for a sell."""
-        from ba2_common.core.portfolio_allocation import PositionFetchFailed
+        from ba2_common.core.position_fetch import PositionFetchFailed
 
         if not self.selling_enabled():
             return self._refused(ExpertActionType.BUY.value, (
@@ -1122,7 +1122,7 @@ class CloseAction(TradeAction):
                 )
 
             # Fallback: no transaction context — use broker position (legacy path)
-            from ba2_common.core.portfolio_allocation import PositionFetchFailed
+            from ba2_common.core.position_fetch import PositionFetchFailed
             try:
                 current_position = self.get_current_position()
             except PositionFetchFailed as e:
@@ -2285,7 +2285,7 @@ class IncreaseInstrumentShareAction(TradeAction):
             # Get expert's own position (not broker total which includes other experts).
             # A FAILED read refuses: read as 0.0 it re-bought the full target on top of
             # the shares already held.
-            from ba2_common.core.portfolio_allocation import PositionFetchFailed
+            from ba2_common.core.position_fetch import PositionFetchFailed
             try:
                 current_position_qty = self.get_expert_position()
             except PositionFetchFailed as e:
@@ -2505,7 +2505,7 @@ class DecreaseInstrumentShareAction(TradeAction):
 
             # Get expert's own position (not broker total which includes other experts).
             # A FAILED read refuses as such, not as "No position to decrease".
-            from ba2_common.core.portfolio_allocation import PositionFetchFailed
+            from ba2_common.core.position_fetch import PositionFetchFailed
             try:
                 current_position_qty = self.get_expert_position()
             except PositionFetchFailed as e:

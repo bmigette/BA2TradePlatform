@@ -51,6 +51,34 @@ from ba2_providers.screener import universe_superset as us  # noqa: E402
 UNCACHED = "S03"                       # one symbol of the world has no cached bars
 
 
+@pytest.fixture(autouse=True)
+def _no_leftover_optimization_rows():
+    """Drop the ``eq-*`` optimization rows an earlier test's ``--submit`` left behind.
+
+    The CLI writes to the session-wide isolated DB (``SessionLocal``), and a ``--submit`` row stays
+    'pending' (its task is stubbed). Since 5bb521f5 the CLI refuses a second non-terminal row with the
+    same name, so without this the second ``eq-cli`` submit of the session is refused for the NAME and
+    the screener refusal under test is never reached."""
+    from sqlalchemy import inspect
+    from app.models.database import SessionLocal, engine
+    from app.models.strategy_optimization import StrategyOptimization
+
+    def _purge():
+        if not inspect(engine).has_table(StrategyOptimization.__tablename__):
+            return                       # the app's startup (``client``) has not created the schema yet
+        db = SessionLocal()
+        try:
+            db.query(StrategyOptimization).filter(StrategyOptimization.name.like("eq-%")).delete(
+                synchronize_session=False)
+            db.commit()
+        finally:
+            db.close()
+
+    _purge()
+    yield
+    _purge()
+
+
 @pytest.fixture()
 def env(tmp_path, monkeypatch):
     """A tmp cache root with a complete daily panel of the synthetic world and cached bars for all but ``UNCACHED``."""
@@ -94,6 +122,7 @@ def _api_body(env, *, expert="FMPRating", screener_opt=None, extra_bt=None, name
           "universe": {"mode": "screener", "screener_settings": {}, "screener_param_ranges": PARAM_RANGES},
           "start_date": start, "end_date": end, "initial_capital": 10000.0, "execution_interval": "1d",
           "ohlcv_history_source": "fmp",   # this fixture's bars live under FMPOHLCVProvider/
+          "estimates_source": "fmp",       # a real request names it (no default); the API stamps it otherwise
           "commission": 0.1, "slippage": 0.0, "fill_model": "next_bar_open", **(extra_bt or {})}
     so = {"param_ranges": PARAM_RANGES, "cadence_days": 7, "base_settings": {}, "store": env["store"]}
     so.update(screener_opt or {})

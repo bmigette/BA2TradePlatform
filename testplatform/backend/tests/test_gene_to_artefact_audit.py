@@ -1093,6 +1093,11 @@ def _follow_time(m, tool, tmp_path, monkeypatch, capsys, time, expected):
     path = str(tmp_path / "payload.json")
     json.dump([entry], open(path, "w"), default=str)
     monkeypatch.setattr(sys, "argv", ["import_deploy_payload.py", path])
+    # The tool resolves the class from the LIVE registry, whose import pulls TradingAgents (langgraph): not
+    # installed in the test venv or in CI. The live FMPRating is the ba2_experts class re-exported, so resolve
+    # that directly; this test is about the schedule, not the registry.
+    import ba2_experts
+    monkeypatch.setattr(tool, "_expert_class", lambda name: getattr(ba2_experts, name))
     rc = tool.main()
     out = capsys.readouterr().out
     assert rc == 0, out
