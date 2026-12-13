@@ -11,6 +11,10 @@ real back-edge from ba2_common into any of them would be caught here. The gate i
 proven non-vacuous by test_gate_is_non_vacuous below (a deliberate import of a
 forbidden package makes the same check report LEAK).
 """
+import sys
+
+import pytest
+
 from ._leakgate import PROBE_PATH, check_leak, probe_verdict, MARK
 
 # The Task 7 plan Step-1 module set: package + config/logger + core leaves +
@@ -65,11 +69,36 @@ def test_gate_is_non_vacuous():
     )
 
 
+def _skip_unless_the_live_platform_imports():
+    """The control below imports the LIVE app, whose third-party dependencies (langgraph,
+    langchain_* via TradingAgents) live in the live-app venv (``.venv``) only; the test venv
+    installs the ``packages/*`` dependency set. Without them the probe cannot run at all,
+    which says nothing about the gate. Skip naming the missing module -- but ONLY for a
+    third-party module: a missing ``ba2_*`` module is a broken checkout and must fail."""
+    code = (
+        "try:\n"
+        "    import ba2_trade_platform.core.utils\n"
+        "except ModuleNotFoundError as e:\n"
+        f"    print({MARK!r} + 'MISSING:' + str(e.name))\n"
+        "else:\n"
+        f"    print({MARK!r} + 'OK')\n"
+    )
+    verdict = probe_verdict(code)
+    if verdict == "OK":
+        return
+    missing = verdict.split("MISSING:", 1)[1]
+    if missing.split(".")[0].startswith("ba2"):
+        pytest.fail(f"the live platform does not import from this checkout: {missing!r} is missing")
+    pytest.skip(f"third-party module {missing!r} (a live-app dependency) is not installed in "
+                f"{sys.executable}; this control needs the live-app venv")
+
+
 def test_gate_catches_a_real_live_platform_leak():
     """Stronger non-vacuity control: point the SAME gate at a module that really
     does have the back-edges (`ba2_trade_platform.core.utils`, the live shim, which
     pulls providers + experts + langchain + fmpsdk). If this ever reports CLEAN the
     gate has stopped discriminating and every other result here is worthless."""
+    _skip_unless_the_live_platform_imports()
     verdict = check_leak("ba2_trade_platform.core.utils", FORBIDDEN)
     assert verdict.startswith("LEAK:"), (
         "the gate reported a known-leaky module as clean -- it no longer "
