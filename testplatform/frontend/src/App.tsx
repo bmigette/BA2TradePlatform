@@ -15,6 +15,9 @@ import CacheManagement from './pages/CacheManagement';
 import WalkForward from './pages/WalkForward';
 import WalkForwardNew from './pages/WalkForwardNew';
 import WalkForwardDetail from './pages/WalkForwardDetail';
+import MultiExpert from './pages/MultiExpert';
+import MultiExpertNew from './pages/MultiExpertNew';
+import MultiExpertDetail from './pages/MultiExpertDetail';
 
 function App() {
   return (
@@ -33,6 +36,9 @@ function App() {
           <Route path="walk-forward" element={<WalkForward />} />
           <Route path="walk-forward/new" element={<WalkForwardNew />} />
           <Route path="walk-forward/:id" element={<WalkForwardDetail />} />
+          <Route path="multi-expert" element={<MultiExpert />} />
+          <Route path="multi-expert/new" element={<MultiExpertNew />} />
+          <Route path="multi-expert/:id" element={<MultiExpertDetail />} />
           <Route path="tools" element={<Tools />} />
           <Route path="saved-data" element={<SavedData />} />
           <Route path="cache" element={<CacheManagement />} />
