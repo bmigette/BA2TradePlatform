@@ -128,3 +128,32 @@ def assert_no_leak(modules, forbidden) -> None:
     assert result == "CLEAN", (
         f"importing {modules!r} pulled forbidden module(s): {result}"
     )
+
+
+def skip_unless_the_live_platform_imports(module: str = "ba2_trade_platform.core.utils") -> None:
+    """Skip a live-platform control when the LIVE app cannot import in this interpreter.
+
+    The live app's third-party dependencies (langgraph, langchain_* via TradingAgents) are
+    installed in the live-app venv (``.venv``) only; the test venv installs the
+    ``packages/*`` dependency set. Without them a probe that imports ``module`` cannot run
+    at all, which says nothing about the gate. Skip naming the missing module -- but ONLY
+    for a third-party module: a missing ``ba2_*`` module is a broken checkout and fails.
+    """
+    import pytest
+
+    code = (
+        "try:\n"
+        f"    import {module}\n"
+        "except ModuleNotFoundError as e:\n"
+        f"    print({MARK!r} + 'MISSING:' + str(e.name))\n"
+        "else:\n"
+        f"    print({MARK!r} + 'OK')\n"
+    )
+    verdict = probe_verdict(code)
+    if verdict == "OK":
+        return
+    missing = verdict.split("MISSING:", 1)[1]
+    if missing.split(".")[0].startswith("ba2"):
+        pytest.fail(f"the live platform does not import from this checkout: {missing!r} is missing")
+    pytest.skip(f"third-party module {missing!r} (a live-app dependency) is not installed in "
+                f"{sys.executable}; this control needs the live-app venv")

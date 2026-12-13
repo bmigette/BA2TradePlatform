@@ -11,7 +11,8 @@ legitimate declared runtime dependency of ba2_providers and is allowed.
 """
 import pytest
 
-from ._leakgate import MARK, assert_no_leak, check_leak, probe_verdict
+from ._leakgate import (MARK, assert_no_leak, check_leak, probe_verdict,
+                        skip_unless_the_live_platform_imports)
 
 FORBIDDEN = ["langchain", "langchain_core", "ba2_trade_platform", "ba2_experts",
              "nicegui"]
@@ -60,6 +61,7 @@ def test_leak_gate_catches_a_real_live_platform_leak():
     """Non-vacuity control: the SAME gate pointed at a module that really does have
     the back-edges (`ba2_trade_platform.core.utils`) must report them. If this ever
     goes CLEAN the gate has stopped discriminating and the CLEAN above is worthless."""
+    skip_unless_the_live_platform_imports()
     verdict = check_leak("ba2_trade_platform.core.utils", FORBIDDEN)
     assert verdict.startswith("LEAK:"), (
         f"gate reported a known-leaky module as clean: {verdict!r}")

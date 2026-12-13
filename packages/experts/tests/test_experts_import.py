@@ -7,12 +7,14 @@ Asserts:
     (which stays in the live platform);
   * the Penny mixin modules import via the LLM-service seam (no ModelFactory).
 
-Note on the leak gate (Amendment A1): langchain_core / nicegui ARE installed in
-this venv, so a "not importable" check would be vacuous. The real assertion is
-that importing ba2_experts does not PULL them into sys.modules. fmpsdk IS pulled
-(a declared runtime dependency of ba2_experts) and is allowed.
+Note on the leak gate (Amendment A1): the forbidden modules may well be importable
+(ba2_trade_platform always is -- _leakgate.PROBE_PATH puts the repo root on the
+probe's path; langchain_core / nicegui are in the live-app venv), so a "not
+importable" check would be vacuous. The real assertion is that importing
+ba2_experts does not PULL them into sys.modules. fmpsdk IS pulled (a declared
+runtime dependency of ba2_experts) and is allowed.
 """
-from ._leakgate import assert_no_leak, check_leak
+from ._leakgate import assert_no_leak, check_leak, skip_unless_the_live_platform_imports
 
 FORBIDDEN = ["langchain", "langchain_core", "nicegui", "ba2_trade_platform",
              "ba2_common.core.ModelFactory"]
@@ -23,17 +25,21 @@ def test_import_ba2_experts_pulls_no_forbidden_module():
 
 
 def test_leak_gate_is_non_vacuous():
-    """Negative control: directly importing langchain_core MUST be reported as a leak,
-    proving the gate would catch a real one (langchain_core is installed here)."""
-    verdict = check_leak("langchain_core", ["langchain_core"])
-    assert verdict.startswith("LEAK:langchain_core"), (
-        f"control did not detect langchain_core: {verdict!r}")
+    """Negative control: directly importing a forbidden module MUST be reported as a
+    leak, proving the gate would catch a real one. The control is ba2_trade_platform
+    (an empty package __init__), importable in every interpreter because the probe's
+    PYTHONPATH carries the repo root -- langchain_core, the earlier control, is a
+    live-app (.venv) dependency that the packages/* test venv does not install."""
+    verdict = check_leak("ba2_trade_platform", FORBIDDEN)
+    assert verdict == "LEAK:ba2_trade_platform", (
+        f"control did not detect ba2_trade_platform: {verdict!r}")
 
 
 def test_leak_gate_catches_a_real_live_platform_leak():
     """Stronger control: the SAME gate pointed at a module that really does have the
     back-edges (`ba2_trade_platform.core.utils`) must report them. If this ever goes
     CLEAN the gate has stopped discriminating."""
+    skip_unless_the_live_platform_imports()
     verdict = check_leak("ba2_trade_platform.core.utils", FORBIDDEN)
     assert verdict.startswith("LEAK:"), (
         f"gate reported a known-leaky module as clean: {verdict!r}")
