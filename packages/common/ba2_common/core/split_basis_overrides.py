@@ -6,7 +6,8 @@ nearest expiry vs the converted FMP close) found price adjustments FMP applies t
 closes but never lists in that calendar:
 
   * spin-offs: HON (Solstice, ex 2025-10-30, x1.0614), NVS (Sandoz, ex 2023-10-04, x1.0575);
-  * quarterly stock dividends: SCCO, six of them 2024-08..2025-11 (x1.0057..x1.0101).
+  * quarterly stock dividends: SCCO, six of them 2024-08..2025-11 (x1.0057..x1.0101), and two
+    more in 2026 (02-10, 05-13) added after the 2026-11-16 full re-fetch.
 
 A spin-off of ~5% is not provable from prices (it is the size of an ordinary day), so these
 cannot be detected by ``check_split_basis``; they are MEASURED once (the parity plateau step)
@@ -103,7 +104,7 @@ __all__ = [
     "overrides_version_for",
 ]
 
-OVERRIDES_VERSION = "2026-10-20.1"
+OVERRIDES_VERSION = "2026-12-13.1"
 
 #: An anchor close may differ from the recorded one by at most this fraction (0.1%).
 ANCHOR_TOLERANCE = 0.001
@@ -151,6 +152,18 @@ _SCCO_EVIDENCE = (
     "and ratio measured 2026-09-23 from ThetaData as-traded close vs FMP close (each step "
     "coincides with an FMP cash-dividend ex-date); data in scratchpad/g4/scco_theta_eod.csv, "
     "scco_fmp_raw.json")
+#: Re-anchored 2026-12-13 on the 2026-11-16 full re-fetch (2020-01-02 close 40.18 -> 38.70). That
+#: fetch re-based the whole history by x1.0381-1.0382 (constant within 0.02% over every old
+#: reference close 2020-01-02..2025-09-02), so the 2024-2025 steps are unchanged and keep their
+#: ratios; the re-basing is the 2026-11-03 calendar row (5053/5000) plus adjustments after
+#: 2025-09-02 (the two 2026 entries below). Parity residual over 2020-01..2026-09 with the full
+#: set: median 1.0002, 0 sessions > 5% (4 > 2%) of 1661.
+_SCCO_ANCHORS = ((_A2020, 38.70),)
+_SCCO_2026_EVIDENCE = (
+    "quarterly stock dividend in FMP prices (2026-11-16 full re-fetch), absent from the FMP "
+    "split calendar; Alpaca's adjusted closes carry it too (Alpaca/FMP constant at 1.0106 "
+    "across it). PLATEAU CONVENTION (tools/measure_basis_plateaus.py, ThetaData parity to "
+    "2026-09-09): ")
 
 BASIS_OVERRIDES: Tuple[BasisOverride, ...] = (
     BasisOverride(
@@ -164,19 +177,27 @@ BASIS_OVERRIDES: Tuple[BasisOverride, ...] = (
         "Parity/FMP median 1.0604 (20 sessions before) vs 1.0028 (20 after); 2020-2023 plateau "
         "1.057-1.059. Residual after fix: median 1.0006, 0 sessions > 5%."),
     BasisOverride("SCCO", date(2024, 8, 9), 1.0057, KIND_ADD_PRICE_ADJUSTMENT,
-                  ((_A2020, 40.18),), _SCCO_EVIDENCE),
+                  _SCCO_ANCHORS, _SCCO_EVIDENCE),
     BasisOverride("SCCO", date(2024, 11, 6), 1.0062, KIND_ADD_PRICE_ADJUSTMENT,
-                  ((_A2020, 40.18),), _SCCO_EVIDENCE),
+                  _SCCO_ANCHORS, _SCCO_EVIDENCE),
     BasisOverride("SCCO", date(2025, 2, 11), 1.0073, KIND_ADD_PRICE_ADJUSTMENT,
-                  ((_A2020, 40.18),), _SCCO_EVIDENCE),
+                  _SCCO_ANCHORS, _SCCO_EVIDENCE),
     BasisOverride("SCCO", date(2025, 5, 2), 1.0098, KIND_ADD_PRICE_ADJUSTMENT,
-                  ((_A2020, 40.18),), _SCCO_EVIDENCE),
+                  _SCCO_ANCHORS, _SCCO_EVIDENCE),
     BasisOverride("SCCO", date(2025, 8, 15), 1.0101, KIND_ADD_PRICE_ADJUSTMENT,
-                  ((_A2020, 40.18),), _SCCO_EVIDENCE),
+                  _SCCO_ANCHORS, _SCCO_EVIDENCE),
     BasisOverride("SCCO", date(2025, 11, 12), 1.0085, KIND_ADD_PRICE_ADJUSTMENT,
-                  ((_A2020, 40.18),), _SCCO_EVIDENCE + ". FMP closes 2025-10-20..2025-11-11 "
+                  _SCCO_ANCHORS, _SCCO_EVIDENCE + ". FMP closes 2025-10-20..2025-11-11 "
                   "already carry this adjustment (16 sessions ~0.85% off after the fix, below "
-                  "the 5% guard tolerance); accepted"),
+                  "the 5% guard tolerance); accepted. Re-checked 2026-12-13 on the 2026-11-16 "
+                  "re-fetch: still so, 17 parity sessions at residual median 0.9910 "
+                  "(0.9862-0.9967) vs 1.0020 over the 45 before"),
+    BasisOverride("SCCO", date(2026, 2, 10), 1.0093, KIND_ADD_PRICE_ADJUSTMENT,
+                  _SCCO_ANCHORS, _SCCO_2026_EVIDENCE + "r 1.0199 (p10-p90 1.0160-1.0232) over "
+                  "the 60 sessions before / 1.0106 over the 60 from it = 1.0093."),
+    BasisOverride("SCCO", date(2026, 5, 13), 1.0092, KIND_ADD_PRICE_ADJUSTMENT,
+                  _SCCO_ANCHORS, _SCCO_2026_EVIDENCE + "r 1.0105 (p10-p90 1.0074-1.0123) over "
+                  "the 60 sessions before / 1.0013 over the 60 from it = 1.0092."),
     # ---- stage-2 universe (2026-09-25/26). Ratios follow the PLATEAU CONVENTION of the module
     # docstring; "r" = parity spot of the nearest expiry / (FMP close x factor without the entry),
     # "par/close" = the same with no factor. Part-2 anchors are the bytes of the 2026-09-25

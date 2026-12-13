@@ -145,14 +145,19 @@ CALENDARS = {
     "HON": [CalendarSplit(date(2026, 6, 28), 1907 / 2000), CalendarSplit(date(2018, 10, 28), 1.011),
             CalendarSplit(date(1997, 9, 16), 2.0)],
     "NVS": [CalendarSplit(date(2019, 4, 9), 279 / 250), CalendarSplit(date(2000, 5, 11), 2.0)],
-    "SCCO": [CalendarSplit(date(2026, 8, 11), 253 / 250), CalendarSplit(date(2024, 5, 7), 1263 / 1250),
+    "SCCO": [CalendarSplit(date(2026, 11, 3), 5053 / 5000),
+             CalendarSplit(date(2026, 8, 11), 253 / 250), CalendarSplit(date(2024, 5, 7), 1263 / 1250),
              CalendarSplit(date(2012, 2, 13), 1.0107), CalendarSplit(date(2008, 7, 10), 3.0)],
 }
-ANCHORS = {"HON": 178.71, "NVS": 89.85, "SCCO": 40.18}
+ANCHORS = {"HON": 178.71, "NVS": 89.85, "SCCO": 38.70}
 MARKER = {"fetched_on_utc": "2026-09-16"}   # the real files' full-fetch marker date
 FIRST, LAST = date(2011, 9, 20), date(2026, 9, 16)
+#: SCCO was fully re-fetched 2026-11-16 (bars to 2026-11-30): re-anchored 2026-12-13.
+MARKERS = {"SCCO": {"fetched_on_utc": "2026-11-16"}}
+LASTS = {"SCCO": date(2026, 11, 30)}
 
-#: (symbol, session, put-call-parity spot, FMP close) from the 2026-09-23 sweep.
+#: (symbol, session, put-call-parity spot, FMP close) from the 2026-09-23 sweep (SCCO: the FMP
+#: close of the 2026-11-16 re-fetch, the parity spot unchanged; 2026 sessions added 2026-12-13).
 SWEEP = [
     ("HON", date(2020, 6, 1), 146.19, 144.49),
     ("HON", date(2023, 9, 1), 188.525, 186.22),
@@ -161,17 +166,22 @@ SWEEP = [
     ("NVS", date(2020, 6, 1), 86.725, 82.02),
     ("NVS", date(2022, 6, 1), 90.075, 84.82),
     ("NVS", date(2024, 9, 3), 118.725, 118.5),       # after the spin-off
-    ("SCCO", date(2020, 6, 1), 36.85, 34.66),
-    ("SCCO", date(2024, 9, 3), 96.675, 91.92),
-    ("SCCO", date(2025, 3, 3), 86.85, 83.99),
-    ("SCCO", date(2025, 6, 2), 92.625, 90.44),
-    ("SCCO", date(2025, 9, 2), 97.45, 96.1),         # before the 2025-11-12 one only
+    ("SCCO", date(2020, 6, 1), 36.85, 33.39),
+    ("SCCO", date(2024, 9, 3), 96.675, 88.55),
+    ("SCCO", date(2025, 3, 3), 86.85, 80.91),
+    ("SCCO", date(2025, 6, 2), 92.625, 87.12),
+    ("SCCO", date(2025, 9, 2), 97.45, 92.57),        # before the 2025-11-12 one and the 2026 ones
+    ("SCCO", date(2026, 3, 2), 218.3, 211.87),       # after the 2026-02-10 one
+    ("SCCO", date(2026, 6, 1), 195.15, 190.3),       # after the 2026-05-13 one
+    ("SCCO", date(2026, 9, 1), 201.95, 199.5),       # only the 2026-11-03 calendar row left
 ]
 
 
 def _resolve(sym, overrides=None, anchor=None):
-    days, px = _flat_series(FIRST, LAST, {date(2020, 1, 2): ANCHORS[sym] if anchor is None else anchor})
-    return resolve_symbol_split_basis(sym, days, px, px, px, px, CALENDARS[sym], marker=MARKER,
+    days, px = _flat_series(FIRST, LASTS.get(sym, LAST),
+                            {date(2020, 1, 2): ANCHORS[sym] if anchor is None else anchor})
+    return resolve_symbol_split_basis(sym, days, px, px, px, px, CALENDARS[sym],
+                                      marker=MARKERS.get(sym, MARKER),
                                       overrides=overrides)
 
 
@@ -192,7 +202,7 @@ def test_the_shipped_entries_carry_the_measured_anchors():
     for sym in ("HON", "NVS", "SCCO"):
         for e in ovr.overrides_for(sym):
             assert e.anchors == ((date(2020, 1, 2), ANCHORS[sym]),)
-    assert len(ovr.overrides_for("SCCO")) == 6
+    assert len(ovr.overrides_for("SCCO")) == 8
 
 
 def _local_fmp_path(sym):
