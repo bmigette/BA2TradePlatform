@@ -72,17 +72,29 @@ def _queue(name: str, run_id: int) -> str:
         timeout_seconds=_TASK_TIMEOUT_SECONDS)
 
 
+def _with_absolute_live_dbs(spec: Dict[str, Any]) -> Dict[str, Any]:
+    """A deep copy of the (already parsed) ``spec`` whose relative live-member ``db`` paths are made
+    absolute against THIS process's cwd: ``parse_spec`` judged them here, while the run's child runs
+    with cwd = the backend dir. An absolute path is kept byte for byte."""
+    out = copy.deepcopy(spec)
+    for m in out["members"]:
+        live = m["source"].get("live")
+        if live is not None and not os.path.isabs(live["db"]):
+            live["db"] = os.path.abspath(live["db"])
+    return out
+
+
 def create_run(db, name: Any, spec: Any):
     """Validate (``parse_spec``; ``MultiExpertRefused`` on a refusal, nothing created), insert the row
-    (status pending) and queue its task. A failure to queue marks the row failed with the reason and
-    re-raises."""
+    (status pending; a relative live ``db`` path stored absolute, ``_with_absolute_live_dbs``) and
+    queue its task. A failure to queue marks the row failed with the reason and re-raises."""
     from app.models.multi_expert_run import MultiExpertRun
     if _queue_blocked:
         raise MultiExpertRefused(f"multi-expert runs are blocked until the server restarts: {_queue_blocked}")
     if not isinstance(name, str) or not name.strip():
         raise MultiExpertRefused(f"the run needs a non-empty name, got {name!r}")
     parsed = M.parse_spec(spec)
-    row = MultiExpertRun(name=name.strip(), status="pending", spec=copy.deepcopy(spec),
+    row = MultiExpertRun(name=name.strip(), status="pending", spec=_with_absolute_live_dbs(spec),
                          window_start=parsed.start, window_end=parsed.end,
                          initial_cash=parsed.initial_cash, member_count=len(parsed.members),
                          member_labels=[m.label for m in parsed.members],

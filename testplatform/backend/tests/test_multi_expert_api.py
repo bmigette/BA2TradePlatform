@@ -28,12 +28,16 @@ RUN = {"execution_interval": "5min", "ohlcv_history_source": "alpaca", "estimate
        "seed": 42}
 
 
+#: An absolute path on any OS (create_run stores an absolute live db path unchanged).
+LIVE_DB = os.path.abspath(os.path.join(os.sep, "x", "db.sqlite"))
+
+
 def _spec(**over):
     base = {"start": "2025-01-02", "end": "2025-06-30", "initial_cash": 100000.0, "margin_factor": 1.0,
             "run": copy.deepcopy(RUN),
             "members": [{"source": {"backtest": {"id": 11}}, "virtual_equity_pct": 60, "overalloc_min_res_pct": 0,
                          "priority": 2, "label": "ICB"},
-                        {"source": {"live": {"db": "C:/x/db.sqlite", "instance_id": 5}},
+                        {"source": {"live": {"db": LIVE_DB, "instance_id": 5}},
                          "virtual_equity_pct": 60, "overalloc_min_res_pct": 20, "priority": 1, "label": "wheel"}]}
     base.update(over)
     return base
@@ -736,3 +740,25 @@ def test_live_instances_lists_an_instance_with_an_unreadable_share_or_priority_a
     assert b["backtestable"] is False and b["priority"] is None and b["virtualEquityPct"] == 80.0
     assert "instance 6" in b["refusal"] and "priority" in b["refusal"] and "'high'" in b["refusal"]
     assert c["backtestable"] is True and c["refusal"] is None and (c["virtualEquityPct"], c["priority"]) == (25.0, 3)
+
+
+# ------------------------------------------------------------------ live db paths (review finding 5)
+
+
+def test_create_stores_a_relative_live_db_path_resolved_against_the_server_cwd(client, db, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    spec = _spec(members=[
+        {"source": {"live": {"db": "trade/db.sqlite", "instance_id": 5}}, "virtual_equity_pct": 30,
+         "overalloc_min_res_pct": 0, "priority": 1, "label": "rel"},
+        {"source": {"live": {"db": LIVE_DB, "instance_id": 6}}, "virtual_equity_pct": 30,
+         "overalloc_min_res_pct": 0, "priority": 1, "label": "abs"},
+        {"source": {"backtest": {"id": 11}}, "virtual_equity_pct": 30, "overalloc_min_res_pct": 0,
+         "priority": 1, "label": "row"}])
+    d = _create(client, "me-relative-db", spec)
+    want = str(tmp_path / "trade" / "db.sqlite")
+    assert d["spec"]["members"][0]["source"] == {"live": {"db": want, "instance_id": 5}}
+    assert d["spec"]["members"][1]["source"] == {"live": {"db": LIVE_DB, "instance_id": 6}}    # unchanged
+    assert d["spec"]["members"][2]["source"] == {"backtest": {"id": 11}}
+    assert _row(db, d["id"]).spec["members"][0]["source"]["live"]["db"] == want
+    assert spec["members"][0]["source"]["live"]["db"] == "trade/db.sqlite"        # the caller's dict untouched
+    client.post(f"/api/multi-expert/runs/{d['id']}/cancel")
