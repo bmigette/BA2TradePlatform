@@ -1505,6 +1505,7 @@ def test_the_gpu_versions_name_cuda_cudnn_and_the_device_without_waking_the_gpu(
     assert set(v) == {"torch_cuda", "cudnn", "device"} and v["device"] is None            # CUDA was not touched
     S.gpu_versions.cache_clear()
     monkeypatch.setattr(torch.cuda, "is_initialized", lambda: True)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)      # a CPU-only torch build reports False
     monkeypatch.setattr(torch.cuda, "get_device_name", lambda i=0: "Fake GPU 9000")
     assert S.gpu_versions()["device"] == "Fake GPU 9000"
     S.gpu_versions.cache_clear()
