@@ -112,6 +112,10 @@ class _StubFetchers:
     def finalize_senate_roster(self):
         return 0
 
+    def pre_cap_referenced_symbols(self):
+        # The pre-cap backfill rounds (461e8098) find nothing new: no roster in a stubbed run.
+        return []
+
     def do_senate_latest(self):
         self.senate_latest_calls += 1
 
@@ -256,7 +260,12 @@ def test_both_entry_points_build_the_same_fetchers(monkeypatch):
         launcher._cmd_prewarm(_prewarm_args())
 
     assert len(calls) == 2, "both entry points must build the shared fetchers"
-    assert all(set(c) == {"fmp_key", "end_date", "finnhub_key", "log"} for c in calls)
+    # Every keyword-only input without a default, from both. Only the CLI has a --start, so only it
+    # passes ``start_date`` (the senate feed-ticker lower bound); the API task leaves it unbounded.
+    required = {"fmp_key", "end_date", "finnhub_key", "estimates_source", "log"}
+    handler_call, cli_call = calls
+    assert set(handler_call) == required
+    assert set(cli_call) == required | {"start_date"}
 
 
 def test_cli_prewarm_writes_history_from_its_worker_threads(cache_root, monkeypatch):
@@ -321,8 +330,8 @@ def test_the_table_covers_seven_experts_and_is_built_once():
         "FMPRating", "FMPEarningsDrift", "FMPInsiderClusterBuy", "FactorRanker",
         "FMPSenateTraderWeight", "FinnHubRating", "DeterministicScorer",
     }
-    a = pf.PrewarmFetchers(fmp_key="K", end_date=END, finnhub_key="F")
-    b = pf.PrewarmFetchers(fmp_key="K", end_date=END, finnhub_key="F")
+    a = pf.PrewarmFetchers(fmp_key="K", end_date=END, finnhub_key="F", estimates_source="fmp")
+    b = pf.PrewarmFetchers(fmp_key="K", end_date=END, finnhub_key="F", estimates_source="fmp")
     assert set(a.table) == set(pf.FETCHER_METHODS)
     # Two entry points get two instances but the SAME functions — one implementation.
     for name in pf.FETCHER_METHODS:
@@ -331,7 +340,7 @@ def test_the_table_covers_seven_experts_and_is_built_once():
 
 def test_unknown_expert_is_reported_not_raised():
     import app.services.prewarm_fetchers as pf
-    f = pf.PrewarmFetchers(fmp_key="K", end_date=END, finnhub_key=None)
+    f = pf.PrewarmFetchers(fmp_key="K", end_date=END, finnhub_key=None, estimates_source="fmp")
     assert f.validate(["FMPRating", "NotAnExpert"]) == ["NotAnExpert"]
     with pytest.raises(pf.PrewarmConfigError, match="finnhub"):
         f.validate(["FinnHubRating"])
@@ -364,7 +373,8 @@ def fake_fmp(monkeypatch):
 
 def _warm(method_name, symbol):
     import app.services.prewarm_fetchers as pf
-    f = pf.PrewarmFetchers(fmp_key="TEST-FMP-KEY", end_date=END, finnhub_key=None)
+    f = pf.PrewarmFetchers(fmp_key="TEST-FMP-KEY", end_date=END, finnhub_key=None,
+                            estimates_source="fmp")
     with frozen_ttl_cache(), persist_empty_sentinel():
         getattr(f, method_name)(symbol)
 

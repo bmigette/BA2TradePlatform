@@ -350,12 +350,23 @@ class _ChainAccount(OptionsAccountInterface):
     def get_balance(self):
         return self._balance
 
+    def get_option_tradable_balance(self):
+        # The option buying-power base since 38410fff (margin): a real account inherits it
+        # from ReadOnlyAccountInterface; this options-only fake has no margin (factor 1.0).
+        return self._balance
+
     def get_account_snapshot(self):
         from ba2_common.core.account_types import AccountSnapshot
         return AccountSnapshot(cash=self._balance, equity=self._balance,
                                net_liquidation=self._balance)
 
     def _as_of_date(self):
+        return TODAY
+
+    def decision_label(self):
+        # THE option entry clock since 692360a8 (BT/live option parity): ``_today`` anchors the
+        # DTE window on ``decision_label()``, no longer on ``_as_of_date``. Without this the
+        # interface default reads the real New York date and EXPIRY falls outside every window.
         return TODAY
 
     def get_instrument_current_price(self, symbol, price_type=None):

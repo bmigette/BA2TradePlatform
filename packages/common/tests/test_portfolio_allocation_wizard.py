@@ -4,6 +4,8 @@ Everything here runs with no DB, no broker and no NiceGUI. Invoke by explicit
 path -- pytest.ini has `testpaths = tests`, so this directory is not collected
 by a bare `pytest`.
 """
+import math
+
 import pytest
 
 from ba2_common.core import portfolio_allocation as pa
@@ -1028,24 +1030,27 @@ def test_can_fill_remaining_symbol_weights_is_the_buttons_enabled_state():
 
 
 def test_can_fill_remaining_symbol_weights_ignores_float_dust_in_the_manual_total():
-    """5.00 + 63.01 + 31.99 is exactly 100 in decimal and 99.99999999999999 in binary,
-    so the raw remainder is 1.4e-14 -- positive, and therefore "something left to
+    """28.63 + 34.16 + 2.30 + 34.91 is exactly 100 in decimal and 99.99999999999999 in
+    binary, so the raw remainder is 1.4e-14 -- positive, and therefore "something left to
     fill" to anything that does not round first.
 
     The predicate rounds to the CENT before asking. Without that, a fully-spent
     label offers an enabled Fill rest that can only write 0.00 into the empty box:
     a button that does nothing when pressed, which is the exact failure the
-    disabled-not-hidden rule exists to avoid. Pinned with a set that genuinely
-    drifts UNDER ``sum`` -- 33.33 x 2 + 33.34 lands on 100.0 on the nose and proves
-    nothing, and so did the original 7.64 / 83.57 / 8.79, which drifts only under a
-    left-to-right add. That one failed on its own premise line rather than on the
-    behaviour it guards: the worst way for a pin to rot, because the guard stops
-    running and says nothing about the thing it was watching.
+    disabled-not-hidden rule exists to avoid. Pinned with a set whose EXACT binary sum
+    drifts under 100 (``math.fsum`` says 99.99999999999999 too), so the premise holds
+    under every ``sum``: Python 3.12 made ``sum`` of floats compensated (Neumaier), and
+    the previous 5.00 / 63.01 / 31.99 drifted only under the old naive add -- on 3.12 it
+    sums to 100.0 on the nose and the premise line failed. Before that, 33.33 x 2 + 33.34
+    (exactly 100.0) and 7.64 / 83.57 / 8.79 (left-to-right only) rotted the same way:
+    the worst way for a pin to rot, because the guard stops running and says nothing
+    about the thing it was watching.
     """
-    assert sum([5.0, 63.01, 31.99]) != 100.0                       # the premise
+    weights = [28.63, 34.16, 2.30, 34.91]
+    assert math.fsum(weights) != 100.0 and sum(weights) != 100.0  # the premise, on any sum
     label = LabelTarget("A", 100.0, [
-        SymbolTarget("AAA", 5.0), SymbolTarget("BBB", 63.01),
-        SymbolTarget("CCC", 31.99), SymbolTarget("DDD", 0.0)])
+        SymbolTarget("AAA", 28.63), SymbolTarget("BBB", 34.16),
+        SymbolTarget("CCC", 2.30), SymbolTarget("EEE", 34.91), SymbolTarget("DDD", 0.0)])
 
     assert pa.can_fill_remaining_symbol_weights(label) is False
     # And the raw, unrounded remainder really would have said otherwise.

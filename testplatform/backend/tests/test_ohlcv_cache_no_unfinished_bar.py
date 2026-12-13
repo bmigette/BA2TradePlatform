@@ -153,7 +153,8 @@ def test_fetch_cache_5min_during_the_session_does_not_persist_the_forming_bar():
 
 
 # --------------------------------------------------------------------------- backtest processes
-def test_building_a_backtest_provider_turns_the_live_overlay_off_and_hermetic_reads_never_touch_the_inner_provider(tmp_path):
+def test_building_a_backtest_provider_turns_the_live_overlay_off_and_hermetic_reads_never_touch_the_inner_provider(
+        tmp_path, monkeypatch):
     """Reviewer's question: can a BACKTEST process ever see an overlaid forming bar? DeterministicScorer's
     read is ``get_ohlcv_data(end_date=replay_now(None))`` (= LATEST on the inner provider), so:
     (1) the hermetic reader (``cached_only=True``) never calls the inner ``get_ohlcv_data`` at all -- it
@@ -178,6 +179,18 @@ def test_building_a_backtest_provider_turns_the_live_overlay_off_and_hermetic_re
     # non-hermetic wrapper: a LATEST inner read neither overlays nor force-fetches the forming bar
     MarketDataProviderInterface._UNFINISHED_MEMO.clear()
     inner._remember_unfinished_bars(forming_today(), "XBT", "1d", "FakeFMP")
+    # A LATEST read resolves its window from ``validate_date_range``'s own wall clock, not from
+    # ``fb.now_utc``: pin it to the same 09:31 ET instant, or once the real date is more than
+    # ``lookback_days`` past D the window holds no vendor row at all (the test went red ~2026-11-15).
+    import ba2_common.core.provider_utils as pu
+    frozen = fb.now_utc()
+
+    class _FrozenDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return frozen if tz is not None else frozen.replace(tzinfo=None)
+
+    monkeypatch.setattr(pu, "datetime", _FrozenDatetime)
     latest = inner.get_ohlcv_data("XBT", lookback_days=40, interval="1d")
     assert pd.Timestamp(latest["Date"].max()).tz_localize(None) == pd.Timestamp(PREV)
     assert path == native_cache.find_timeseries_path("FakeFMP", "XBT", "1d")

@@ -346,7 +346,7 @@ def test_a_thetadata_trained_iv_gate_is_refused_live_by_name():
 
 
 # --------------------------------------------------------------------------- review 2026-11-15
-def test_the_decision_scope_logs_one_summary_per_refusal_kind(monkeypatch, caplog):
+def test_the_decision_scope_logs_one_summary_per_refusal_kind(monkeypatch, caplog, request):
     import logging
     from datetime import datetime, timezone
 
@@ -361,8 +361,13 @@ def test_the_decision_scope_logs_one_summary_per_refusal_kind(monkeypatch, caplo
         def _evidence(self, symbol, session):
             return self._refusal(symbol, session, "alpha_vantage_api_key is not set", "no_key")
 
-    # ba2_common's logger does not propagate (propagate=False): let caplog see it here.
-    monkeypatch.setattr(logging.getLogger("ba2_common"), "propagate", True)
+    # ba2_common's logger does not propagate (propagate=False). pytest >= 9.1 attaches caplog's handler to such
+    # loggers itself; older pytest does not. Attach it only when missing (flipping propagate on instead made
+    # pytest 9.1 capture every record twice: once on the logger, once on root).
+    ba2_logger = logging.getLogger("ba2_common")
+    if caplog.handler not in ba2_logger.handlers:
+        ba2_logger.addHandler(caplog.handler)
+        request.addfinalizer(lambda: ba2_logger.removeHandler(caplog.handler))
     reader = _NoKey(IV_PROFILE)
     saved = TC.get_market_condition_context_resolver()
     TC.set_market_condition_context_resolver(live.LiveMarketConditionResolver(IV_PROFILE, reader=reader))
