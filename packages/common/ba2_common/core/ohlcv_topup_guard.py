@@ -15,6 +15,15 @@ compares them (:func:`verify_topup`):
   split crossed by the new bars -> ``agree``: append, byte-identical to the old append;
 * the overlap rescaled by one split-like factor (the vendor re-based its history: a split, or a
   split applied early like CRWD's) -> ``basis_change``: REPLACE the history with a full re-fetch;
+* only the NEWEST run of the overlap (the cache's own last bar(s)) disagrees, rescaled by exactly
+  the ratio of the calendar split whose ex-date is the vendor's next session after it, while the
+  older overlap agrees -> ``presplit_tail``: the cache holds the eve-of-split bar(s) AS TRADED
+  next to older bars the vendor had already adjusted when they were cached (SNDK 2026-11-19,
+  8-for-1 effective 11-20). The cached tail is mixed-basis, so appending is wrong and so is a
+  refusal (it never heals): REPLACE the history with a full re-fetch. Narrow on purpose: no
+  calendar event, another ratio, an ex-date that is not the next vendor session (or no vendor
+  bar on/after it yet), a last cached bar outside the rescaled run, or any older-overlap
+  disagreement -> ``unexplained``;
 * a calendar split crossed by the new bars while the overlap still agrees:
     - the vendor's new bars show no as-traded step at the ex-date -> ``calendar_split``: the vendor
       is on one basis across the split, so REPLACE with a full re-fetch too (the old bars may still
@@ -55,6 +64,7 @@ __all__ = [
     "SPLIT_RATIO_TOL",
     "VERDICT_AGREE",
     "VERDICT_BASIS_CHANGE",
+    "VERDICT_PRESPLIT_TAIL",
     "VERDICT_CALENDAR_SPLIT",
     "VERDICT_VENDOR_UNADJUSTED",
     "VERDICT_UNVERIFIABLE_STEP",
@@ -93,13 +103,14 @@ _MIN_DETECTABLE_FACTOR = 1.5
 
 VERDICT_AGREE = "agree"
 VERDICT_BASIS_CHANGE = "basis_change"
+VERDICT_PRESPLIT_TAIL = "presplit_tail"
 VERDICT_CALENDAR_SPLIT = "calendar_split"
 VERDICT_VENDOR_UNADJUSTED = "vendor_unadjusted"
 VERDICT_UNVERIFIABLE_STEP = "unverifiable_step"
 VERDICT_UNEXPLAINED = "unexplained"
 VERDICT_NO_OVERLAP = "no_overlap"
 #: Verdicts that REPLACE the cached history with a full re-fetch instead of appending.
-FULL_REFETCH_VERDICTS = (VERDICT_BASIS_CHANGE, VERDICT_CALENDAR_SPLIT)
+FULL_REFETCH_VERDICTS = (VERDICT_BASIS_CHANGE, VERDICT_PRESPLIT_TAIL, VERDICT_CALENDAR_SPLIT)
 
 _EQUAL, _PROVISIONAL, _MISMATCH = "equal", "provisional", "mismatch"
 
@@ -280,9 +291,12 @@ def verify_topup(cached: pd.DataFrame, vendor: pd.DataFrame, splits: Optional[Se
     scaled = runs[0]
     if len(runs) == 2:
         # Only "older bars rescaled, newer bars agree" is a basis change (a cache that already
-        # straddles a split it was appended across). The reverse is not.
+        # straddles a split it was appended across). The reverse is not -- unless the calendar
+        # proves the newer run is the as-traded eve of a split the vendor has since adjusted.
         if any(cls1[d] == _MISMATCH for d in runs[1]):
-            return unexplained
+            presplit = _presplit_tail_verdict(c, v, cls1, k, runs[0], runs[1], splits, spanned,
+                                              len(usable), tag)
+            return presplit if presplit is not None else unexplained
     factor = float(np.median([k[d] for d in scaled]))
     if any(_classify(c.loc[d], v.loc[d], factor) == _MISMATCH for d in scaled):
         return unexplained
@@ -302,6 +316,43 @@ def verify_topup(cached: pd.DataFrame, vendor: pd.DataFrame, splits: Optional[Se
         f"{tag}the vendor's bars for {scaled[0].date()}..{scaled[-1].date()} are the cached ones "
         f"x{factor:.4f} ({why}): the vendor re-based its history, so appending its new bars would "
         f"put them on another basis than the cached history"))
+
+
+def _presplit_tail_verdict(c: pd.DataFrame, v: pd.DataFrame, cls1: dict, k: dict,
+                           older: List[pd.Timestamp], newest: List[pd.Timestamp],
+                           splits: Optional[Sequence], spanned, shared: int,
+                           tag: str) -> Optional[TopUpVerdict]:
+    """``presplit_tail`` when the overlap's NEWEST run is the cache's eve-of-split bar(s) as traded
+    and the vendor has adjusted them since (module docstring), else None (the caller refuses).
+
+    Every condition must hold: the older run agrees as cached; the newest run ends on the LAST
+    cached bar; every bar of it is the vendor's divided by one factor; that factor is the ratio of
+    exactly ONE calendar split (the first one after the run); and the vendor holds a bar on or
+    after that split's ex-date with none between the run and it (the ex-date is the next session).
+    """
+    if any(cls1[d] == _MISMATCH for d in older) or newest[-1] != c.index.max():
+        return None
+    factor = float(np.median([k[d] for d in newest]))
+    if any(_classify(c.loc[d], v.loc[d], factor) == _MISMATCH for d in newest):
+        return None
+    matched = _calendar_match(factor, splits, newest[-1].date())
+    if matched is None or len(matched) != 1:
+        return None
+    split = matched[0]
+    after = v.index[v.index > newest[-1]]
+    if len(after) == 0 or after[0] < pd.Timestamp(split.date):
+        return None
+    bars = "; ".join(_row_text(d, c.loc[d], v.loc[d]) for d in newest)
+    prov = tuple(d.date() for d in older if cls1[d] == _PROVISIONAL)
+    return TopUpVerdict(VERDICT_PRESPLIT_TAIL, factor=factor, provisional_days=prov,
+                        spanned_splits=spanned, shared=shared, reason=(
+        f"{tag}the cache's newest bar(s) {newest[0].date()}..{newest[-1].date()} are the vendor's "
+        f"x{1.0 / factor:.4f} (vendor = cached x{factor:.4f}), the ratio of calendar split "
+        f"{_describe_splits(matched)} whose ex-date is the vendor's next session ({after[0].date()}), "
+        f"while the older overlap {older[0].date()}..{older[-1].date()} agrees: the cache holds the "
+        f"eve-of-split bar(s) AS TRADED next to bars already adjusted, a mixed-basis tail the vendor "
+        f"has since adjusted. Appending would keep it; REPLACE the history with a full re-fetch: "
+        f"{bars}"))
 
 
 def _spanned_verdict(c: pd.DataFrame, new: pd.DataFrame, spanned, base: dict, tag: str,

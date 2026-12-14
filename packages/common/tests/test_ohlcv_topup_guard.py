@@ -213,3 +213,131 @@ def test_a_relaxed_open_never_hides_a_split():
     cached = TRUTH.iloc[:LAST].copy()
     v = g.verify_topup(cached, _vendor(_scaled(TRUTH.iloc[:LAST + 5], 0.5, before=SPLIT)), CAL)
     assert v.verdict != g.VERDICT_AGREE
+
+
+# --------------------------------------------------------------------------- SNDK 2026-12-14
+# The 8082 instance cached SNDK's eve-of-split bar AS TRADED: 2026-11-13..11-18 already adjusted
+# for the 8-for-1 split effective 2026-11-20 (~100), 2026-11-19 not (811.47/846.76/753.27/755.16).
+# The vendor now serves 11-19 adjusted (= cached / 8). The overlap's only disagreement is its
+# NEWEST bar, rescaled by exactly the calendar split whose ex-date is the next session: the cached
+# tail is mixed-basis, so the history must be REPLACED, not refused forever (20 failed analyses).
+# Cached bars copied from the backup SNDK_1d.parquet.bak-20261214-presplit-bar; the vendor's
+# post-split bars (11-20 on) are synthetic.
+SNDK_SPLIT = date(2026, 11, 20)
+SNDK_CAL = [CalendarSplit(SNDK_SPLIT, 8.0)]
+_SNDK_CACHED_ROWS = [   # Date, O, H, L, C, Volume (as cached)
+    ("2026-11-12", 110.92, 119.15, 108.68, 117.18, 106097416),
+    ("2026-11-13", 114.48, 117.44, 106.06, 110.63, 98096056),
+    ("2026-11-16", 103.53, 104.81, 99.88, 101.14, 100515304),
+    ("2026-11-17", 101.23, 102.68, 93.67, 99.66, 125916424),
+    ("2026-11-18", 100.73, 101.65, 94.23, 97.03, 103506816),
+    ("2026-11-19", 811.47, 846.76, 753.27, 755.16, 119852712),   # as traded: NOT adjusted
+]
+_SNDK_VENDOR_ADJUSTED_1119 = ("2026-11-19", 101.43, 105.85, 94.16, 94.40, 119852712)
+_SNDK_VENDOR_NEW = [   # synthetic post-split sessions
+    ("2026-11-20", 95.10, 98.20, 93.40, 97.55, 110000000),
+    ("2026-11-23", 97.80, 99.90, 95.10, 96.20, 98000000),
+    ("2026-11-24", 96.00, 97.40, 92.80, 93.10, 101000000),
+]
+
+
+def _frame(rows) -> pd.DataFrame:
+    return pd.DataFrame(rows, columns=["Date", "Open", "High", "Low", "Close", "Volume"]).assign(
+        Date=lambda d: pd.to_datetime(d["Date"]))
+
+
+def _sndk_cached() -> pd.DataFrame:
+    return _frame(_SNDK_CACHED_ROWS)
+
+
+def _sndk_vendor(extra_new=_SNDK_VENDOR_NEW) -> pd.DataFrame:
+    """The vendor's answer from the first of the last TOPUP_OVERLAP_BARS cached days on."""
+    rows = _SNDK_CACHED_ROWS[-g.TOPUP_OVERLAP_BARS:-1] + [_SNDK_VENDOR_ADJUSTED_1119] + list(extra_new)
+    return _frame(rows)
+
+
+def test_sndk_presplit_newest_bar_matching_the_calendar_split_is_a_full_refetch():
+    v = g.verify_topup(_sndk_cached(), _sndk_vendor(), SNDK_CAL, symbol="SNDK")
+    assert v.verdict == g.VERDICT_PRESPLIT_TAIL
+    assert v.needs_full_refetch and not v.appendable
+    assert v.factor == pytest.approx(0.125, rel=2e-3)
+    assert v.shared == g.TOPUP_OVERLAP_BARS
+    # the reason names the split and the bars
+    assert "SNDK" in v.reason and "2026-11-20 x8" in v.reason
+    assert "2026-11-19 cached O/H/L/C 811.47/846.76/753.27/755.16" in v.reason
+    assert "101.43/105.85/94.16/94.4" in v.reason
+    assert "2026-11-13..2026-11-18" in v.reason          # the older overlap that agrees
+
+
+def test_presplit_tail_of_several_bars_is_a_full_refetch():
+    """Two eve-of-split bars cached as traded: the newest RUN, not just the newest bar."""
+    cal = [CalendarSplit(SPLIT, 2.0)]
+    vendor = TRUTH.iloc[: TRUTH.index[TRUTH["Date"] == pd.Timestamp(SPLIT)][0] + 3]
+    end = TRUTH.index[TRUTH["Date"] == pd.Timestamp(SPLIT)][0]      # cache ends the session before
+    cached = _scaled(TRUTH.iloc[:end], 2.0, before=SPLIT)
+    cached.iloc[: end - 2, 1:5] = TRUTH.iloc[: end - 2, 1:5].to_numpy()  # older bars adjusted
+    cached["Volume"] = TRUTH["Volume"].iloc[:end].to_numpy()
+    v = g.verify_topup(cached, vendor.iloc[end - g.TOPUP_OVERLAP_BARS:], cal)
+    assert v.verdict == g.VERDICT_PRESPLIT_TAIL and v.factor == pytest.approx(0.5)
+
+
+def test_presplit_tail_without_a_calendar_split_is_refused():
+    """x0.125 is split-like (8:1), but with no calendar event nothing proves the tail is pre-split."""
+    for splits, failed in (([], False), (None, False), (None, True)):
+        v = g.verify_topup(_sndk_cached(), _sndk_vendor(), splits, calendar_failed=failed)
+        assert v.verdict == g.VERDICT_UNEXPLAINED, (splits, failed)
+        assert not v.needs_full_refetch and not v.appendable
+
+
+def test_presplit_tail_whose_ratio_is_not_the_calendars_is_refused():
+    for ratio in (2.0, 4.0, 10.0):
+        v = g.verify_topup(_sndk_cached(), _sndk_vendor(), [CalendarSplit(SNDK_SPLIT, ratio)])
+        assert v.verdict == g.VERDICT_UNEXPLAINED, ratio
+
+
+def test_presplit_tail_whose_split_is_not_the_next_session_is_refused():
+    # ex-date two sessions after the tail: the vendor holds 11-20 and 11-23 before it
+    v = g.verify_topup(_sndk_cached(), _sndk_vendor(), [CalendarSplit(date(2026, 11, 24), 8.0)])
+    assert v.verdict == g.VERDICT_UNEXPLAINED
+    # ex-date ON (or before) the cached tail: those bars are post-split by the calendar's own word
+    for d in (date(2026, 11, 19), date(2026, 11, 18)):
+        v = g.verify_topup(_sndk_cached(), _sndk_vendor(), [CalendarSplit(d, 8.0)])
+        assert v.verdict == g.VERDICT_UNEXPLAINED, d
+
+
+def test_presplit_tail_before_the_vendor_has_an_ex_date_bar_is_refused():
+    """Nothing after the tail yet: the split is not proven to be the next session (retried later)."""
+    v = g.verify_topup(_sndk_cached(), _sndk_vendor(extra_new=[]), SNDK_CAL)
+    assert v.verdict == g.VERDICT_UNEXPLAINED
+
+
+def test_presplit_tail_with_a_disagreeing_older_bar_is_refused():
+    cached = _sndk_cached()
+    cached.loc[cached["Date"] == pd.Timestamp("2026-11-17"), "Close"] = 92.10   # inside its run's k=1
+    v = g.verify_topup(cached, _sndk_vendor(), SNDK_CAL)
+    assert v.verdict == g.VERDICT_UNEXPLAINED and "2026-11-17" in v.reason
+
+
+def test_presplit_tail_not_uniformly_rescaled_is_refused():
+    cached = _sndk_cached()
+    cached.loc[cached.index[-1], "Close"] = 700.0      # open says x0.125, the close does not
+    v = g.verify_topup(cached, _sndk_vendor(), SNDK_CAL)
+    assert v.verdict == g.VERDICT_UNEXPLAINED
+
+
+def test_newest_run_rescaled_by_no_split_is_still_refused():
+    """A non-split-sized newest-run mismatch stays UNEXPLAINED even with a calendar split next."""
+    cached = _sndk_cached()
+    last = cached.index[-1]
+    adj = np.array(_SNDK_VENDOR_ADJUSTED_1119[1:5], dtype=float)
+    cached.loc[last, ["Open", "High", "Low", "Close"]] = adj * 1.07
+    v = g.verify_topup(cached, _sndk_vendor(), SNDK_CAL)
+    assert v.verdict == g.VERDICT_UNEXPLAINED
+
+
+def test_presplit_tail_full_refetch_must_still_reproduce_the_probe():
+    probe = _sndk_vendor()
+    days = [d.date() for d in _sndk_cached()["Date"].iloc[-g.TOPUP_OVERLAP_BARS:]]
+    g.verify_replacement(probe, probe, days)
+    with pytest.raises(g.OHLCVTopUpRefused, match="disagrees"):
+        g.verify_replacement(probe, _sndk_cached().iloc[-g.TOPUP_OVERLAP_BARS:], days)

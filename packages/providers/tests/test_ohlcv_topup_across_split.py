@@ -209,6 +209,52 @@ def test_a_vendor_that_has_not_adjusted_yet_is_refused_and_nothing_is_written(lo
     assert len(provider.impl_calls) == n
 
 
+# --------------------------------------------------------------------------- SNDK 2026-12-14
+def _sndk_shaped_cache(truth: pd.DataFrame) -> pd.DataFrame:
+    """The cache ends on the eve of an 8-for-1 split: older bars adjusted (as the vendor already
+    served them), the newest one AS TRADED (x8) -- SNDK 2026-11-19, ex-date 11-20."""
+    cached = truth[truth["Date"] < pd.Timestamp(SPLIT_DAY)].copy()
+    last = cached.index[-1]
+    for col in ("Open", "High", "Low", "Close"):
+        cached.loc[last, col] = round(float(cached.loc[last, col]) * 8.0, 2)
+    return cached
+
+
+def test_sndk_presplit_last_bar_is_replaced_by_a_full_refetch(logged):
+    symbol = "XSNDK"
+    truth = _truth()
+    cached = _sndk_shaped_cache(truth)
+    path = _write_cache(symbol, cached)
+    provider = _Provider(truth, [CalendarSplit(SPLIT_DAY, 8.0)])
+    # the defect in the data: a fake x8 eve-of-split bar inside the cached history itself
+    assert _one_day_moves(cached).max() > 6
+
+    out = provider._refresh_parquet_if_stale(pd.read_parquet(path), symbol, "1d", PROVIDER)
+
+    assert len(_full_fetches(provider)) == 1, provider.impl_calls
+    after = pd.read_parquet(path)
+    assert len(after) == len(truth) and len(out) == len(truth)
+    merged = after.merge(truth, on="Date", suffixes=("_c", "_t"))
+    assert len(merged) == len(truth) and np.allclose(merged["Close_c"], merged["Close_t"])
+    moves = _one_day_moves(after)
+    assert 0.8 < moves.min() and moves.max() < 1.25
+    assert read_full_fetch_marker(path) is not None
+    said = [m for m in logged["warning"] if "FULL RE-FETCH" in m and symbol in m]
+    assert len(said) == 1 and f"{SPLIT_DAY.isoformat()} x8" in said[0] and "AS TRADED" in said[0]
+    assert logged["error"] == []
+
+
+def test_sndk_presplit_last_bar_without_a_calendar_split_is_refused(logged):
+    symbol = "XSNDKNOCAL"
+    truth = _truth()
+    path = _write_cache(symbol, _sndk_shaped_cache(truth))
+    before = open(path, "rb").read()
+    provider = _Provider(truth, [])
+    with pytest.raises(OHLCVTopUpRefused, match="no single split-like rescale"):
+        provider._refresh_parquet_if_stale(pd.read_parquet(path), symbol, "1d", PROVIDER)
+    assert open(path, "rb").read() == before and _full_fetches(provider) == []
+
+
 # --------------------------------------------------------------------------- not split-like
 def test_an_overlap_mismatch_that_is_not_split_like_is_refused(logged):
     symbol = "XODD"
