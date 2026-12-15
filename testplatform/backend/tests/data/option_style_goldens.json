@@ -8084,20 +8084,20 @@
        "value_step": 7.0
       },
       {
-       "comparison": "<",
+       "comparison": "<=",
        "field": "option_roll_count",
        "fieldType": "numeric",
        "field_type": "numeric",
        "id": "o_wheel-roll_count",
-       "op": "<",
+       "op": "<=",
        "optimize": true,
        "optimizeEnabled": true,
-       "value": 2.0,
-       "valueMax": 3.0,
-       "valueMin": 1.0,
+       "value": 1.0,
+       "valueMax": 2.0,
+       "valueMin": 0.0,
        "valueStep": 1.0,
-       "value_max": 3.0,
-       "value_min": 1.0,
+       "value_max": 2.0,
+       "value_min": 0.0,
        "value_step": 1.0
       },
       {
@@ -8117,10 +8117,10 @@
     },
     "continueProcessing": true,
     "continue_processing": true,
-    "csp_roll_kind": "up",
     "enabled": false,
-    "gene_rule_id": "o_wheel-csp_roll",
-    "id": "o_wheel-csp_roll_up"
+    "id": "o_wheel-csp_roll_up",
+    "toggleOptimize": true,
+    "toggle_optimize": true
    },
    {
     "actions": [
@@ -8154,20 +8154,20 @@
        "value_step": 3.0
       },
       {
-       "comparison": "<",
+       "comparison": "<=",
        "field": "option_roll_count",
        "fieldType": "numeric",
        "field_type": "numeric",
        "id": "o_wheel-roll_count",
-       "op": "<",
+       "op": "<=",
        "optimize": true,
        "optimizeEnabled": true,
-       "value": 2.0,
-       "valueMax": 3.0,
-       "valueMin": 1.0,
+       "value": 1.0,
+       "valueMax": 2.0,
+       "valueMin": 0.0,
        "valueStep": 1.0,
-       "value_max": 3.0,
-       "value_min": 1.0,
+       "value_max": 2.0,
+       "value_min": 0.0,
        "value_step": 1.0
       },
       {
@@ -8175,7 +8175,7 @@
        "field": "entry_tag",
        "fieldType": "numeric",
        "field_type": "numeric",
-       "id": "o_wheel-csp_roll_out_dte-tag",
+       "id": "o_wheel-csp_roll_out-tag",
        "op": "==",
        "optimize": false,
        "optimizeEnabled": false,
@@ -8187,10 +8187,10 @@
     },
     "continueProcessing": true,
     "continue_processing": true,
-    "csp_roll_kind": "out",
     "enabled": false,
-    "gene_rule_id": "o_wheel-csp_roll",
-    "id": "o_wheel-csp_roll_out_dte"
+    "id": "o_wheel-csp_roll_out",
+    "toggleOptimize": true,
+    "toggle_optimize": true
    },
    {
     "actions": [
@@ -8224,20 +8224,20 @@
        "value_step": 0.1
       },
       {
-       "comparison": "<",
+       "comparison": "<=",
        "field": "option_roll_count",
        "fieldType": "numeric",
        "field_type": "numeric",
        "id": "o_wheel-roll_count",
-       "op": "<",
+       "op": "<=",
        "optimize": true,
        "optimizeEnabled": true,
-       "value": 2.0,
-       "valueMax": 3.0,
-       "valueMin": 1.0,
+       "value": 1.0,
+       "valueMax": 2.0,
+       "valueMin": 0.0,
        "valueStep": 1.0,
-       "value_max": 3.0,
-       "value_min": 1.0,
+       "value_max": 2.0,
+       "value_min": 0.0,
        "value_step": 1.0
       },
       {
@@ -8257,10 +8257,11 @@
     },
     "continueProcessing": true,
     "continue_processing": true,
-    "csp_roll_kind": "out",
     "enabled": false,
-    "gene_rule_id": "o_wheel-csp_roll",
-    "id": "o_wheel-csp_roll_out_tested"
+    "gene_rule_id": "o_wheel-csp_roll_out",
+    "id": "o_wheel-csp_roll_out_tested",
+    "toggleOptimize": true,
+    "toggle_optimize": true
    },
    {
     "actions": [
@@ -8546,20 +8547,20 @@
        "value_step": 7.0
       },
       {
-       "comparison": "<",
+       "comparison": "<=",
        "field": "option_roll_count",
        "fieldType": "numeric",
        "field_type": "numeric",
        "id": "o_csp-roll_count",
-       "op": "<",
+       "op": "<=",
        "optimize": true,
        "optimizeEnabled": true,
-       "value": 2.0,
-       "valueMax": 3.0,
-       "valueMin": 1.0,
+       "value": 1.0,
+       "valueMax": 2.0,
+       "valueMin": 0.0,
        "valueStep": 1.0,
-       "value_max": 3.0,
-       "value_min": 1.0,
+       "value_max": 2.0,
+       "value_min": 0.0,
        "value_step": 1.0
       },
       {
@@ -8579,10 +8580,10 @@
     },
     "continueProcessing": true,
     "continue_processing": true,
-    "csp_roll_kind": "up",
     "enabled": false,
-    "gene_rule_id": "o_csp-csp_roll",
-    "id": "o_csp-csp_roll_up"
+    "id": "o_csp-csp_roll_up",
+    "toggleOptimize": true,
+    "toggle_optimize": true
    },
    {
     "actions": [
@@ -8616,20 +8617,20 @@
        "value_step": 3.0
       },
       {
-       "comparison": "<",
+       "comparison": "<=",
        "field": "option_roll_count",
        "fieldType": "numeric",
        "field_type": "numeric",
        "id": "o_csp-roll_count",
-       "op": "<",
+       "op": "<=",
        "optimize": true,
        "optimizeEnabled": true,
-       "value": 2.0,
-       "valueMax": 3.0,
-       "valueMin": 1.0,
+       "value": 1.0,
+       "valueMax": 2.0,
+       "valueMin": 0.0,
        "valueStep": 1.0,
-       "value_max": 3.0,
-       "value_min": 1.0,
+       "value_max": 2.0,
+       "value_min": 0.0,
        "value_step": 1.0
       },
       {
@@ -8637,7 +8638,7 @@
        "field": "entry_tag",
        "fieldType": "numeric",
        "field_type": "numeric",
-       "id": "o_csp-csp_roll_out_dte-tag",
+       "id": "o_csp-csp_roll_out-tag",
        "op": "==",
        "optimize": false,
        "optimizeEnabled": false,
@@ -8649,10 +8650,10 @@
     },
     "continueProcessing": true,
     "continue_processing": true,
-    "csp_roll_kind": "out",
     "enabled": false,
-    "gene_rule_id": "o_csp-csp_roll",
-    "id": "o_csp-csp_roll_out_dte"
+    "id": "o_csp-csp_roll_out",
+    "toggleOptimize": true,
+    "toggle_optimize": true
    },
    {
     "actions": [
@@ -8686,20 +8687,20 @@
        "value_step": 0.1
       },
       {
-       "comparison": "<",
+       "comparison": "<=",
        "field": "option_roll_count",
        "fieldType": "numeric",
        "field_type": "numeric",
        "id": "o_csp-roll_count",
-       "op": "<",
+       "op": "<=",
        "optimize": true,
        "optimizeEnabled": true,
-       "value": 2.0,
-       "valueMax": 3.0,
-       "valueMin": 1.0,
+       "value": 1.0,
+       "valueMax": 2.0,
+       "valueMin": 0.0,
        "valueStep": 1.0,
-       "value_max": 3.0,
-       "value_min": 1.0,
+       "value_max": 2.0,
+       "value_min": 0.0,
        "value_step": 1.0
       },
       {
@@ -8719,10 +8720,11 @@
     },
     "continueProcessing": true,
     "continue_processing": true,
-    "csp_roll_kind": "out",
     "enabled": false,
-    "gene_rule_id": "o_csp-csp_roll",
-    "id": "o_csp-csp_roll_out_tested"
+    "gene_rule_id": "o_csp-csp_roll_out",
+    "id": "o_csp-csp_roll_out_tested",
+    "toggleOptimize": true,
+    "toggle_optimize": true
    },
    {
     "actions": [
@@ -10895,8 +10897,8 @@
     "type": "float"
    },
    "cond:o_csp-roll_count:value": {
-    "max": 3.0,
-    "min": 1.0,
+    "max": 2.0,
+    "min": 0.0,
     "step": 1.0,
     "type": "float"
    },
@@ -11317,8 +11319,8 @@
     "type": "choice"
    },
    "cond:o_wheel-roll_count:value": {
-    "max": 3.0,
-    "min": 1.0,
+    "max": 2.0,
+    "min": 0.0,
     "step": 1.0,
     "type": "float"
    },
@@ -11836,23 +11838,29 @@
     "step": 1,
     "type": "int"
    },
-   "exit:o_csp-csp_roll:a0:option_roll_min_credit_pct": {
+   "exit:o_csp-csp_roll_out:a0:option_roll_min_credit_pct": {
     "max": 50.0,
     "min": 5.0,
     "step": 5.0,
     "type": "float"
    },
-   "exit:o_csp-csp_roll:roll_mode": {
-    "choices": [
-     "off",
-     "out",
-     "up",
-     "both"
-    ],
-    "max": 3,
+   "exit:o_csp-csp_roll_out:enabled": {
+    "max": 1,
     "min": 0,
     "step": 1,
-    "type": "choice"
+    "type": "int"
+   },
+   "exit:o_csp-csp_roll_up:a0:option_roll_min_credit_pct": {
+    "max": 50.0,
+    "min": 5.0,
+    "step": 5.0,
+    "type": "float"
+   },
+   "exit:o_csp-csp_roll_up:enabled": {
+    "max": 1,
+    "min": 0,
+    "step": 1,
+    "type": "int"
    },
    "exit:o_csp-opt_dte:enabled": {
     "max": 1,
@@ -12090,23 +12098,29 @@
     "step": 2.0,
     "type": "float"
    },
-   "exit:o_wheel-csp_roll:a0:option_roll_min_credit_pct": {
+   "exit:o_wheel-csp_roll_out:a0:option_roll_min_credit_pct": {
     "max": 50.0,
     "min": 5.0,
     "step": 5.0,
     "type": "float"
    },
-   "exit:o_wheel-csp_roll:roll_mode": {
-    "choices": [
-     "off",
-     "out",
-     "up",
-     "both"
-    ],
-    "max": 3,
+   "exit:o_wheel-csp_roll_out:enabled": {
+    "max": 1,
     "min": 0,
     "step": 1,
-    "type": "choice"
+    "type": "int"
+   },
+   "exit:o_wheel-csp_roll_up:a0:option_roll_min_credit_pct": {
+    "max": 50.0,
+    "min": 5.0,
+    "step": 5.0,
+    "type": "float"
+   },
+   "exit:o_wheel-csp_roll_up:enabled": {
+    "max": 1,
+    "min": 0,
+    "step": 1,
+    "type": "int"
    },
    "exit:o_wheel-opt_dte:enabled": {
     "max": 1,
@@ -12253,8 +12267,7 @@
      "tp": "o_csp-tp"
     },
     "exit_rules": {
-     "csp_roll": "o_csp-csp_roll",
-     "csp_roll_out_dte": "o_csp-csp_roll_out_dte",
+     "csp_roll_out": "o_csp-csp_roll_out",
      "csp_roll_out_tested": "o_csp-csp_roll_out_tested",
      "csp_roll_up": "o_csp-csp_roll_up",
      "opt_dte": "o_csp-opt_dte",
@@ -12425,8 +12438,7 @@
      "cc_dte": "o_wheel-cc_dte",
      "cc_guard": "o_wheel-cc_guard",
      "cc_sell": "o_wheel-cc_sell",
-     "csp_roll": "o_wheel-csp_roll",
-     "csp_roll_out_dte": "o_wheel-csp_roll_out_dte",
+     "csp_roll_out": "o_wheel-csp_roll_out",
      "csp_roll_out_tested": "o_wheel-csp_roll_out_tested",
      "csp_roll_up": "o_wheel-csp_roll_up",
      "opt_dte": "o_wheel-opt_dte",

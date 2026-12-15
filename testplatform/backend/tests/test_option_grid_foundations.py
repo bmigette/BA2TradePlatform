@@ -71,8 +71,8 @@ def test_the_expected_profit_gate_is_searchable_and_toggleable(key):
     assert any(g.endswith("-exp_profit:enabled") for g in genes)
 
 
-#: The CSP roll's six genes (design 2026-12-15 csp-roll §9), on the one pure key that carries them.
-_CSP_ROLL_GENES = 6
+#: The CSP roll's eight genes (design 2026-12-15 csp-roll §9), on the one pure key that carries them.
+_CSP_ROLL_GENES = 8
 
 
 def _grid1_budget(key):
@@ -91,8 +91,8 @@ def test_the_swap_shrinks_every_structure_genome():
     bites -- an accidental fourth gene anywhere fails it.
 
     O_CSP alone is allowed EXACTLY ``_CSP_ROLL_GENES`` more (2026-12-15, csp-roll design §9):
-    the roll's mode, delta, up-captured, up-dte, roll-count and credit-floor genes, pinned key
-    by key in test_csp_roll_genes.py."""
+    the roll's two toggles, two credit floors, delta, up-captured, up-dte and roll-count genes,
+    pinned key by key in test_csp_roll_genes.py."""
     m = _launcher()
     for key in PURE:
         assert len(_space(m, key)) <= _grid1_budget(key), (

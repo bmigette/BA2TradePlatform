@@ -49,11 +49,6 @@ Namespacing:
   exit:<rid>:a<i>:option_sizing    option position size (% of equity per structure)
   exit:<rid>:a<i>:option_min_arc   minimum annualised return on collateral a CREDIT
                                    structure must offer (fraction; credit actions only)
-  exit:<rid>:roll_mode             CSP ROLL MODE (choice off|out|up|both; design 2026-12-15
-                                   csp-roll): <rid> is the ``gene_rule_id`` the launcher's roll
-                                   rules share (``csp_roll``). Each roll rule carries a
-                                   ``csp_roll_kind`` marker (out|up) and is authored OFF; decode
-                                   keeps it only when the mode selects its kind. Absent = off.
   exit:<rid>:a<i>:option_roll_min_credit_pct  the roll's minimum net CREDIT, % of the put's
                                    original credit (> 0 by construction: a roll is never for a
                                    debit or even money, whatever this gene says)
@@ -330,68 +325,48 @@ def neutralise_independent_exit_genes(flat_params: Dict[str, Any]) -> Dict[str, 
     return flat_params if len(out) == len(flat_params) else out
 
 
-#: CSP roll (design 2026-12-15 csp-roll §9). The launcher's roll rules carry the RULE-level marker
-#: ``CSP_ROLL_KIND_MARKER`` (``out`` | ``up``), share ``gene_rule_id`` ``CSP_ROLL_GENE_RULE_ID`` and are
-#: authored ``enabled: False``. ONE choice gene ``exit:<gene_rule_id>:roll_mode`` over ``CSP_ROLL_MODES``
-#: (this ORDER is a persisted contract: the GA stores the index) decides which of them a trial runs.
-#: ``off`` -- the authored value, and the value of a genome that predates the gene -- drops all of them,
-#: so the decoded ruleset is byte-identical to the one built before the roll existed.
-CSP_ROLL_KIND_MARKER = "csp_roll_kind"
-CSP_ROLL_GENE_RULE_ID = "csp_roll"
-CSP_ROLL_MODE_FIELD = "roll_mode"
-CSP_ROLL_MODES = ("off", "out", "up", "both")
-_CSP_ROLL_MODE_KINDS = {"off": frozenset(), "out": frozenset({"out"}), "up": frozenset({"up"}),
-                        "both": frozenset({"out", "up"})}
-#: The roll rules' OWN leaf ids, by the roll kind that reads them (the launcher authors them with these
-#: ids; a style prefixes them with the member, exactly as it prefixes ``csp_roll``). ``dte`` is NOT here:
-#: the out roll's DTE leaf shares ``opt_dte``'s gene, which stays live whatever the mode.
-CSP_ROLL_LEAF_IDS = {"out": ("roll_delta",), "up": ("roll_up_captured", "roll_up_dte"),
+#: CSP roll (design 2026-12-15 csp-roll §9). The launcher's three roll rules use the EXISTING authored-off
+#: toggle convention (``enabled: False`` + ``toggle_optimize``): absent or 0 drops them at decode, so a genome
+#: that predates them decodes to the ruleset built before the roll existed. The tested-out rule keys its genes
+#: by the DTE-out rule's id (``gene_rule_id``), so the switches are exactly ``exit:csp_roll_out:enabled`` and
+#: ``exit:csp_roll_up:enabled`` (off / out / up / both). A style prefixes every id with its member.
+CSP_ROLL_OUT_RULE_ID = "csp_roll_out"
+CSP_ROLL_OUT_TESTED_RULE_ID = "csp_roll_out_tested"
+CSP_ROLL_UP_RULE_ID = "csp_roll_up"
+#: The roll rules' OWN leaf ids, by the switch whose rule reads them; ``any`` is read by both kinds.
+#: ``dte`` is NOT here: the out roll's DTE leaf shares ``opt_dte``'s gene, which stays live regardless.
+CSP_ROLL_LEAF_IDS = {CSP_ROLL_OUT_RULE_ID: ("roll_delta",),
+                     CSP_ROLL_UP_RULE_ID: ("roll_up_captured", "roll_up_dte"),
                      "any": ("roll_count",)}
 
 
-def csp_roll_mode_token(raw: Any, rid: str) -> str:
-    """The roll MODE a decoded ``exit:<rid>:roll_mode`` gene means (``None`` = absent = ``off``).
-    A token or an index into ``CSP_ROLL_MODES``; anything else raises naming the rule."""
-    if raw is None:
-        return "off"
-    if isinstance(raw, str):
-        token = raw
-    elif (isinstance(raw, (int, float)) and not isinstance(raw, bool)
-          and float(raw).is_integer() and 0 <= int(raw) < len(CSP_ROLL_MODES)):
-        token = CSP_ROLL_MODES[int(raw)]
-    else:
-        raise ValueError(f"exit rule {rid!r}: roll_mode gene {raw!r} is neither a choice token nor an "
-                         f"index into {CSP_ROLL_MODES!r}")
-    if token not in _CSP_ROLL_MODE_KINDS:
-        raise ValueError(f"exit rule {rid!r}: roll_mode {token!r} is not one of {CSP_ROLL_MODES!r}")
-    return token
-
-
 def neutralise_csp_roll_genes(flat_params: Dict[str, Any]) -> Dict[str, Any]:
-    """Canonicalise a decoded genome for the TRIAL MEMO KEY by its CSP roll mode: a roll rule the mode
-    does not select is absent from the run, so the genes only it reads describe nothing and are REMOVED
-    from the key (never from the config the trial runs). ``off`` kills every roll-only gene (the
-    min-credit action gene and the ``CSP_ROLL_LEAF_IDS`` leaves), ``out`` the up-only leaves, ``up`` the
-    out-only leaf. The leaf ids carry the same member prefix as the roll's ``gene_rule_id`` (a style's
-    ``o_csp-csp_roll`` reads ``o_csp-roll_delta``).
+    """Canonicalise a decoded genome for the TRIAL MEMO KEY by its CSP roll toggles (the
+    ``neutralise_independent_exit_genes`` idea for the roll's own rule ids): a roll rule whose
+    ``exit:<p>csp_roll_out|csp_roll_up:enabled`` gene is not 1 is absent from the run, so its action genes
+    (``exit:<rid>:a*``) and the leaves only it reads (``CSP_ROLL_LEAF_IDS``) describe nothing and are REMOVED
+    from the key (never from the config the trial runs); ``roll_count`` goes when both are off. ``<p>`` is the
+    style member prefix (``o_csp-``), carried by the leaf ids too.
 
-    Returns ``flat_params`` ITSELF when there is no roll mode gene (every older job) or nothing changes."""
-    suffix = f":{CSP_ROLL_MODE_FIELD}"
-    modes = {k: v for k, v in flat_params.items() if k.startswith("exit:") and k.endswith(suffix)}
-    if not modes:
+    Returns ``flat_params`` ITSELF when there is no roll toggle (every older job) or nothing changes."""
+    by_prefix: Dict[str, Dict[str, Any]] = {}
+    for key, val in flat_params.items():
+        if not (key.startswith("exit:") and key.endswith(":enabled")):
+            continue
+        rid = key[len("exit:"):-len(":enabled")]
+        for base in (CSP_ROLL_OUT_RULE_ID, CSP_ROLL_UP_RULE_ID):
+            if rid.endswith(base) and ":" not in rid:
+                by_prefix.setdefault(rid[:-len(base)], {})[base] = val
+    if not by_prefix:
         return flat_params
     dead = []
-    for key, raw in modes.items():
-        rid = key[len("exit:"):-len(suffix)]
-        if not rid.endswith(CSP_ROLL_GENE_RULE_ID):
-            raise ValueError(f"{key}: a roll_mode gene on a rule that is not a CSP roll "
-                             f"(gene_rule_id must end in {CSP_ROLL_GENE_RULE_ID!r})")
-        prefix = rid[:-len(CSP_ROLL_GENE_RULE_ID)]
-        kinds = _CSP_ROLL_MODE_KINDS[csp_roll_mode_token(raw, rid)]
-        groups = ["out", "up", "any"] if not kinds else [k for k in ("out", "up") if k not in kinds]
-        if not kinds:
-            dead.append(f"exit:{rid}:a")
-        dead += [f"cond:{prefix}{leaf}:" for g in groups for leaf in CSP_ROLL_LEAF_IDS[g]]
+    for prefix, toggles in by_prefix.items():
+        off = [base for base in (CSP_ROLL_OUT_RULE_ID, CSP_ROLL_UP_RULE_ID) if toggles.get(base) != 1]
+        for base in off:
+            dead.append(f"exit:{prefix}{base}:a")
+            dead += [f"cond:{prefix}{leaf}:" for leaf in CSP_ROLL_LEAF_IDS[base]]
+        if len(off) == 2:
+            dead += [f"cond:{prefix}{leaf}:" for leaf in CSP_ROLL_LEAF_IDS["any"]]
     if not dead:
         return flat_params
     out = {k: v for k, v in flat_params.items() if not k.startswith(tuple(dead))}
@@ -836,14 +811,6 @@ def _collect_rule_list(rules, ns: str, out: Dict[str, Any]) -> None:
         rid = _gene_rule_id(rule)
         if rid and rule.get("toggle_optimize"):
             out[f"{ns}:{rid}:enabled"] = _range_entry(0, 1, 1, is_int=True)
-        if rid and rule.get(CSP_ROLL_KIND_MARKER):
-            if rule.get("toggle_optimize"):
-                raise ValueError(f"{ns} rule {rule.get('id')!r}: a CSP roll rule is switched by its "
-                                 f"roll_mode gene; a toggle gene as well would be two switches")
-            out[f"{ns}:{rid}:{CSP_ROLL_MODE_FIELD}"] = {
-                "type": "choice", "choices": list(CSP_ROLL_MODES),
-                "min": 0, "max": len(CSP_ROLL_MODES) - 1, "step": 1,
-            }
         if rid:
             for idx, action in enumerate(a for a in (rule.get("actions") or [])
                                          if isinstance(a, dict)):
@@ -1434,15 +1401,7 @@ def _decode_rule_list(rules, ns: str,
         rid = _gene_rule_id(rule)
         genes = rule_genes.get(rid or "", {})
         gene_enabled = genes.get("enabled")
-        roll_kind = rule.pop(CSP_ROLL_KIND_MARKER, None)
-        if roll_kind is not None:
-            # A CSP roll rule: its roll_mode gene (absent = off) is its ONLY switch.
-            if roll_kind not in ("out", "up"):
-                raise ValueError(f"{ns} rule {rule.get('id')!r}: unknown {CSP_ROLL_KIND_MARKER} {roll_kind!r}")
-            if roll_kind not in _CSP_ROLL_MODE_KINDS[csp_roll_mode_token(genes.get(CSP_ROLL_MODE_FIELD), rid)]:
-                continue
-            rule.pop("enabled", None)
-        elif rule.get("enabled") is False:
+        if rule.get("enabled") is False:
             if gene_enabled != 1:
                 continue  # authored OFF, and the GA did not explicitly turn it on
             del rule["enabled"]  # GA turned it ON -- emit it, with no stale enabled key
@@ -1537,8 +1496,6 @@ def decode_params(strategy, flat_params: Dict[str, Any]) -> Dict[str, Any]:
         genes = store.setdefault(rid, {})
         if rest == "enabled":
             genes["enabled"] = val
-        elif rest == CSP_ROLL_MODE_FIELD:
-            genes[CSP_ROLL_MODE_FIELD] = val
         elif rest.startswith("a") and ":" in rest:
             aid, field = rest.split(":", 1)
             genes.setdefault(aid, {})[field] = val
@@ -1808,7 +1765,6 @@ def authored_genome(strategy, space: Dict[str, Any], *, lattice_anchor: str = "z
     answer raises ValueError naming the key.
 
     Mapping notes (where the template has no literal value):
-      * ``<ns>:<rid>:roll_mode`` (a CSP roll rule) is ``off``: the rules are authored off;
       * ``<ns>:<rid>:enabled`` is 0 iff the rule is authored ``enabled: False``, else 1; ``cond:<id>:enabled``
         and ``...:a<i>:enabled`` are 1 (a present node is on);
       * ``option_dte`` is the window centre ``(option_dte_min + option_dte_max) // 2``, the inverse of
@@ -1851,8 +1807,6 @@ def authored_genome(strategy, space: Dict[str, Any], *, lattice_anchor: str = "z
             _collect_authored_values(tree, authored_abs)
             if rid and rule.get("toggle_optimize"):
                 put(f"{ns}:{rid}:enabled", 0 if rule.get("enabled") is False else 1, f"{ns} rule {rid}")
-            if rid and rule.get(CSP_ROLL_KIND_MARKER):
-                put(f"{ns}:{rid}:{CSP_ROLL_MODE_FIELD}", "off", f"{ns} rule {rid}")
             if rid:
                 for idx, action in enumerate(a for a in (rule.get("actions") or []) if isinstance(a, dict)):
                     _author_action(ns, rid, idx, action, put)

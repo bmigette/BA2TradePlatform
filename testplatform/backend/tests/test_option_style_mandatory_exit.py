@@ -51,7 +51,7 @@ def _built(tmp_path, members):
 
 
 # ------------------------------------------------------------ existing styles are unchanged
-_CSP_ROLL_RULE_IDS = {"csp_roll", "csp_roll_up", "csp_roll_out_dte", "csp_roll_out_tested"}
+_CSP_ROLL_RULE_IDS = {"csp_roll_up", "csp_roll_out", "csp_roll_out_tested"}
 _CSP_ROLL_COND_IDS = {"roll_up_captured", "roll_up_dte", "roll_count", "roll_delta"}
 
 
@@ -64,9 +64,11 @@ def _without_csp_roll(path, name):
         strat, space = build(path, name)
     finally:
         L._STYLE_ACTIVE = None
-    exits = [r for r in strat.exit_rules if "csp_roll_kind" not in r]
+    exits = [r for r in strat.exit_rules
+             if not any(r["id"].endswith(f"-{rid}") for rid in _CSP_ROLL_RULE_IDS)]
     roll_genes = {g for g in space
-                  if any(f"-{c}:" in g for c in _CSP_ROLL_COND_IDS) or "-csp_roll:" in g}
+                  if any(f"-{c}:" in g for c in _CSP_ROLL_COND_IDS)
+                  or any(f"-{rid}:" in g for rid in _CSP_ROLL_RULE_IDS)}
     kept = {g: v for g, v in space.items() if g not in roll_genes}
     id_maps = {member: {part: {k: v for k, v in table.items()
                                if k not in (_CSP_ROLL_RULE_IDS | _CSP_ROLL_COND_IDS)}
@@ -80,14 +82,14 @@ def _without_csp_roll(path, name):
 @pytest.mark.parametrize("key", sorted(_GOLDEN))
 def test_existing_styles_build_exactly_as_before(key):
     """Byte-identical, except that a style holding O_CSP / O_WHEEL gains the CSP roll's three
-    authored-off rules and six genes per member (decoded with roll_mode absent or "off" they are
+    authored-off rules and eight genes per member (decoded with their toggles absent or 0 they are
     dropped, test_csp_roll_genes.py). The golden is the PRE-roll file, untouched."""
     rel, name = key.split("::")
     reduced, n_rules, n_genes = _without_csp_roll(str(_ROOT / rel), name)
     assert reduced == _GOLDEN[key]
     members = {m["key"] for m in json.loads((_ROOT / rel).read_text())["styles"][name]["members"]}
     n_roll_members = len(members & {"O_CSP", "O_WHEEL"})
-    assert (n_rules, n_genes) == (3 * n_roll_members, 6 * n_roll_members)
+    assert (n_rules, n_genes) == (3 * n_roll_members, 8 * n_roll_members)
 
 
 # ------------------------------------------------------------ the config capability
@@ -266,14 +268,14 @@ def test_premium_is_byte_identical_to_the_committed_text():
 def test_premium_stop_gene_space_difference_to_premium():
     _, prem = build(_STAGE2, "premium")
     strat, stop = build(_STAGE2, "premium_stop")
-    # Both styles hold O_WHEEL + O_CSP, so the CSP roll's 2 x 6 genes (2026-12-15) are in both
-    # and cancel out of the difference; only the absolute counts moved by 12.
+    # Both styles hold O_WHEEL + O_CSP, so the CSP roll's 2 x 8 genes (2026-12-15) are in both
+    # and cancel out of the difference; only the absolute counts moved by 16.
     gone = {f"exit:{m.lower()}-opt_sl:enabled" for m in STOP_MEMBERS} | {"entry:o_wheel-o_csp-entry:enabled"}
     new = {f"cond:{m}-structure_share:value"
            for m in ("o_wheel", "o_csp", "o_bullps", "o_jl", "o_rs", "o_ic", "o_cc", "o_pp")}
     assert set(prem) - set(stop) == gone
     assert set(stop) - set(prem) == new
-    assert (len(prem), len(stop)) == (243 + 12, 246 + 12)
+    assert (len(prem), len(stop)) == (243 + 16, 246 + 16)
     for m in STOP_MEMBERS:
         assert f"cond:{m.lower()}-sl:value" in stop
     assert "exit:o_bullps-opt_sl:enabled" in stop and "exit:o_ic-opt_sl:enabled" in stop

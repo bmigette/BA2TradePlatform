@@ -172,44 +172,56 @@ O_CSP (and therefore O_WHEEL's put phase, which is built from O_CSP) gains three
 them). Separate rules because nested OR is silently ANDed:
 
 1. `csp_roll_up`: `credit_decayed_pct >= G_up_pct` AND `days_to_expiry >= G_up_min_dte` AND
-   `option_roll_count < G_max` -> `roll_short_put_up`
-2. `csp_roll_out_dte`: `days_to_expiry <= <opt_dte's gene>` AND `option_roll_count < G_max` ->
+   `option_roll_count <= G_made` -> `roll_short_put_up`
+2. `csp_roll_out`: `days_to_expiry <= <opt_dte's gene>` AND `option_roll_count <= G_made` ->
    `roll_short_put_out`
-3. `csp_roll_out_tested`: `short_leg_delta >= G_out_delta` AND `option_roll_count < G_max` ->
+3. `csp_roll_out_tested`: `short_leg_delta >= G_out_delta` AND `option_roll_count <= G_made` ->
    `roll_short_put_out`
 
-All three: `continue_processing: True`, authored `enabled: False`, rule marker `csp_roll_kind`
-(`up`/`out`) and `gene_rule_id: "csp_roll"` so their rule/action genes are ONE shared set.
+All three: `continue_processing: True`, authored `enabled: False` + `toggle_optimize` — the EXISTING
+authored-off toggle convention (`opt_sl_ml`). Rule 3 carries `gene_rule_id: "csp_roll_out"`, the id of
+rule 2 (the regime-split idiom: a shared gene id always names a real rule), so the two out rules share ONE
+toggle and ONE credit floor.
 
 | gene | domain | default | note |
 |---|---|---|---|
-| `exit:csp_roll:roll_mode` | choice off / out / up / both | off (and ABSENT = off) | off emits none of the three rules |
+| `exit:csp_roll_out:enabled` | 0/1 | 0 (and ABSENT = 0) | the two OUT rules |
+| `exit:csp_roll_up:enabled` | 0/1 | 0 (and ABSENT = 0) | the UP rule |
 | `cond:dte:value` | REUSED: `opt_dte`'s own gene | — | the out roll fires exactly where the DTE close would; refused -> the close runs |
 | `cond:roll_delta:value` | 0.40..1.10 step 0.10 | 1.10 | 1.10 = off (|delta| <= 1) |
 | `cond:roll_up_captured:value` | 30..80 step 10 | 50 | % of the held put's credit captured |
 | `cond:roll_up_dte:value` | 7..28 step 7 | 14 | minimum life left for an up roll |
-| `cond:roll_count:value` | 1..3 step 1 | 2 | `option_roll_count < N`, shared by all three rules |
-| `exit:csp_roll:a0:option_roll_min_credit_pct` | 5..50 step 5 | 10 | shared by all three rules |
+| `cond:roll_count:value` | 0..2 step 1 | 1 | `option_roll_count <= N`: at most N+1 = 1..3 rolls, shared by all three rules |
+| `exit:csp_roll_out:a0:option_roll_min_credit_pct` | 5..50 step 5 | 10 | the out rolls' floor |
+| `exit:csp_roll_up:a0:option_roll_min_credit_pct` | 5..50 step 5 | 10 | the up roll's floor |
 
-Six new genes. Inert genes for a chosen mode are decoded and ignored (their rules are not emitted), and
+Eight new genes. The two toggles give exactly the owner's four choices: off (0,0) / out (1,0) / up (0,1) /
+both (1,1). Inert genes of a rule whose toggle is off are decoded and ignored (the rule is not emitted), and
 `neutralise_csp_roll_genes` removes them from the trial MEMO KEY (never from the config the trial runs), so
 genomes that differ only in a dead roll gene share one trial. `cond:dte:value` is never neutralised: it is
-`opt_dte`'s gene too. In a style each member's roll is namespaced like its rules (`o_csp-csp_roll`,
-`o_wheel-csp_roll`, `cond:o_csp-roll_count:value` ...), and the member seed translation maps
-`exit:csp_roll:*` to it. A group key (OS2 ...) gets no roll rules: its exit list is shared by structures a
-put roll cannot act on.
+`opt_dte`'s gene too. In a style each member's roll is namespaced like its rules (`o_csp-csp_roll_out`,
+`o_wheel-csp_roll_up`, `cond:o_csp-roll_count:value` ...), the shared gene id with it, and the member seed
+translation maps `exit:csp_roll_out:*` through rule 2's own id-map entry. A group key (OS2 ...) gets no roll
+rules: its exit list is shared by structures a put roll cannot act on.
 
-**Why a mode gene and not per-rule toggles**: one categorical gene states the owner's four choices
-directly and keeps the up rule and the two out rules from being toggled independently into shapes nobody
-asked for (e.g. the tested trigger without the DTE trigger).
+**Why toggles and not one mode gene** (revised 2026-12-15): a rule-level choice gene
+(`exit:csp_roll:roll_mode`) fits no gene-name convention — rule-level genes are `exit:<rid>:enabled`,
+action-level ones `exit:<rid>:a<i>:<field>` — and its shared id `csp_roll` named no real rule, so gene
+readers that follow the convention (the gene-to-artefact audit) could not place it. Two toggles over the
+existing authored-off convention express the same four choices with no special case in any parser. The
+cost is one more gene (the up roll's own credit floor), which is also the more honest search: an up roll
+and an out roll do not earn the same credit.
+
+**Why the cap is `<=` from 0, not `<` from 1**: the same N+1 = 1..3 rolls, but a band that shares no level
+with the toggles (1), so the audit can tell this gene's value from theirs.
 
 **Why absent = off**: the rules are authored `enabled: False`, so every consumer that does not know the
-mode gene — `action_from_rule`, `live_actions_from_trade_rule`, a template seeded without decoding —
-drops them (the existing fail-closed authored-off convention). `_decode_rule_list` keeps them only when
-the mode gene names their kind, and strips the markers. A stored genome without the gene therefore
-decodes to the exact pre-change ruleset.
+toggles — `action_from_rule`, `live_actions_from_trade_rule`, a template seeded without decoding — drops
+them (the existing fail-closed authored-off convention), and `_decode_rule_list` drops an authored-off rule
+unless its toggle decodes to 1. A stored genome without the genes therefore decodes to the exact
+pre-change ruleset.
 
-**Trial config / deploy**: the mode is resolved inside the decoded `exit_rules`, which
+**Trial config / deploy**: the toggles are resolved inside the decoded `exit_rules`, which
 `_build_daily_trial_config` passes wholesale, so no run-level whitelist key is needed; the export
 (`trade_rules_to_live_export`) converts the kept rules like any other rule, with
 `roll_min_credit_pct` carried through `_OPTION_ACTION_PARAM_KEYS`.

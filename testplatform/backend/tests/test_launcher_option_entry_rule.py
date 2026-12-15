@@ -95,6 +95,13 @@ _GENE_COUNTS_BEFORE_THE_DIRECTION_MODE = {
     "O_SSTG": 27, "O_STRD": 25, "O_STRG": 28,
 }
 
+#: Genes added DELIBERATELY after that measurement, per member, each with the feature that added
+#: it -- so the recorded numbers above stay the recorded numbers. O_CSP: the CSP roll (design
+#: docs/plans/2026-12-15-csp-roll-design.md §9) -- two toggles, two credit floors, roll_delta,
+#: roll_up_captured, roll_up_dte, roll_count; pinned key by key in test_csp_roll_genes.py.
+#: (O_WHEEL carries the same eight but is not a pure single, so it is not pinned here.)
+_GENES_ADDED_SINCE = {"O_CSP": 8}
+
 
 def test_every_member_spends_exactly_one_gene_on_its_direction_gate():
     """The leaf-level half of the NET-ZERO claim, over EVERY structure including the
@@ -139,7 +146,8 @@ def test_no_pure_option_member_changed_gene_COUNT():
     got = {member: len(collect_param_space(
         mod._build_strategy(member, f"g-{member}", "DeterministicScorer")))
         for member in _PURE_SINGLES}
-    assert got == _GENE_COUNTS_BEFORE_THE_DIRECTION_MODE
+    assert got == {member: n + _GENES_ADDED_SINCE.get(member, 0)
+                   for member, n in _GENE_COUNTS_BEFORE_THE_DIRECTION_MODE.items()}
 
 
 def test_the_neutral_members_keep_their_FLAG_leaf():

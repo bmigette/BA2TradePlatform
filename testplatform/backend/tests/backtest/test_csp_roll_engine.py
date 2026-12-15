@@ -3,19 +3,19 @@
 Design: docs/plans/2026-12-15-csp-roll-design.md. The unit pins live in
 ``packages/common/tests/test_csp_roll.py``; THIS file runs the chain the launcher emits:
 
-  the launcher's O_CSP rules, decoded with ``roll_mode = out``
+  the launcher's O_CSP rules, decoded with the OUT toggle on (``exit:csp_roll_out:enabled = 1``)
     -> the engine sells a 90 put (10 % OTM of 100, the entry's own [25, 45] DTE box)
-    -> the underlying drops to 92, the put reaches 14 DTE and ``csp_roll_out_dte`` fires
+    -> the underlying drops to 92, the put reaches 14 DTE and ``csp_roll_out`` fires
     -> ``roll_short_put_out`` buys the 90 put back at 3.00 and sells the 85 put (10 % OTM of
        92, the SAME box measured from the roll day) at 3.60: ONE ticket, a 0.60 CREDIT, on the
        SAME transaction -- and ``opt_dte``, which matched on the same bar, is superseded
     -> the max-loss stamp is re-derived from the fills: (85 - (2.00 - 3.00 + 3.60)) x 100
-    -> the 85 put reaches 14 DTE: the roll rule fires again (one roll < the cap of 2) but the
+    -> the 85 put reaches 14 DTE: the roll rule fires again (one roll made <= the authored 1) but the
        box finds NO later expiry, so the roll is REFUSED and the walk FALLS THROUGH to
        ``opt_dte``, which closes the HELD 85 put -- the fall-through the design promises.
 
-Only ``csp_roll_out_dte`` and ``opt_dte`` are kept: every other exit carries its own on/off gene
-(the roll rules: the mode), so this is a point in the searched space. Both read the one shared
+Only ``csp_roll_out`` and ``opt_dte`` are kept: every other exit carries its own on/off gene
+(the roll rules: ``exit:csp_roll_out|up:enabled``), so this is a point in the searched space. Both read the one shared
 ``cond:dte:value`` gene, pinned at 14.
 
 Run from the backend dir:
@@ -156,8 +156,8 @@ class _PlainBuyExpert(MarketExpertInterface):
             details="buy", expected_profit_percent=25.0, raw_outputs={})
 
 
-def _rules(m, keep=("csp_roll_out_dte", "opt_dte")):
-    """O_CSP's OWN launcher rules, decoded through the GA's decode with ``roll_mode = out``."""
+def _rules(m, keep=("csp_roll_out", "opt_dte")):
+    """O_CSP's OWN launcher rules, decoded through the GA's decode with the out roll on."""
     import copy
 
     from app.services.strategy_param_space import (
@@ -165,7 +165,7 @@ def _rules(m, keep=("csp_roll_out_dte", "opt_dte")):
 
     strat = m._build_strategy("O_CSP", "csp-roll", "FMPRating")
     genome = authored_genome(strat, collect_param_space(strat))
-    genome["exit:csp_roll:roll_mode"] = "out"
+    genome["exit:csp_roll_out:enabled"] = 1
     genome["cond:dte:value"] = ROLL_DTE
     decoded = decode_params(strat, genome)
     entry = copy.deepcopy(decoded["entry_rules"])
@@ -255,7 +255,7 @@ def _run(account_id, keep):
 
 @pytest.fixture(scope="module")
 def run_result():
-    yield from _run(ACCOUNT_ID, ("csp_roll_out_dte", "opt_dte"))
+    yield from _run(ACCOUNT_ID, ("csp_roll_out", "opt_dte"))
 
 
 @pytest.fixture(scope="module")
@@ -270,7 +270,7 @@ def debit_run():
     _p2_premium = lambda d: 2.50                                # noqa: E731
     CONTRACTS[P2] = (85.0, P2_EXPIRY, _p2_premium, -0.35)
     try:
-        yield from _run(ACCOUNT_ID + 1, ("csp_roll_out_dte",))
+        yield from _run(ACCOUNT_ID + 1, ("csp_roll_out",))
     finally:
         _spot_on, _p2_premium = saved[0], saved[1]
         CONTRACTS.clear()

@@ -431,9 +431,9 @@ def test_every_emitted_rule_is_accounted_for(run_result):
 
 
 #: The CSP roll's rules (design 2026-12-15 csp-roll). The launcher emits them AUTHORED-OFF; only a
-#: decoded genome with roll_mode out/up/both keeps them, so on this undecoded template they must
+#: decoded genome whose exit:csp_roll_out|up:enabled toggle is 1 keeps them, so on this undecoded template they must
 #: never even be evaluated -- the wheel behaves exactly as before the roll existed.
-_CSP_ROLL_RULES = ("csp_roll_up", "csp_roll_out_dte", "csp_roll_out_tested")
+_CSP_ROLL_RULES = ("csp_roll_up", "csp_roll_out", "csp_roll_out_tested")
 
 
 @pytest.mark.parametrize("rid", _CSP_ROLL_RULES)
