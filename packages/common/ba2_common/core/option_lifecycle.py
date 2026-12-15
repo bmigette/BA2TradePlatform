@@ -257,7 +257,99 @@ SETTING_PMCC_BUYBACK_PCT = "pmcc_buyback_pct"
 #: roll can never restate what the position is.
 PMCC_ROLL_STRATEGY = "pmcc_roll"
 
+#: THE CASH-SECURED PUT ROLL (design docs/plans/2026-12-15-csp-roll-design.md). The strategy
+#: tag a CSP roll ticket carries: ONE multi-leg order on the CSP's own transaction that buys the
+#: held put back and sells the next one. Like ``PMCC_ROLL_STRATEGY`` it is a member of
+#: ``OptionsAccountInterface.NON_INTENT_STRATEGIES`` (the position is still a
+#: ``cash_secured_put``), and unlike it the TRANSACTION is not declared multi-expiry: the
+#: submit guard admits an OUT roll's two expiries for this tag narrowly (two put legs, buy back
+#: first, on a ``cash_secured_put`` transaction), because after the roll the position is again
+#: a single-leg short put.
+CSP_ROLL_STRATEGY = "csp_roll"
+
+#: The strategy tag of the position a CSP roll may act on.
+CASH_SECURED_PUT_STRATEGY = "cash_secured_put"
+
+#: Every roll ticket tag: what ``option_roll_count`` counts on a transaction.
+ROLL_STRATEGIES = (PMCC_ROLL_STRATEGY, CSP_ROLL_STRATEGY)
+
+#: WHERE THE CSP'S SELECTION BOX LIVES: a dict on the ENTRY order's ``data``, written by
+#: ``SellCashSecuredPutAction`` and read back by the two roll actions, exactly the PMCC overlay
+#: spec's mechanism (``ORDER_PMCC_OVERLAY_KEY``) and for the same reasons: the roll happens weeks
+#: later with a different recommendation in hand, and one thesis per genome means no second
+#: strike/DTE gene on the roll rule. ABSENCE IS A REFUSAL: a CSP opened before this key existed
+#: is left to its existing exits rather than rolled under a box it was not opened with.
+ORDER_CSP_ROLL_SPEC_KEY = "csp_roll_spec"
+
+#: The keys of ``ORDER_CSP_ROLL_SPEC_KEY``'s dict (the PMCC spec's shape).
+CSP_ROLL_SPEC_KEYS = PMCC_OVERLAY_SPEC_KEYS
+
+#: Which kind of roll a ticket was, on the roll parent's ``data``.
+ORDER_CSP_ROLL_KIND_KEY = "csp_roll_kind"
+CSP_ROLL_KIND_OUT = "out"
+CSP_ROLL_KIND_UP = "up"
+
+#: Greppable marker on every CSP roll refusal.
+CSP_ROLL_REFUSAL = "csp not rolled"
+
 _EPS = 1e-9
+
+
+def csp_roll_credit_refusal(net: Optional[float], entry_credit: Optional[float],
+                            min_credit_pct: Optional[float]) -> Optional[str]:
+    """``None`` when a CSP roll's net may be sent, else why not. Pure.
+
+    THE OWNER'S INVARIANT (2026-12-15): a CSP roll is ALWAYS for a strict net CREDIT. ``net`` is
+    the ticket's limit per structure AFTER the entry-cross concession, in the house signed
+    convention (positive = debit, negative = credit), so it must be ``< 0`` -- a debit roll and an
+    even-money roll are both refused here, whatever any setting says.
+
+    ``min_credit_pct`` can only RAISE that bar: the credit must also be at least that percent of
+    the position's ORIGINAL entry credit per share (``entry_credit``, positive). A missing or
+    non-positive ``min_credit_pct`` is a misconfiguration and refuses -- it is never read as "no
+    minimum", because that reading would be the one that lets a zero-credit roll through.
+    """
+    if min_credit_pct is None:
+        return "roll_min_credit_pct is not configured — a roll with no credit floor is not sent"
+    try:
+        pct = float(min_credit_pct)
+    except (TypeError, ValueError):
+        return f"roll_min_credit_pct {min_credit_pct!r} is not a number"
+    if not math.isfinite(pct) or pct <= 0:
+        return (f"roll_min_credit_pct {min_credit_pct!r} must be above 0 — it can only raise the "
+                f"strict-credit bar, never lower it")
+    if net is None or not isinstance(net, (int, float)) or not math.isfinite(float(net)):
+        return f"the roll's net {net!r} is unreadable"
+    if float(net) >= -_EPS:
+        kind = "an even-money" if abs(float(net)) <= _EPS else "a DEBIT"
+        return (f"the roll nets {float(net):+.4f} per share — {kind} roll. A cash-secured put is "
+                f"rolled ONLY for a strict net credit")
+    if entry_credit is None or not isinstance(entry_credit, (int, float)) \
+            or not math.isfinite(float(entry_credit)) or float(entry_credit) <= _EPS:
+        return (f"the position's original entry credit {entry_credit!r} is unreadable, so "
+                f"roll_min_credit_pct {pct:g}% of it cannot be measured")
+    floor = pct / 100.0 * float(entry_credit)
+    credit = -float(net)
+    if credit + _EPS < floor:
+        return (f"the roll's credit {credit:.4f} is below roll_min_credit_pct {pct:g}% of the "
+                f"original credit {float(entry_credit):.4f} (= {floor:.4f})")
+    return None
+
+
+def csp_roll_legs_refusal(legs: Sequence[OptionLeg]) -> Optional[str]:
+    """``None`` when ``legs`` is the one ticket shape a CSP roll may send, else why not. Pure.
+
+    The PMCC fail-closed order (``roll_legs_are_fail_closed``: buy back first, then sell) on
+    exactly two PUT legs. This is also the shape the submit guard admits across two expiries
+    for ``CSP_ROLL_STRATEGY``, so the action and the guard cannot disagree about it.
+    """
+    unsafe = roll_legs_are_fail_closed(legs)
+    if unsafe is not None:
+        return unsafe
+    rights = [getattr(leg, "option_type", None) for leg in legs]
+    if any(r != OptionRight.PUT for r in rights):
+        return f"a cash-secured put roll trades PUTS only, got {rights}"
+    return None
 
 
 # ---------------------------------------------------------------------------

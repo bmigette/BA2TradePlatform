@@ -6,8 +6,9 @@ offline replay can rebuild the exact action object, feed it the tape and compare
 
 ``record_option_action(action)`` is used as the outermost statement of the four option
 ``execute`` methods in ``TradeActions``: ``_OptionEntryAction.execute`` (every builder that
-does not override it), ``SellCoveredCallAction.execute``, ``RollPMCCShortAction.execute`` and
-``CloseOptionAction.execute``. Those are ALL the paths that reach the broker from the two
+does not override it), ``SellCoveredCallAction.execute``, ``RollPMCCShortAction.execute``,
+``_RollShortPutAction.execute`` (the CSP rolls ``RollShortPutOutAction`` /
+``RollShortPutUpAction``, design 2026-12-15) and ``CloseOptionAction.execute``. Those are ALL the paths that reach the broker from the two
 families (grep: the only ``execute`` overrides below ``_OptionEntryAction`` are the covered
 call, which calls ``super().execute()``, and the roll, which does not). Re-entry for the SAME
 action object (covered call -> base) is a no-op, so one execute is one record.

@@ -686,6 +686,30 @@ def get_event_type_documentation() -> dict:
             "type": "numeric",
             "example": "Close the structure when long_leg_delta < 0.50"
         },
+        ExpertEventType.N_SHORT_LEG_DELTA.value: {
+            "name": "Short Leg Delta (is the short tested?)",
+            "description": (
+                "The ABSOLUTE delta of the position's held SHORT leg - for a cash-secured put, the "
+                "put itself. It grows as the stock falls toward and through the strike, so it reads "
+                "how 'tested' the short is. Use it to roll a short put out before it is assigned "
+                "('roll_short_put_out when short_leg_delta >= 0.50'). Unevaluable - and so never "
+                "firing - when no quote carries a delta, or when the reported delta is outside "
+                "[-1, 1] (bad data); a threshold above 1 therefore never fires."
+            ),
+            "type": "numeric",
+            "example": "Roll the put out when short_leg_delta >= 0.50"
+        },
+        ExpertEventType.N_OPTION_ROLL_COUNT.value: {
+            "name": "Option Roll Count",
+            "description": (
+                "How many roll orders (roll_short_put_out, roll_short_put_up, roll_pmcc_short) have "
+                "FILLED on the position being evaluated, read from its order history: 0 for a "
+                "position never rolled. An order that never filled counts nothing. Use it to cap "
+                "how many times one position may be rolled."
+            ),
+            "type": "numeric",
+            "example": "Roll only while option_roll_count < 2"
+        },
         ExpertEventType.N_LOSS_PCT_OF_MAX_LOSS.value: {
             "name": "Loss as % of Max Loss (defined-risk stop)",
             "description": (
@@ -1076,6 +1100,28 @@ def get_action_type_documentation() -> dict:
             ],
             "parameters": "None. Everything the roll needs - the overlay's strike method, delta target, DTE window and liquidity gates - is read back off the entry order, so the rolled overlay always matches the one the entry chose.",
             "example": "When short_leg_days_to_expiry <= 3, roll_pmcc_short (continue processing, so the structure's own exit rules still run on the same bar)"
+        },
+        ExpertActionType.ROLL_SHORT_PUT_OUT.value: {
+            "name": "Roll Short Put OUT (defensive)",
+            "description": "Buy back the held cash-secured put and sell one at a LATER expiry, as ONE multi-leg order on the same position. The new strike is re-selected by the entry's own selection box (strike method, strike parameter, DTE window and liquidity gates are recorded on the entry order) against today's price, so it is the same or a lower strike when the stock fell. Sent ONLY for a strict net credit: buy back at the ask, sell at the bid, and the credit must be at least roll_min_credit_pct % of the position's original credit - a debit or even-money roll is always refused. If the new strike is higher, the extra cash it secures must fit the account's buying power (and the option risk manager's rails). On any refusal the position simply keeps its other exits (DTE close, stops, assignment). Positions opened before rolls existed carry no selection box and are not rolled.",
+            "use_cases": [
+                "Roll a losing or near-expiry short put out in time instead of closing it (days_to_expiry <= N)",
+                "Roll a tested put before assignment (short_leg_delta >= 0.5)",
+                "Cap how often one position is rolled (option_roll_count < N)"
+            ],
+            "parameters": "roll_min_credit_pct (required, > 0): the minimum net credit as a percentage of the position's original entry credit. Everything else - which contract - comes from the entry order's recorded selection box.",
+            "example": "Before the DTE close rule: when days_to_expiry <= 21 and option_roll_count < 2, roll_short_put_out (roll_min_credit_pct 10, continue processing so the close still runs if the roll is refused)"
+        },
+        ExpertActionType.ROLL_SHORT_PUT_UP.value: {
+            "name": "Roll Short Put UP (offensive)",
+            "description": "When the trade is going well, buy back the now-cheap cash-secured put and sell a STRICTLY HIGHER strike in the SAME expiry, as ONE multi-leg order on the same position, to collect more premium. The new strike is re-selected by the entry's own selection box against today's (higher) price. Sent ONLY for a strict net credit of at least roll_min_credit_pct % of the original credit. A higher strike secures more cash, so the increment ((new strike - old strike) x 100 x contracts, less the credit) must fit the account's buying power and, under the option risk manager, its rails; the whole position is never re-admitted. On any refusal the position keeps its other exits.",
+            "use_cases": [
+                "Collect more premium once most of the put's credit is captured (credit_decayed_pct >= 50)",
+                "Only with enough time left for the new premium to decay (days_to_expiry >= 14)",
+                "Cap how often one position is rolled (option_roll_count < N)"
+            ],
+            "parameters": "roll_min_credit_pct (required, > 0): the minimum net credit as a percentage of the position's original entry credit. The contract comes from the entry order's recorded selection box.",
+            "example": "Before the take-profit rule: when credit_decayed_pct >= 50 and days_to_expiry >= 14 and option_roll_count < 2, roll_short_put_up (roll_min_credit_pct 10, continue processing)"
         },
         ExpertActionType.CLOSE_OPTION.value: {
             "name": "Close Option",

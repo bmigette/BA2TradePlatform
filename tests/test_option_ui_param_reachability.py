@@ -457,7 +457,9 @@ def test_strike_method_is_offered_for_exactly_the_actions_that_read_it(
     # its own) but the editor still lists it, because a live PMCC needs a rule that rolls its
     # overlay -- and it must NOT be offered a strike method, which is what the loop below
     # asserts by deriving the expectation from ``honours_strike_method``.
-    assert len(entries) == 21, entries
+    # 23 since 2026-12-15 (csp-roll): + ``roll_short_put_out`` / ``roll_short_put_up``, which,
+    # like the PMCC roll, select from the box the entry stamped and take no strike method.
+    assert len(entries) == 23, entries
 
     for action_type in entries:
         with nicegui_client:

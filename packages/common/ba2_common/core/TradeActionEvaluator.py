@@ -317,6 +317,16 @@ def _sanitize_for_json(obj):
 _CLOSING_ACTION_TYPES = frozenset({
     ExpertActionType.SELL, ExpertActionType.BUY, ExpertActionType.CLOSE,
     ExpertActionType.CLOSE_OPTION, ExpertActionType.ROLL_PMCC_SHORT,
+    ExpertActionType.ROLL_SHORT_PUT_OUT, ExpertActionType.ROLL_SHORT_PUT_UP,
+})
+
+#: The CSP roll actions (design 2026-12-15 csp-roll §3). A SUCCESSFUL one names the transaction
+#: it rolled in ``data["rolled_transaction_ids"]``, and a later ``close_option`` on that
+#: transaction in the SAME Phase-1 pass is skipped -- the roll replaced the close. A REFUSED one
+#: names nothing, so the close runs exactly as it would have without the roll rule: that is the
+#: fall-through. Only these actions ever set the key, so every other ruleset is unchanged.
+_CSP_ROLL_ACTION_TYPES = frozenset({
+    ExpertActionType.ROLL_SHORT_PUT_OUT, ExpertActionType.ROLL_SHORT_PUT_UP,
 })
 
 
@@ -678,9 +688,16 @@ class TradeActionEvaluator:
                     "description": "Missing order dependency"
                 }]
             
+            # Transactions a CSP roll rolled in THIS pass (see _CSP_ROLL_ACTION_TYPES).
+            rolled_txn_ids: set = set()
+
             # Phase 1: Execute order-creating actions (entering_markets use case)
             for i, action in enumerate(order_creating_actions):
                 try:
+                    superseded = self._superseded_by_roll(action, rolled_txn_ids)
+                    if superseded is not None:
+                        action_results.append(superseded)
+                        continue
                     logger.info(f"Phase 1 - Creating order: {action.get_description()}")
                     
                     # Attach evaluation details to the action for storage in TradeActionResult
@@ -715,6 +732,12 @@ class TradeActionEvaluator:
                         additional_data=result_dict.get('data', {})
                     )
                     
+                    if action_type in _CSP_ROLL_ACTION_TYPES and result_dict['success']:
+                        for tid in ((result_dict.get('data') or {}).get('rolled_transaction_ids')
+                                    or []):
+                            if tid is not None:
+                                rolled_txn_ids.add(tid)
+
                     # Closed/reduced transactions, whatever the outcome: a failed leg may still
                     # have cancelled legs or sent part of the close.
                     if _closed_ids_or_unknown(action_type, result_dict.get('data'),
@@ -1490,6 +1513,14 @@ class TradeActionEvaluator:
                 # the STOCK -- see CloseOptionAction.close_target.
                 if action_config.get('close_target'):
                     kwargs['close_target'] = action_config.get('close_target')
+            elif action_type in _CSP_ROLL_ACTION_TYPES:
+                # The roll's only parameter: its credit floor. Forwarded only when present -- an
+                # absent floor reaches the action as None and the action REFUSES (it is never
+                # read as "no minimum"). Which contract comes from the entry's own stamped box.
+                if 'roll_min_credit_pct' in action_config:
+                    kwargs['roll_min_credit_pct'] = action_config.get('roll_min_credit_pct')
+                kwargs['rule_id'] = getattr(event_action, 'id', None)
+                kwargs['rule_name'] = getattr(event_action, 'name', None)
             elif action_type in _OPTION_ENTRY_ACTION_TYPES:
                 # Option ENTRY actions: pull strike/dte/sizing/liquidity/wing params from config.
                 # Only forward keys that are present so the action's own defaults apply otherwise.
@@ -1570,6 +1601,8 @@ class TradeActionEvaluator:
                 'OpenPutBackspreadAction': ExpertActionType.OPEN_PUT_BACKSPREAD,
                 'OpenPMCCAction': ExpertActionType.OPEN_PMCC,
                 'RollPMCCShortAction': ExpertActionType.ROLL_PMCC_SHORT,
+                'RollShortPutOutAction': ExpertActionType.ROLL_SHORT_PUT_OUT,
+                'RollShortPutUpAction': ExpertActionType.ROLL_SHORT_PUT_UP,
                 'CloseOptionAction': ExpertActionType.CLOSE_OPTION,
             }
             
@@ -1581,6 +1614,30 @@ class TradeActionEvaluator:
             logger.error(f"Error getting action type from action: {e}", exc_info=True)
             return None
     
+    def _superseded_by_roll(self, action, rolled_txn_ids: set) -> Optional[Dict[str, Any]]:
+        """The skipped result of a ``close_option`` -- or of a SECOND short-put roll -- whose
+        transaction a CSP roll already rolled in this pass, else ``None`` (run it). Design
+        2026-12-15 csp-roll §3: the roll rules carry ``continue_processing`` so a REFUSED roll
+        falls through to the closes behind it; a roll that WENT OUT replaces them, and a second
+        matching roll rule (up + out on one bar) must not roll the fresh put again."""
+        if not rolled_txn_ids:
+            return None
+        action_type = self._get_action_type_from_action(action)
+        if action_type != ExpertActionType.CLOSE_OPTION and action_type not in _CSP_ROLL_ACTION_TYPES:
+            return None
+        order = getattr(action, 'existing_order', None)
+        txn_id = getattr(order, 'transaction_id', None) if order is not None else None
+        if txn_id is None or txn_id not in rolled_txn_ids:
+            return None
+        verb = getattr(action_type, "value", action_type)
+        message = (f"{verb} on {self.instrument_name} skipped: transaction {txn_id} was "
+                   f"rolled by a short-put roll earlier in this pass (the roll replaced it)")
+        logger.info(message)
+        return {"action_type": action_type, "success": False,
+                "message": message,
+                "data": {"superseded_by_roll": True, "closed_transaction_ids": []},
+                "description": action.get_description()}
+
     def _sort_actions_by_priority(self, actions: List[TradeAction]) -> List[TradeAction]:
         """
         Sort actions by execution priority to ensure order-creating actions execute first.
@@ -1619,6 +1676,10 @@ class TradeActionEvaluator:
                 # position that is already open. Ahead of them in the list only by the rules'
                 # own order, which is where first-match priority is decided.
                 ExpertActionType.ROLL_PMCC_SHORT: 2,
+                # The CSP rolls likewise: same priority as the closes, so the RULES' order
+                # decides, and the roll rules are authored first.
+                ExpertActionType.ROLL_SHORT_PUT_OUT: 2,
+                ExpertActionType.ROLL_SHORT_PUT_UP: 2,
                 ExpertActionType.ADJUST_TAKE_PROFIT: 3,
                 ExpertActionType.ADJUST_STOP_LOSS: 3,
             }

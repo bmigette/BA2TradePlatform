@@ -329,7 +329,8 @@ class OptionCloseReason(str, Enum):
     #: emitted close rules are pinned to their reasons by
     #: ``testplatform/backend/tests/test_option_close_trigger_classifier_covers_grid_rules.py``.
     RULE_EXIT = "rule_exit"
-    #: The leg was bought back by an overlay ROLL (``roll_pmcc_short``).
+    #: The leg was bought back by a ROLL (``roll_pmcc_short``, ``roll_short_put_out``,
+    #: ``roll_short_put_up``).
     ROLL = "roll"
     #: Expired out of the money (live: the OCC's OPEXP activity).
     EXPIRED_OTM = "expired_otm"
@@ -611,6 +612,14 @@ class ExpertEventType(str, Enum):
     # underlying is no longer the position that was opened. Unevaluable when no quote carries
     # a delta, which is every account whose data source publishes none.
     N_LONG_LEG_DELTA = "long_leg_delta"
+    # The |delta| of the held SHORT leg (design 2026-12-15 csp-roll §8) -- the "tested" trigger
+    # of a short put's defensive roll. Same reader discipline as ``long_leg_delta``: unevaluable
+    # when no quote carries a delta, and when the reading is outside [0, 1] (bad data).
+    N_SHORT_LEG_DELTA = "short_leg_delta"
+    # How many ROLL tickets (``csp_roll`` / ``pmcc_roll``) have EXECUTED on the evaluated
+    # transaction, derived from its order history -- the cap a roll rule reads
+    # (``option_roll_count < N``). 0 for a position never rolled.
+    N_OPTION_ROLL_COUNT = "option_roll_count"
     # MARKET-CONDITION ENTRY GATES (design 2026-09-15 option-market-condition-genes). ONE
     # member per field registered in ``market_conditions.PROFILES``, VALUE == the canonical
     # field name. Enum members cannot be added after class creation, so a newly registered
@@ -699,6 +708,13 @@ class ExpertActionType(str, Enum):
     # not a close (the position survives it) -- the wheel-pattern maintenance step design
     # 2026-08-31 leaps-grid §4 calls the roll loop.
     ROLL_PMCC_SHORT = "roll_pmcc_short"
+    # ROLL A CASH-SECURED PUT (design docs/plans/2026-12-15-csp-roll-design.md). Two explicit
+    # actions, never one action with a mode string: OUT buys the held put back and sells one at
+    # a LATER expiry (strike re-selected by the entry's own box against today's spot); UP buys
+    # it back and sells a STRICTLY HIGHER strike in the SAME expiry. Both are ONE multi-leg
+    # ticket on the same transaction, and both are sent ONLY for a strict net credit.
+    ROLL_SHORT_PUT_OUT = "roll_short_put_out"
+    ROLL_SHORT_PUT_UP = "roll_short_put_up"
     CLOSE_OPTION = "close_option"
 
 class MarketAnalysisStatus(str, Enum):
@@ -861,6 +877,8 @@ def get_numeric_event_values():
         ExpertEventType.N_COVERED_CALL_DAYS_TO_EXPIRY.value,
         ExpertEventType.N_CREDIT_DECAYED_PCT.value,
         ExpertEventType.N_LONG_LEG_DELTA.value,
+        ExpertEventType.N_SHORT_LEG_DELTA.value,
+        ExpertEventType.N_OPTION_ROLL_COUNT.value,
         ExpertEventType.N_UNDERLYING_TREND_SLOPE.value,
         ExpertEventType.N_UNDERLYING_ADX.value,
         ExpertEventType.N_UNDERLYING_RV_RATIO.value,
@@ -924,6 +942,8 @@ def get_option_action_values():
         ExpertActionType.OPEN_PUT_BACKSPREAD.value,
         ExpertActionType.OPEN_PMCC.value,
         ExpertActionType.ROLL_PMCC_SHORT.value,
+        ExpertActionType.ROLL_SHORT_PUT_OUT.value,
+        ExpertActionType.ROLL_SHORT_PUT_UP.value,
         ExpertActionType.CLOSE_OPTION.value,
     ]
 
@@ -945,8 +965,15 @@ def get_option_entry_action_values():
     hand in each of them.
     """
     return [v for v in get_option_action_values()
-            if v not in (ExpertActionType.CLOSE_OPTION.value,
-                         ExpertActionType.ROLL_PMCC_SHORT.value)]
+            if v not in get_option_roll_action_values()
+            and v != ExpertActionType.CLOSE_OPTION.value]
+
+
+def get_option_roll_action_values():
+    """The ROLL actions: each re-selects from the box its ENTRY stamped and opens nothing."""
+    return [ExpertActionType.ROLL_PMCC_SHORT.value,
+            ExpertActionType.ROLL_SHORT_PUT_OUT.value,
+            ExpertActionType.ROLL_SHORT_PUT_UP.value]
 
 
 def is_option_entry_action(action_value):

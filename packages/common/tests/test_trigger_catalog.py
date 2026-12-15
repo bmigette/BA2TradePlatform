@@ -120,13 +120,14 @@ def test_the_counts_the_design_agreed():
     84 -> 89 / market 21 -> 26: five market triggers added after the last pin (the SPY regime
     gates of plan 2026-10-24 among them) were never reflected here -- this test already failed
     on the branch base before iv-v1. 89 -> 94 / market 26 -> 31 (2026-11-15): the five iv-v1 fields
-    (docs/plans/2026-11-15-option-iv-conditions.md)."""
+    (docs/plans/2026-11-15-option-iv-conditions.md). 94 -> 96 / options 14 -> 16 (2026-12-15):
+    short_leg_delta and option_roll_count (docs/plans/2026-12-15-csp-roll-design.md)."""
     assert category_counts() == {
-        "all": 94,
+        "all": 96,
         "position": 19,
         "signal": 26,
         "targets": 10,
-        "options": 14,
+        "options": 16,
         "market": 31,
         "timing": 12,
     }

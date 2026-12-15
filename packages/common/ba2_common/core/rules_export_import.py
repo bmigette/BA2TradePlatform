@@ -51,6 +51,8 @@ _FIELD_ABBR: Dict[str, str] = {
     "covered_call_days_to_expiry": "ccToExp",
     "credit_decayed_pct": "credDecay",
     "long_leg_delta": "longDelta",
+    "short_leg_delta": "shortDelta",
+    "option_roll_count": "rollCount",
     "loss_pct_of_max_loss": "lossOfMax",
     "profit_multiple_of_premium": "tpMult",
     "percent_below_recent_high": "belowHigh",

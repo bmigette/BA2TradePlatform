@@ -14,7 +14,7 @@ from datetime import date
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from ba2_common.core.option_expiry import PMCC_STRATEGY, is_multi_expiry_strategy
-from ba2_common.core.option_lifecycle import PMCC_ROLL_STRATEGY
+from ba2_common.core.option_lifecycle import CSP_ROLL_STRATEGY, PMCC_ROLL_STRATEGY
 from ba2_common.core.option_types import OptionContract, OptionQuote, OptionLeg, OptionPosition
 from ba2_common.core.replay.option_taps import tap_option_methods
 from ba2_common.core.types import OptionRight
@@ -436,6 +436,14 @@ class OptionsAccountInterface(ABC):
         expiries = sorted({leg.expiry for leg in legs if leg.expiry is not None})
         declared = (is_multi_expiry_strategy(option_strategy)
                     or self._transaction_declares_multi_expiry(transaction_id))
+        # THE CSP OUT-ROLL ADMISSION (design 2026-12-15 csp-roll §5), narrower still: ONLY a
+        # ``csp_roll`` ticket, ONLY on a transaction that IS a ``cash_secured_put``, ONLY the one
+        # ticket shape (two PUT legs, buy the held put back FIRST, then sell the next). After it
+        # fills the position is again one short put on one expiry, so ``Transaction.expiry``
+        # never has to describe two dates at rest. Asked only when two expiries are present, so
+        # no other submission does an extra read.
+        if not declared and len(expiries) == 2 and option_strategy == CSP_ROLL_STRATEGY:
+            declared = self._admits_csp_roll_ticket(legs, transaction_id)
         multi_expiry_allowed = (len(expiries) == 2 and declared)
         if len(expiries) > 1 and not multi_expiry_allowed:
             raise ValueError(
@@ -923,7 +931,27 @@ class OptionsAccountInterface(ABC):
     #: missing would be relabelled "pmcc_roll" -- and the expiry readers dispatch on that tag,
     #: so the structure would stop being a declared two-expiry one and its DTE would go
     #: unevaluable mid-life.
-    NON_INTENT_STRATEGIES = ("close", PMCC_ROLL_STRATEGY)
+    NON_INTENT_STRATEGIES = ("close", PMCC_ROLL_STRATEGY, CSP_ROLL_STRATEGY)
+
+    def _admits_csp_roll_ticket(self, legs, transaction_id) -> bool:
+        """May this two-expiry ``csp_roll`` ticket pass the single-expiry guard?
+
+        Only the exact CSP roll shape (``option_lifecycle.csp_roll_legs_refusal``) on a
+        transaction whose recorded strategy is ``cash_secured_put``. Not exception-guarded, for
+        ``_transaction_declares_multi_expiry``'s reason: an unreadable transaction raises before
+        any row is written.
+        """
+        from ba2_common.core.option_lifecycle import (
+            CASH_SECURED_PUT_STRATEGY, csp_roll_legs_refusal,
+        )
+        if transaction_id is None or csp_roll_legs_refusal(list(legs)) is not None:
+            return False
+        from ba2_common.core.models import Transaction
+        from ba2_common.core.trade_store import get_or_none
+
+        txn = get_or_none(Transaction, transaction_id)
+        return (txn is not None
+                and getattr(txn, "option_strategy", None) == CASH_SECURED_PUT_STRATEGY)
 
     def _transaction_declares_multi_expiry(self, transaction_id) -> bool:
         """Has the transaction this order belongs to been DECLARED multi-expiry?

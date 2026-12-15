@@ -2184,6 +2184,79 @@ class ReadOnlyAccountInterface(ExtendableSettingsInterface):
         update_instance(entry)
         return derived
 
+    @staticmethod
+    def _restamp_rolled_short_put_max_loss(transaction, orders) -> Optional[float]:
+        """Re-derive a ROLLED cash-secured put's ``max_loss_per_contract`` from its EXECUTED
+        fills and write it onto the entry order (design 2026-12-15 csp-roll §6). Returns the
+        value, or ``None``.
+
+        The PMCC restamp's discipline (``_restamp_declared_multi_expiry_max_loss``): measured
+        from fills, so an unfilled roll ticket moves nothing and a hundred refreshes give one
+        answer. A no-op -- not one row touched -- unless the transaction carries an EXECUTED
+        ``csp_roll`` ticket, so every un-rolled CSP keeps the stamp its entry wrote.
+
+        Per held contract: ``(K_held + signed_cash / contracts) x 100``, clamped at 0, where
+        ``signed_cash`` is the BUY-positive premium over every executed leg (the original
+        credit, each buy-back, each re-sale): the strike that would be paid on assignment less
+        every credit banked. Anything unreadable leaves the stamp ALONE.
+        """
+        from ba2_common.core.db import update_instance
+        from ba2_common.core.option_lifecycle import (
+            CSP_ROLL_STRATEGY, intrinsic_floor_per_contract,
+        )
+        from ba2_common.core.types import AssetClass, OptionRight, OrderDirection, OrderStatus
+
+        executed = OrderStatus.get_executed_statuses()
+        if not any(getattr(o, "parent_order_id", None) is None
+                   and getattr(o, "option_strategy", None) == CSP_ROLL_STRATEGY
+                   and o.status in executed for o in orders):
+            return None
+        roots = [o for o in orders
+                 if getattr(o, "asset_class", None) == AssetClass.OPTION
+                 and getattr(o, "parent_order_id", None) is None
+                 and getattr(o, "depends_on_order", None) is None]
+        if not roots:
+            return None
+        entry = min(roots, key=lambda o: (o.id is None, o.id or 0))
+        net: Dict[str, float] = {}
+        rows: Dict[str, Any] = {}
+        signed_cash = 0.0
+        for o in orders:
+            if getattr(o, "asset_class", None) != AssetClass.OPTION \
+                    or not getattr(o, "contract_symbol", None) or o.status not in executed:
+                continue
+            raw_qty = o.filled_qty if o.filled_qty else o.quantity
+            if raw_qty is None:
+                return None            # an executed row of unknown size: leave the stamp alone
+            qty = float(raw_qty)
+            if qty <= 0:
+                continue
+            if o.open_price is None:
+                return None
+            sign = 1.0 if o.side == OrderDirection.BUY else -1.0
+            net[o.contract_symbol] = net.get(o.contract_symbol, 0.0) + sign * qty
+            rows[o.contract_symbol] = o
+            signed_cash += sign * float(o.open_price) * qty
+        held = [(c, q) for c, q in net.items() if abs(q) > 1e-9]
+        if len(held) != 1 or held[0][1] >= 0:
+            return None
+        row = rows[held[0][0]]
+        if getattr(row, "option_type", None) != OptionRight.PUT or row.strike is None:
+            return None
+        contracts = abs(held[0][1])
+        multiplier = int(getattr(entry, "multiplier", None) or 100)
+        derived = intrinsic_floor_per_contract(float(row.strike) + signed_cash / contracts,
+                                               multiplier)
+        if derived is None:
+            return None
+        data = dict(getattr(entry, "data", None) or {})
+        if data.get("max_loss_per_contract") == derived:
+            return derived
+        data["max_loss_per_contract"] = derived
+        entry.data = data
+        update_instance(entry)
+        return derived
+
     def refresh_transactions(self) -> bool:
         """
         Refresh/synchronize transaction states based on linked order and position states.
@@ -2268,6 +2341,8 @@ class ReadOnlyAccountInterface(ExtendableSettingsInterface):
                     strategy = getattr(transaction, "option_strategy", None)
                     if strategy is not None:
                         self._restamp_declared_multi_expiry_max_loss(transaction, orders)
+                        if strategy == "cash_secured_put":
+                            self._restamp_rolled_short_put_max_loss(transaction, orders)
 
                     # Separate orders into market entry orders and TP/SL orders
                     market_entry_orders = [o for o in orders if not o.depends_on_order]

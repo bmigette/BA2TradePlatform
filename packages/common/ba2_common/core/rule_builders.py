@@ -61,6 +61,10 @@ FIELD_EVENT: Dict[str, ExpertEventType] = {
     "covered_call_days_to_expiry": ExpertEventType.N_COVERED_CALL_DAYS_TO_EXPIRY,
     "credit_decayed_pct": ExpertEventType.N_CREDIT_DECAYED_PCT,
     "long_leg_delta": ExpertEventType.N_LONG_LEG_DELTA,
+    # THE CSP ROLL READERS (design 2026-12-15 csp-roll §8), same "list it or the leaf is
+    # silently dropped" rule: a dropped cap would let a roll rule roll without limit.
+    "short_leg_delta": ExpertEventType.N_SHORT_LEG_DELTA,
+    "option_roll_count": ExpertEventType.N_OPTION_ROLL_COUNT,
     "percent_to_current_target": ExpertEventType.N_PERCENT_TO_CURRENT_TARGET,
     "new_target_percent": ExpertEventType.N_NEW_TARGET_PERCENT,
     # --- registered-but-unmapped numeric conditions -----------------------------------
@@ -682,6 +686,11 @@ _OPTION_ACTION_PARAM_KEYS: Tuple[Tuple[str, Tuple[str, ...]], ...] = (
     # its tag-scoped exits could then never fire. Validated here too (``coerce_entry_tag``),
     # so a bad tag is refused where the rule is converted, not first at live evaluation.
     ("entry_tag", ("option_entry_tag", "entry_tag")),
+    # THE CSP ROLL'S CREDIT FLOOR (design 2026-12-15 csp-roll §2): minimum net credit as a
+    # percent of the position's ORIGINAL entry credit, read only by roll_short_put_out /
+    # roll_short_put_up. Absent stays absent (the roll then refuses as misconfigured, it never
+    # defaults to "no floor").
+    ("roll_min_credit_pct", ("option_roll_min_credit_pct", "roll_min_credit_pct")),
 )
 
 

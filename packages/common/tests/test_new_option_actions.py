@@ -293,7 +293,10 @@ def test_evaluator_option_type_lists_cover_all_option_actions():
         f"{expected_entries ^ _OPTION_ENTRY_ACTION_TYPES}")
     # The non-entry option actions, named so a future addition is a deliberate edit here.
     assert canonical - expected_entries == {ExpertActionType.CLOSE_OPTION,
-                                            ExpertActionType.ROLL_PMCC_SHORT}
+                                            ExpertActionType.ROLL_PMCC_SHORT,
+                                            # the CSP rolls (design 2026-12-15 csp-roll)
+                                            ExpertActionType.ROLL_SHORT_PUT_OUT,
+                                            ExpertActionType.ROLL_SHORT_PUT_UP}
 
 
 def test_evaluator_forwards_wing_width_pct():

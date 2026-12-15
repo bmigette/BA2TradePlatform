@@ -2059,6 +2059,15 @@ def _get_pnl_for_condition(condition) -> Optional[Dict]:
     existing_order = condition.existing_order
     if getattr(existing_order, 'asset_class', None) == AssetClass.OPTION:
         if existing_order.contract_symbol:
+            # A ROLLED short put (design 2026-12-15 csp-roll §7): the entry order's contract is
+            # FLAT, so the position is priced the way a structure is -- every executed leg's
+            # cash plus the held put marked to flatten, over the ORIGINAL credit. Only a
+            # cash-secured put entry is asked (its own option_strategy), so no other single-leg
+            # position reads anything new.
+            if getattr(existing_order, "option_strategy", None) == "cash_secured_put":
+                from ba2_common.core.OptionRiskManagement import is_rolled_short_put
+                if is_rolled_short_put(_get_transaction_for_order(existing_order)):
+                    return _get_spread_pnl_via_transaction(condition.account, existing_order)
             return _get_option_pnl_via_transaction(condition.account, existing_order)
         return _get_spread_pnl_via_transaction(condition.account, existing_order)
 
@@ -4019,6 +4028,13 @@ class DaysToExpiryCondition(CompareCondition):
         order_expiry = getattr(order, "expiry", None)
         if order_expiry is not None:
             declared.append(self._as_date(order_expiry))
+        # A ROLLED short put (design 2026-12-15 csp-roll §7): the transaction's declared expiry
+        # and the entry order's both name the contract the roll bought back, so the HELD leg
+        # is the record. Asked only for a cash-secured put, so nothing else reads an order.
+        if declared and strategy is not None and txn_id is not None:
+            from ba2_common.core.OptionRiskManagement import is_rolled_short_put
+            if is_rolled_short_put(txn):
+                declared = []
 
         resolution = resolve_structure_expiry(
             self._held_legs(txn_id),
@@ -4339,6 +4355,109 @@ class LongLegDeltaCondition(_TwoExpiryLegCondition):
 
     def get_description(self) -> str:
         return (f"Check if the LONG leg's absolute delta on {self.instrument_name} is "
+                f"{self.operator_str} {self.value}")
+
+
+class ShortLegDeltaCondition(_TwoExpiryLegCondition):
+    """The ABSOLUTE delta of the held SHORT leg -- the "tested" trigger.
+
+    Design 2026-12-15 csp-roll §8: a short put whose |delta| has grown is being tested, and the
+    defensive roll (``roll_short_put_out``) may move it out in time before assignment. The
+    sibling of ``LongLegDeltaCondition``, reading the leg ``option_lifecycle.held_short_leg``
+    names (the NEAREST-expiry held short), so it means the same thing on a single-leg short put
+    and on a two-expiry structure.
+
+    Unevaluable (never fires, in either direction) with no held short leg, no quote, no delta,
+    or a reading outside [0, 1] -- an absolute delta above 1 is bad data, never "very tested".
+    That last rule is what lets the grid's 1.10 threshold mean OFF.
+    """
+
+    def evaluate(self) -> bool:
+        try:
+            self.calculated_value = None
+            self.unknown_reason = None
+            from ba2_common.core.option_lifecycle import held_short_leg
+
+            structure, blind = self._structure()
+            if structure is None:
+                return self._unevaluable("short_leg_delta", blind)
+            short = held_short_leg(structure)
+            if short is None:
+                return self._unevaluable(
+                    "short_leg_delta",
+                    "no held short leg — this structure has no short whose delta to read")
+            quote = self._quote_for(short.contract_symbol)
+            delta = getattr(quote, "delta", None) if quote is not None else None
+            if delta is None:
+                return self._unevaluable(
+                    "short_leg_delta",
+                    f"no delta for the short leg {short.contract_symbol} — how tested it is "
+                    f"cannot be measured")
+            value = abs(float(delta))
+            if not np.isfinite(value) or value > 1.0:
+                return self._unevaluable(
+                    "short_leg_delta",
+                    f"the short leg {short.contract_symbol} reports delta {delta!r}, outside "
+                    f"[-1, 1] — bad data, not a measurement")
+            self.calculated_value = value
+            return self.operator_func(value, self.value)
+        except Exception as e:
+            absorb_if_benign(e)
+            logger.error(f"Error evaluating short_leg_delta for {self.instrument_name}: {e}",
+                         exc_info=True)
+            self.calculated_value = None
+            self.unknown_reason = f"error reading the short leg's delta: {e}"
+            return False
+
+    def _render(self, value) -> str:
+        return f"{value:.4f} |delta| on the short leg"
+
+    def get_description(self) -> str:
+        return (f"Check if the SHORT leg's absolute delta on {self.instrument_name} is "
+                f"{self.operator_str} {self.value}")
+
+
+class OptionRollCountCondition(_TwoExpiryLegCondition):
+    """How many ROLL tickets have EXECUTED on the evaluated position.
+
+    Design 2026-12-15 csp-roll §8: the cap a roll rule reads (``option_roll_count < N``),
+    derived from order history (``OptionRiskManagement.executed_roll_orders``) every time, so
+    there is no counter to drift and an unfilled ticket counts nothing. ``0`` for a position
+    never rolled. Unevaluable only when there is no transaction to read.
+    """
+
+    def evaluate(self) -> bool:
+        try:
+            self.calculated_value = None
+            self.unknown_reason = None
+            from ba2_common.core.OptionRiskManagement import executed_roll_orders
+
+            order = self.existing_order
+            if order is None:
+                return self._unevaluable("option_roll_count",
+                                         "no open position on this evaluation")
+            txn_id = getattr(order, "transaction_id", None)
+            if txn_id is None:
+                return self._unevaluable(
+                    "option_roll_count",
+                    f"the open {self.instrument_name} order carries no transaction — its roll "
+                    f"history cannot be read")
+            count = len(executed_roll_orders(txn_id))
+            self.calculated_value = count
+            return self.operator_func(count, self.value)
+        except Exception as e:
+            absorb_if_benign(e)
+            logger.error(f"Error evaluating option_roll_count for {self.instrument_name}: {e}",
+                         exc_info=True)
+            self.calculated_value = None
+            self.unknown_reason = f"error reading the roll history: {e}"
+            return False
+
+    def _render(self, value) -> str:
+        return f"{int(value)} roll(s) executed"
+
+    def get_description(self) -> str:
+        return (f"Check if the number of rolls executed on {self.instrument_name}'s position is "
                 f"{self.operator_str} {self.value}")
 
 
@@ -5008,6 +5127,8 @@ CONDITION_MAP: Dict[ExpertEventType, type] = {
     ExpertEventType.N_COVERED_CALL_DAYS_TO_EXPIRY: CoveredCallDaysToExpiryCondition,
     ExpertEventType.N_CREDIT_DECAYED_PCT: CreditDecayedPctCondition,
     ExpertEventType.N_LONG_LEG_DELTA: LongLegDeltaCondition,
+    ExpertEventType.N_SHORT_LEG_DELTA: ShortLegDeltaCondition,
+    ExpertEventType.N_OPTION_ROLL_COUNT: OptionRollCountCondition,
     ExpertEventType.F_HAS_OPTION_POSITION: HasOptionPositionCondition,
     ExpertEventType.F_HAS_COVERED_CALL: HasCoveredCallCondition,
     ExpertEventType.F_HAS_PROTECTIVE_PUT: HasProtectivePutCondition,

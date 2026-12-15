@@ -449,6 +449,46 @@ def executed_option_orders(transaction_id: int) -> List[Any]:
             and o.status in executed]
 
 
+def executed_roll_orders(transaction_id: int,
+                         strategies: Optional[Sequence[str]] = None) -> List[Any]:
+    """The transaction's EXECUTED roll TICKETS (their parent rows), oldest first.
+
+    A roll ticket is a root option order (no ``parent_order_id``) whose ``option_strategy`` is a
+    roll tag (``option_lifecycle.ROLL_STRATEGIES`` unless ``strategies`` narrows it). Executed =
+    ``OrderStatus.get_executed_statuses()``: an unfilled, rejected or expired ticket did not roll
+    anything. Derived from order history every time, so there is no counter to drift.
+    """
+    from ba2_common.core.option_lifecycle import ROLL_STRATEGIES
+    from ba2_common.core.trade_store import orders_where
+    from ba2_common.core.types import OrderStatus
+
+    if transaction_id is None:
+        return []
+    tags = tuple(strategies) if strategies is not None else ROLL_STRATEGIES
+    executed = OrderStatus.get_executed_statuses()
+    rows = [o for o in orders_where(transaction_id=transaction_id)
+            if getattr(o, "parent_order_id", None) is None
+            and getattr(o, "option_strategy", None) in tags
+            and o.status in executed]
+    return sorted(rows, key=lambda o: (o.id is None, o.id or 0))
+
+
+def is_rolled_short_put(txn) -> bool:
+    """Has this CASH-SECURED PUT transaction been rolled at least once (an executed
+    ``csp_roll`` ticket)? ``False`` for every other strategy, without reading any order.
+
+    THE SWITCH for the roll-aware readers (design 2026-12-15 csp-roll §7): after a roll the
+    transaction's declared expiry and its entry order describe a contract that is FLAT, so the
+    held legs become the record. A transaction never rolled takes none of those branches, which
+    is what keeps every existing position byte-identical.
+    """
+    from ba2_common.core.option_lifecycle import CASH_SECURED_PUT_STRATEGY, CSP_ROLL_STRATEGY
+
+    if txn is None or getattr(txn, "option_strategy", None) != CASH_SECURED_PUT_STRATEGY:
+        return False
+    return bool(executed_roll_orders(txn.id, (CSP_ROLL_STRATEGY,)))
+
+
 def build_structure(txn) -> Optional[OptionStructure]:
     """One ``OptionStructure`` from one transaction's order rows, or ``None``.
 
@@ -519,7 +559,9 @@ def build_structure(txn) -> Optional[OptionStructure]:
         multiplier=int(txn.multiplier or 100),
         entry_net_premium=entry_premium,
         realized_cash=realized_cash,
-        expiry=txn.expiry,
+        # A ROLLED short put's declared expiry is the contract it bought back: the held legs
+        # are the record (design 2026-12-15 csp-roll §7). Every other structure: unchanged.
+        expiry=None if is_rolled_short_put(txn) else txn.expiry,
     )
 
 
@@ -1135,6 +1177,63 @@ def admit_option_entry(*, expert, account, expert_instance_id: int,
                                  candidate, rail_verdict)
         logger.warning(f"Option RM: {detail}")
     _journal_entry(expert_instance_id, out, underlying, option_strategy, quantity)
+    return out
+
+
+def admit_option_increment(*, expert, account, expert_instance_id: int, underlying: str,
+                           option_strategy: str, max_loss: float, notional: float,
+                           short_put_assignment: float) -> OptionEntryVerdict:
+    """May a ROLL add this much risk to a structure the sleeve ALREADY holds?
+
+    The CSP roll's reserve-increment check (design 2026-12-15 csp-roll §6). A roll that moves a
+    short put to a HIGHER strike commits more cash; only that INCREMENT is asked about, never
+    the whole position again (re-admitting it would charge the sleeve twice for one structure,
+    and the slot rails would refuse a position for occupying its own slot).
+
+    So the rails run on a candidate the size of the increment against a book whose SLOT facts
+    (``structure_count``, ``underlyings``) are neutralised -- the position already holds its
+    slot and its underlying -- while every CAPITAL rail (deployment, leverage, the undefined
+    sub-cap, assignment capacity) and the breaker are asked exactly as for an entry. Charges
+    already in flight this cycle are included, as ``admit_option_entry`` includes them.
+
+    The increment is declared DEFINED risk: it is cash-secured strike distance.
+    """
+    import dataclasses
+
+    rails, missing = rail_settings(expert)
+    if missing:
+        detail = (f"{option_strategy} on {underlying}: this expert runs the option risk "
+                  f"manager but declares no {', '.join(missing)} — refusing the roll's "
+                  f"increment rather than substituting a default for a risk rail")
+        verdict = OptionEntryVerdict(False, OPTION_RAILS_UNCONFIGURED_REFUSAL,
+                                     "rails_unconfigured", detail)
+        logger.error(f"Option RM: {detail}")
+        _journal_entry(expert_instance_id, verdict, underlying, option_strategy, 0)
+        return verdict
+
+    candidate = CandidateStructure(
+        underlying=underlying, strategy=option_strategy, max_loss=max_loss,
+        notional=notional, short_put_assignment=short_put_assignment, is_defined_risk=True)
+    structures, unbuildable = sleeve_structures(expert_instance_id)
+    book = sleeve_book_from(structures, unbuildable)
+    charged = _prune_pending(expert_instance_id, structures)
+    book = dataclasses.replace(book, structure_count=0, underlyings=frozenset())
+    equity = sleeve_equity(account, expert_instance_id)
+    cash = assignment_cash(account, expert_instance_id)
+    breaker = get_breaker_state(expert_instance_id)
+    verdicts = admit(list(charged) + [candidate], book, equity, rails, breaker, cash)
+    rail_verdict = verdicts[-1]
+    if rail_verdict.allowed:
+        out = OptionEntryVerdict(True, "", RAIL_OK, rail_verdict.detail, candidate, rail_verdict)
+        logger.info(f"Option RM: admitted the {option_strategy} increment on {underlying} "
+                    f"({rail_verdict.detail})")
+    else:
+        detail = (f"{option_strategy} increment on {underlying}: {rail_verdict.reason} — "
+                  f"{rail_verdict.detail}")
+        out = OptionEntryVerdict(False, OPTION_RAIL_REFUSAL, rail_verdict.reason, detail,
+                                 candidate, rail_verdict)
+        logger.warning(f"Option RM: {detail}")
+    _journal_entry(expert_instance_id, out, underlying, option_strategy, 0)
     return out
 
 
