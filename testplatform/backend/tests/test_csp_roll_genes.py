@@ -142,6 +142,7 @@ def test_the_roll_rules_come_before_every_close_and_carry_their_genes():
     for rid, floor in (("csp_roll_up", 30.0), ("csp_roll_out", 25.0), ("csp_roll_out_tested", 25.0)):
         (action,) = by_id[rid]["actions"]
         assert action["option_roll_min_credit_pct"] == floor
+        assert action["option_roll_max_count"] == 3      # the action's hard cap: authored
     leaves = {(rid, leaf["field"]): (leaf["op"], leaf["value"])
               for rid in ROLL_RULE_IDS for leaf in by_id[rid]["conditions"]["conditions"]}
     assert leaves[("csp_roll_up", "credit_decayed_pct")] == (">=", 70)
@@ -155,7 +156,7 @@ def test_the_roll_rules_come_before_every_close_and_carry_their_genes():
     assert (opt_dte["id"], opt_dte["value"]) == ("dte", 15)
 
 
-def test_the_roll_rules_map_to_live_actions_with_their_credit_floor():
+def test_the_roll_rules_map_to_live_actions_with_their_credit_floor_and_cap():
     from ba2_common.core.rules_convert import live_actions_from_trade_rule
     m = _launcher()
     strategy = _build(m, "O_CSP")
@@ -169,6 +170,7 @@ def test_the_roll_rules_map_to_live_actions_with_their_credit_floor():
         acts = live_actions_from_trade_rule(rules[rid])
         assert [a["action_type"] for a in acts.values()] == [at]
         assert [a["roll_min_credit_pct"] for a in acts.values()] == [15.0]
+        assert [a["roll_max_count"] for a in acts.values()] == [3]
 
 
 def test_the_wheel_rolls_only_its_put_phase():
@@ -288,4 +290,5 @@ def test_the_deploy_export_carries_the_kept_roll_rules_and_no_gene_marker():
                          default=str)
         assert ("roll_short_put_out" in txt) is present
         assert ("roll_min_credit_pct" in txt) is present
+        assert ("roll_max_count" in txt) is present
         assert "gene_rule_id" not in txt and "toggle_optimize" not in txt

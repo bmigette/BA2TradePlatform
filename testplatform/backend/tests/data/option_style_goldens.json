@@ -8040,6 +8040,7 @@
      {
       "action": "roll_short_put_up",
       "action_type": "roll_short_put_up",
+      "option_roll_max_count": 3,
       "option_roll_min_credit_pct": 10.0,
       "option_roll_min_credit_pct_max": 50.0,
       "option_roll_min_credit_pct_min": 5.0,
@@ -8127,6 +8128,7 @@
      {
       "action": "roll_short_put_out",
       "action_type": "roll_short_put_out",
+      "option_roll_max_count": 3,
       "option_roll_min_credit_pct": 10.0,
       "option_roll_min_credit_pct_max": 50.0,
       "option_roll_min_credit_pct_min": 5.0,
@@ -8197,6 +8199,7 @@
      {
       "action": "roll_short_put_out",
       "action_type": "roll_short_put_out",
+      "option_roll_max_count": 3,
       "option_roll_min_credit_pct": 10.0,
       "option_roll_min_credit_pct_max": 50.0,
       "option_roll_min_credit_pct_min": 5.0,
@@ -8503,6 +8506,7 @@
      {
       "action": "roll_short_put_up",
       "action_type": "roll_short_put_up",
+      "option_roll_max_count": 3,
       "option_roll_min_credit_pct": 10.0,
       "option_roll_min_credit_pct_max": 50.0,
       "option_roll_min_credit_pct_min": 5.0,
@@ -8590,6 +8594,7 @@
      {
       "action": "roll_short_put_out",
       "action_type": "roll_short_put_out",
+      "option_roll_max_count": 3,
       "option_roll_min_credit_pct": 10.0,
       "option_roll_min_credit_pct_max": 50.0,
       "option_roll_min_credit_pct_min": 5.0,
@@ -8660,6 +8665,7 @@
      {
       "action": "roll_short_put_out",
       "action_type": "roll_short_put_out",
+      "option_roll_max_count": 3,
       "option_roll_min_credit_pct": 10.0,
       "option_roll_min_credit_pct_max": 50.0,
       "option_roll_min_credit_pct_min": 5.0,

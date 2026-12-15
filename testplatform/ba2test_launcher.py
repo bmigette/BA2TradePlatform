@@ -5665,6 +5665,11 @@ _CSP_ROLL_MIN_CREDIT_BAND = {"option_roll_min_credit_pct": 10.0,
                              "option_roll_min_credit_pct_min": 5.0,
                              "option_roll_min_credit_pct_max": 50.0,
                              "option_roll_min_credit_pct_step": 5.0}
+#: The action's own HARD CAP on executed rolls per position (review 2026-12-15 I6). The action
+#: refuses without one; it is authored, NOT a gene: 3 is the top of the ``roll_count`` band
+#: (``<= 2`` -> at most 3 rolls), so the GA-searched condition is always the binding cap and the
+#: gene count is unchanged. It only bites on a hand-edited rule that drops the condition.
+_CSP_ROLL_MAX_COUNT = 3
 
 
 def _csp_roll_rules(kind: str):
@@ -5706,7 +5711,8 @@ def _csp_roll_rules(kind: str):
     def rule(rid, action_type, leaves, gene_rule_id=None):
         out = {"id": rid, "enabled": False, "toggle_optimize": True, "continue_processing": True,
                "conditions": {"type": "AND", "conditions": leaves + [count_leaf()]},
-               "actions": [{"action_type": action_type, **_CSP_ROLL_MIN_CREDIT_BAND}]}
+               "actions": [{"action_type": action_type, **_CSP_ROLL_MIN_CREDIT_BAND,
+                            "option_roll_max_count": _CSP_ROLL_MAX_COUNT}]}
         if gene_rule_id is not None:
             out[GENE_RULE_ID_MARKER] = gene_rule_id
         return out
