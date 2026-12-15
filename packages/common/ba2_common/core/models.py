@@ -258,7 +258,16 @@ class Transaction(SQLModel, table=True):
         orders = orders_where(transaction_id=self.id)
         executed = OrderStatus.get_executed_statuses()
         terminal = OrderStatus.get_terminal_statuses()
+        # A ROLLED CASH-SECURED PUT (design 2026-12-15 csp-roll, review M6): a roll ticket's
+        # PARENT row (``csp_roll``, no contract) carries the ticket's quantity on top of its two
+        # leg rows, so counting it would add a phantom contract. Its legs are the record -- buy
+        # back the old put, sell the new one -- exactly as for any multi-leg ticket. Only on a
+        # cash_secured_put: every other transaction is counted exactly as before.
+        is_csp = getattr(self, "option_strategy", None) == "cash_secured_put"
         for order in orders:
+            if (is_csp and getattr(order, "option_strategy", None) == "csp_roll"
+                    and not getattr(order, "contract_symbol", None)):
+                continue
             # Only count filled orders -- including one CANCELED/EXPIRED after a PARTIAL fill:
             # those shares traded. 2026-10-28 PRG (dev account 1): stop 809 sold 14 of 15 and
             # was cancelled by the breached-stop close; skipping it sized close order 1426 at

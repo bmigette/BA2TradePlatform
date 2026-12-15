@@ -1109,19 +1109,19 @@ def get_action_type_documentation() -> dict:
                 "Roll a tested put before assignment (short_leg_delta >= 0.5)",
                 "Cap how often one position is rolled (option_roll_count < N)"
             ],
-            "parameters": "roll_min_credit_pct (required, > 0): the minimum net credit as a percentage of the position's original entry credit. Everything else - which contract - comes from the entry order's recorded selection box.",
-            "example": "Before the DTE close rule: when days_to_expiry <= 21 and option_roll_count < 2, roll_short_put_out (roll_min_credit_pct 10, continue processing so the close still runs if the roll is refused)"
+            "parameters": "roll_min_credit_pct (required, > 0): the minimum net credit as a percentage of the position's original entry credit, checked on the limit actually sent (rounded to the cent toward less credit; at least one cent of credit is always required). roll_max_count (required, whole number >= 1): the hard cap on rolls per position. Everything else - which contract - comes from the entry order's recorded selection box. A position is rolled at most once per day, never while an earlier roll ticket is still working, and never when it holds more than one put (a partly filled roll: close it instead).",
+            "example": "Before the DTE close rule: when days_to_expiry <= 21 and option_roll_count < 2, roll_short_put_out (roll_min_credit_pct 10, roll_max_count 3, continue processing so the close still runs if the roll is refused)"
         },
         ExpertActionType.ROLL_SHORT_PUT_UP.value: {
             "name": "Roll Short Put UP (offensive)",
-            "description": "When the trade is going well, buy back the now-cheap cash-secured put and sell a STRICTLY HIGHER strike in the SAME expiry, as ONE multi-leg order on the same position, to collect more premium. The new strike is re-selected by the entry's own selection box against today's (higher) price. Sent ONLY for a strict net credit of at least roll_min_credit_pct % of the original credit. A higher strike secures more cash, so the increment ((new strike - old strike) x 100 x contracts, less the credit) must fit the account's buying power and, under the option risk manager, its rails; the whole position is never re-admitted. On any refusal the position keeps its other exits.",
+            "description": "When the trade is going well, buy back the now-cheap cash-secured put and sell a STRICTLY HIGHER strike in the SAME expiry, as ONE multi-leg order on the same position, to collect more premium. The new strike is re-selected by the entry's own selection box against today's (higher) price. Sent ONLY for a strict net credit of at least roll_min_credit_pct % of the original credit. A higher strike secures more cash, so the increment ((new strike - the strike already reserved) x multiplier x contracts, less the credit) must fit the account's buying power and, under the option risk manager, its rails; the whole position is never re-admitted. On any refusal the position keeps its other exits.",
             "use_cases": [
                 "Collect more premium once most of the put's credit is captured (credit_decayed_pct >= 50)",
                 "Only with enough time left for the new premium to decay (days_to_expiry >= 14)",
                 "Cap how often one position is rolled (option_roll_count < N)"
             ],
-            "parameters": "roll_min_credit_pct (required, > 0): the minimum net credit as a percentage of the position's original entry credit. The contract comes from the entry order's recorded selection box.",
-            "example": "Before the take-profit rule: when credit_decayed_pct >= 50 and days_to_expiry >= 14 and option_roll_count < 2, roll_short_put_up (roll_min_credit_pct 10, continue processing)"
+            "parameters": "roll_min_credit_pct (required, > 0): the minimum net credit as a percentage of the position's original entry credit, checked on the limit actually sent (rounded to the cent toward less credit). roll_max_count (required, whole number >= 1): the hard cap on rolls per position. The contract comes from the entry order's recorded selection box. Refused on the expiry day (at least 1 day to expiry), at most once per day per position.",
+            "example": "Before the take-profit rule: when credit_decayed_pct >= 50 and days_to_expiry >= 14 and option_roll_count < 2, roll_short_put_up (roll_min_credit_pct 10, roll_max_count 3, continue processing)"
         },
         ExpertActionType.CLOSE_OPTION.value: {
             "name": "Close Option",

@@ -88,6 +88,9 @@ class CSPAccount(OptionsAccountInterface):
         self.bp_ok = True
         self.bp_asked = []
         self.hold_next = False      # leave the next ticket WORKING (not filled)
+        self.partial_next = None    # fill only this many contracts of the next ticket, then cancel
+        self.closes = []
+        self.chain_quote_time = None
 
     def decision_label(self):
         return self.today
@@ -121,7 +124,8 @@ class CSPAccount(OptionsAccountInterface):
     def _contracts(self, expiry):
         return [OptionContract(symbol=sym(k, expiry), underlying="XYZ",
                                option_type=OptionRight.PUT, strike=k, expiry=expiry, bid=b,
-                               ask=a, last=b, open_interest=1000, volume=500, delta=d)
+                               ask=a, last=b, open_interest=1000, volume=500, delta=d,
+                               quote_time=self.chain_quote_time)
                 for k, (b, a, d) in sorted(self.rows.get(expiry, {}).items())]
 
     def get_option_chain(self, underlying, expiry_min, expiry_max, option_type,
@@ -155,15 +159,19 @@ class CSPAccount(OptionsAccountInterface):
             trading_order.status = OrderStatus.ACCEPTED
             update_instance(trading_order)
             return trading_order
-        trading_order.status = OrderStatus.FILLED
+        partial, self.partial_next = self.partial_next, None
+        # A PARTIAL fill that was then cancelled: the parent ends CANCELED with what it filled.
+        trading_order.status = OrderStatus.FILLED if partial is None else OrderStatus.CANCELED
         trading_order.broker_order_id = f"double-{trading_order.id}"
         trading_order.open_price = trading_order.limit_price
-        trading_order.filled_qty = trading_order.quantity
+        trading_order.filled_qty = trading_order.quantity if partial is None else float(partial)
         update_instance(trading_order)
         for child in (leg_orders or []):
             q = self.get_option_quote(child.contract_symbol)
-            child.status = OrderStatus.FILLED
-            child.filled_qty = child.quantity
+            # As Alpaca reports it: each leg carries its own status, so a part-filled, then
+            # cancelled leg is CANCELED with a filled_qty.
+            child.status = OrderStatus.FILLED if partial is None else OrderStatus.CANCELED
+            child.filled_qty = child.quantity if partial is None else float(partial)
             child.open_price = q.ask if child.side == OrderDirection.BUY else q.bid
             update_instance(child)
         return trading_order
@@ -184,6 +192,7 @@ class CSPAccount(OptionsAccountInterface):
     def close_option_position(self, position, order_type="limit", limit_price=None,
                               transaction_id=None):
         self.closed = (position, limit_price, transaction_id)
+        self.closes.append(self.closed)
         return SimpleNamespace(id=None)
 
 
@@ -192,10 +201,10 @@ def _rec():
                            expected_profit_percent=None, recommended_action=None)
 
 
-def open_csp(acct=None):
+def open_csp(acct=None, **overrides):
     acct = acct or CSPAccount()
     action = create_action(ExpertActionType.SELL_CASH_SECURED_PUT, "XYZ", acct,
-                           SimpleNamespace(), None, _rec(), **BASE)
+                           SimpleNamespace(), None, _rec(), **dict(BASE, **overrides))
     action.submit_to_broker = True
     res = action.execute()
     assert res["success"], res["message"]
@@ -204,10 +213,12 @@ def open_csp(acct=None):
     return acct, get_instance(TradingOrder, entry.id)
 
 
-def roll(acct, entry, kind, min_credit=10.0, submit=True):
+def roll(acct, entry, kind, min_credit=10.0, submit=True, max_count=3):
     at = (ExpertActionType.ROLL_SHORT_PUT_OUT if kind == "out"
           else ExpertActionType.ROLL_SHORT_PUT_UP)
     kw = {} if min_credit is None else {"roll_min_credit_pct": min_credit}
+    if max_count is not None:
+        kw["roll_max_count"] = max_count
     action = create_action(at, "XYZ", acct, SimpleNamespace(), entry, _rec(), **kw)
     action.submit_to_broker = submit
     return action.execute()
@@ -238,7 +249,9 @@ def held(txn_id):
         if o.asset_class != AssetClass.OPTION or not o.contract_symbol:
             continue
         if o.status not in OrderStatus.get_executed_statuses():
-            continue
+            # What TRADED: a leg cancelled after a partial fill still moved its filled_qty.
+            if not (o.status in OrderStatus.get_terminal_statuses() and o.filled_qty):
+                continue
         q = float(o.filled_qty or o.quantity or 0.0)
         out[o.contract_symbol] = out.get(o.contract_symbol, 0.0) + (
             q if o.side == OrderDirection.BUY else -q)
@@ -598,7 +611,7 @@ def _evaluate(acct, entry, *actions):
 
 def _roll_action(acct, entry, min_credit=10.0):
     return create_action(ExpertActionType.ROLL_SHORT_PUT_OUT, "XYZ", acct, SimpleNamespace(),
-                         entry, _rec(), roll_min_credit_pct=min_credit)
+                         entry, _rec(), roll_min_credit_pct=min_credit, roll_max_count=3)
 
 
 def _close_action(acct, entry):
@@ -641,11 +654,13 @@ def test_the_roll_actions_are_documented(at):
     assert at in get_action_type_documentation()
 
 
-def test_the_credit_floor_reaches_the_action_config():
+def test_the_credit_floor_and_the_roll_cap_reach_the_action_config():
     from ba2_common.core.rule_builders import action_from_rule
     cfg = action_from_rule({"action_type": "roll_short_put_out",
-                            "option_roll_min_credit_pct": 15.0})["act"]
-    assert cfg == {"action_type": "roll_short_put_out", "roll_min_credit_pct": 15.0}
+                            "option_roll_min_credit_pct": 15.0,
+                            "option_roll_max_count": 3})["act"]
+    assert cfg == {"action_type": "roll_short_put_out", "roll_min_credit_pct": 15.0,
+                   "roll_max_count": 3}
 
 
 # ======================================================================================
@@ -674,7 +689,8 @@ def test_a_roll_is_captured_as_one_option_action_and_rebuilds_with_its_floor():
     to_out_day(acct)
     from ba2_common.core.types import OrderRecommendation
     action = create_action(ExpertActionType.ROLL_SHORT_PUT_OUT, "XYZ", acct,
-                           OrderRecommendation.HOLD, entry, _rec(), roll_min_credit_pct=12.5)
+                           OrderRecommendation.HOLD, entry, _rec(), roll_min_credit_pct=12.5,
+                           roll_max_count=2)
     action.submit_to_broker = True
     store = _Store()
     with capture_scope(store, meta):
@@ -690,7 +706,7 @@ def test_a_roll_is_captured_as_one_option_action_and_rebuilds_with_its_floor():
     assert len(submits) == 1 and submits[0]["option_strategy"] == CSP_ROLL_STRATEGY
     rebuilt = oar.rebuild_option_action(payload, acct)
     assert type(rebuilt).__name__ == "RollShortPutOutAction"
-    assert rebuilt.roll_min_credit_pct == 12.5
+    assert rebuilt.roll_min_credit_pct == 12.5 and rebuilt.roll_max_count == 2
 
 
 def test_a_second_matching_roll_rule_does_not_roll_the_fresh_put_again():
@@ -701,3 +717,303 @@ def test_a_second_matching_roll_rule_does_not_roll_the_fresh_put_again():
     assert results[0]["success"]
     assert results[1]["data"]["superseded_by_roll"] is True
     assert len(acct.submitted) == before + 1
+
+
+# ======================================================================================
+# 9. REVIEW 2026-12-15 (C1-C2, I1-I6, M1-M6)
+# ======================================================================================
+# -- C1: the credit invariant on the price the broker will actually see -------------------
+def test_the_roll_limit_is_rounded_to_the_cent_toward_the_fill_never_toward_more_credit():
+    from ba2_common.core.option_lifecycle import csp_roll_limit
+    assert csp_roll_limit(-0.605) == pytest.approx(-0.60)       # less credit, not -0.61
+    assert csp_roll_limit(-0.60000000001) == pytest.approx(-0.60)
+    assert csp_roll_limit(-0.004) == 0.0                         # a sub-tick credit is no credit
+    assert csp_roll_limit(0.301) == pytest.approx(0.31)
+
+
+@pytest.mark.parametrize("net", [-0.004, -0.0099])
+def test_a_credit_below_one_tick_is_refused_whatever_the_floor(net):
+    why = csp_roll_credit_refusal(net, entry_credit=0.02, min_credit_pct=1.0)
+    assert why is not None and "tick" in why
+
+
+def test_one_tick_of_credit_is_enough_when_the_floor_allows_it():
+    assert csp_roll_credit_refusal(-0.01, entry_credit=0.10, min_credit_pct=5.0) is None
+
+
+def test_a_sub_tick_roll_is_refused_before_the_broker():
+    acct, entry = open_csp()
+    to_out_day(acct)
+    acct.rows[E2][85.0] = (3.004, 3.10, -0.35)       # nets -0.004: rounds to even money
+    before = len(acct.submitted)
+    res = roll(acct, entry, "out", min_credit=0.1)
+    assert not res["success"] and CSP_ROLL_REFUSAL in res["message"]
+    assert len(acct.submitted) == before
+
+
+def test_the_floor_is_checked_on_the_rounded_limit_and_the_rounded_limit_is_sent():
+    acct, entry = open_csp()
+    to_out_day(acct)
+    acct.rows[E2][85.0] = (3.605, 3.70, -0.35)       # raw -0.605, sent -0.60
+    # 30.1 % of 2.00 = 0.602: the raw credit clears it, the credit actually sent does not.
+    res = roll(acct, entry, "out", min_credit=30.1)
+    assert not res["success"] and "roll_min_credit_pct" in res["message"]
+    res = roll(acct, entry, "out", min_credit=10.0)
+    assert res["success"], res["message"]
+    assert acct.submitted[-1][0].limit_price == pytest.approx(-0.60)
+
+
+# -- C2: a working roll ticket blocks a second buy-back -------------------------------------
+def test_a_working_roll_ticket_suppresses_the_same_pass_close():
+    acct, entry = open_csp()
+    to_out_day(acct)
+    acct.hold_next = True
+    assert roll(acct, entry, "out")["success"]          # the ticket now rests at the broker
+    acct.closed = None
+    results = _evaluate(acct, entry, _roll_action(acct, entry), _close_action(acct, entry))
+    assert not results[0]["success"] and "still working" in results[0]["message"]
+    assert results[1]["data"]["superseded_by_roll"] is True
+    assert acct.closed is None, "no second buy_to_close behind the resting roll"
+
+
+def test_close_option_refuses_while_a_roll_ticket_is_working():
+    acct, entry = open_csp()
+    to_out_day(acct)
+    acct.hold_next = True
+    assert roll(acct, entry, "out")["success"]
+    acct.closed = None
+    res = _close_action(acct, entry).execute()
+    assert not res["success"] and "roll" in res["message"]
+    assert acct.closed is None
+
+
+def test_close_option_without_a_roll_ticket_is_unchanged():
+    acct, entry = open_csp()
+    acct.closed = None
+    action = _close_action(acct, entry)
+    action.submit_to_broker = True
+    assert action.execute()["success"]
+    assert acct.closed[0].contract_symbol == ENTRY_PUT
+
+
+# -- I1: a partially filled roll ------------------------------------------------------------
+def _partially_rolled():
+    acct, entry = open_csp(sizing=20.0)
+    assert float(entry.quantity) == 2.0, "the fixture needs a 2-contract position"
+    to_out_day(acct)
+    acct.partial_next = 1
+    assert roll(acct, entry, "out")["success"]
+    assert held(entry.transaction_id) == {ENTRY_PUT: -1.0, OUT_PUT: -1.0}
+    return acct, entry
+
+
+def test_close_option_after_a_partial_roll_closes_each_held_put_by_its_own_quantity():
+    acct, entry = _partially_rolled()
+    acct.closes = []
+    action = _close_action(acct, entry)
+    action.submit_to_broker = True
+    res = action.execute()
+    assert res["success"], res["message"]
+    assert sorted((p.contract_symbol, p.quantity) for p, _, _ in acct.closes) == [
+        (ENTRY_PUT, 1.0), (OUT_PUT, 1.0)], "never the entry's 2 contracts of the old put"
+    assert all(t == entry.transaction_id for _, _, t in acct.closes)
+
+
+def test_a_partially_rolled_position_is_not_rolled_again():
+    acct, entry = _partially_rolled()
+    acct.today = OUT_DAY + timedelta(days=3)
+    before = len(acct.submitted)
+    res = roll(acct, entry, "out")
+    assert not res["success"] and "not ONE held short put" in res["message"]
+    assert len(acct.submitted) == before
+
+
+# -- I2: bookkeeping after the broker accepted the roll ---------------------------------------
+def test_a_bookkeeping_failure_after_submit_still_reports_the_roll(monkeypatch):
+    import ba2_common.core.TradeActions as TA
+
+    def boom(*a, **k):
+        raise RuntimeError("record store down")
+
+    monkeypatch.setattr(TA, "build_exit_record", boom)
+    acct, entry = open_csp()
+    to_out_day(acct)
+    acct.closed = None
+    results = _evaluate(acct, entry, _roll_action(acct, entry), _close_action(acct, entry))
+    assert results[0]["success"], results[0]["message"]
+    assert results[0]["data"]["rolled_transaction_ids"] == [entry.transaction_id]
+    assert "record store down" in results[0]["data"]["bookkeeping_error"]
+    assert results[1]["data"]["superseded_by_roll"] is True
+    assert acct.closed is None
+
+
+# -- I5: the increment is a pending charge while the ticket works ------------------------------
+def test_an_up_roll_increment_is_charged_to_the_sleeve_until_its_ticket_resolves(monkeypatch):
+    import ba2_common.core.OptionRiskManagement as ORM
+    import ba2_common.core.TradeActions as TA
+    from ba2_common.core.db import get_instance, update_instance
+
+    seen = {}
+
+    def admit(**kw):
+        seen.update(kw)
+        cand = ORM.CandidateStructure(underlying=kw["underlying"], strategy=kw["option_strategy"],
+                                      max_loss=kw["max_loss"], notional=kw["notional"],
+                                      short_put_assignment=kw["short_put_assignment"],
+                                      is_defined_risk=True)
+        return ORM.OptionEntryVerdict(True, "", ORM.RAIL_OK, "ok", cand, None)
+
+    monkeypatch.setattr(ORM, "admit_option_increment", admit)
+    monkeypatch.setattr(TA._RollShortPutAction, "_option_risk_manager",
+                        lambda self: (object(), 4242))
+    ORM.reset_pending_charges()
+    try:
+        acct, entry = open_csp()
+        to_up_day(acct)
+        acct.hold_next = True
+        assert roll(acct, entry, "up")["success"]
+        owed = ORM.pending_charges(4242)
+        assert [c.strategy for c in owed] == [CSP_ROLL_STRATEGY]
+        assert owed[0].max_loss == pytest.approx(1000.0 - 130.0)
+        assert [c.strategy for c in ORM._prune_pending(4242, [])] == [CSP_ROLL_STRATEGY]
+        ticket = get_instance(TradingOrder, acct.submitted[-1][0].id)
+        ticket.status = OrderStatus.FILLED
+        update_instance(ticket)
+        assert ORM._prune_pending(4242, []) == [], "a resolved ticket is the book's to count"
+    finally:
+        ORM.reset_pending_charges()
+
+
+# -- I6: a hard cap in the action -----------------------------------------------------------
+def test_a_roll_without_a_max_count_is_refused():
+    acct, entry = open_csp()
+    to_out_day(acct)
+    res = roll(acct, entry, "out", max_count=None)
+    assert not res["success"] and "roll_max_count" in res["message"]
+
+
+def test_the_max_count_caps_the_rolls_even_without_a_count_condition():
+    acct, entry = open_csp()
+    to_out_day(acct)
+    assert roll(acct, entry, "out", max_count=1)["success"]
+    acct.today = OUT_DAY + timedelta(days=3)
+    res = roll(acct, entry, "out", max_count=1)
+    assert not res["success"] and "roll_max_count" in res["message"]
+
+
+def _second_up_setup(acct):
+    acct.spot = 120.0                                  # 10 % OTM -> 108 -> the 110 put
+    acct.rows[E1][110.0] = (2.00, 2.10, -0.30)
+    acct.quotes[UP_PUT] = OptionQuote(symbol=UP_PUT, bid=0.25, ask=0.30, last=0.30, delta=-0.05)
+
+
+def test_one_roll_per_position_per_day():
+    acct, entry = open_csp()
+    to_up_day(acct)
+    assert roll(acct, entry, "up")["success"]
+    _second_up_setup(acct)
+    res = roll(acct, entry, "up")
+    assert not res["success"] and "already rolled" in res["message"]
+    acct.today = UP_DAY + timedelta(days=1)
+    assert roll(acct, entry, "up")["success"]
+
+
+# -- M1/M2: the increment is measured from the reserve already held, by the multiplier ------------
+def test_an_up_roll_after_an_out_roll_down_only_reserves_above_the_level_already_held():
+    from ba2_common.core.db import get_instance
+    acct, entry = open_csp()
+    to_out_day(acct)
+    assert roll(acct, entry, "out")["success"]            # 90 -> 85: the 90 reserve stands
+    acct.today = OUT_DAY + timedelta(days=5)
+    acct.spot = 112.0                                     # 10 % OTM -> 100.8 -> the 100 put
+    acct.rows[E2][100.0] = (1.50, 1.60, -0.30)
+    acct.quotes[OUT_PUT] = OptionQuote(symbol=OUT_PUT, bid=0.15, ask=0.20, last=0.20,
+                                       delta=-0.05)
+    res = roll(acct, entry, "up")
+    assert res["success"], res["message"]
+    assert res["data"]["reserve_increment"] == pytest.approx((100.0 - 90.0) * 100)
+    assert get_instance(TradingOrder, acct.submitted[-1][0].id).data["option_reserve"] == \
+        pytest.approx(1000.0)
+
+
+def test_the_increment_uses_the_position_multiplier():
+    from ba2_common.core.db import get_instance, update_instance
+    acct, entry = open_csp()
+    txn = get_instance(Transaction, entry.transaction_id)
+    txn.multiplier = 10
+    update_instance(txn)
+    to_up_day(acct)
+    res = roll(acct, entry, "up")
+    assert res["success"], res["message"]
+    assert res["data"]["reserve_increment"] == pytest.approx((100.0 - 90.0) * 10)
+    assert acct.bp_asked[-1] == pytest.approx(100.0 - 1.30 * 10)
+
+
+# -- M3/M4/M5 ---------------------------------------------------------------------------------
+def test_a_selection_box_missing_a_key_is_refused_by_name():
+    from ba2_common.core.db import update_instance
+    acct, entry = open_csp()
+    spec = dict(entry.data[ORDER_CSP_ROLL_SPEC_KEY])
+    del spec["dte_max"]
+    entry.data = dict(entry.data, **{ORDER_CSP_ROLL_SPEC_KEY: spec})
+    update_instance(entry)
+    to_out_day(acct)
+    res = roll(acct, entry, "out")
+    assert not res["success"] and "dte_max" in res["message"]
+
+
+def test_an_up_roll_on_the_expiry_day_is_refused():
+    acct, entry = open_csp()
+    to_up_day(acct)
+    acct.today = E1
+    res = roll(acct, entry, "up")
+    assert not res["success"] and CSP_ROLL_REFUSAL in res["message"]
+    assert "expir" in res["message"]
+
+
+def test_a_crossed_quote_is_refused():
+    acct, entry = open_csp()
+    to_out_day(acct)
+    acct.quotes[ENTRY_PUT] = OptionQuote(symbol=ENTRY_PUT, bid=3.10, ask=3.00, last=3.0,
+                                         delta=-0.55)
+    res = roll(acct, entry, "out")
+    assert not res["success"] and "crossed" in res["message"]
+
+
+def test_a_locked_quote_is_priced_like_any_other():
+    """bid == ask is what the backtest's historical store synthesizes for every row (the bar's
+    close), so refusing it would make every backtest roll impossible."""
+    acct, entry = open_csp()
+    to_out_day(acct)
+    acct.quotes[ENTRY_PUT] = OptionQuote(symbol=ENTRY_PUT, bid=3.00, ask=3.00, last=3.0,
+                                         delta=-0.55)
+    assert roll(acct, entry, "out")["success"]
+
+
+def test_quotes_minutes_apart_are_refused():
+    from datetime import datetime, timezone
+    acct, entry = open_csp()
+    to_out_day(acct)
+    t0 = datetime(2024, 6, 28, 14, 0, tzinfo=timezone.utc)
+    acct.quotes[ENTRY_PUT] = OptionQuote(symbol=ENTRY_PUT, bid=2.90, ask=3.00, last=3.0,
+                                         delta=-0.55, timestamp=t0)
+    acct.chain_quote_time = t0 + timedelta(minutes=10)
+    res = roll(acct, entry, "out")
+    assert not res["success"] and "apart" in res["message"]
+    acct.chain_quote_time = t0 + timedelta(seconds=30)
+    assert roll(acct, entry, "out")["success"]
+
+
+# -- M6: the position's open quantity after a roll ---------------------------------------------
+def test_the_open_quantity_of_a_rolled_put_counts_contracts_held_not_ticket_rows():
+    from ba2_common.core.db import get_instance
+    acct, entry = open_csp()
+    to_out_day(acct)
+    assert roll(acct, entry, "out")["success"]
+    assert get_instance(Transaction, entry.transaction_id).get_current_open_qty() == -1.0
+
+
+def test_the_open_quantity_after_a_partial_roll_is_every_short_put_held():
+    from ba2_common.core.db import get_instance
+    _, entry = _partially_rolled()
+    assert get_instance(Transaction, entry.transaction_id).get_current_open_qty() == -2.0

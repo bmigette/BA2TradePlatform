@@ -5677,8 +5677,9 @@ class ExpertSettingsTab:
 #: ``roll_min_credit_pct`` (the CSP roll's credit floor, design 2026-12-15 csp-roll): a roll rule
 #: arrives by deploy import; re-saving it without the floor would leave an action that refuses
 #: every roll ("no floor configured"), so it is carried like the other hidden keys.
+#: ``roll_max_count`` (the CSP roll's hard cap on rolls per position): same reason.
 PRESERVED_HIDDEN_ACTION_KEYS = ('entry_tag', 'close_target', 'entry_cross', 'lot_size',
-                                'roll_min_credit_pct')
+                                'roll_min_credit_pct', 'roll_max_count')
 
 #: The action-row widget refs and the action_config key each one writes. A key whose widget
 #: is RENDERED on the row at save time is one the user could see and clear, so its absence

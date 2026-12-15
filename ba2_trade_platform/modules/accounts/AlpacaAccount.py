@@ -7365,7 +7365,15 @@ class AlpacaAccount(CoverProtectionMixin, AccountInterface, OptionsAccountInterf
         rounding = ROUND_CEILING if up else ROUND_FLOOR
         rounded = float(Decimal(repr(round(price, 8))).quantize(Decimal("0.01"), rounding=rounding))
         if rounded == 0.0 and price != 0.0:
+            if price < 0:
+                # A CREDIT (negative MLEG net) that rounds to even money (review 2026-12-15 C1):
+                # named as such, not only as a generic sub-cent limit.
+                raise ValueError(f"Option credit limit {price} is below one cent; refusing a "
+                                 f"0.00 limit -- an even-money order for a credit")
             raise ValueError(f"Option limit {price} is below one cent; refusing a 0.00 limit")
+        if price < 0 and rounded > 0:
+            raise ValueError(f"Option credit limit {price} rounds to {rounded}: refusing to send "
+                             f"a debit order for a credit")
         if rounded != price:
             logger.info(f"Option limit {price} rounded {'up' if up else 'down'} to {rounded}")
         return rounded

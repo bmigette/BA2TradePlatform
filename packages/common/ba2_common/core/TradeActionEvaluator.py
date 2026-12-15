@@ -320,11 +320,14 @@ _CLOSING_ACTION_TYPES = frozenset({
     ExpertActionType.ROLL_SHORT_PUT_OUT, ExpertActionType.ROLL_SHORT_PUT_UP,
 })
 
-#: The CSP roll actions (design 2026-12-15 csp-roll §3). A SUCCESSFUL one names the transaction
-#: it rolled in ``data["rolled_transaction_ids"]``, and a later ``close_option`` on that
-#: transaction in the SAME Phase-1 pass is skipped -- the roll replaced the close. A REFUSED one
-#: names nothing, so the close runs exactly as it would have without the roll rule: that is the
-#: fall-through. Only these actions ever set the key, so every other ruleset is unchanged.
+#: The CSP roll actions (design 2026-12-15 csp-roll §3). One whose ticket REACHED THE BROKER names
+#: the transaction it rolled in ``data["rolled_transaction_ids"]`` -- even if its bookkeeping
+#: failed afterwards (review 2026-12-15 I2) -- and one refused because an earlier roll ticket is
+#: still WORKING names it in ``data["roll_pending_transaction_ids"]`` (review C2). A later
+#: ``close_option`` (or second roll) on that transaction in the SAME Phase-1 pass is skipped: a
+#: buy_to_close for the held put is already on the wire. Any other refusal names nothing, so the
+#: close runs exactly as it would have without the roll rule: that is the fall-through. Only
+#: these actions ever set the keys, so every other ruleset is unchanged.
 _CSP_ROLL_ACTION_TYPES = frozenset({
     ExpertActionType.ROLL_SHORT_PUT_OUT, ExpertActionType.ROLL_SHORT_PUT_UP,
 })
@@ -732,11 +735,12 @@ class TradeActionEvaluator:
                         additional_data=result_dict.get('data', {})
                     )
                     
-                    if action_type in _CSP_ROLL_ACTION_TYPES and result_dict['success']:
-                        for tid in ((result_dict.get('data') or {}).get('rolled_transaction_ids')
-                                    or []):
-                            if tid is not None:
-                                rolled_txn_ids.add(tid)
+                    if action_type in _CSP_ROLL_ACTION_TYPES:
+                        roll_data = result_dict.get('data') or {}
+                        for key in ('rolled_transaction_ids', 'roll_pending_transaction_ids'):
+                            for tid in roll_data.get(key) or []:
+                                if tid is not None:
+                                    rolled_txn_ids.add(tid)
 
                     # Closed/reduced transactions, whatever the outcome: a failed leg may still
                     # have cancelled legs or sent part of the close.
@@ -1514,11 +1518,13 @@ class TradeActionEvaluator:
                 if action_config.get('close_target'):
                     kwargs['close_target'] = action_config.get('close_target')
             elif action_type in _CSP_ROLL_ACTION_TYPES:
-                # The roll's only parameter: its credit floor. Forwarded only when present -- an
-                # absent floor reaches the action as None and the action REFUSES (it is never
-                # read as "no minimum"). Which contract comes from the entry's own stamped box.
-                if 'roll_min_credit_pct' in action_config:
-                    kwargs['roll_min_credit_pct'] = action_config.get('roll_min_credit_pct')
+                # The roll's parameters: its credit floor and its hard cap on rolls per position.
+                # Forwarded only when present -- an absent one reaches the action as None and the
+                # action REFUSES (never read as "no minimum" / "no cap"). Which contract comes
+                # from the entry's own stamped box.
+                for key in ('roll_min_credit_pct', 'roll_max_count'):
+                    if key in action_config:
+                        kwargs[key] = action_config[key]
                 kwargs['rule_id'] = getattr(event_action, 'id', None)
                 kwargs['rule_name'] = getattr(event_action, 'name', None)
             elif action_type in _OPTION_ENTRY_ACTION_TYPES:
@@ -1631,7 +1637,8 @@ class TradeActionEvaluator:
             return None
         verb = getattr(action_type, "value", action_type)
         message = (f"{verb} on {self.instrument_name} skipped: transaction {txn_id} was "
-                   f"rolled by a short-put roll earlier in this pass (the roll replaced it)")
+                   f"rolled by a short-put roll earlier in this pass, or has a roll ticket "
+                   f"still working (the roll replaced it)")
         logger.info(message)
         return {"action_type": action_type, "success": False,
                 "message": message,

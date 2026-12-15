@@ -74,6 +74,52 @@ class TestIBKR:
             account.close()
 
 
+    def test_a_credit_that_rounds_to_even_money_is_never_placed(self, monkeypatch):
+        """Review 2026-12-15 C1: _signed_round turns -0.004 into -0.0 -- an even-money BAG."""
+        from tests.test_ibkr_options import EXP_FAR, EXP_NEAR, ref_of, seed_chain, ymd
+        from tests.ibkr_helpers import make_account
+
+        account, fake = make_account(monkeypatch)
+        try:
+            fake.add_stock("AAPL", 265598)
+            fake.add_option_chain("AAPL", [ymd(EXP_NEAR), ymd(EXP_FAR)], [140.0, 150.0, 160.0],
+                                  under_con_id=265598)
+            seed_chain(fake)
+            entry = account.submit_option_order(
+                [_put_leg("AAPL", EXP_NEAR, 150.0, "sell_to_open")], 1, "limit", 2.0,
+                option_strategy="cash_secured_put")
+            fake.simulate_fill(ref_of(account, entry), price=2.0)
+            account.refresh_orders()
+            txn_id = get_instance(TradingOrder, entry.id).transaction_id
+            placed_before = len([p for p in fake.placed if not p["modification"]])
+            legs = [_put_leg("AAPL", EXP_NEAR, 150.0, "buy_to_close"),
+                    _put_leg("AAPL", EXP_FAR, 140.0, "sell_to_open")]
+            try:
+                parent = account.submit_option_order(legs, 1, "limit", -0.004,
+                                                     option_strategy=CSP_ROLL_STRATEGY,
+                                                     transaction_id=txn_id)
+            except Exception:       # a loud refusal is as good as a failed row
+                parent = None
+            assert len([p for p in fake.placed if not p["modification"]]) == placed_before
+            if parent is not None:
+                assert get_instance(TradingOrder, parent.id).status not in (
+                    OrderStatus.ACCEPTED, OrderStatus.OPEN, OrderStatus.FILLED)
+        finally:
+            account.close()
+
+    @pytest.mark.parametrize("limit", [-0.004, -0.0049])
+    def test_the_combo_limit_refuses_a_credit_that_rounds_away(self, limit):
+        from ba2_trade_platform.modules.accounts.ibkr_options import IBKROptionsMixin
+        with pytest.raises(ValueError, match="credit"):
+            IBKROptionsMixin._combo_limit(limit, IBKROptionsMixin._COMBO_RULES)
+
+    def test_the_combo_limit_keeps_a_real_credit_and_a_debit(self):
+        from ba2_trade_platform.modules.accounts.ibkr_options import IBKROptionsMixin
+        rules = IBKROptionsMixin._COMBO_RULES
+        assert IBKROptionsMixin._combo_limit(-0.50, rules) == pytest.approx(-0.50)
+        assert IBKROptionsMixin._combo_limit(0.30, rules) == pytest.approx(0.30)
+
+
 # ======================================================================= Alpaca
 def _alpaca(account_id):
     from ba2_trade_platform.modules.accounts.AlpacaAccount import AlpacaAccount
@@ -150,6 +196,18 @@ class TestAlpaca:
             acct.submit_option_order(legs, 1, "limit", -0.50, option_strategy=CSP_ROLL_STRATEGY,
                                      transaction_id=txn_id)
         assert sent == []
+
+
+    @pytest.mark.parametrize("limit", [-0.004, -0.0099])
+    def test_a_credit_mleg_limit_that_rounds_to_even_money_is_refused_as_a_credit(self, limit):
+        from ba2_trade_platform.modules.accounts.AlpacaAccount import AlpacaAccount
+        with pytest.raises(ValueError, match="credit"):
+            AlpacaAccount._round_option_limit(limit, up=True)
+
+    def test_a_credit_mleg_limit_on_the_grid_is_unchanged(self):
+        from ba2_trade_platform.modules.accounts.AlpacaAccount import AlpacaAccount
+        assert AlpacaAccount._round_option_limit(-0.60, up=True) == pytest.approx(-0.60)
+        assert AlpacaAccount._round_option_limit(-0.605, up=True) == pytest.approx(-0.60)
 
 
 # ======================================================================= TastyTrade

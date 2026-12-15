@@ -337,6 +337,18 @@ class IBKROptionsMixin:
         magnitude = M.round_to_increment(abs(price), rules)
         return -magnitude if price < 0 else magnitude
 
+    @classmethod
+    def _combo_limit(cls, price: float, rules: List[Tuple[float, float]]) -> float:
+        """``_signed_round``, refusing a CREDIT that the rounding turns into even money or a
+        debit (review 2026-12-15 C1: -0.004 rounds to -0.0, an even-money BAG). A zero limit
+        is a different order, not a rounding of this one; the caller is told so before any
+        order reaches TWS."""
+        rounded = cls._signed_round(price, rules)
+        if price < 0 and rounded >= 0:
+            raise ValueError(f"Option credit limit {price} rounds to {rounded} on the combo "
+                             f"tick: refusing to send an even-money or debit order for a credit")
+        return rounded
+
     async def _place_option(self, ib: Any, spec: Dict[str, Any]) -> Dict[str, Any]:
         legs = spec["legs"]
         resolved = [await self._resolve_option(ib, leg["occ"], leg["underlying"]) for leg in legs]
@@ -361,7 +373,7 @@ class IBKROptionsMixin:
             order.orderType = "MKT"
         else:
             order.orderType = "LMT"
-            order.lmtPrice = self._signed_round(spec["limit"], rules)
+            order.lmtPrice = self._combo_limit(spec["limit"], rules)
         seq = self._runtime().mark()
         trade = ib.placeOrder(contract, order)
         spec["progress"]["order_ids"].append(int(trade.order.orderId))

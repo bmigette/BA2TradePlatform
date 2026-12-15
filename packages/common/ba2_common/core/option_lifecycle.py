@@ -289,10 +289,36 @@ ORDER_CSP_ROLL_KIND_KEY = "csp_roll_kind"
 CSP_ROLL_KIND_OUT = "out"
 CSP_ROLL_KIND_UP = "up"
 
+#: The decision day (ISO date) a roll ticket was sent on, on the roll parent's ``data``: the
+#: one-roll-per-position-per-day guard reads it. ``TradingOrder.created_at`` is not used: in a
+#: backtest it is not always the simulated clock.
+ORDER_CSP_ROLL_LABEL_KEY = "csp_roll_label"
+
 #: Greppable marker on every CSP roll refusal.
 CSP_ROLL_REFUSAL = "csp not rolled"
 
 _EPS = 1e-9
+
+
+#: The combo tick every broker this platform sends a CSP roll to accepts: Alpaca MLEG limits are
+#: on the cent grid (``AlpacaAccount._round_option_limit``), IBKR BAG limits use ``_COMBO_RULES``
+#: (0.01). A roll's credit must be at least ONE tick: anything less rounds to even money.
+CSP_ROLL_TICK = 0.01
+
+
+def csp_roll_limit(net: float) -> float:
+    """``net`` (signed: positive = debit) on the ``CSP_ROLL_TICK`` grid, rounded TOWARD THE FILL
+    (up, i.e. toward less credit) -- never toward more credit, which would make the invariant pass
+    on a price the market is not offering. The limit the roll action checks IS the limit the
+    broker receives: both brokers' own rounding leaves an on-grid price untouched.
+
+    The value is first cut to 8 decimals, as Alpaca's rounding does: float residue
+    (0.1 + 0.2) must not move a limit a whole tick."""
+    from decimal import ROUND_CEILING, Decimal
+
+    rounded = float(Decimal(repr(round(float(net), 8))).quantize(
+        Decimal(repr(CSP_ROLL_TICK)), rounding=ROUND_CEILING))
+    return 0.0 if rounded == 0 else rounded
 
 
 def csp_roll_credit_refusal(net: Optional[float], entry_credit: Optional[float],
@@ -300,9 +326,11 @@ def csp_roll_credit_refusal(net: Optional[float], entry_credit: Optional[float],
     """``None`` when a CSP roll's net may be sent, else why not. Pure.
 
     THE OWNER'S INVARIANT (2026-12-15): a CSP roll is ALWAYS for a strict net CREDIT. ``net`` is
-    the ticket's limit per structure AFTER the entry-cross concession, in the house signed
-    convention (positive = debit, negative = credit), so it must be ``< 0`` -- a debit roll and an
-    even-money roll are both refused here, whatever any setting says.
+    the ticket's limit per structure AFTER the entry-cross concession AND the broker rounding
+    (``csp_roll_limit``), in the house signed convention (positive = debit, negative = credit),
+    so it must be a credit of at least ONE tick (``CSP_ROLL_TICK``) -- a debit roll, an
+    even-money roll and a sub-tick "credit" that the broker would send as even money are all
+    refused here, whatever any setting says.
 
     ``min_credit_pct`` can only RAISE that bar: the credit must also be at least that percent of
     the position's ORIGINAL entry credit per share (``entry_credit``, positive). A missing or
@@ -324,6 +352,9 @@ def csp_roll_credit_refusal(net: Optional[float], entry_credit: Optional[float],
         kind = "an even-money" if abs(float(net)) <= _EPS else "a DEBIT"
         return (f"the roll nets {float(net):+.4f} per share — {kind} roll. A cash-secured put is "
                 f"rolled ONLY for a strict net credit")
+    if -float(net) + _EPS < CSP_ROLL_TICK:
+        return (f"the roll's credit {-float(net):.4f} per share is below one tick "
+                f"({CSP_ROLL_TICK:.2f}) — the broker would send it as an even-money roll")
     if entry_credit is None or not isinstance(entry_credit, (int, float)) \
             or not math.isfinite(float(entry_credit)) or float(entry_credit) <= _EPS:
         return (f"the position's original entry credit {entry_credit!r} is unreadable, so "

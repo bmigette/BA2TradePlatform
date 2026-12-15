@@ -691,6 +691,9 @@ _OPTION_ACTION_PARAM_KEYS: Tuple[Tuple[str, Tuple[str, ...]], ...] = (
     # roll_short_put_up. Absent stays absent (the roll then refuses as misconfigured, it never
     # defaults to "no floor").
     ("roll_min_credit_pct", ("option_roll_min_credit_pct", "roll_min_credit_pct")),
+    # THE CSP ROLL'S HARD CAP (review 2026-12-15 I6): executed rolls per position, a whole
+    # number >= 1. Absent stays absent (the roll refuses; it never defaults to "unlimited").
+    ("roll_max_count", ("option_roll_max_count", "roll_max_count")),
 )
 
 

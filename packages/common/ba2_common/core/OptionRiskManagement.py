@@ -438,15 +438,36 @@ def open_option_transactions(expert_instance_id: int) -> List[Any]:
 
 
 def executed_option_orders(transaction_id: int) -> List[Any]:
-    """The transaction's EXECUTED option order rows, contract-bearing legs only."""
+    """The transaction's EXECUTED option order rows, contract-bearing legs only.
+
+    Plus the legs of a CSP ROLL ticket that filled PART of its contracts and was then cancelled
+    or expired (review 2026-12-15 I1): the broker reports such a leg as terminal with a
+    ``filled_qty`` (Alpaca copies each leg's own status onto the child row), and those contracts
+    DID trade -- without them a partly rolled put reads as the entry's full size and a close
+    would over-buy it. Scoped to CSP roll tickets so every existing structure is measured as
+    before; the same rule ``Transaction.get_current_open_qty`` applies to every order."""
+    from ba2_common.core.option_lifecycle import CSP_ROLL_STRATEGY
     from ba2_common.core.trade_store import orders_where
     from ba2_common.core.types import AssetClass, OrderStatus
 
     executed = OrderStatus.get_executed_statuses()
-    return [o for o in orders_where(transaction_id=transaction_id)
+    terminal = OrderStatus.get_terminal_statuses()
+    rows = orders_where(transaction_id=transaction_id)
+    roll_tickets = {o.id for o in rows
+                    if getattr(o, "parent_order_id", None) is None
+                    and getattr(o, "option_strategy", None) == CSP_ROLL_STRATEGY}
+
+    def counts(o) -> bool:
+        if o.status in executed:
+            return True
+        return (bool(roll_tickets) and getattr(o, "parent_order_id", None) in roll_tickets
+                and o.status in terminal and o.filled_qty is not None
+                and float(o.filled_qty) > 0)
+
+    return [o for o in rows
             if getattr(o, "asset_class", None) == AssetClass.OPTION
             and getattr(o, "contract_symbol", None)
-            and o.status in executed]
+            and counts(o)]
 
 
 def executed_roll_orders(transaction_id: int,
@@ -466,11 +487,46 @@ def executed_roll_orders(transaction_id: int,
         return []
     tags = tuple(strategies) if strategies is not None else ROLL_STRATEGIES
     executed = OrderStatus.get_executed_statuses()
+    terminal = OrderStatus.get_terminal_statuses()
     rows = [o for o in orders_where(transaction_id=transaction_id)
             if getattr(o, "parent_order_id", None) is None
             and getattr(o, "option_strategy", None) in tags
-            and o.status in executed]
+            and (o.status in executed or _csp_roll_partly_filled(o, terminal))]
     return sorted(rows, key=lambda o: (o.id is None, o.id or 0))
+
+
+def _csp_roll_partly_filled(order, terminal) -> bool:
+    """A CSP roll ticket that filled PART of its contracts and was then cancelled / expired
+    (review 2026-12-15 I1): it DID roll those contracts, so it counts as a roll -- the position
+    now holds old and new puts and every roll-aware reader must know. Only the CSP tag: the
+    PMCC roll's counting stays exactly as it was."""
+    from ba2_common.core.option_lifecycle import CSP_ROLL_STRATEGY
+
+    return (getattr(order, "option_strategy", None) == CSP_ROLL_STRATEGY
+            and order.status in terminal and order.filled_qty is not None
+            and float(order.filled_qty) > 0)
+
+
+def working_csp_roll_ticket(transaction_id: Optional[int]) -> Optional[Any]:
+    """The transaction's CSP roll ticket that is still WORKING at the broker (neither terminal
+    nor FILLED -- a PARTIALLY_FILLED ticket is still working), or ``None``.
+
+    While it rests, its buy_to_close leg is already on the wire for the held put: a second roll
+    or a ``close_option`` would send ANOTHER buy for the same contracts and could leave the
+    account long the old put (review 2026-12-15 C2)."""
+    from ba2_common.core.option_lifecycle import CSP_ROLL_STRATEGY
+    from ba2_common.core.trade_store import orders_where
+    from ba2_common.core.types import OrderStatus
+
+    if transaction_id is None:
+        return None
+    resolved = OrderStatus.get_terminal_statuses() | {OrderStatus.FILLED}
+    for o in orders_where(transaction_id=transaction_id):
+        if (getattr(o, "parent_order_id", None) is None
+                and getattr(o, "option_strategy", None) == CSP_ROLL_STRATEGY
+                and o.status not in resolved):
+            return o
+    return None
 
 
 def is_rolled_short_put(txn) -> bool:
@@ -748,6 +804,12 @@ class _PendingCharge:
     #: open), and a live ticker rename of an in-flight entry's row (the charge is dropped one
     #: cycle early, until the renamed structure is visible in the book).
     transaction_symbol: Optional[str] = None
+    #: A ROLL INCREMENT's charge (``record_submitted_increment``, review 2026-12-15 I5) is keyed by
+    #: the roll TICKET, not the transaction: the transaction is already visible in the book (at its
+    #: old strike), so the transaction rule would drop the charge at once. It is owed while the
+    #: ticket works and dropped when it resolves -- filled (the held strike, and the book with it,
+    #: has moved) or dead (it never committed anything). None for every entry charge.
+    order_id: Optional[int] = None
 
 
 #: A hard ceiling on in-flight charges per sleeve. Nothing should ever approach it (the
@@ -835,6 +897,38 @@ def record_submitted(expert_instance_id: int, transaction_id: Optional[int],
         with _STATE_LOCK:
             _record_pending(key, transaction_id, candidate, entry_tag, symbol)
             _note_submission(key, entry_tag, candidate)
+
+
+def record_submitted_increment(expert_instance_id: int, order_id: Optional[int],
+                               candidate: CandidateStructure) -> None:
+    """Remember a CSP roll-up's reserve INCREMENT that was just put on the wire, so the next
+    candidate (another roll-up, an entry) in this cycle is charged for it, as ``record_submitted``
+    does for an entry. Keyed by the roll ticket (see ``_PendingCharge.order_id``)."""
+    key = _sleeve_key(expert_instance_id)
+    with _STATE_LOCK:
+        charges = _PENDING.setdefault(key, [])
+        charges.append(_PendingCharge(None, candidate, None, None, order_id))
+        if len(charges) > _PENDING_LIMIT:
+            del charges[:-_PENDING_LIMIT]
+
+
+def _roll_ticket_still_working(order_id: int) -> bool:
+    """Is the roll ticket ``order_id`` still working? An unreadable ticket is KEPT as working:
+    forgiving a charge on a read failure would wave the next candidate through on money that may
+    already be committed."""
+    from ba2_common.core.models import TradingOrder
+    from ba2_common.core.trade_store import get_or_none
+    from ba2_common.core.types import OrderStatus
+
+    try:
+        order = get_or_none(TradingOrder, order_id)
+    except Exception as e:  # noqa: BLE001 -- the conservative reading is "still owed"
+        logger.error(f"Option RM: could not read roll ticket {order_id} for its pending increment "
+                     f"({e}); the charge is kept", exc_info=True)
+        return True
+    if order is None:
+        return False
+    return order.status not in (OrderStatus.get_terminal_statuses() | {OrderStatus.FILLED})
 
 
 def _transaction_symbol(transaction_id: int) -> Optional[str]:
@@ -942,6 +1036,10 @@ def _prune_pending_charges(expert_instance_id: int,
     live = _live_transactions(expert_instance_id)
     kept: List[_PendingCharge] = []
     for charge in charges:
+        if charge.order_id is not None:
+            if _roll_ticket_still_working(charge.order_id):
+                kept.append(charge)
+            continue
         if charge.transaction_id is None:
             kept.append(charge)
             continue

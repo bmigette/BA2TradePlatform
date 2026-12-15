@@ -6780,10 +6780,17 @@ class _RollShortPutAction(_OptionEntryAction):
     _safe_quote = RollPMCCShortAction._safe_quote
     _roll_in_flight = RollPMCCShortAction._roll_in_flight
 
-    def __init__(self, *args, roll_min_credit_pct: Any = None, rule_id: Any = None,
-                 rule_name: Any = None, **kwargs):
+    #: Two quotes further apart than this are not one market (review 2026-12-15 M5).
+    MAX_QUOTE_SKEW = timedelta(minutes=5)
+
+    def __init__(self, *args, roll_min_credit_pct: Any = None, roll_max_count: Any = None,
+                 rule_id: Any = None, rule_name: Any = None, **kwargs):
         super().__init__(*args, **kwargs)
         self.roll_min_credit_pct = roll_min_credit_pct
+        #: HARD CAP on executed rolls per position (review 2026-12-15 I6), MANDATORY: a rule
+        #: without it refuses, so a hand-authored rule that forgets the ``option_roll_count``
+        #: condition still cannot roll on every pass.
+        self.roll_max_count = roll_max_count
         self.rule_id = rule_id
         self.rule_name = rule_name
 
@@ -6801,6 +6808,7 @@ class _RollShortPutAction(_OptionEntryAction):
         ``rolled_transaction_ids``, which is what makes the evaluator skip a same-pass close."""
         with record_option_action(self) as _rec:
             self._raised = False
+            self._sent_txn_id = None
             result = self._execute_roll()
             txn_id = getattr(self.existing_order, "transaction_id", None) if self.existing_order else None
             data = result.get("data") if isinstance(result, dict) else None
@@ -6808,17 +6816,24 @@ class _RollShortPutAction(_OptionEntryAction):
                 data.setdefault("closed_transaction_ids", [txn_id] if txn_id is not None else [])
                 if self._raised:
                     data["close_uncertain"] = True
+                # ONCE THE BROKER HAS THE TICKET THE POSITION IS ROLLED (review I2), whatever
+                # happened after: the evaluator must skip the same-pass close on it.
+                if self._sent_txn_id is not None:
+                    data["rolled_transaction_ids"] = [self._sent_txn_id]
             _rec.result = result
             return result
 
     def _execute_roll(self) -> "TradeActionResult":
         self._last_spot = None          # see _OptionEntryAction.execute
         try:
-            from ba2_common.core.OptionRiskManagement import build_structure
+            from ba2_common.core.OptionRiskManagement import (
+                build_structure, executed_roll_orders, working_csp_roll_ticket,
+            )
             from ba2_common.core.entry_order import entry_order_for_transaction
             from ba2_common.core.models import Transaction
             from ba2_common.core.option_lifecycle import (
-                CASH_SECURED_PUT_STRATEGY, ORDER_CSP_ROLL_SPEC_KEY,
+                CASH_SECURED_PUT_STRATEGY, CSP_ROLL_SPEC_KEYS, CSP_ROLL_STRATEGY,
+                ORDER_CSP_ROLL_LABEL_KEY, ORDER_CSP_ROLL_SPEC_KEY,
             )
             from ba2_common.core.trade_store import get_or_none
 
@@ -6834,11 +6849,31 @@ class _RollShortPutAction(_OptionEntryAction):
                     f"transaction {txn_id} is not a cash-secured put "
                     f"({getattr(txn, 'option_strategy', None)!r}) — only a short put is rolled "
                     f"by this action (a wheel's covered call is never rolled)")
+            ticket = working_csp_roll_ticket(txn_id)
+            if ticket is not None:
+                # Reported so the evaluator also skips a same-pass close_option on this
+                # position: the resting ticket's buy_to_close is already on the wire (C2).
+                return self._refuse(
+                    f"a roll ticket on this position is still working (order "
+                    f"{getattr(ticket, 'id', None)}). Rolling or closing now would send a second "
+                    f"buy for the same put", {"roll_pending_transaction_ids": [txn_id]})
             working = self._roll_in_flight(txn_id)
             if working is not None:
                 return self._refuse(
                     f"an option order on this position is still working ({working}). Rolling "
                     f"again now would stack a second ticket behind the first")
+            cap = self._max_count_or_refusal()
+            if isinstance(cap, dict):
+                return cap
+            rolls = executed_roll_orders(txn_id, (CSP_ROLL_STRATEGY,))
+            if len(rolls) >= cap:
+                return self._refuse(f"the position has been rolled {len(rolls)} time(s); "
+                                    f"roll_max_count is {cap}")
+            today_label = self._today().isoformat()
+            if any((getattr(o, "data", None) or {}).get(ORDER_CSP_ROLL_LABEL_KEY) == today_label
+                   for o in rolls):
+                return self._refuse(f"the position was already rolled today ({today_label}) — "
+                                    f"one roll per position per day")
             entry = entry_order_for_transaction(txn_id)
             spec = ((getattr(entry, "data", None) or {}).get(ORDER_CSP_ROLL_SPEC_KEY)
                     if entry is not None else None)
@@ -6847,6 +6882,13 @@ class _RollShortPutAction(_OptionEntryAction):
                     "the entry order carries no selection box (csp_roll_spec) — the position "
                     "was opened before CSP rolls existed, or not by sell_cash_secured_put, and "
                     "the box it would be rolled under is not something to guess at")
+            missing = [k for k in CSP_ROLL_SPEC_KEYS if k not in spec]
+            unset = [k for k in ("strike_method", "strike_param", "dte_min", "dte_max")
+                     if k in spec and spec[k] is None]
+            if missing or unset:
+                return self._refuse(
+                    f"the entry's selection box (csp_roll_spec) lacks {missing + unset} — a box "
+                    f"with a hole in it is not one to re-select a contract from")
             entry_credit = getattr(entry, "open_price", None)
             structure = build_structure(txn)
             if structure is None:
@@ -6855,6 +6897,10 @@ class _RollShortPutAction(_OptionEntryAction):
             held = structure.held_legs
             if len(held) != 1 or not held[0].is_short \
                     or held[0].option_type != OptionRight.PUT:
+                logger.error(f"{self._action_type_value()} for {self.instrument_name}: "
+                             f"transaction {txn_id} holds "
+                             f"{[(l.contract_symbol, l.net_qty) for l in held]} — not rolled "
+                             f"(a partly filled roll leaves old and new puts; close it instead)")
                 return self._refuse(
                     f"the position is not ONE held short put "
                     f"({[(l.contract_symbol, l.net_qty) for l in held]}) — there is no single "
@@ -6868,7 +6914,7 @@ class _RollShortPutAction(_OptionEntryAction):
                     f"{short.expiry!r}, {short.net_qty!r} contracts), so the roll cannot be "
                     f"built or sized")
             return self._roll(txn, entry, entry_credit, structure, short, int(round(contracts)),
-                              spec)
+                              spec, today_label)
         except OptionSelectionConfigError as e:
             logger.error(f"{self._action_type_value()} for {self.instrument_name} is "
                          f"misconfigured: {e}")
@@ -6880,27 +6926,40 @@ class _RollShortPutAction(_OptionEntryAction):
                          f"{self.instrument_name}: {e}", exc_info=True)
             return self._result(False, f"Error executing option action: {str(e)}")
 
+    def _max_count_or_refusal(self):
+        """``roll_max_count`` as an int >= 1, or the refusal dict (it is mandatory)."""
+        raw = self.roll_max_count
+        if raw is None:
+            return self._refuse("roll_max_count is not configured — a roll rule needs a hard cap "
+                                "on rolls per position")
+        try:
+            value = float(raw)
+        except (TypeError, ValueError):
+            return self._refuse(f"roll_max_count {raw!r} is not a number")
+        if isinstance(raw, bool) or not value.is_integer() or value < 1:
+            return self._refuse(f"roll_max_count {raw!r} must be a whole number >= 1")
+        return int(value)
+
     # -- the kind-specific part ----------------------------------------------
     def _pick(self, short, spec, today):
         """``(picked contract, None)`` or ``(None, refusal dict)``. Subclass."""
         raise NotImplementedError
 
     def _select(self, chain, spec, today, dte_min: int, dte_max: int):
-        liq = {"min_open_interest": spec.get("min_open_interest"),
-               "max_spread_pct": spec.get("max_spread_pct"),
-               "min_volume": spec.get("min_volume")}
+        liq = {"min_open_interest": spec["min_open_interest"],
+               "max_spread_pct": spec["max_spread_pct"],
+               "min_volume": spec["min_volume"]}
         check_liquidity_data_available(chain, underlying=self.instrument_name,
                                        source=type(self.account).__name__, **liq)
         return select_single(
-            chain, method=spec.get("strike_method"), strike_param=spec.get("strike_param"),
+            chain, method=spec["strike_method"], strike_param=spec["strike_param"],
             spot=self._spot(), option_type=self.OPTION_TYPE, dte_min=int(dte_min),
             dte_max=int(dte_max), today=today, target_price=None, policy=None, **liq)
 
     def _roll(self, txn, entry, entry_credit, structure, short, contracts: int,
-              spec) -> Dict[str, Any]:
+              spec, today_label: str) -> Dict[str, Any]:
         from ba2_common.core.option_lifecycle import (
-            CSP_ROLL_STRATEGY, ORDER_CSP_ROLL_KIND_KEY, csp_roll_credit_refusal,
-            csp_roll_legs_refusal,
+            CSP_ROLL_STRATEGY, csp_roll_credit_refusal, csp_roll_legs_refusal, csp_roll_limit,
         )
 
         today = self._today()
@@ -6916,6 +6975,9 @@ class _RollShortPutAction(_OptionEntryAction):
             return self._refuse(
                 f"the roll cannot be priced (buy back {short.contract_symbol} at "
                 f"{buyback!r}, sell {picked.symbol} at {picked.bid!r})")
+        bad_quote = self._quote_refusal(short.contract_symbol, old_row, picked)
+        if bad_quote is not None:
+            return self._refuse(bad_quote)
         legs = [
             OptionLeg(contract_symbol=short.contract_symbol, side=OrderDirection.BUY,
                       ratio_qty=1, position_intent="buy_to_close",
@@ -6935,16 +6997,28 @@ class _RollShortPutAction(_OptionEntryAction):
         # The concession THIS position's entry conceded (the PMCC roll's rule: scheduled
         # maintenance pays what the entry paid, it does not cross the whole spread).
         self.entry_cross = (getattr(entry, "data", None) or {}).get("entry_cross")
-        quoted = self._quote_with_concession(legs, net)
-        # THE INVARIANT, on the price actually sent.
+        # THE INVARIANT, on the price the broker will actually receive (review C1): after the
+        # concession, rounded to the combo tick TOWARD THE FILL (``csp_roll_limit``), so neither
+        # broker's own rounding can turn it into an even-money or debit order.
+        quoted = csp_roll_limit(self._quote_with_concession(legs, net))
         bad_credit = csp_roll_credit_refusal(quoted, entry_credit, self.roll_min_credit_pct)
         if bad_credit is not None:
             return self._refuse(bad_credit, {"limit_price": quoted, "net_before_concession": net})
-        # THE INCREMENT: a higher strike commits more cash. Only the increment is checked.
+        # THE INCREMENT: a strike above the level ALREADY reserved commits more cash (M1: after
+        # an out-roll DOWN the entry's reserve still stands). Only the increment is checked, by
+        # the position's own multiplier (M2).
+        if not structure.multiplier:
+            return self._refuse("the position has no contract multiplier — the cash a strike "
+                                "change commits is unmeasurable")
+        multiplier = float(structure.multiplier)
+        level = self._reserved_strike(txn.id, entry)
+        if isinstance(level, dict):
+            return level
         increment = None
-        if picked.strike is not None and float(picked.strike) > float(short.strike):
-            increment = (float(picked.strike) - float(short.strike)) * 100.0 * contracts
-            refused = self._increment_refusal(increment, -float(quoted) * 100.0 * contracts,
+        self._increment_candidate = None
+        if picked.strike is not None and float(picked.strike) > level:
+            increment = (float(picked.strike) - level) * multiplier * contracts
+            refused = self._increment_refusal(increment, -float(quoted) * multiplier * contracts,
                                               contracts)
             if refused is not None:
                 return refused
@@ -6969,11 +7043,43 @@ class _RollShortPutAction(_OptionEntryAction):
         if submitted is None:
             return self._refuse(f"the broker refused the roll order "
                                 f"({short.contract_symbol} -> {picked.symbol})")
+        # From here the ticket is AT THE BROKER: the position is rolled whatever happens next
+        # (review I2). ``execute`` reports it from this attribute even if what follows raises.
+        self._sent_txn_id = txn.id
+        data = {"option_strategy": CSP_ROLL_STRATEGY,
+                "roll_kind": self.ROLL_KIND,
+                "closed_contract": short.contract_symbol,
+                "opened_contract": picked.symbol,
+                "limit_price": quoted,
+                "reserve_increment": increment,
+                "rolled_transaction_ids": [txn.id],
+                "entry_record": record}
+        try:
+            self._after_submit(submitted, legs, short, old_row, structure, today, today_label,
+                               record, increment)
+        except Exception as e:  # noqa: BLE001 -- the ticket is live; bookkeeping cannot undo it
+            logger.error(f"{self._action_type_value()} for {self.instrument_name}: the roll "
+                         f"ticket {getattr(submitted, 'id', None)} WAS SENT, but recording it "
+                         f"failed: {e}", exc_info=True)
+            data["bookkeeping_error"] = str(e)
+        return self._result(
+            True, f"Rolled the short put {self.ROLL_KIND} on {self.instrument_name}: "
+                  f"{short.contract_symbol} -> {picked.symbol}", data)
+
+    def _after_submit(self, submitted, legs, short, old_row, structure, today, today_label,
+                      record, increment) -> None:
+        """The roll's bookkeeping once the broker holds the ticket: its trade records, the day
+        it was decided (the one-roll-per-day guard reads it), the reserve increment, and the
+        increment's pending charge on the option sleeve (review I5)."""
+        from ba2_common.core.option_lifecycle import (
+            ORDER_CSP_ROLL_KIND_KEY, ORDER_CSP_ROLL_LABEL_KEY,
+        )
         exit_rec = build_exit_record(
             self.account, OptionCloseReason.ROLL, legs=[legs[0]],
             quotes={short.contract_symbol: old_row}, underlying=structure.underlying,
             rule_id=self.rule_id, rule_name=self.rule_name, decision_label=today)
-        facts: Dict[str, Any] = {"exit_record": exit_rec, ORDER_CSP_ROLL_KIND_KEY: self.ROLL_KIND}
+        facts: Dict[str, Any] = {"exit_record": exit_rec, ORDER_CSP_ROLL_KIND_KEY: self.ROLL_KIND,
+                                 ORDER_CSP_ROLL_LABEL_KEY: today_label}
         note_record("exit_record", exit_rec)
         if record is not None:                      # None on a GA fitness trial
             facts["entry_record"] = record
@@ -6986,17 +7092,63 @@ class _RollShortPutAction(_OptionEntryAction):
             facts["option_reserve"] = increment
         stamp_order_data(getattr(submitted, "id", None), facts,
                          f"the {self.instrument_name} put roll's trade records")
-        return self._result(
-            True, f"Rolled the short put {self.ROLL_KIND} on {self.instrument_name}: "
-                  f"{short.contract_symbol} -> {picked.symbol}",
-            {"option_strategy": CSP_ROLL_STRATEGY,
-             "roll_kind": self.ROLL_KIND,
-             "closed_contract": short.contract_symbol,
-             "opened_contract": picked.symbol,
-             "limit_price": quoted,
-             "reserve_increment": increment,
-             "rolled_transaction_ids": [txn.id],
-             "entry_record": record})
+        candidate = getattr(self, "_increment_candidate", None)
+        if candidate is not None:
+            from ba2_common.core.OptionRiskManagement import record_submitted_increment
+            record_submitted_increment(self._increment_rm_instance_id,
+                                       getattr(submitted, "id", None), candidate)
+
+    def _reserved_strike(self, txn_id, entry):
+        """The strike the position's reserve ALREADY covers (review M1): the entry's strike,
+        raised by every executed roll that reserved an increment up to its new strike. An
+        out-roll DOWN reserves nothing new and frees nothing, so the level never falls. The
+        refusal dict when the entry's strike is unreadable."""
+        from ba2_common.core.OptionRiskManagement import executed_roll_orders
+        from ba2_common.core.option_lifecycle import CSP_ROLL_STRATEGY
+        from ba2_common.core.trade_store import orders_where
+
+        if getattr(entry, "strike", None) is None:
+            return self._refuse("the entry order's strike is unreadable, so the cash it already "
+                                "secures cannot be measured")
+        level = float(entry.strike)
+        def reserved_more(ticket) -> bool:
+            value = (getattr(ticket, "data", None) or {}).get("option_reserve")
+            return value is not None and float(value) > 0
+
+        tickets = [t for t in executed_roll_orders(txn_id, (CSP_ROLL_STRATEGY,))
+                   if reserved_more(t)]
+        if tickets:
+            ids = {t.id for t in tickets}
+            for o in orders_where(transaction_id=txn_id):
+                if (getattr(o, "parent_order_id", None) in ids
+                        and o.side == OrderDirection.SELL and o.strike is not None):
+                    level = max(level, float(o.strike))
+        return level
+
+    def _quote_refusal(self, held_symbol, old_row, picked) -> Optional[str]:
+        """Why the two quotes are not one market (review M5), else ``None``: a missing side, a
+        CROSSED book (bid > ask), or quote instants more than ``MAX_QUOTE_SKEW`` apart.
+
+        A LOCKED quote (bid == ask) is priced like any other: it is what the backtest's
+        historical store synthesizes for every row (the as-of bar's close), so refusing it
+        would make every backtest roll impossible."""
+        for label, row in ((held_symbol, old_row), (picked.symbol, picked)):
+            bid, ask = getattr(row, "bid", None), getattr(row, "ask", None)
+            if bid is None or ask is None:
+                return f"{label} has no two-sided quote (bid {bid!r}, ask {ask!r})"
+            if float(bid) > float(ask):
+                return f"{label}'s quote is crossed (bid {bid} > ask {ask})"
+        t_old = getattr(old_row, "timestamp", None) or getattr(old_row, "quote_time", None)
+        t_new = getattr(picked, "quote_time", None)
+        if t_old is not None and t_new is not None:
+            try:
+                skew = abs(t_old - t_new)
+            except TypeError:
+                return f"the two quotes' instants cannot be compared ({t_old!r} vs {t_new!r})"
+            if skew > self.MAX_QUOTE_SKEW:
+                return (f"the two quotes are {skew} apart (held {held_symbol} at {t_old}, "
+                        f"replacement {picked.symbol} at {t_new}) — not one market")
+        return None
 
     def _increment_refusal(self, increment: float, credit_cash: float,
                            contracts: int) -> Optional[Dict[str, Any]]:
@@ -7017,15 +7169,19 @@ class _RollShortPutAction(_OptionEntryAction):
                 {"reserve_increment": increment, "required": required})
         rm_expert, rm_instance_id = self._option_risk_manager()
         if rm_expert is not None and required > 0:
-            from ba2_common.core.OptionRiskManagement import admit_option_increment
+            from ba2_common.core import OptionRiskManagement as _orm
             from ba2_common.core.option_lifecycle import CSP_ROLL_STRATEGY
-            verdict = admit_option_increment(
+            verdict = _orm.admit_option_increment(
                 expert=rm_expert, account=self.account, expert_instance_id=rm_instance_id,
                 underlying=self.instrument_name, option_strategy=CSP_ROLL_STRATEGY,
                 max_loss=required, notional=increment, short_put_assignment=increment)
             if not verdict.allowed:
                 return self._refuse(verdict.message, {"reserve_increment": increment,
                                                       "option_rm_rail": verdict.reason})
+            # Charged to the sleeve once the ticket is sent (_after_submit), so a second roll-up
+            # or an entry later in this cycle sees it (review I5).
+            self._increment_candidate = verdict.candidate
+            self._increment_rm_instance_id = rm_instance_id
         return None
 
 
@@ -7044,8 +7200,8 @@ class RollShortPutOutAction(_RollShortPutAction):
         return f"Roll the short put OUT (later expiry) on {self.instrument_name}"
 
     def _pick(self, short, spec, today):
-        dte_min, dte_max = spec.get("dte_min"), spec.get("dte_max")
-        if dte_min is None or dte_max is None or int(dte_min) > int(dte_max):
+        dte_min, dte_max = spec["dte_min"], spec["dte_max"]
+        if int(dte_min) > int(dte_max):
             raise OptionDteWindowError(
                 f"the recorded DTE window for {self.instrument_name} is unusable "
                 f"({dte_min!r}..{dte_max!r}); no expiry can fall in it")
@@ -7080,11 +7236,17 @@ class RollShortPutUpAction(_RollShortPutAction):
     def get_description(self) -> str:
         return f"Roll the short put UP (higher strike, same expiry) on {self.instrument_name}"
 
+    #: An UP roll keeps the expiry, so it needs life left in it (review M4): on the expiry day
+    #: the replacement would expire the same session it is sold.
+    MIN_UP_ROLL_DTE = 1
+
     def _pick(self, short, spec, today):
         days = (short.expiry - today).days
-        if days < 0:
-            return None, self._refuse(f"the held put expired on {short.expiry}; there is no "
-                                      f"same-expiry put to roll up to")
+        if days < self.MIN_UP_ROLL_DTE:
+            return None, self._refuse(f"the held put expires {short.expiry} ({days} day(s) "
+                                      f"left); an UP roll keeps the expiry and needs at least "
+                                      f"{self.MIN_UP_ROLL_DTE} day(s) — no same-expiry put to "
+                                      f"roll up to")
         chain = self.account.get_option_chain(
             self.instrument_name, short.expiry, short.expiry, self.OPTION_TYPE)
         chain = [c for c in (chain or []) if c.expiry == short.expiry]
@@ -7445,25 +7607,36 @@ class CloseOptionAction(TradeAction):
             if order.contract_symbol is None:
                 return self._close_multi_leg(order)
 
-            quantity = order.filled_qty or order.quantity
-            # A ROLLED short put (design 2026-12-15 csp-roll §7): the entry order's contract is
-            # flat, so close the HELD put -- the leg the last roll sold -- for what is held.
-            rolled = self._held_rolled_put(order)
-            if rolled is not None:
-                order, quantity = rolled
-            avg_entry = order.open_price if order.open_price is not None else order.limit_price
-            position = OptionPosition(
-                contract_symbol=order.contract_symbol,
-                underlying=order.underlying_symbol or order.symbol,
-                option_type=order.option_type,
-                strike=order.strike,
-                expiry=order.expiry,
-                side=order.side,
-                quantity=abs(float(quantity)) if quantity else 0.0,
-                avg_entry_price=avg_entry if avg_entry is not None else 0.0,
-            )
+            # A CSP WITH A ROLL TICKET STILL WORKING (review 2026-12-15 C2): the ticket's
+            # buy_to_close is already on the wire for the held put. A second buy now could fill
+            # too and leave the account LONG the old put. Only cash-secured puts carry roll
+            # tickets, so every other position is closed exactly as before.
+            if getattr(order, "option_strategy", None) == "cash_secured_put":
+                from ba2_common.core.OptionRiskManagement import working_csp_roll_ticket
+                ticket = working_csp_roll_ticket(getattr(order, "transaction_id", None))
+                if ticket is not None:
+                    return self.create_and_save_action_result(
+                        action_type=ExpertActionType.CLOSE_OPTION.value, success=False,
+                        message=(f"Not closing {self.instrument_name}: CSP roll ticket "
+                                 f"{getattr(ticket, 'id', None)} on transaction "
+                                 f"{order.transaction_id} is still working, and its "
+                                 f"buy_to_close already covers the held put"),
+                        data={"roll_pending_transaction_ids": [order.transaction_id]})
 
-            limit_price = self._close_limit_price(position, order)
+            # A ROLLED short put (design 2026-12-15 csp-roll §7): the entry order's contract may
+            # be flat, so close every HELD put by ITS OWN net quantity -- after a partly filled
+            # roll that is old and new puts side by side (review I1), never the entry's quantity.
+            rolled = self._held_rolled_puts(order)
+            if isinstance(rolled, str):
+                logger.error(f"close_option for {self.instrument_name}: {rolled}")
+                return self.create_and_save_action_result(
+                    action_type=ExpertActionType.CLOSE_OPTION.value, success=False,
+                    message=f"Not closing {self.instrument_name}: {rolled}", data={})
+            if rolled is not None:
+                return self._close_held_puts(rolled)
+
+            quantity = order.filled_qty or order.quantity
+            position, limit_price = self._single_close_terms(order, quantity)
 
             if not self.submit_to_broker:
                 logger.info(f"CloseOptionAction: submit disabled for {position.contract_symbol} "
@@ -7606,15 +7779,75 @@ class CloseOptionAction(TradeAction):
                 return o
         return orders[0] if orders else None
 
-    @staticmethod
-    def _held_rolled_put(order) -> Optional[Tuple[Any, float]]:
-        """``(the held put's own order row, contracts held)`` when ``order`` is the entry of a
-        cash-secured put that has been ROLLED, else ``None`` (every other position: unchanged).
+    def _single_close_terms(self, order, quantity) -> "Tuple[OptionPosition, Optional[float]]":
+        """The single-leg close of ``quantity`` contracts of ``order``'s contract: the position
+        to close and its limit."""
+        avg_entry = order.open_price if order.open_price is not None else order.limit_price
+        position = OptionPosition(
+            contract_symbol=order.contract_symbol,
+            underlying=order.underlying_symbol or order.symbol,
+            option_type=order.option_type,
+            strike=order.strike,
+            expiry=order.expiry,
+            side=order.side,
+            quantity=abs(float(quantity)) if quantity else 0.0,
+            avg_entry_price=avg_entry if avg_entry is not None else 0.0,
+        )
+        return position, self._close_limit_price(position, order)
 
-        The row is the executed leg that sold the held contract (its strike, expiry and fill are
-        that contract's); the quantity is the NET held, so a partial earlier close is honoured.
-        A rolled position holding anything but one short put returns ``None`` and is closed as
-        before -- never guessed at.
+    def _close_held_puts(self, held: List[Tuple[Any, float]]) -> "TradeActionResult":
+        """Close each held put of a ROLLED cash-secured put by its own net quantity, one
+        single-leg close per contract. A failure part-way is reported as a failure that names
+        what was and was not sent -- never as a success."""
+        terms = [self._single_close_terms(row, qty) for row, qty in held]
+        symbols = [p.contract_symbol for p, _ in terms]
+        if not self.submit_to_broker:
+            logger.info(f"CloseOptionAction: submit disabled for {symbols} - recording "
+                        f"informational result")
+            return self.create_and_save_action_result(
+                action_type=ExpertActionType.CLOSE_OPTION.value, success=True,
+                message=f"Close option deferred for {symbols} (manual review, not submitted)",
+                data={"contract_symbols": symbols, "limit_prices": [lp for _, lp in terms],
+                      "status": "PENDING"})
+        sent: List[str] = []
+        for (row, _qty), (position, limit_price) in zip(held, terms):
+            txn_id = getattr(row, "transaction_id", None)
+            note_submit("close_option_position", position=position, order_type="limit",
+                        limit_price=limit_price, transaction_id=txn_id)
+            result = self.account.close_option_position(
+                position, order_type="limit", limit_price=limit_price, transaction_id=txn_id)
+            if result is None:
+                missing = [s for s in symbols if s not in sent]
+                if sent:
+                    self._raised = True     # part of the position is closing: uncertain
+                    logger.error(f"close_option for {self.instrument_name}: closes for {sent} "
+                                 f"were sent but {position.contract_symbol} failed; {missing} "
+                                 f"remain open")
+                return self.create_and_save_action_result(
+                    action_type=ExpertActionType.CLOSE_OPTION.value, success=False,
+                    message=(f"Failed to close option position {position.contract_symbol}"
+                             + (f" (closes already sent for {sent})" if sent else "")),
+                    data={"contract_symbols_sent": sent, "contract_symbols_open": missing})
+            self._stamp_exit_record(result, [self._closing_leg(position)], position.underlying)
+            sent.append(position.contract_symbol)
+        data: Dict[str, Any] = {"contract_symbols": symbols,
+                                "limit_prices": [lp for _, lp in terms]}
+        if len(terms) == 1:
+            data.update(contract_symbol=symbols[0], limit_price=terms[0][1])
+        return self.create_and_save_action_result(
+            action_type=ExpertActionType.CLOSE_OPTION.value, success=True,
+            message=f"Submitted close for {', '.join(symbols)}", data=data)
+
+    @staticmethod
+    def _held_rolled_puts(order):
+        """For the entry of a cash-secured put that has been ROLLED: ``[(the held put's own
+        order row, contracts held), ...]``, one per held contract. ``None`` for every other
+        position (closed exactly as before). A refusal STRING when the rolled position holds
+        anything but short puts, or a held put has no executed sell row -- never guessed at.
+
+        Each row is the executed leg that sold that contract (its strike, expiry and fill are
+        that contract's); each quantity is that contract's NET held, so a partial earlier close
+        and a partly filled roll (old AND new puts held, review 2026-12-15 I1) are honoured.
         """
         if getattr(order, "option_strategy", None) != "cash_secured_put":
             return None
@@ -7628,18 +7861,22 @@ class CloseOptionAction(TradeAction):
         if not is_rolled_short_put(txn):
             return None
         structure = build_structure(txn)
-        held = structure.held_legs if structure is not None else ()
-        if len(held) != 1 or not held[0].is_short:
-            logger.warning(f"close_option: rolled cash-secured put transaction "
-                           f"{getattr(txn, 'id', None)} holds "
-                           f"{[(l.contract_symbol, l.net_qty) for l in held]}, not one short put")
-            return None
-        rows = [o for o in executed_option_orders(txn.id)
-                if o.contract_symbol == held[0].contract_symbol and o.side == OrderDirection.SELL]
-        if not rows:
-            return None
-        row = max(rows, key=lambda o: (o.id is None, o.id or 0))
-        return row, abs(float(held[0].net_qty))
+        held = list(structure.held_legs) if structure is not None else []
+        shape = [(l.contract_symbol, l.net_qty) for l in held]
+        if not held or any(not l.is_short or l.option_type != OptionRight.PUT for l in held):
+            return (f"rolled cash-secured put transaction {getattr(txn, 'id', None)} holds "
+                    f"{shape}, not short puts only — not closed by guesswork")
+        executed = executed_option_orders(txn.id)
+        out = []
+        for leg in held:
+            rows = [o for o in executed
+                    if o.contract_symbol == leg.contract_symbol and o.side == OrderDirection.SELL]
+            if not rows:
+                return (f"rolled cash-secured put transaction {txn.id} holds "
+                        f"{leg.contract_symbol} but no executed sell of it is on record")
+            out.append((max(rows, key=lambda o: (o.id is None, o.id or 0)),
+                        abs(float(leg.net_qty))))
+        return out
 
     @staticmethod
     def _closing_leg(position: OptionPosition) -> OptionLeg:

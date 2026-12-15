@@ -7,8 +7,12 @@ existing setting or strategy, and with the next option grid able to search it.
 ## 0. Invariants (read these first)
 
 1. **A CSP roll is ALWAYS for a strict net credit.** In the house signed convention (positive = net
-   debit, negative = net credit) the roll ticket's limit, AFTER the `entry_cross` concession, must be
-   `< 0`. A debit roll and an even-money roll are refused by the action itself, whatever any gene or setting
+   debit, negative = net credit) the roll ticket's limit, AFTER the `entry_cross` concession AND the
+   rounding to the combo tick (`option_lifecycle.csp_roll_limit`: 0.01, rounded TOWARD THE FILL, i.e. toward
+   less credit), must be a credit of at least one tick (`<= -0.01`). The check runs on that rounded price,
+   which is the price both brokers send unchanged, so no broker rounding can turn it into an even-money
+   or debit order (review 2026-12-15 C1; IBKR's `_combo_limit` and Alpaca's `_round_option_limit` also
+   refuse, as a second line, a credit that rounds to `>= 0`). A debit roll and an even-money roll are refused by the action itself, whatever any gene or setting
    says. The `roll_min_credit_pct` parameter can only RAISE the bar: its domain starts above 0, and a
    value `<= 0` (or a missing one) is refused as misconfigured rather than read as "no minimum".
 2. **One ticket.** A roll is one multi-leg order on the SAME transaction: `buy_to_close` the held short
@@ -44,20 +48,37 @@ module functions or `_OptionEntryAction` methods, so a sibling class reuses them
 1. account does not support options;
 2. no open position / transaction unreadable / transaction is not `cash_secured_put`
    (the wheel's covered call lives on its own transaction and is never rolled);
-3. a roll or any other option order is still working on the transaction;
-4. the entry order carries no selection box (`csp_roll_spec`, §4) — pre-existing positions;
-5. `roll_min_credit_pct` missing or `<= 0` (misconfigured);
-6. the structure has no single held short put / size unreadable;
-7. no chain / no liquid replacement in the recorded box;
-8. the replacement is the same contract;
-9. expiry rule: OUT must be strictly later; UP must be the same expiry;
-10. strike rule: UP must be strictly higher; OUT may be anything the box picks;
-11. quotes unpriceable (no ask on the held put, no positive bid on the new one);
-12. legs not fail-closed (`roll_legs_are_fail_closed`: buy back first);
-13. net after concession not a strict credit (`>= 0`), or below `roll_min_credit_pct` % of the
-    position's ORIGINAL entry credit;
-14. reserve increment (new strike above old) cannot be afforded: buying power, and in
-    `classic_options` mode the sleeve rails (§6).
+3. a CSP roll ticket is still working on the transaction (reported as
+   `roll_pending_transaction_ids`, so the same pass's `close_option` is skipped too, §3), or any other
+   option order is still working;
+4. `roll_max_count` missing / not a whole number >= 1, or the position already has that many executed
+   rolls (the action's own HARD CAP, independent of any `option_roll_count` condition);
+5. the position was already rolled TODAY (one roll per position per day; the decision date is stamped as
+   `csp_roll_label` on the roll parent — `created_at` is not the simulated clock in every backtest path);
+6. the entry order carries no selection box (`csp_roll_spec`, §4), or the box lacks any of
+   `CSP_ROLL_SPEC_KEYS` — pre-existing positions;
+7. `roll_min_credit_pct` missing or `<= 0` (misconfigured);
+8. the structure has no single held short put (a partly filled roll holds old AND new puts: logged at
+   error and left to the close, §7) / size unreadable;
+9. no chain / no liquid replacement in the recorded box;
+10. the replacement is the same contract;
+11. expiry rule: OUT must be strictly later; UP must be the same expiry and needs at least 1 day to
+    expiry (`MIN_UP_ROLL_DTE`; refused on the expiry day);
+12. strike rule: UP must be strictly higher; OUT may be anything the box picks;
+13. quotes unpriceable (no ask on the held put, no positive bid on the new one), a side missing, a
+    CROSSED quote (bid > ask) on either leg, or the two quotes' instants more than 5 minutes apart when
+    both carry one. A LOCKED quote (bid == ask) is accepted: the backtest's historical store synthesizes
+    bid == ask == the bar's close for every row, so refusing it would make every backtest roll impossible;
+14. legs not fail-closed (`roll_legs_are_fail_closed`: buy back first);
+15. the rounded limit (§0.1) is not a credit of at least one tick, or is below `roll_min_credit_pct` % of
+    the position's ORIGINAL entry credit;
+16. reserve increment (new strike above the level already reserved) cannot be afforded: buying power,
+    and in `classic_options` mode the sleeve rails (§6).
+
+Once the broker accepts the ticket the position IS rolled: a failure in the bookkeeping after it (trade
+records, stamps) is logged at error and returned in `data["bookkeeping_error"]`, but the result stays a
+success carrying `rolled_transaction_ids`, so the same pass never closes the put the ticket is already
+buying back (review I2).
 
 ## 2. Minimum credit: % of the original credit (decision)
 
@@ -75,9 +96,11 @@ at evaluate time. That is why the roll rules carry `continue_processing: True` (
 already do): the close rules behind them are evaluated on the same bar exactly as if the roll rules were
 absent.
 
-That alone would close a position the roll just rolled, so execute Phase 1 gains one rule: a successful
-CSP roll result carries `data["rolled_transaction_ids"]`, and a later `close_option` in the SAME pass on
-one of those transactions is skipped (result `success=False`, message "superseded by the roll"). A REFUSED
+That alone would close a position the roll just rolled, so execute Phase 1 gains one rule: a CSP roll
+whose ticket reached the broker carries `data["rolled_transaction_ids"]` (even if its bookkeeping failed
+afterwards), one refused because an earlier roll ticket is still working carries
+`data["roll_pending_transaction_ids"]`, and a later `close_option` in the SAME pass on one of those
+transactions is skipped (result `success=False`, message "superseded by the roll"). Any other REFUSED
 roll sets nothing, so the close runs as it would have without the roll rule — that is the fall-through.
 Only CSP roll results set the key, so PMCC and every other ruleset are unchanged. Order inside Phase 1 is
 the rules' own order (both priority 2, stable sort), and the roll rules are placed FIRST. The same skip
@@ -86,7 +109,11 @@ can match on one bar): the fresh put is never rolled again on the bar that sold 
 
 On the next pass the working roll ticket is a non-terminal root order, so
 `entry_order.positions_to_manage` (`has_pending_closing_order`) excludes the transaction until the ticket
-resolves — the same guard that stops a close from being resubmitted every cycle. No close can race it.
+resolves — the same guard that stops a close from being resubmitted every cycle. As defence in depth
+(review C2), `CloseOptionAction` itself also refuses on a `cash_secured_put` while a CSP roll ticket is
+working on its transaction (`OptionRiskManagement.working_csp_roll_ticket`): the ticket's buy_to_close
+already covers the held put, and a second buy could leave the account long the old put. Every other
+position's close is unchanged.
 
 A consequence worth stating: if the stop-loss and the roll both match on one bar, a successful roll wins
 that bar. The next pass evaluates the rolled position again and the stop fires then if it still holds.
@@ -128,14 +155,20 @@ options" (guard 1). Building option support for TastyTrade is out of scope here.
   nothing; a no-op (no row touched) unless the transaction carries an executed `csp_roll`.
 * Reserve, OUT roll to the same or lower strike: the entry's reserve (`K_old x 100 x qty`) stays as is —
   conservative, no double charge, no re-admission.
-* Reserve increment (UP roll, or an OUT roll that picked a higher strike): `delta = (K_new - K_old) x 100
-  x contracts` is stamped as `data["option_reserve"]` on the roll parent (a non-reserving tag that records
+* Reserve increment (UP roll, or an OUT roll that picked a higher strike): `delta = (K_new - K_reserved) x
+  multiplier x contracts`, where `K_reserved` is the strike the reserve already covers — the entry's
+  strike, raised by each executed roll that reserved an increment — NOT the held strike: after an OUT
+  roll down the entry's reserve still stands, so a later UP roll back to it adds nothing (review M1). The
+  multiplier is the position's (`OptionStructure.multiplier`), not a literal 100 (M2). It is stamped as `data["option_reserve"]` on the roll parent (a non-reserving tag that records
   a positive reserve counts in `reserved_option_buying_power_detail`), and the action refuses unless
   `check_option_buying_power(delta - credit_cash)` passes. In `classic_options` mode the increment is also
   checked against the sleeve rails by `OptionRiskManagement.admit_option_increment`: the rails run on a
   candidate of size `delta - credit_cash` with the slot rails (max concurrent, one per underlying)
   neutralised — the position already holds its slot; only capital, leverage and assignment capacity are
-  asked. The whole position is never re-admitted.
+  asked. The whole position is never re-admitted. Once the ticket is sent the increment is recorded as a
+  PENDING charge on the sleeve (`record_submitted_increment`, keyed by the roll ticket's order id), so a
+  second roll-up or an entry later in the same cycle is charged for it; the charge is dropped when the
+  ticket fills (the book then holds the new strike and its reserve) or dies (review I5).
 
 ## 7. Readers made roll-aware (only when the transaction HAS an executed `csp_roll`)
 
@@ -145,7 +178,17 @@ options" (guard 1). Building option support for TastyTrade is out of scope here.
   the held leg decides.
 * `profit_loss_percent`: routed through the spread path (all executed legs netted), not the stale entry
   contract.
-* `CloseOptionAction`: closes the HELD contract, not the entry order's.
+* `CloseOptionAction`: closes every HELD put by its own net quantity, one single-leg close per contract,
+  not the entry order's contract and size. After a partly filled roll of N contracts (old x (N-k) + new
+  x k) that is two closes; anything but short puts held is refused loudly (review I1).
+* `executed_option_orders` (and so `build_structure`): also counts the legs of a CSP roll ticket that
+  filled part of its contracts and was then cancelled/expired — Alpaca copies each leg's own status onto
+  the child row, so such a leg is CANCELED with a `filled_qty`. Scoped to CSP roll tickets; every other
+  structure is measured as before. `executed_roll_orders` counts such a ticket as a roll.
+* `Transaction.get_current_open_qty`: on a `cash_secured_put`, a `csp_roll` ticket's PARENT row (no
+  contract) is skipped — its legs are the record. Without it the parent's quantity was a phantom contract
+  in every consumer of the open quantity (overview, live trades, Smart-RM toolkit, the backtest's
+  `opened_position_snapshot`) (review M6).
 * `refresh_transactions`: max-loss restamp (§6).
 * Backtest `get_option_positions`: a rolled CSP is netted PER CONTRACT (as a multi-leg structure is)
   instead of from the transaction's net open qty, which would sum the roll parent AND its legs. Found by
@@ -224,7 +267,12 @@ pre-change ruleset.
 **Trial config / deploy**: the toggles are resolved inside the decoded `exit_rules`, which
 `_build_daily_trial_config` passes wholesale, so no run-level whitelist key is needed; the export
 (`trade_rules_to_live_export`) converts the kept rules like any other rule, with
-`roll_min_credit_pct` carried through `_OPTION_ACTION_PARAM_KEYS`.
+`roll_min_credit_pct` and `roll_max_count` carried through `_OPTION_ACTION_PARAM_KEYS`.
+
+**The action's hard cap** (`option_roll_max_count`, review I6) is AUTHORED at 3 on every roll action and
+is not a gene: 3 is the top of the `roll_count` band (`<= 2`), so the searched condition is always the
+binding cap and the gene count stays at eight. It only bites on a hand-edited rule that drops the count
+condition.
 
 **Next grid**: O_CSP / O_WHEEL jobs and the styles holding them (`premium`, `premium_stop`,
 `wheel50k_ndx`, `cheap10k`) pick the genes up with no flag. Their gene-space fingerprints change, so in-flight jobs of those kinds must not
