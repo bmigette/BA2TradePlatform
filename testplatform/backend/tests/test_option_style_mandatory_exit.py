@@ -51,10 +51,43 @@ def _built(tmp_path, members):
 
 
 # ------------------------------------------------------------ existing styles are unchanged
+_CSP_ROLL_RULE_IDS = {"csp_roll", "csp_roll_up", "csp_roll_out_dte", "csp_roll_out_tested"}
+_CSP_ROLL_COND_IDS = {"roll_up_captured", "roll_up_dte", "roll_count", "roll_delta"}
+
+
+def _without_csp_roll(path, name):
+    """The style's fingerprint with the CSP roll additions (design 2026-12-15 csp-roll §9) taken
+    out: its authored-off rules, the genes that only those rules emit, and their id-map entries.
+    Everything else must hash to the golden -- so the roll ADDS to a style and changes nothing."""
+    from tests.style_fingerprint import _sha
+    try:
+        strat, space = build(path, name)
+    finally:
+        L._STYLE_ACTIVE = None
+    exits = [r for r in strat.exit_rules if "csp_roll_kind" not in r]
+    roll_genes = {g for g in space
+                  if any(f"-{c}:" in g for c in _CSP_ROLL_COND_IDS) or "-csp_roll:" in g}
+    kept = {g: v for g, v in space.items() if g not in roll_genes}
+    id_maps = {member: {part: {k: v for k, v in table.items()
+                               if k not in (_CSP_ROLL_RULE_IDS | _CSP_ROLL_COND_IDS)}
+                        for part, table in maps.items()}
+               for member, maps in strat.style_id_maps.items()}
+    return ({"entry_rules": _sha(strat.entry_rules), "exit_rules": _sha(exits),
+             "id_maps": _sha(id_maps), "space": _sha(kept), "n_genes": len(kept)},
+            len(strat.exit_rules) - len(exits), len(roll_genes))
+
+
 @pytest.mark.parametrize("key", sorted(_GOLDEN))
 def test_existing_styles_build_exactly_as_before(key):
+    """Byte-identical, except that a style holding O_CSP / O_WHEEL gains the CSP roll's three
+    authored-off rules and six genes per member (decoded with roll_mode absent or "off" they are
+    dropped, test_csp_roll_genes.py). The golden is the PRE-roll file, untouched."""
     rel, name = key.split("::")
-    assert fingerprint(str(_ROOT / rel), name) == _GOLDEN[key]
+    reduced, n_rules, n_genes = _without_csp_roll(str(_ROOT / rel), name)
+    assert reduced == _GOLDEN[key]
+    members = {m["key"] for m in json.loads((_ROOT / rel).read_text())["styles"][name]["members"]}
+    n_roll_members = len(members & {"O_CSP", "O_WHEEL"})
+    assert (n_rules, n_genes) == (3 * n_roll_members, 6 * n_roll_members)
 
 
 # ------------------------------------------------------------ the config capability
@@ -233,12 +266,14 @@ def test_premium_is_byte_identical_to_the_committed_text():
 def test_premium_stop_gene_space_difference_to_premium():
     _, prem = build(_STAGE2, "premium")
     strat, stop = build(_STAGE2, "premium_stop")
+    # Both styles hold O_WHEEL + O_CSP, so the CSP roll's 2 x 6 genes (2026-12-15) are in both
+    # and cancel out of the difference; only the absolute counts moved by 12.
     gone = {f"exit:{m.lower()}-opt_sl:enabled" for m in STOP_MEMBERS} | {"entry:o_wheel-o_csp-entry:enabled"}
     new = {f"cond:{m}-structure_share:value"
            for m in ("o_wheel", "o_csp", "o_bullps", "o_jl", "o_rs", "o_ic", "o_cc", "o_pp")}
     assert set(prem) - set(stop) == gone
     assert set(stop) - set(prem) == new
-    assert (len(prem), len(stop)) == (243, 246)
+    assert (len(prem), len(stop)) == (243 + 12, 246 + 12)
     for m in STOP_MEMBERS:
         assert f"cond:{m.lower()}-sl:value" in stop
     assert "exit:o_bullps-opt_sl:enabled" in stop and "exit:o_ic-opt_sl:enabled" in stop

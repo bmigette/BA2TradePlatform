@@ -1606,6 +1606,9 @@ def canonical_trial_params(anchors: Dict[str, Any], decoded_flat: Dict[str, Any]
     # --market-exit rsi|spy: the genes of a rule toggled off (identity without such a rule).
     from app.services.strategy_param_space import neutralise_independent_exit_genes
     decoded_flat = neutralise_independent_exit_genes(decoded_flat)
+    # CSP roll (design 2026-12-15): the genes of roll rules the roll_mode does not select (identity without it).
+    from app.services.strategy_param_space import neutralise_csp_roll_genes
+    decoded_flat = neutralise_csp_roll_genes(decoded_flat)
     if not anchors:
         return decoded_flat
     from app.services.strategy_param_space import mode_token

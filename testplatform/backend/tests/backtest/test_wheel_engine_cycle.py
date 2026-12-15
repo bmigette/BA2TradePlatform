@@ -426,7 +426,20 @@ def test_every_emitted_rule_is_accounted_for(run_result):
     _account, seen, _orders_, exit_rules = run_result[:4]
     emitted = {r.get("id") for r in exit_rules}
     assert emitted == {"cc_dte", "cc_guard", "cc_sell", "wheel_stock_guard",
-                       "opt_tp", "opt_time", "opt_dte", "opt_sl", "opt_sl_ml"}, emitted
+                       "opt_tp", "opt_time", "opt_dte", "opt_sl", "opt_sl_ml",
+                       *_CSP_ROLL_RULES}, emitted
+
+
+#: The CSP roll's rules (design 2026-12-15 csp-roll). The launcher emits them AUTHORED-OFF; only a
+#: decoded genome with roll_mode out/up/both keeps them, so on this undecoded template they must
+#: never even be evaluated -- the wheel behaves exactly as before the roll existed.
+_CSP_ROLL_RULES = ("csp_roll_up", "csp_roll_out_dte", "csp_roll_out_tested")
+
+
+@pytest.mark.parametrize("rid", _CSP_ROLL_RULES)
+def test_the_authored_off_csp_roll_rules_are_never_evaluated(run_result, rid):
+    _account, seen, _orders_, _ = run_result[:4]
+    assert seen.get(rid, []) == [], f"{rid} was evaluated although the template authors it off"
 
 
 @pytest.mark.parametrize("rid", ["opt_tp", "opt_time", "opt_dte", "opt_sl", "opt_sl_ml"])

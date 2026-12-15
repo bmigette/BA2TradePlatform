@@ -6442,6 +6442,8 @@ class BacktestAccount(AccountInterface, OptionsAccountInterface):
         if self._options is None:
             return []
 
+        from ba2_common.core.OptionRiskManagement import is_rolled_short_put as _is_rolled_put
+
         out: List[OptionPosition] = []
         txns = transactions_where(status=TransactionStatus.OPENED)
         for t in txns:
@@ -6451,6 +6453,13 @@ class BacktestAccount(AccountInterface, OptionsAccountInterface):
             # Multi-leg parent (no contract_symbol): one position per filled child leg.
             if not getattr(entry, "contract_symbol", None):
                 out.extend(self._multi_leg_positions(entry))
+                continue
+            # A ROLLED cash-secured put (design 2026-12-15 csp-roll): the single-leg entry's
+            # contract is no longer the one held, and the transaction's net open qty sums the
+            # roll ticket's parent AND its legs. Netted per contract instead, exactly like a
+            # multi-leg structure; an un-rolled CSP never reaches this branch.
+            if getattr(t, "option_strategy", None) == "cash_secured_put" and _is_rolled_put(t):
+                out.extend(self._net_contract_positions(t.id, lambda o: True))
                 continue
             qty = t.get_current_open_qty()
             if qty == 0:
@@ -6481,6 +6490,14 @@ class BacktestAccount(AccountInterface, OptionsAccountInterface):
         as held. Without this netting a resolved leg was re-processed by ``_apply_option_expiry``
         every bar (re-assigning shares repeatedly -> the -256%/-8974% blow-up).
         """
+        return self._net_contract_positions(
+            parent.transaction_id, lambda o: o.parent_order_id == parent.id)
+
+    def _net_contract_positions(self, transaction_id, is_opening) -> List[OptionPosition]:
+        """The still-open per-contract positions of ONE transaction: executed option orders
+        netted per contract, each reported with the metadata of an order ``is_opening`` accepts
+        on that contract (the multi-leg parent's child leg; for a rolled CSP any order on it --
+        a short is described by the sell that opened it, see the side match below)."""
         executed = OrderStatus.get_executed_statuses()
         # Net signed contract qty per OCC across ALL executed option orders on this transaction
         # (opening child legs + synthetic closing orders), plus a template of the opening leg for
@@ -6488,7 +6505,7 @@ class BacktestAccount(AccountInterface, OptionsAccountInterface):
         net: Dict[str, float] = {}
         opening: Dict[str, Any] = {}
         for o in self.get_orders():
-            if o.transaction_id != parent.transaction_id:
+            if o.transaction_id != transaction_id:
                 continue
             if getattr(o, "asset_class", None) != AssetClass.OPTION:
                 continue
@@ -6500,14 +6517,20 @@ class BacktestAccount(AccountInterface, OptionsAccountInterface):
             signed = qty if o.side == OrderDirection.BUY else -qty
             net[o.contract_symbol] = net.get(o.contract_symbol, 0.0) + signed
             # The OPENING leg is a child of the parent; keep it as the metadata template.
-            if o.parent_order_id == parent.id:
-                opening[o.contract_symbol] = o
+            if is_opening(o):
+                opening.setdefault(o.contract_symbol, []).append(o)
 
         out: List[OptionPosition] = []
         for cs, signed_qty in net.items():
             if abs(signed_qty) < 1e-9:
                 continue  # fully closed leg -> not held
-            leg = opening.get(cs)
+            side = OrderDirection.BUY if signed_qty > 0 else OrderDirection.SELL
+            # The LAST accepted order on the contract (the one that opened it: a multi-leg
+            # parent has one child per contract, so this is that child), preferring one on the
+            # held side so a short is never described by a buy-back.
+            candidates = opening.get(cs) or []
+            same_side = [o for o in candidates if o.side == side]
+            leg = (same_side or candidates or [None])[-1]
             if leg is None:
                 continue
             out.append(
@@ -6517,7 +6540,7 @@ class BacktestAccount(AccountInterface, OptionsAccountInterface):
                     option_type=leg.option_type,
                     strike=leg.strike,
                     expiry=leg.expiry,
-                    side=(OrderDirection.BUY if signed_qty > 0 else OrderDirection.SELL),
+                    side=side,
                     quantity=abs(signed_qty),
                     avg_entry_price=leg.open_price or 0.0,
                     multiplier=leg.multiplier or 100,

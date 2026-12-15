@@ -18,7 +18,7 @@
 # This file is read by TEXT (ast.literal_eval of the assignment), never imported: keep the value
 # a plain dict literal of str -> str.
 REQUIRED_PACKAGE_VERSIONS = {
-    "ba2_common": "2026.12.00058",
+    "ba2_common": "2026.12.00060",
     "ba2_providers": "2026.12.00030",
     "ba2_experts": "2026.12.00026",
 }

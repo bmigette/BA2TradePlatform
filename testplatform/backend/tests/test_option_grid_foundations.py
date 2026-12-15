@@ -71,6 +71,14 @@ def test_the_expected_profit_gate_is_searchable_and_toggleable(key):
     assert any(g.endswith("-exp_profit:enabled") for g in genes)
 
 
+#: The CSP roll's six genes (design 2026-12-15 csp-roll §9), on the one pure key that carries them.
+_CSP_ROLL_GENES = 6
+
+
+def _grid1_budget(key):
+    return 31 + (_CSP_ROLL_GENES if key == "O_CSP" else 0)
+
+
 def test_the_swap_shrinks_every_structure_genome():
     """The point is not only correctness: 8 genes out, 2 in, on every structure.
 
@@ -80,10 +88,14 @@ def test_the_swap_shrinks_every_structure_genome():
     landed (Task 10): every pure-option member gains EXACTLY its half's shared
     ``optsel:<half>:{w_premium,w_iv,w_rvol}`` -- 3 genes, hand-derived, never more, because
     the sharing tier collapses them per half rather than per member. The budget still
-    bites -- an accidental fourth gene anywhere fails it."""
+    bites -- an accidental fourth gene anywhere fails it.
+
+    O_CSP alone is allowed EXACTLY ``_CSP_ROLL_GENES`` more (2026-12-15, csp-roll design §9):
+    the roll's mode, delta, up-captured, up-dte, roll-count and credit-floor genes, pinned key
+    by key in test_csp_roll_genes.py."""
     m = _launcher()
     for key in PURE:
-        assert len(_space(m, key)) <= 31, (
+        assert len(_space(m, key)) <= _grid1_budget(key), (
             f"{key} genome is {len(_space(m, key))}; the price-gate swap plus the two "
             f"opt_sl_ml genes plus the three shared selection-weight genes should put "
             f"every structure at or under 31 genes")
@@ -1342,7 +1354,7 @@ def test_grid1_genomes_did_not_move():
     cannot hide behind the new keys' own pins."""
     m = _launcher()
     for key in PURE:
-        assert len(_space(m, key)) <= 31, f"{key} grew past the grid-1 budget"
+        assert len(_space(m, key)) <= _grid1_budget(key), f"{key} grew past the grid-1 budget"
 
 
 # ---- the lower TRADE FLOOR: long-dated keys only, never O_ERN --------------------------------

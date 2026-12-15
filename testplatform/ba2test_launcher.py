@@ -5634,6 +5634,92 @@ def _overlay_rules(kind: str):
     ]
 
 
+# --- CSP ROLL (design docs/plans/2026-12-15-csp-roll-design.md §9) ---------------------------
+#
+# The keys whose OPEN_POSITIONS ruleset may ROLL the short put instead of closing it. Only the
+# pure cash-secured put: O_WHEEL is built from ``_build_strategy_option("O_CSP")``, so it inherits
+# these rules (behind its stock-phase guard, so the wheel's covered calls are never rolled) with
+# the SAME gene keys -- a stage-1 O_CSP winner seeds an O_WHEEL space unchanged. A group key whose
+# members include O_CSP gets none: its exit list is shared by structures a put roll cannot act on.
+_CSP_ROLL_KINDS = {"O_CSP"}
+
+#: Bands (value, min, max, step). The out roll's DTE trigger has NO band here: it is ``opt_dte``'s
+#: own leaf (id ``dte``), so "roll at N DTE, close at N DTE if the roll is refused" is one gene.
+#: |delta| of the held put at/above which the OUT roll fires; 1.10 is OFF (|delta| <= 1), the
+#: authored value, so a genome that turns the out mode on searches the DTE trigger alone first.
+_CSP_ROLL_DELTA_BAND = {"value": 1.10, "value_min": 0.40, "value_max": 1.10, "value_step": 0.10}
+#: % of the put's original credit already captured at/above which the UP roll fires.
+_CSP_ROLL_UP_CAPTURED_BAND = {"value": 50, "value_min": 30, "value_max": 80, "value_step": 10}
+#: days to expiry the put must still have for an UP roll (rolling up into the gamma week is a
+#: different trade: it re-sells risk with too little time to be paid for it).
+_CSP_ROLL_UP_DTE_BAND = {"value": 14, "value_min": 7, "value_max": 28, "value_step": 7}
+#: rolls already made on the transaction BELOW which another is allowed (``option_roll_count <``).
+_CSP_ROLL_COUNT_BAND = {"value": 2, "value_min": 1, "value_max": 3, "value_step": 1}
+#: the roll's minimum net CREDIT, % of the put's original credit. Strictly above 0: the action
+#: refuses any debit or even-money roll whatever this says; the gene can only raise the bar.
+_CSP_ROLL_MIN_CREDIT_BAND = {"option_roll_min_credit_pct": 10.0,
+                             "option_roll_min_credit_pct_optimize": True,
+                             "option_roll_min_credit_pct_min": 5.0,
+                             "option_roll_min_credit_pct_max": 50.0,
+                             "option_roll_min_credit_pct_step": 5.0}
+
+
+def _csp_roll_rules(kind: str):
+    """The cash-secured put's ROLL rules: up for a credit when the put has decayed, out for a
+    credit at the DTE window or when it is tested. Placed FIRST in the exit list (ahead of every
+    profit / stop / DTE close), in the TradeRule shape so the rule-level markers survive.
+
+    THREE RULES, NOT ONE: leaves inside a rule are ANDed and a nested OR is silently ANDed, so
+    "out at N DTE OR when tested" is two rules, exactly the ``_overlay_rules`` split.
+
+    Each rule is AUTHORED OFF and carries the ``csp_roll_kind`` marker; ONE choice gene
+    (``exit:csp_roll:roll_mode``, off|out|up|both, shared through ``gene_rule_id``) decides which
+    of them a trial runs. ``off`` -- the authored value, and the value of every genome that
+    predates the gene -- drops all three at decode, so the ruleset is byte-identical to the one
+    built before the roll existed. No per-rule toggle: that would be a second switch.
+
+    ``continue_processing``: a REFUSED roll (no credit, no contract, not affordable...) must
+    still reach the closes behind it on the same bar -- that is the fall-through. A roll that
+    WENT OUT suppresses those closes for its transaction in the evaluator (it replaced them).
+
+    Genes (6): roll_mode, roll_delta, roll_up_captured, roll_up_dte, roll_count, and the action's
+    option_roll_min_credit_pct (shared by the three rules). The out roll's DTE trigger reuses
+    ``opt_dte``'s ``cond:dte:value`` (same id, same band, same authored value).
+    """
+    if kind not in _CSP_ROLL_KINDS:
+        return []
+    from app.services.strategy_param_space import (
+        CSP_ROLL_GENE_RULE_ID, CSP_ROLL_KIND_MARKER, GENE_RULE_ID_MARKER,
+    )
+
+    dte_default, dte_lo, dte_hi, dte_step = _OPTION_DTE_EXIT_BANDS.get(kind, (21, 0, 21, 3))
+
+    def count_leaf():
+        return {"id": "roll_count", "field": "option_roll_count", "op": "<", "optimize": True,
+                **_CSP_ROLL_COUNT_BAND}
+
+    def rule(rid, roll_kind, action_type, leaves):
+        return {"id": rid, "enabled": False, CSP_ROLL_KIND_MARKER: roll_kind,
+                GENE_RULE_ID_MARKER: CSP_ROLL_GENE_RULE_ID, "continue_processing": True,
+                "conditions": {"type": "AND", "conditions": leaves + [count_leaf()]},
+                "actions": [{"action_type": action_type, **_CSP_ROLL_MIN_CREDIT_BAND}]}
+
+    return [
+        rule("csp_roll_up", "up", "roll_short_put_up", [
+            {"id": "roll_up_captured", "field": "credit_decayed_pct", "op": ">=",
+             "optimize": True, **_CSP_ROLL_UP_CAPTURED_BAND},
+            {"id": "roll_up_dte", "field": "days_to_expiry", "op": ">=",
+             "optimize": True, **_CSP_ROLL_UP_DTE_BAND}]),
+        rule("csp_roll_out_dte", "out", "roll_short_put_out", [
+            {"id": "dte", "field": "days_to_expiry", "op": "<=", "value": dte_default,
+             "optimize": True, "value_min": dte_lo, "value_max": dte_hi,
+             "value_step": dte_step}]),
+        rule("csp_roll_out_tested", "out", "roll_short_put_out", [
+            {"id": "roll_delta", "field": "short_leg_delta", "op": ">=",
+             "optimize": True, **_CSP_ROLL_DELTA_BAND}]),
+    ]
+
+
 def _option_exit_rules(kind: str):
     """Close the held option at a premium-profit TP, an ELAPSED-time exit and a
     REMAINING-life (DTE) exit — all optimizable + on/off-toggleable. (CLOSE on the held
@@ -5701,7 +5787,10 @@ def _option_exit_rules(kind: str):
     # compare fields a PMCC also carries, so either could match on the very bar the overlay is
     # due and break the walk with a close_option before the roll was ever reached. The roll
     # rules carry ``continue_processing``, so the closes behind them still run on the same bar.
-    rules = _overlay_rules(kind) + [
+    # THE CSP ROLL RULES GO FIRST TOO (design 2026-12-15 csp-roll §9), for the overlay's reason:
+    # opt_tp / opt_sl / opt_dte read fields the put carries on the very bar a roll is due. They
+    # are authored off and continue_processing; see _csp_roll_rules.
+    rules = _overlay_rules(kind) + _csp_roll_rules(kind) + [
         {"id": "opt_tp", "action_type": "close_option", "toggle_optimize": True,
          "conditions": {"type": "AND", "conditions": [
              {"id": "tp", "field": "profit_loss_percent", "op": ">",
@@ -9193,12 +9282,20 @@ def _style_reid_rules(key: str, rules: list, ns: str, rule_map: dict, cond_map: 
     whose id changed gets the same prefix on its name. ``value_offset_from`` (a reference to
     another condition's id, resolved against the GLOBAL gene map) is refused rather than left
     pointing at a pre-namespacing id: no builder uses it today."""
+    from app.services.strategy_param_space import GENE_RULE_ID_MARKER
+
     for rule in rules:
         old = rule.get("id")
         if old in rule_map:
             raise ValueError(f"{key}: its builder emits two {ns} rules with id {old!r}")
         new = _style_member_id(key, old)
         rule_map[old] = rule["id"] = new
+        # A shared rule-gene id (the CSP roll's ``csp_roll``) is a gene namespace like a rule id:
+        # namespaced the same way, so two members' rolls never share one gene, and mapped so a
+        # member's seed (``exit:csp_roll:...``) translates. Several rules may share one marker.
+        marker = rule.get(GENE_RULE_ID_MARKER)
+        if marker is not None:
+            rule[GENE_RULE_ID_MARKER] = rule_map.setdefault(marker, _style_member_id(key, marker))
         if new != old and rule.get("name"):
             rule["name"] = f"{key.lower()}-{rule['name']}"
         for node in _style_tree_nodes(rule.get("conditions")):
