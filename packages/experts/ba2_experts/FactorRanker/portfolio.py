@@ -14,6 +14,7 @@ from typing import Dict, List, Optional
 from ba2_common.core.db import add_instance, get_instance, update_instance
 from ba2_common.core.models import ExpertInstance, TradingOrder, Transaction
 from ba2_common.core.TransactionHelper import TransactionHelper
+from ba2_common.core.trade_cycle import record_level_anchor
 from ba2_common.core.types import (
     OrderDirection, OrderOpenType, OrderStatus, OrderType, TransactionStatus,
 )
@@ -534,6 +535,22 @@ class FactorPortfolioManager:
                 f"FactorRanker[{self.expert_instance_id}]: no protective stop priced for "
                 f"{symbol} x{qty} — position will be UNPROTECTED at the broker"
             )
+        else:
+            # The stop was COMPUTED FROM ``entry_price``: stamp it as the stop's anchor BEFORE the
+            # order (and the stop) reaches the account, as TradeActions does for a ruleset stop.
+            # When this market buy fills, live (TradeManager) and the backtest
+            # (BacktestAccount._rebase_levels_at_entry_fill) re-base the stop with the SAME
+            # function, ``rebase_levels_at_fill``: new = fill * stop / anchor. Without the stamp
+            # this buy -- no limit price, no recommendation -- had no anchor: the backtest kept the
+            # pre-fill stop and refused the run (FillRebaseRefusal, every FactorRanker GA job),
+            # while live fell back to a quote re-fetched when the exit order was built.
+            #
+            # Scaling keeps the rule's dollar budget B to within B * slippage%: a new position of
+            # Q shares stopped at the re-based level loses B * fill/entry. Keeping the pre-fill
+            # stop instead would be off by the whole position's slippage, Q * (fill - entry).
+            # An ADD is not re-based by either runtime (its protection covers the whole position,
+            # not this fill); the stamp then just records where its re-priced stop came from.
+            record_level_anchor(transaction_id, stop=entry_price)
         return self.account.submit_order(order, sl_price=sl_price, is_closing_order=False)
 
     # Working legs that RESERVE shares at the broker. A resting protective order sits on the

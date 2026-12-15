@@ -118,3 +118,35 @@ def test_manual_override_flags_are_not_consulted_KNOWN_OPEN_QUESTION():
     _l, stop, _t, tsl, _d = char_drive(ref=100.0, fill=103.0, tp=110.0, sl=94.0,
                                        txn_flags={"tp_manual_override": True, "sl_manual_override": True})
     assert stop == A(96.82) and tsl == A(96.82)
+
+
+def test_factorranker_market_buy_stop_rebases_from_its_stamped_entry_price_live():
+    """LIVE half of the FactorRanker parity pinned by the backtest's
+    ``test_e2e_bypass_stop_is_rebased_to_the_fill_from_its_stamped_anchor``: a MARKET buy with no
+    recommendation and no limit price, a plain SELL_STOP protection (rule stop 80 off the decision
+    price 100), the stop anchor stamped by ``FactorPortfolioManager._submit_buy`` through
+    ``record_level_anchor``. The exit order's own reference is the quote AlpacaAccount re-fetched when
+    it built the leg (100.2 here, the only anchor live had before the stamp). Fill 100.5 ->
+    80 * 100.5 / 100 = 80.4, the backtest's number."""
+    from ba2_common.core.trade_cycle import record_level_anchor
+    from ba2_trade_platform.core.db import get_instance
+    from ba2_trade_platform.core.models import TradingOrder, Transaction
+
+    acct = create_account_definition(provider="MockAccount")
+    txn = create_transaction(symbol="FRX", quantity=50.0, side=OrderDirection.BUY, open_price=100.5,
+                             stop_loss=80.0)
+    assert record_level_anchor(txn.id, stop=100.0)
+    parent = create_trading_order(
+        account_id=acct.id, symbol="FRX", quantity=50.0, side=OrderDirection.BUY,
+        order_type=OrderType.MARKET, status=OrderStatus.FILLED, open_price=100.5,
+        transaction_id=txn.id)
+    dep = create_trading_order(
+        account_id=acct.id, symbol="FRX", quantity=50.0, side=OrderDirection.SELL,
+        order_type=OrderType.SELL_STOP, status=OrderStatus.WAITING_TRIGGER, stop_price=80.0,
+        transaction_id=txn.id, depends_on_order=parent.id,
+        depends_order_status_trigger=OrderStatus.FILLED,
+        data={"sl_percent_target": 20.0, "tpsl_reference_price": 100.2})
+    TradeManager()._check_all_waiting_trigger_orders()
+    leg, txn = get_instance(TradingOrder, dep.id), get_instance(Transaction, txn.id)
+    assert leg.stop_price == A(80.4) and txn.stop_loss == A(80.4)
+    assert txn.meta_data[ANCHOR_KEY]["stop"] == A(100.5)

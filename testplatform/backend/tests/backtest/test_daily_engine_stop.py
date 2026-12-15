@@ -25,6 +25,8 @@ from __future__ import annotations
 
 from datetime import date, datetime
 
+import pytest
+
 from ba2_common.core.interfaces.MarketExpertInterface import MarketExpertInterface
 from ba2_common.core.types import OrderRecommendation, Recommendation
 
@@ -121,7 +123,7 @@ class _StubBypassExpert(MarketExpertInterface):
         )
 
 
-def _build_run(bars, account_id, expert_id, settings=None):
+def _build_run(bars, account_id, expert_id, settings=None, slippage_bps=0.0):
     """Wire a backtest fixture for the stub BYPASS expert with a Tuesday entry cadence.
 
     Returns (engine, account, expert, db_ctx, price_source). Caller MUST close db_ctx.
@@ -140,7 +142,7 @@ def _build_run(bars, account_id, expert_id, settings=None):
     cfg = {
         "starting_cash": 100_000.0,
         "commission_per_trade": 0.0,
-        "slippage_bps": 0.0,
+        "slippage_bps": slippage_bps,
         "fill_model": "next_bar_open",
     }
 
@@ -253,3 +255,44 @@ def test_e2e_bypass_stop_keeps_name_within_cap():
 #   * the two E2E tests ABOVE still pin the observable behaviour (breach -> exit, within cap -> held);
 #   * ``packages/experts/tests/test_factorranker_portfolio.py`` pins the stop PRICE and the fact that
 #     _submit_buy attaches it, which is where the rule now lives.
+
+
+def test_e2e_bypass_stop_is_rebased_to_the_fill_from_its_stamped_anchor():
+    """The max-loss stop is priced from the DECISION price (``entry_price``) before the market buy
+    fills; at the fill it is re-based (``tpsl_fill_rebase.rebase_levels_at_fill``, the function live
+    TradeManager runs too) from the price it was computed from to the real fill.
+
+    FactorRanker's buy carries no recommendation and no limit price, so that price must be STAMPED
+    (``record_level_anchor``). Before 2026-12-15 it was not: every FactorRanker entry counted as
+    ``no_reference`` and the goal2027 rank-* GA jobs died on ``FillRebaseRefusal`` (57 of 57).
+
+    Decision close 100 -> 50 shares, stop 100 - 1000/50 = 80. With 50 bps slippage the buy fills at
+    100.5 on Wednesday's open, so the stop moves to 80 * 100.5 / 100 = 80.4.
+    """
+    from ba2_common.core.models import Transaction
+    from ba2_common.core.db import get_instance
+    from ba2_common.core.tpsl_fill_rebase import read_anchor
+    from ba2_common.core.types import OrderType
+
+    engine, account, expert, ctx, ps = _build_run(BARS_CRASH, account_id=63, expert_id=63,
+                                                  slippage_bps=50.0)
+    try:
+        engine.run()
+
+        rec = engine.refuse_if_rebase_unanchored()
+        assert rec["entries_with_stop"] == 1
+        assert rec["no_reference"] == 0, rec
+        assert rec["fallback_reference"] == 0, rec      # the anchor is the STAMP, not a fallback
+        assert rec["stop_rebased"] == 1, rec
+
+        stops = [o for o in account.get_orders()
+                 if o.symbol == "AAPL" and o.order_type == OrderType.SELL_STOP]
+        assert len(stops) == 1, stops
+        assert stops[0].stop_price == pytest.approx(80.4)
+        txn = get_instance(Transaction, stops[0].transaction_id)
+        assert txn.meta_data["fill_rebase"]["reference_price"] == pytest.approx(100.0)
+        assert txn.meta_data["fill_rebase"]["stop_loss_pre_fill"] == pytest.approx(80.0)
+        # measured from the fill now, as live stamps it
+        assert read_anchor(txn.meta_data, "stop") == pytest.approx(100.5)
+    finally:
+        ctx.__exit__(None, None, None)

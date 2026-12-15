@@ -251,3 +251,75 @@ def test_the_rebalance_skips_the_refused_add_records_it_and_does_not_raise(monke
     assert [o.symbol for o in orders] == ["BBB"]
     assert len(pm.last_refused_adds) == 1 and "AAA" in pm.last_refused_adds[0]
     assert any("refused 1 add" in w for w in warnings)
+
+
+# --- the stop's fill-time anchor (2026-12-15) ---------------------------------------------------
+# An entry's stop is re-based to the entry's real fill (``tpsl_fill_rebase.rebase_levels_at_fill``,
+# one function live and backtest) and needs the price it was COMPUTED FROM. FactorRanker's rebalance
+# buy is a MARKET order with no recommendation and no limit price, so without a stamp the backtest
+# found no anchor for any of its stops (``FillRebaseRefusal``: 57 of 57 on the goal2027 rank-* jobs)
+# while live fell back to a re-fetched quote. ``_submit_buy`` stamps ``entry_price`` -- the price
+# ``protective_stop_price`` was given -- on the transaction BEFORE the order (and its stop) is sent,
+# the same order TradeActions keeps.
+
+class _EventAccount(_BuyAccount):
+    def __init__(self, price, events):
+        super().__init__(price)
+        self.events = events
+
+    def submit_order(self, order, sl_price=None, is_closing_order=False, **kw):
+        self.events.append(("submit", order.transaction_id, sl_price))
+        return super().submit_order(order, sl_price=sl_price, is_closing_order=is_closing_order)
+
+
+def _record_anchor_into(events):
+    def _record(transaction_id, **levels):
+        events.append(("anchor", transaction_id, levels))
+        return True
+    return _record
+
+
+def test_a_new_position_stamps_its_stop_anchor_before_the_order_is_sent(monkeypatch):
+    from ba2_experts.FactorRanker import portfolio as pf_mod
+    events = []
+    monkeypatch.setattr(pf_mod, "add_instance", lambda trans: 7)
+    monkeypatch.setattr(pf_mod, "record_level_anchor", _record_anchor_into(events))
+    pm = _pm(_Expert(risk_pct=1.0, equity=100_000.0))
+    pm.account = _EventAccount(price=50.0, events=events)
+
+    pm._submit_buy("AAA", 100, [])
+
+    # 100 @ 50, $1,000 budget -> stop 40, computed from the 50 the account quoted
+    assert events == [("anchor", 7, {"stop": 50.0}), ("submit", 7, pytest.approx(40.0))]
+
+
+def test_an_add_stamps_the_stop_anchor_on_the_held_transaction(monkeypatch):
+    from ba2_experts.FactorRanker import portfolio as pf_mod
+    events = []
+    monkeypatch.setattr(pf_mod, "record_level_anchor", _record_anchor_into(events))
+    pm = _pm(_Expert(risk_pct=1.0, equity=100_000.0))
+    pm.account = _EventAccount(price=100.0, events=events)
+
+    pm._submit_buy("AAA", 10, [_HeldTrans(100, 100.0, id_=3)])
+
+    assert events == [("anchor", 3, {"stop": 100.0}),
+                      ("submit", 3, pytest.approx(100.0 - 1_000.0 / 110))]
+
+
+def test_no_anchor_is_stamped_for_a_refused_add_or_an_unprotected_buy(monkeypatch):
+    from ba2_experts.FactorRanker import portfolio as pf_mod
+    from ba2_experts.FactorRanker.portfolio import ProtectiveStopError
+    events = []
+    monkeypatch.setattr(pf_mod, "record_level_anchor", _record_anchor_into(events))
+    monkeypatch.setattr(pf_mod, "add_instance", lambda trans: 8)
+
+    refused = _pm(_Expert(risk_pct=1.0, equity=100_000.0))
+    refused.account = _EventAccount(price=50.0, events=events)
+    with pytest.raises(ProtectiveStopError):
+        refused._submit_buy("AAA", 10, [_HeldTrans(100, 100.0)])
+
+    no_stop = _pm(_Expert(risk_pct=0.0, equity=100_000.0))      # the rule is off: no stop at all
+    no_stop.account = _EventAccount(price=50.0, events=events)
+    no_stop._submit_buy("BBB", 10, [])
+
+    assert events == [("submit", 8, None)]
