@@ -897,15 +897,20 @@ python tools/download_av_option_chains.py --symbols-file tools/options_universe_
     # dry run 2026-12-16: 12,990 calls owed (866 symbols x 1,738 sessions; the store held every name to ~2026-11-06), ~3.1 h at 70/min
 # 3. FMP / FRED, one after the other
 python tools/refresh_fred_cache.py --series DGS3MO
-ba2-test prewarm --symbols @tools/options_universe_large_cap.txt --experts DeterministicScorer --end 2026-12-01 --estimates-source fmp
-ba2-test prewarm --symbols @tools/options_universe_top100.txt    --experts DeterministicScorer --end 2026-12-01 --estimates-source fmp
-ba2-test prewarm --symbols @tools/options_universe_nasdaq.txt    --experts DeterministicScorer --end 2026-12-01 --estimates-source fmp
+ba2-test prewarm --symbols @tools/options_universe_large_cap.txt --experts DeterministicScorer --end 2026-12-01 --estimates-source fmp --workers 2
+ba2-test prewarm --symbols @tools/options_universe_top100.txt    --experts DeterministicScorer --end 2026-12-01 --estimates-source fmp --workers 2
+ba2-test prewarm --symbols @tools/options_universe_nasdaq.txt    --experts DeterministicScorer --end 2026-12-01 --estimates-source fmp --workers 2
 python tools/warm_dividend_calendars.py --universe-file tools/options_universe_large_cap.txt      # then top100, nasdaq
 ba2-test prewarm --symbols @tools/screener_store_universe_dated.txt \
-    --experts FMPRating,FMPEarningsDrift,FMPInsiderClusterBuy,DeterministicScorer,FactorRanker --end 2026-12-01 --estimates-source fmp
+    --experts FMPRating,FMPEarningsDrift,FMPInsiderClusterBuy,DeterministicScorer,FactorRanker --end 2026-12-01 --estimates-source fmp --workers 2
 ba2-test fetch-cache --provider fmp --timeframes 1d --start 2026-01-01 --end 2026-12-01 \
-    --symbols @~/Documents/ba2/alpaca_store_asof20261201/symbols.txt --workers 5
+    --symbols @~/Documents/ba2/alpaca_store_asof20261201/symbols.txt --workers 2
 ```
+
+**FMP at 2 workers, not the default 5.** The live trade apps (prod 8081, 8082, dev 8080) use the SAME FMP key. At 5 workers the
+first DS prewarm drew FMP `Limit Reach` answers within a minute (2026-12-16 10:13 CET; retried, nothing lost), which a live
+analysis at the US open would also get. The chain was restarted at `--workers 2` after that first step (**operator record
+2026-12-16**); keep FMP bulk work at 2 workers whenever a live app trades on the key.
 
 The goal2027 prewarm states `--estimates-source fmp` on purpose: with `alphavantage` the parallel prewarm would also fetch the
 AV namespace unpaced, beside the backfill; the backfill of step 2 writes that namespace (and the split calendars) instead.
