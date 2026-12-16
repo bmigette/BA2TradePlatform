@@ -162,10 +162,12 @@ def test_download_runs_4_and_5_fetch_each_store_its_own_missing_successors(tmp_p
 def test_download_plan_lists_runs_4_and_5_only_with_a_non_empty_list(tmp_path):
     ph = load_ph()
     lines = ph.plan_alpaca_download(_dl_args(ph, tmp_path, "NEW\n", "NEW\n"))
+    assert lines[0] == "download: data cut 2026-10-12 (end 2026-10-13, asof 2026-10-12)"      # the default cut, the stores of record
+    lines = lines[1:]
     assert len(lines) == 7 and sum("SKIPPED" in x for x in lines) == 2     # the 2 CUSIP-predecessor runs: no list
     sub = tmp_path / "none"
     sub.mkdir()
-    lines = ph.plan_alpaca_download(_dl_args(ph, sub, None, "NEW\n"))
+    lines = ph.plan_alpaca_download(_dl_args(ph, sub, None, "NEW\n"))[1:]
     assert len(lines) == 7 and sum("would be SKIPPED" in x for x in lines) == 3
 
 

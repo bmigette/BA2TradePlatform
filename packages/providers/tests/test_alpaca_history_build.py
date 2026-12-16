@@ -438,6 +438,74 @@ def test_download_step_fails_on_a_nonzero_exit(tmp_path, monkeypatch):
         ph.step_alpaca_download(a, lambda m: None)
 
 
+def _later_cut(ph, tmp_path, monkeypatch):
+    """A recorded later cut over a fake BA2_HOME: stores of record ``daily``/``intra``, the cut's own ``daily2``/``intra2``."""
+    home = tmp_path / "home"
+    for d in ("daily", "intra"):
+        (home / d).mkdir(parents=True)
+    (home / "daily" / "symbols.txt").write_text("AAA\r\nBBB\r\n")
+    (home / "intra" / "symbols.txt").write_text("AAA\n")
+    (home / "daily" / ph.SPINCO_SYMBOLS_FILE).write_text("SPIN1\n")
+    (tmp_path / "tools").mkdir()
+    (tmp_path / "tools" / "dated.txt").write_text("# header\nBBB\nDEAD\n")
+    monkeypatch.setattr(ph, "_ba2_home", lambda: str(home))
+    monkeypatch.setattr(ph, "REPO", str(tmp_path))
+    cuts = dict(ph.DATA_CUTS)
+    cuts["T0"] = {"end": "2026-10-13", "asof": "2026-10-12", "store_daily": "daily", "store_5min": "intra", "seed": None,
+                  "verify_years": "2019-2025"}
+    cuts["T1"] = {"end": "2026-12-02", "asof": "2026-12-01", "store_daily": "daily2", "store_5min": "intra2",
+                  "seed": {"daily": {"symbols": (("cut", "T0", "daily", "symbols.txt"), ("repo", "tools/dated.txt")),
+                                     "copy": (("cut", "T0", "daily", ph.SPINCO_SYMBOLS_FILE),)},
+                           "5min": {"symbols": (("cut", "T0", "5min", "symbols.txt"), ("repo", "tools/dated.txt")), "copy": ()}},
+                  "verify_years": "2019-2026"}
+    monkeypatch.setattr(ph, "DATA_CUTS", cuts)
+    (tmp_path / "out" / "_meta").mkdir(parents=True)
+    return home, ph.build_parser().parse_args(["--source", "alpaca", "--data-cut", "T1", "--out", str(tmp_path / "out"),
+                                               "--db", str(tmp_path / "k.db")])
+
+
+def test_a_later_data_cut_seeds_new_stores_and_downloads_with_its_end_and_asof(tmp_path, monkeypatch):
+    ph = load_prepare_history()
+    home, a = _later_cut(ph, tmp_path, monkeypatch)
+    assert (a.store, a.store_5min, a.verify_years) == (str(home / "daily2"), str(home / "intra2"), "2019-2026")
+    plan = ph.plan_alpaca_download(a)
+    assert plan[0] == "download: data cut T1 (end 2026-12-02, asof 2026-12-01)" and "would be WRITTEN" in plan[1]
+    assert not (home / "daily2").exists()                                  # a dry run writes nothing
+    calls = []
+
+    class FakeDl:
+        @staticmethod
+        def main(argv):
+            calls.append((argv, Path(argv[argv.index("--symbols-file") + 1]).read_text().split()))
+            return 0
+    monkeypatch.setattr(ph, "_load_downloader", lambda: FakeDl)
+    res = ph.step_alpaca_download(a, lambda m: None)
+    assert (home / "daily2" / "symbols.txt").read_text().split() == ["AAA", "BBB", "DEAD"]       # union, order kept, comments skipped
+    assert (home / "intra2" / "symbols.txt").read_text().split() == ["AAA", "BBB", "DEAD"]
+    assert (home / "daily2" / ph.SPINCO_SYMBOLS_FILE).read_text().split() == ["SPIN1"]
+    seed = json.loads((home / "daily2" / "SEED.json").read_text())
+    assert seed["data_cut"] == "T1" and len(seed["sources"]) == 2 and all(len(s["sha256"]) == 64 for s in seed["sources"])
+    assert res["seeded"]["daily"]["state"] == "new" and len(calls) == 3
+    for argv, _syms in calls:
+        assert argv[argv.index("--end") + 1] == "2026-12-02"
+        assert "--asof" not in argv or argv[argv.index("--asof") + 1] == "2026-12-01"
+    assert calls[0][0][1] == str(home / "intra2") and calls[1][0][1] == str(home / "daily2")
+    assert ph.step_alpaca_download(a, lambda m: None)["seeded"]["daily"]["state"] == "same"       # a resume keeps the seed
+    (home / "daily2" / "symbols.txt").write_text("AAA\n")
+    with pytest.raises(RuntimeError, match="differs from the recorded seed"):
+        ph.step_alpaca_download(a, lambda m: None)
+
+
+def test_the_default_cut_is_the_stores_of_record():
+    ph = load_prepare_history()
+    a = ph.build_parser().parse_args(["--source", "alpaca"])
+    from ba2_providers.ohlcv.alpaca_history import build as bld, split_build as sb
+    assert (a.data_cut, a.store, a.store_5min, a.verify_years) == ("2026-10-12", sb.DEFAULT_STORE, bld.DEFAULT_INTRADAY_STORE, "2019-2025")
+    assert ph.DATA_CUTS["2026-10-12"]["end"] == ph.DOWNLOAD_END and ph.DATA_CUTS["2026-10-12"]["asof"] == ph.DOWNLOAD_ASOF
+    for name, cut in ph.DATA_CUTS.items():                                 # end = cut + 1 day, asof = the cut: a cut is its own stores
+        assert cut["asof"] == name and dt.date.fromisoformat(cut["end"]) == dt.date.fromisoformat(name) + dt.timedelta(days=1)
+
+
 def test_resume_over_complete_stores_makes_no_data_requests(tmp_path, monkeypatch):
     """The three recorded runs over empty-but-complete stores: the second pass asks the vendor for nothing."""
     import gzip as gz

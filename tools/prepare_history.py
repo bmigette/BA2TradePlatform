@@ -35,7 +35,17 @@ STEP alpaca / download
                   every symbol with bars in either store, so a downloaded successor is built (``_1d`` and ``_5min``) and gated like any other.
                 Common: ``--keys-db`` (default: ``--db``) ``--account-id 1 --rpm 150 --min-remaining 60``.  A rerun over complete
                 stores makes ~0 data requests; a run that exits non-zero fails the step.
+                DATA CUTS (``--data-cut``, code constant ``DATA_CUTS``; default 2026-10-12, the stores of record above): a later cut
+                replaces the end and the asof of every run above (end = cut + 1 day, asof = the cut) and writes a NEW pair of stores
+                (``~/Documents/ba2/alpaca_store_asof<cut>``, ``alpaca_store_daily2016_asof<cut>``), never an extension of an older one
+                (``store_asof`` means "the build runs to" for every reader).  Before the first run the step SEEDS each new store:
+                ``symbols.txt`` = the union of the cut's recorded symbol files, the spin-off list copied, ``SEED.json`` with the sha256
+                of every source; a store whose ``symbols.txt`` differs from the seed is refused.  Every later step of the same cut
+                takes ``--data-cut`` too (it selects the stores and the ``--verify-years`` default).
+                  2026-12-01: end 2026-12-02, asof 2026-12-01; symbols = the 2026-10-12 stores' symbols.txt + the dated universe
+                  ``tools/screener_store_universe_dated.txt`` (REPRODUCE 4.0.1).
     python tools/prepare_history.py --source alpaca --steps download
+    python tools/prepare_history.py --source alpaca --data-cut 2026-12-01 --steps download
 
 STEP alpaca / ipo-dates
   ipo-dates     Caches the FMP company-profile ``ipoDate`` of every symbol of the stores in ``<out>/_meta/ipo_dates.json`` (FMP
@@ -142,9 +152,38 @@ RENAME_MISSING_FILES = {"renames_daily": "rename_successors_missing_daily.txt", 
                         "cusip_5min": "cusip_predecessors_missing_5min.txt"}        # predecessor keys SYMBOL@asof absent from the daily / 5-minute store
 DOWNLOAD_END = "2026-10-13"                                # first day NOT fetched (the stores' asof is the day before)
 DOWNLOAD_ASOF = "2026-10-12"
+#: THE RECORDED DATA CUTS (runbook 4.0 "Data cuts"; ``--data-cut``, default the first cut so every older command means what it meant).
+#: A cut is the last NYSE session it covers.  ``end`` = the first day NOT fetched, ``asof`` = the Alpaca ticker mapping = the cut.
+#: EVERY CUT IS A NEW PAIR OF STORES, never an extension of an older one: the build manifest's ``store_asof`` is read as "the date the
+#: build runs to" (market-condition warmup, live corporate actions, option split basis), and a ticker renamed after an older asof would
+#: sit under its old name while the screener and FMP know the new one (the 2026 OGG / NSLR / SHOE / VIVO failures).
+#: ``store_daily`` / ``store_5min``: folder names under BA2_HOME (None = the --store / --store-5min defaults, the stores of record).
+#: ``seed``: written by the download step into a store that has no ``symbols.txt`` yet, then never rewritten (a later run REFUSES a
+#: store whose ``symbols.txt`` differs from the seed): ``symbols`` = the union of the listed files (order kept, de-duplicated,
+#: ``#`` comment lines skipped) -- ``("cut", <cut>, "daily"|"5min", <file in that cut's store>)`` or ``("repo", <repo-relative file>)``;
+#: ``copy`` = files copied from another cut's store (the daily store's spin-off list).  ``SEED.json`` records the sources and sha256s.
+#: ``verify_years``: the default of ``--verify-years``.
+DATA_CUTS: Dict[str, Dict[str, Any]] = {
+    "2026-10-12": {"end": DOWNLOAD_END, "asof": DOWNLOAD_ASOF, "store_daily": None, "store_5min": None, "seed": None,
+                   "verify_years": "2019-2025"},
+    # 2026-12-16 (owner): the 2026 test fold of goal2027 phase B and the next option grid, December to follow as the next cut.
+    # Symbols: the stores of record plus the DATED survivorship-free universe (4.0.1; its 2026-11-07 snapshot), i.e. ~1,500 delisted
+    # names more.  Listings after 2026-10-12 are NOT in any list (a known gap of this cut).
+    "2026-12-01": {"end": "2026-12-02", "asof": "2026-12-01",
+                   "store_daily": "alpaca_store_daily2016_asof20261201", "store_5min": "alpaca_store_asof20261201",
+                   "seed": {"daily": {"symbols": (("cut", "2026-10-12", "daily", "symbols.txt"),
+                                                  ("repo", "tools/screener_store_universe_dated.txt")),
+                                      "copy": (("cut", "2026-10-12", "daily", SPINCO_SYMBOLS_FILE),)},
+                            "5min": {"symbols": (("cut", "2026-10-12", "5min", "symbols.txt"),
+                                                 ("repo", "tools/screener_store_universe_dated.txt")),
+                                     "copy": ()}},
+                   "verify_years": "2019-2026"},
+}
+DEFAULT_DATA_CUT = "2026-10-12"
 #: THE RECORDED ``alpaca_history_download.py`` runs (runbook source of truth).  store: which store argument; symbols: file name in
 #: the store (None = the generated list named by ``list``: "spinco" = ``_spinco_symbols``, "renames_daily" / "renames_5min" = ``_rename_symbols``, which is
-#: conditional: no run while that list is empty); a None asof / phases is left to the downloader's default.
+#: conditional: no run while that list is empty); a None asof / phases is left to the downloader's default.  ``end`` / ``asof`` are those of
+#: the cut of record; ``download_argv`` replaces them with the selected cut's (``--data-cut``).
 ALPACA_DOWNLOADS = (
     {"label": "5-minute store", "store": "5min", "symbols": "symbols.txt", "start": "2019-01-01", "end": DOWNLOAD_END,
      "asof": None, "phases": None, "max_gap_days": 5},
@@ -167,20 +206,53 @@ FMP_TIMEFRAMES = "5min,1d"
 EXIT_OK, EXIT_FAILED, EXIT_CONFIG = 0, 1, 2
 
 
+def _ba2_home() -> str:
+    from ba2_common.config import BA2_HOME
+    return BA2_HOME
+
+
+def cut_store(cut: str, kind: str) -> str:
+    """The store folder of a recorded cut: ``kind`` "daily" or "5min" (the stores of record when the cut names none)."""
+    from ba2_providers.ohlcv.alpaca_history import build as bld, split_build as sb
+    name = DATA_CUTS[cut]["store_daily" if kind == "daily" else "store_5min"]
+    if name is None:
+        return sb.DEFAULT_STORE if kind == "daily" else bld.DEFAULT_INTRADAY_STORE
+    return os.path.join(_ba2_home(), name)
+
+
+def resolve_data_cut(a: argparse.Namespace) -> argparse.Namespace:
+    """Fill the defaults the selected cut decides (--store, --store-5min, --verify-years); explicit values win."""
+    cut = DATA_CUTS[a.data_cut]
+    a.store = a.store or cut_store(a.data_cut, "daily")
+    a.store_5min = a.store_5min or cut_store(a.data_cut, "5min")
+    a.verify_years = a.verify_years or cut["verify_years"]
+    return a
+
+
+class _CutParser(argparse.ArgumentParser):
+    """parse_args resolves the cut's defaults, for main() and for callers that parse and run a step directly."""
+
+    def parse_args(self, args=None, namespace=None):                       # noqa: D102 -- argparse's signature
+        return resolve_data_cut(super().parse_args(args, namespace))
+
+
 def build_parser() -> argparse.ArgumentParser:
     from ba2_providers.ohlcv.alpaca_history import build as bld, split_build as sb, split_table as st, verify as ver
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap = _CutParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--source", required=True, choices=sorted(SOURCE_STEPS), help="the vendor whose history to prepare")
     ap.add_argument("--steps", help="comma list of steps to run (default: every step of the source). Steps: "
                     + "; ".join(f"{k}: {', '.join(v)}" for k, v in SOURCE_STEPS.items()))
     ap.add_argument("--from-step", help="run this step and every later one of the source")
     ap.add_argument("--dry-run", action="store_true", help="check the inputs and the overrides, write nothing")
-    ap.add_argument("--store", default=sb.DEFAULT_STORE, help="raw Alpaca daily store (default: %(default)s)")
+    ap.add_argument("--data-cut", default=DEFAULT_DATA_CUT, choices=sorted(DATA_CUTS),
+                    help="the RECORDED data cut (DATA_CUTS): the download's end/asof, the stores (--store / --store-5min defaults) and the "
+                         "--verify-years default; every cut is a new pair of stores (default: %(default)s, the stores of record)")
+    ap.add_argument("--store", default=None, help=f"raw Alpaca daily store (default: the cut's, {sb.DEFAULT_STORE} for {DEFAULT_DATA_CUT})")
     ap.add_argument("--out", default=sb.DEFAULT_OUT, help="cache folder; outputs under <out>/_meta (default: %(default)s)")
     ap.add_argument("--fmp-daily-dir", default=sb.DEFAULT_FMP_DAILY, help="FMP adjusted daily files (default: %(default)s)")
     ap.add_argument("--db", default=sb.DEFAULT_DB, help="SQLite DB holding the AppSetting FMP_API_KEY (read-only)")
-    ap.add_argument("--store-5min", default=bld.DEFAULT_INTRADAY_STORE,
-                    help="raw Alpaca 5-minute store (download, build; default: %(default)s)")
+    ap.add_argument("--store-5min", default=None,
+                    help=f"raw Alpaca 5-minute store (download, build; default: the cut's, {bld.DEFAULT_INTRADAY_STORE} for {DEFAULT_DATA_CUT})")
     ap.add_argument("--workers", type=int, default=4, help="build / verify process pool size (default: %(default)s)")
     ap.add_argument("--keys-db", help="SQLite DB with the Alpaca market-data keys (download; default: --db)")
     ap.add_argument("--account-id", type=int, default=1, help="account whose market-data keys the download uses (default: %(default)s)")
@@ -190,7 +262,8 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--fmp-start", help="fmp download: first day (REQUIRED for that step)")
     ap.add_argument("--fmp-end", help="fmp download: last day (REQUIRED for that step)")
     ap.add_argument("--fmp-workers", type=int, default=5, help="fmp download: fetch-cache --workers (default: %(default)s)")
-    ap.add_argument("--verify-years", default="2019-2025", help="verify: year or range YYYY-YYYY (default: %(default)s)")
+    ap.add_argument("--verify-years", default=None, help="verify: year or range YYYY-YYYY (default: the cut's, "
+                    + ", ".join(f"{k}: {v['verify_years']}" for k, v in DATA_CUTS.items()) + ")")
     ap.add_argument("--panel-symbols", help="verify: JSON list of the screener panel's symbols (the population the thresholds judge)")
     ap.add_argument("--yahoo-sample-size", type=int, default=ver.YAHOO_SAMPLE, help="verify: random panel symbols for the Yahoo check")
     ap.add_argument("--yahoo-seed", type=int, default=ver.YAHOO_SEED, help="verify: seed of that sample")
@@ -303,11 +376,12 @@ def _download_symbols(a: argparse.Namespace, spec: Dict[str, Any]) -> List[str]:
 
 
 def download_argv(a: argparse.Namespace, spec: Dict[str, Any], symbols_file: str) -> List[str]:
-    """The argv of one recorded downloader run."""
+    """The argv of one recorded downloader run, with the end / asof of the selected cut (``--data-cut``)."""
     store = a.store_5min if spec["store"] == "5min" else a.store
-    argv = ["--store", store, "--symbols-file", symbols_file, "--start", spec["start"], "--end", spec["end"]]
+    cut = DATA_CUTS[a.data_cut]
+    argv = ["--store", store, "--symbols-file", symbols_file, "--start", spec["start"], "--end", cut["end"]]
     if spec["asof"]:
-        argv += ["--asof", spec["asof"]]
+        argv += ["--asof", cut["asof"]]
     if spec["phases"]:
         argv += ["--phases", spec["phases"]]
     argv += ["--max-gap-days", str(spec["max_gap_days"]), "--keys-db", a.keys_db or a.db, "--account-id", str(a.account_id),
@@ -315,8 +389,78 @@ def download_argv(a: argparse.Namespace, spec: Dict[str, Any], symbols_file: str
     return argv
 
 
+def _seed_source_path(src: Tuple[str, ...]) -> str:
+    if src[0] == "cut":
+        return os.path.join(cut_store(src[1], src[2]), src[3])
+    if src[0] == "repo":
+        return os.path.join(REPO, *src[1].split("/"))
+    raise ValueError(f"unknown seed source {src!r}")
+
+
+def _file_sha256(path: str) -> str:
+    import hashlib
+    with open(path, "rb") as f:
+        return hashlib.sha256(f.read()).hexdigest()
+
+
+def seed_plan(a: argparse.Namespace) -> Dict[str, Dict[str, Any]]:
+    """Per store kind of the selected cut: ``{store, symbols (the seed list), sources [(path, sha256)], copy [(src, dst)], state}`` with
+    state "new" (no symbols.txt yet: the download writes the seed), "same" (symbols.txt equals the seed) or "differs" (REFUSED).  {} for a
+    cut without a seed.  Raises FileNotFoundError on a missing source."""
+    seed = DATA_CUTS[a.data_cut]["seed"]
+    out: Dict[str, Dict[str, Any]] = {}
+    for kind, spec in (seed or {}).items():
+        store = a.store_5min if kind == "5min" else a.store
+        syms: List[str] = []
+        sources = []
+        for src in spec["symbols"]:
+            path = _seed_source_path(src)
+            if not os.path.isfile(path):
+                raise FileNotFoundError(f"seed source of the {kind} store not found: {path}")
+            syms += [x for x in _read_symbol_lines(path) if not x.startswith("#")]
+            sources.append((path, _file_sha256(path)))
+        syms = list(dict.fromkeys(x.upper() for x in syms))
+        copies = []
+        for src in spec["copy"]:
+            path = _seed_source_path(src)
+            if not os.path.isfile(path):
+                raise FileNotFoundError(f"seed copy source of the {kind} store not found: {path}")
+            copies.append((path, os.path.join(store, os.path.basename(path))))
+        target = os.path.join(store, "symbols.txt")
+        state = "new"
+        if os.path.isfile(target):
+            state = "same" if _read_symbol_lines(target) == syms else "differs"
+        out[kind] = {"store": store, "symbols": syms, "sources": sources, "copy": copies, "state": state}
+    return out
+
+
+def seed_stores(a: argparse.Namespace, log: Callable[[str], None]) -> Dict[str, Any]:
+    """Write the cut's seed into each NEW store (symbols.txt, copied lists, SEED.json); refuse a store whose symbols.txt differs."""
+    import shutil
+    done: Dict[str, Any] = {}
+    for kind, p in seed_plan(a).items():
+        if p["state"] == "differs":
+            raise RuntimeError(f"{p['store']}/symbols.txt differs from the recorded seed of cut {a.data_cut} ({kind} store): "
+                               "a cut's stores hold exactly its seed; use a new cut for another universe")
+        if p["state"] == "new":
+            os.makedirs(p["store"], exist_ok=True)
+            for src, dst in p["copy"]:
+                shutil.copyfile(src, dst)
+            with open(os.path.join(p["store"], "SEED.json"), "w", encoding="utf-8") as f:
+                json.dump({"data_cut": a.data_cut, "kind": kind, "symbols": len(p["symbols"]),
+                           "sources": [{"path": s, "sha256": h} for s, h in p["sources"]],
+                           "copied": [{"from": s, "sha256": _file_sha256(s)} for s, _d in p["copy"]],
+                           "written": datetime.now().isoformat(timespec="seconds")}, f, indent=1)
+            with open(os.path.join(p["store"], "symbols.txt"), "w", encoding="utf-8", newline="\n") as f:
+                f.write("\n".join(p["symbols"]) + "\n")                # last: its presence means the seed is complete
+            log(f"download: seeded the {kind} store {p['store']}: {len(p['symbols'])} symbols")
+        done[kind] = {"store": p["store"], "symbols": len(p["symbols"]), "state": p["state"]}
+    return done
+
+
 def step_alpaca_download(a: argparse.Namespace, log: Callable[[str], None]) -> Dict[str, Any]:
     dl = _load_downloader()
+    seeded = seed_stores(a, log)
     runs, skipped = [], []
     with tempfile.TemporaryDirectory() as tmp:
         for spec in ALPACA_DOWNLOADS:
@@ -338,14 +482,21 @@ def step_alpaca_download(a: argparse.Namespace, log: Callable[[str], None]) -> D
             runs.append({"label": spec["label"], "argv": argv, "exit_code": code})
             if code != 0:
                 raise RuntimeError(f"alpaca_history_download.py exited {code} for '{spec['label']}' (see its log above)")
-    return {"runs": runs, "skipped": skipped}
+    return {"data_cut": a.data_cut, "seeded": seeded, "runs": runs, "skipped": skipped}
 
 
 def plan_alpaca_download(a: argparse.Namespace) -> List[str]:
-    lines = []
+    lines = [f"download: data cut {a.data_cut} (end {DATA_CUTS[a.data_cut]['end']}, asof {DATA_CUTS[a.data_cut]['asof']})"]
+    seeds = seed_plan(a)
+    for kind, p in seeds.items():
+        if p["state"] == "differs":
+            raise ValueError(f"{p['store']}/symbols.txt differs from the recorded seed of cut {a.data_cut} ({kind} store)")
+        lines.append(f"download: {kind} store {p['store']}: seed {len(p['symbols'])} symbols "
+                     f"({'would be WRITTEN' if p['state'] == 'new' else 'already in place'}) from "
+                     + ", ".join(s for s, _h in p["sources"]))
     for spec in ALPACA_DOWNLOADS:
         store = a.store_5min if spec["store"] == "5min" else a.store
-        if not os.path.isdir(store):
+        if not os.path.isdir(store) and not any(p["store"] == store for p in seeds.values()):
             raise FileNotFoundError(f"store not found: {store}")
         if spec["symbols"]:
             sym = spec["symbols"]
@@ -357,7 +508,8 @@ def plan_alpaca_download(a: argparse.Namespace) -> List[str]:
                 lines.append(f"download: {spec['label']}: would be SKIPPED ({RENAME_MISSING_FILES[spec['list']]} absent or lists no symbol)")
                 continue
         lines.append("download: alpaca_history_download.py " + " ".join(download_argv(a, spec, os.path.join(store, sym))))
-    _spinco_symbols(a)                                           # raises if the spin-off list is missing
+    if not seeds.get("daily", {}).get("copy"):
+        _spinco_symbols(a)                                       # raises if the spin-off list is missing (a seeded store copies it)
     return lines
 
 
