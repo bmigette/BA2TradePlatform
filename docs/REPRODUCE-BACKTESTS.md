@@ -19,6 +19,9 @@ Commands of §4.1, §4.2 and §5.3 now state `--estimates-source` (required sinc
 small-account chain moved to the Alpha Vantage option store (§4.6, §5.8, §6.3).
 2026-11-13: the `cheap10k` style (the wheel at $10k on large caps priced $10..$50), its `jobCheap` seed policy, the
 `cheap50` screen preset and job 7 of the small-account chain (§5.7, §5.8, §6.3).
+2026-12-16: §4.0.2 (recorded data cuts, `prepare_history.py --data-cut`: every cut is a new pair of Alpaca stores) and
+§4.8 (the 2026-12-01 refresh for goal2027 phase B and the next option grid: per-source needs, the commands started, the
+steps after them); §4.7 states the 7-day refetch age of the estimates cache.
 
 ---
 
@@ -351,6 +354,7 @@ Runs of record:
 | 2026-10-13..16 | download (`alpaca_store`) | 7,048 symbols, 0 failed, 232 refused chunks, 7.6 GB |
 | 2026-10-20 | download (`alpaca_store_daily2016`) | 11,621 symbols: 7,984 written, 3,767 empty (funds/OTC without Alpaca bars), 0 failed, 12,075 requests, 425 MB, 1 h 31 min |
 | 2026-10-20 | split-table (raw jump only) | 7,854 symbols, 1,620 events accepted, 2,311 review rows; superseded by the FMP-step run |
+| 2026-12-16 (started) | download, cut `2026-12-01` (4.0.2), pass 1 | new stores `alpaca_store_asof20261201` (8,626 symbols) and `alpaca_store_daily2016_asof20261201` (13,101), seeded from the 2026-10-12 stores + the dated universe; log `~/Documents/ba2/logs/data-refresh-2026-12-01/alpaca_download.*.log` (**operator record 2026-12-16**) |
 
 #### 4.0.1 The DATED, survivorship-free stock universe (owner decision 2026-11-07)
 
@@ -403,6 +407,63 @@ session after the last bar (`delisting_liquidation`, a synthetic FILLED order, l
 fills after the last bar and blocks re-entry; the screener panel masks the symbol from the morning after its last session (before
 BUILD_REV 4 an unreviewed delisting lingered up to 35 days as a candidate the engine then refused). **Exit price of a delisting (2026-11-07):** a worthless removal, a bankruptcy ticker (RAD -> RADCQ) or an extras-file name tagged `worthless` (SIVB, FRC, ...) liquidates at **0** (`delisting_worthless`); a cash merger at the corporate action's per-share cash (`delisting_cash_merger`); stock-for-stock mergers and unknown reasons at the last close (`delisting_liquidation`, WARNING logged, counted in `BacktestAccount.delisting_exit_counts`). The table is `<cache>/AlpacaHistoryOHLCVProvider/_meta/delisting_terminals.json`, installed after the cache rebuild with `build_screener_universe.py --out ... --install-terminals <cache>/_meta/suspensions.json` (stamped with the suspensions build; a terminal recorded for another last session is ignored). Without the file every delisting closes at the last close, as before. It is NOT covered by the gate certificate: every worker's cache must carry the same file (`cache push` after installing), or master and worker price delistings differently. A delisting within the last 5 sessions before the store's end is not yet a
 `delisted` event (build slack).
+
+#### 4.0.2 Data cuts: the history to a later date (`--data-cut`, from 2026-12-16)
+
+A **data cut** is a recorded name for "the raw Alpaca stores through session X". It is a code constant,
+`DATA_CUTS` in `tools/prepare_history.py`, and every step takes it as `--data-cut` (default `2026-10-12`, the
+stores of record above, so every older command still means what it meant).
+
+| Cut | `--end` (first day not fetched) | `asof` | Stores (under `~/Documents/ba2`) | Symbols (seed) | `--verify-years` default |
+|---|---|---|---|---|---|
+| `2026-10-12` | 2026-10-13 | 2026-10-12 | `alpaca_store` (5-minute), `alpaca_store_daily2016` (daily) | each store's `symbols.txt` (7,048 / 11,621) | 2019-2025 |
+| `2026-12-01` | 2026-12-02 | 2026-12-01 | `alpaca_store_asof20261201`, `alpaca_store_daily2016_asof20261201` | the 2026-10-12 store's `symbols.txt` + `tools/screener_store_universe_dated.txt` (4.0.1): 8,626 (5-minute) / 13,101 (daily) | 2019-2026 |
+
+**Every cut is a NEW pair of stores, never an extension of an older one.** The build manifest's `store_asof` is read
+everywhere as "the date the build runs to": the market-condition warmup (a series ending before it), the live corporate
+actions (sessions since the build), the option split basis, and the build's own `delisted` events (a last bar more than 5
+sessions before the asof). Extending a store with its old asof would therefore mis-date all of them, and a ticker renamed
+after the old asof would keep its history under the OLD name while the screener and FMP know the new one (the class of the
+2026 OGG / NSLR / SHOE / VIVO failures, 5.6). The cost: a cut re-downloads the whole history (about 3.5 days for the
+5-minute store at the recorded `--rpm 150`).
+
+The download step **seeds** a new store before its first run: `symbols.txt` = the union of the cut's recorded files (order
+kept, de-duplicated, `#` lines skipped), the daily store's spin-off list (`symbols_spinco_20261020.txt`) copied from the
+older store, and `SEED.json` with the path and sha256 of every source. A rerun with the store already seeded checks that
+`symbols.txt` still equals the seed and REFUSES otherwise (a cut holds exactly its seed; another universe is another cut).
+Runs 3-7 of the table above then work as before; their lists (`spinco_symbols_missing.txt`, `rename_successors_missing_*`,
+`cusip_predecessors_missing_*`) live in `<cache>/AlpacaHistoryOHLCVProvider/_meta` and are rewritten by each `split-table`,
+so the FIRST download of a cut also fetches the previous cut's leftovers (harmless: they are current tickers or predecessor
+keys) and the cut's own lists are fetched by the second download after its first `split-table`.
+
+The whole sequence for a cut (each command resumable; `--data-cut` on every step selects the stores and the verify years;
+`split-table` needs no `--fmp-to`: its default, the store's asof + 1 day, is the cut's end):
+
+```bash
+P="python tools/prepare_history.py --source alpaca --data-cut 2026-12-01 --report-dir <dir>"
+$P --steps download                         # pass 1: seeds the stores, runs 1-3 (+ old leftovers in 4-7)
+$P --steps split-table                      # writes the cut's rename / CUSIP / spin-off lists (and replaces the cache's split table!)
+$P --steps download                         # pass 2: the cut's own successors / predecessors / spin-offs
+$P --steps split-table                      # final table; review split_review.csv, decide pending rows in split_overrides.json
+$P --steps ipo-dates,build --workers 6      # build REWRITES <cache>/AlpacaHistoryOHLCVProvider in place
+$P --steps verify --workers 6 --panel-symbols ~/Documents/ba2/common/cache/screener/daily_panel/03d21a4a2f176c69/symbols.json
+```
+
+**What `split-table` and `build` replace.** Both write into the ONE Alpaca cache folder of the host
+(`<cache>/AlpacaHistoryOHLCVProvider`): from the first `split-table` of a cut until its `build` and `verify` finish, the cache's split
+table no longer matches its build manifest and gate certificate, so jobs and live readers on that host refuse the cache
+(split basis, market-condition `plan`). Run them only when no local job reads the cache, and never on a grid host while a job
+there runs (copy the finished cache over at a job boundary, 5.4). After `verify`: the allow-stale list and the dated-universe
+check of 4.0.1 (steps 3-5), the metric store and panel (4.1 row 3) and the manifests (4.3), all with the cut's end.
+
+Known gaps of the `2026-12-01` cut: a listing after 2026-10-12 is in no seed file (the dated universe is the 2026-11-07
+snapshot of today's listing plus delistings), so IPOs of 2026-10-13..12-01 are absent; the next cut can add a newer
+`build_screener_universe.py --end <cut> --write` snapshot as a seed file. `verify` knows NYSE sessions through 2026-12-31
+only (`verify._sessions`): a cut in 2027 needs that range extended first.
+
+**The next cut (December, owner 2026-12-16).** Add one `DATA_CUTS` entry (end = cut + 1 day, asof = the cut, two new store
+names, the seed, `verify_years`), commit it, and run the same sequence with `--data-cut <new cut>`; the other sources (4.6,
+4.7, 4.8) take the new date as their `--end`.
 
 ### 4.1 Equity (goal2020 and single equity backtests)
 
@@ -605,6 +666,9 @@ python tools/download_av_option_chains.py --symbols-file tools/options_universe_
 # --dry-run prints the calls still owed; --limit N is a smoke run; --root/--budget-file relocate the store/limiter
 ```
 
+A refresh to a data cut is the same command over every option universe with `--end <cut>`: the ledger is per (symbol,
+session), so it fetches only the sessions after the last run (the 2026-12-01 command is in 4.8).
+
 Rate budget: `--calls-per-minute` is this process's own cap; `--key-limit` (75) is the ceiling over every process sharing
 `--budget-file` (default `<cache>/_av_rate_budget.json`), so several downloaders coexist. `backfill_av_estimates.py` does
 NOT use the file (it sleeps ~45 calls/min on its own): while it runs pass `--calls-per-minute 25`, then restart with 70
@@ -772,6 +836,109 @@ you name.
 **Not comparable across it** (also in 6.3): results of experts that read estimates (FactorRanker SUE; the DS, EarningsDrift,
 InsiderClusterBuy and Senate price-target model) from before 2026-11-07; and any two runs on different sources, which is why the
 name carries the source.
+
+**Refetch age.** The backfill writes through the prewarm disk cache, which re-fetches a payload older than 7 days
+(`_FMP_HISTORY_DISK_MAX_AGE_DAYS`, `fmp_common.py`; age is ignored only by a hermetic backtest). "Resumable" therefore holds
+within 7 days: a rerun a week later asks AV again for every symbol (2 calls each), which is how a refresh brings the cache to
+a later date. The payload records `fetched_on`; a backtest reads it point in time (`as_of`), so a later fetch adds quarters
+and never moves an older decision.
+
+### 4.8 The 2026-12-01 data refresh (goal2027 phase B and the next option grid; started 2026-12-16)
+
+Owner 2026-12-16: download everything the next runs need through **2026-12-01 inclusive** (a Tuesday, a full session: the
+last completed session the data holds), December to follow as the next cut about two weeks later. Consumers:
+
+- **goal2027 phase B** (5.6): wf3's 2026 test, the verdict, the refit (2020-2026), full chains for the cells phase A did not
+  reach; `ESTIMATES_SOURCE=alphavantage`; the dated universe (4.0.1) per the January rule.
+- **The next option grid** (stage-1 walk-forward `tools/stage1_wf_run.sh`, stage-2 / small-account style cells
+  `tools/option_style_job.sh` with `OPTION_HISTORY_SOURCE=alphavantage`): DeterministicScorer only, the AV option store, iv-v1
+  gates, Alpaca history, the 2026 fold included (owner 2026-12-09: no 2026 holdout). It reads NO ThetaData (`--options-store
+  alphavantage` everywhere; `option_universe_preflight.py` reads only the ThetaData tree and is not its check), so no ThetaData
+  top-up is part of this refresh.
+
+What each needs, per source (the date the data runs to is 2026-12-01 wherever a tool takes an end; the caches marked
+"fetch-time" hold what the vendor serves on the fetch day, and backtests read them point in time / clamp by knowability):
+
+| Source | Data | goal2027 B | option grid | Universe | Tool (section) |
+|---|---|---|---|---|---|
+| Alpaca | raw daily + 5-minute bars, corporate actions -> the Alpaca-built cache | yes | yes (daily) | the cut's seed: 8,626 / 13,101 | `prepare_history.py --data-cut 2026-12-01` (4.0.2) |
+| Alpha Vantage | `HISTORICAL_OPTIONS` EOD chains, 2020-01-01..2026-12-01 | no | yes | 866: `options_universe_large_cap` + `top100` + `nasdaq` + `nasdaq_av_extra` | `download_av_option_chains.py` (4.6) |
+| Alpha Vantage | EPS consensus (fetch-time) + FMP split calendars | yes | no (`--estimates-source fmp`) | 6,416: dated universe + Senate 2020-2025 | `backfill_av_estimates.py` (4.7) |
+| FMP | DS fundamentals / price targets / earnings (fetch-time) | DS cells | yes | option universes; dated universe | `ba2-test prewarm --experts ...` (4.1, 4.2) |
+| FMP | FMPRating, EarningsDrift, InsiderClusterBuy, FactorRanker histories (fetch-time) | yes | no | dated universe (6,332) | `ba2-test prewarm` (4.1) |
+| FMP | dividend calendars (option basis guard) | no | yes | option universes | `warm_dividend_calendars.py` (4.4) |
+| FMP | 1d OHLCV 2026 (the split-table / build / verify witness) | yes | yes | the 5-minute seed (8,626) | `ba2-test fetch-cache --provider fmp` |
+| FMP | share history, split calendars, market cap / float -> metric store + daily panel | yes | yes (gate store, wheel panel) | dated universe | `build-screener-metrics --daily-panel` (4.1 row 3), after the Alpaca build |
+| FMP | Senate / House trades, trader roster | Senate cells | no | Senate universe | `ba2-test prewarm --experts FMPSenateTraderWeight --start ...` (4.1) |
+| FRED | DGS3MO (option risk-free rate), DS macro series (fetch-time) | DS | yes | - | `refresh_fred_cache.py`, `prewarm` (DS) |
+
+**Rates.** Alpaca: the recorded `--rpm 150 --min-remaining 60` (one key, account 1 of the trade DB). Alpha Vantage: one premium
+key, 75 calls/minute; `backfill_av_estimates.py` paces itself at up to 70/minute and does not use the shared budget file, so it
+runs FIRST and the option downloader after it at `--calls-per-minute 70` (sequential, never together). FMP: the platform's rate
+gate, one FMP process at a time. Keys: the test DB `~/Documents/ba2/test/dl_forecasting.db` holds the working premium AV key
+(smoke 2026-12-16: one `HISTORICAL_OPTIONS` call, AAPL 2026-12-01, 3,532 rows; the trade DB holds another AV key), the FMP and
+FRED keys; the Alpaca market-data keys come from `--keys-db` (default the trade DB, read-only). No key is printed.
+
+**Started 2026-12-16 ~10:12 CET** (operator record 2026-12-16), from the worktree of branch `data/refresh-2026-12-01` with the
+test venv (`PYTHONPATH` = the worktree's `packages/*`, `testplatform/backend`, `testplatform`; `DB_FILE` / `DATABASE_URL` = the
+test DB), logs under `~/Documents/ba2/logs/data-refresh-2026-12-01/`:
+
+```bash
+# 1. Alpaca (detached; ~3.5 days for the 5-minute store, then ~2 h for the daily store)
+python tools/prepare_history.py --source alpaca --data-cut 2026-12-01 --steps download --report-dir <logs>/reports
+# 2. Alpha Vantage, in this order (one key)
+python tools/backfill_av_estimates.py --symbols-file tools/screener_store_universe_dated.txt \
+    --symbols-file docs/strategy_research/atr_grid/senate_universe_2020_2025.txt \
+    --db ~/Documents/ba2/test/dl_forecasting.db --report <logs>/reports/av_estimates_report.json        # ~3-4 h
+python tools/download_av_option_chains.py --symbols-file tools/options_universe_large_cap.txt \
+    --symbols-file tools/options_universe_top100.txt --symbols-file tools/options_universe_nasdaq.txt \
+    --symbols-file tools/options_universe_nasdaq_av_extra.txt --start 2020-01-01 --end 2026-12-01 \
+    --db ~/Documents/ba2/test/dl_forecasting.db --calls-per-minute 70 --report <logs>/reports/av_options_report.json
+    # dry run 2026-12-16: 12,990 calls owed (866 symbols x 1,738 sessions; the store held every name to ~2026-11-06), ~3.1 h at 70/min
+# 3. FMP / FRED, one after the other
+python tools/refresh_fred_cache.py --series DGS3MO
+ba2-test prewarm --symbols @tools/options_universe_large_cap.txt --experts DeterministicScorer --end 2026-12-01 --estimates-source fmp
+ba2-test prewarm --symbols @tools/options_universe_top100.txt    --experts DeterministicScorer --end 2026-12-01 --estimates-source fmp
+ba2-test prewarm --symbols @tools/options_universe_nasdaq.txt    --experts DeterministicScorer --end 2026-12-01 --estimates-source fmp
+python tools/warm_dividend_calendars.py --universe-file tools/options_universe_large_cap.txt      # then top100, nasdaq
+ba2-test prewarm --symbols @tools/screener_store_universe_dated.txt \
+    --experts FMPRating,FMPEarningsDrift,FMPInsiderClusterBuy,DeterministicScorer,FactorRanker --end 2026-12-01 --estimates-source fmp
+ba2-test fetch-cache --provider fmp --timeframes 1d --start 2026-01-01 --end 2026-12-01 \
+    --symbols @~/Documents/ba2/alpaca_store_asof20261201/symbols.txt --workers 5
+```
+
+The goal2027 prewarm states `--estimates-source fmp` on purpose: with `alphavantage` the parallel prewarm would also fetch the
+AV namespace unpaced, beside the backfill; the backfill of step 2 writes that namespace (and the split calendars) instead.
+
+**After the downloads (in order; each with the cut's end):**
+
+1. Alpaca: the rest of the 4.0.2 sequence (`split-table`, download pass 2, `split-table`, `ipo-dates,build`, `verify`), when no
+   local job reads `<cache>/AlpacaHistoryOHLCVProvider`. Then 4.0.1 steps 3-5: regenerate the allow-stale list from the new
+   `suspensions.json` (delisted events whose last bar is > 10 days before 2026-12-01; **no committed tool does this yet**, the
+   rule is in 4.0.1 / 4.1 row 3), `build_screener_universe.py --out tools/screener_store_universe_dated.txt --check-cache
+   <cache>/AlpacaHistoryOHLCVProvider/_meta/suspensions.json`, and `--install-terminals` with the same file.
+2. Metric store + daily panel on the new cache, a NEW store directory (never rebuild one a job names):
+   `ba2-test build-screener-metrics --store ~/Documents/ba2/common/cache/screener/metric_store_alpaca_20261201
+   --ohlcv-history-source alpaca --start 2020-01-01 --end 2026-12-01 --market-cap-min 0 --cadence-days 7 --drop-days 5
+   --max-lookback 30 --symbols-file tools/screener_store_universe_dated.txt --allow-stale-symbols @<new allow-stale file>
+   --daily-panel` (FMP: share history, split calendars, market cap / float for the new names).
+3. Market-condition manifests on the new cache, window `--start 2020-01-02 --end 2026-12-01`, per universe:
+   `prepare_history.py --source alpaca --data-cut 2026-12-01 --steps market-conditions --universe-file <file> --start 2020-01-02
+   --end 2026-12-01` for `tools/options_universe_top100.txt`, `options_universe_stage2.txt`, `options_universe_nasdaq.txt` and the
+   goal2027 band union (the new panel's selectable set plus the Senate universe: **the phase-A list of 4,796 names exists only on
+   remote227**, 5.6, so it must be regenerated from the new panel and committed); then iv-v1 per option universe on the AV store
+   with `--end 2026-12-01` (the `warm_market_conditions.py plan --profile iv-v1 --option-source alphavantage ...` commands in
+   `tools/grid_option_small_accounts.sh`, "IV GATES"), and the chain-quality accept lists re-judged over 2020-2026.
+4. Completeness guards: `download_av_option_chains.py ... --start 2020-01-02 --end 2026-12-01 --require-complete` per option
+   universe (exit 0); `refresh_fred_cache.py --check-rate-window 2020-01-01 2026-12-01`.
+5. Senate (goal2027 Senate cells): the Senate universe for 2026 (`tools/build_senate_universe.py`; the committed file is
+   2020-2025) and `ba2-test prewarm --symbols @<senate universe> --experts FMPSenateTraderWeight --start 2020-01-01 --end
+   2026-12-01 --estimates-source alphavantage` (hours of skill-score computation). Owner decision pending: not started.
+6. Pin the new digests / store / panel names in the phase-B and option-grid environments (`MC_OHLCV`, `MC_TA`, `IV_MANIFEST`,
+   `STORE`, `SCREENER_STORE`, `SCREENER_PANEL`).
+7. The grid host (remote227): only at the goal2027 boundary, after phase A's reruns COMPLETE there (owner rule: a train job
+   finishes before new data replaces its data on its host): `ba2-test sync-cache` / `cache push` (5.4), `prepare-host` per
+   digest and `build_shared_arrays.py --options-store alphavantage` (twice) per option universe on that host.
 
 ---
 
