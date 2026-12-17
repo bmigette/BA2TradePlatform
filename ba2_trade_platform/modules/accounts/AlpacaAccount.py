@@ -36,7 +36,8 @@ import pytz
 from ...core.interfaces.OptionsAccountInterface import OptionsAccountInterface
 from ...core.db import get_db, get_instance, update_instance, add_instance, InstanceNotFound
 from ba2_common.core.assignment_hold import assigned_stock_entry_data, decide_live_assigned_stock
-from ba2_common.core.assignment_liquidation import pending_meta, sweep_pending_liquidations
+from ba2_common.core.assignment_liquidation import (
+    LIQUIDATION_META_KEY, PENDING_META, pending_meta, sweep_pending_liquidations)
 from ba2_common.core.entry_tag import order_entry_tag
 from sqlmodel import Session, select, or_
 from .alpaca_cover_protection import (
@@ -90,6 +91,29 @@ _PENDING_CANCEL_WARN_AGE_HOURS = 1.0
 # deferred to the next refresh with a WARNING naming the count: a pathological state must
 # degrade into "slower to heal", never into hundreds of calls per cycle.
 _PENDING_CANCEL_LOOKUP_BUDGET = 20
+
+# --- Stock delivered by an option EXERCISE / ASSIGNMENT (BT/live parity) -------------------------
+# ``Transaction.meta_data["origin"]`` of the equity lots the option-activity reconciler books.
+# NOT ``csp_assignment``: that origin marks wheel stock (``has_assigned_shares``, the called-away
+# preference), and neither of these lots is wheel stock.
+#: Shares an Alpaca auto-exercise (OPEXC) delivered: +100/contract for a long CALL, -100/contract
+#: (a SHORT lot) for a long PUT. The backtest never exercises a long (it cash-settles an ITM long
+#: at intrinsic), so this stock is ALWAYS liquidated -- no hold policy applies.
+TXN_ORIGIN_OPTION_EXERCISE = "option_exercise"
+#: SHORT stock an assigned short CALL delivered when no held long absorbed it (a naked call, or
+#: the residual of a butterfly/ratio). Held or liquidated by the SAME policy as a CSP's stock.
+TXN_ORIGIN_CALL_ASSIGNMENT = "call_assignment"
+#: ``meta_data[LIQUIDATION_META_KEY]`` value of a to-be-liquidated lot whose option structure
+#: still has a leg of the SAME expiry unsettled in the ledger. Its sibling's activity may yet net
+#: the shares away (a fully-ITM vertical's other half arriving on a later refresh), so the lot is
+#: released to the sweep (-> ``PENDING_META``) only once those legs settle, or after
+#: ``_AWAITING_LEGS_MAX_DAYS`` (ERROR) so a sibling the ledger never settles cannot strand it.
+LIQUIDATION_AWAITING_LEGS = "awaiting_legs"
+_AWAITING_LEGS_MAX_DAYS = 3
+_AWAITING_EXPIRY_KEY = "liquidation_awaits_expiry"
+#: ``meta_data`` key naming the option transaction (structure) whose settlement delivered the lot;
+#: deliveries from one structure net against each other first (``_open_equity_lots``).
+_SOURCE_OPTION_TXN_KEY = "source_option_transaction_id"
 
 
 def _to_market_utc(value: Optional[datetime]) -> Optional[datetime]:
@@ -7597,8 +7621,10 @@ class AlpacaAccount(CoverProtectionMixin, AccountInterface, OptionsAccountInterf
           equity long for the underlying (close_reason="called_away",
           close_price=strike), preferring an assignment-origin lot (see
           ``_find_open_equity_long``); close the short-call option Transaction
-          (close_reason="assigned"). If no equity long is found, record result
-          "called_away_no_long" (still closes the option leg).
+          (close_reason="assigned"). Shares the held long(s) cannot absorb (no long: a
+          NAKED call; too few: a butterfly's second short) are booked as a SHORT equity lot
+          (origin "call_assignment") held or liquidated by the SAME policy as a CSP's stock;
+          result prefix "called_away_no_long" when there was no long at all.
         - OPEXP (expiry): close the option Transaction (close_reason="expired_otm",
           close_price=0.0).
 
@@ -7606,11 +7632,27 @@ class AlpacaAccount(CoverProtectionMixin, AccountInterface, OptionsAccountInterf
         vocabulary the backtest's expiry settlement writes (BT/live option parity, plan Part
         C3) -- and each settled leg's synthetic closing order carries it as the ``trigger`` of
         its ``exit_record`` (``_record_option_settlement_order``).
-        - OPEXC (exercise): close the option Transaction (close_reason=
-          "exercised"). Equity-leg reconciliation is best-effort/logged for now.
+        - OPEXC (exercise of a LONG): settle the option leg (close_reason="exercised") AND
+          book the shares it delivered (origin "option_exercise", at the strike): a long
+          CALL delivers +100/contract, a long PUT delivers 100/contract AWAY -- taken off the
+          expert's held long when there is one (like a called-away), else booked as a SHORT
+          lot. Exercise stock is ALWAYS flagged for liquidation: the backtest never
+          exercises a long (it cash-settles an ITM long at intrinsic), so there is no hold
+          policy to honour.
         - Anything else (e.g. OPCSH) or any malformed/unmappable activity:
           recorded with result "unhandled: ..." and skipped (never crashes the
           batch).
+
+        NETTING. One structure's deliveries cancel out: a fully-ITM vertical's exercise
+        (+100) and assignment (-100) must leave NO stock and trade nothing. The batch is
+        therefore processed in a fixed order (``_order_option_activities``: expiries, then
+        deliveries that ADD shares, then deliveries that REMOVE them), a removal takes
+        shares off the SAME structure's lot first (``_open_equity_lots``), and an exercise
+        covers a short lot of its own structure that an earlier batch booked. A lot that is
+        to be liquidated while its structure still has a leg of the same expiry unsettled
+        waits for it (``LIQUIDATION_AWAITING_LEGS``), so a structure reported across two
+        refreshes nets the same way. The liquidation itself runs AFTER the whole batch, in
+        ``process_pending_assignment_liquidations`` (TradeManager calls it after this).
 
         Returns a list of per-activity result dicts.
         """
@@ -7619,7 +7661,7 @@ class AlpacaAccount(CoverProtectionMixin, AccountInterface, OptionsAccountInterf
 
         results: List[dict] = []
 
-        for activity in activities:
+        for activity in self._order_option_activities(activities):
             activity_id = activity.get("id")
             activity_type = activity.get("activity_type")
             symbol = activity.get("symbol")
@@ -7812,7 +7854,10 @@ class AlpacaAccount(CoverProtectionMixin, AccountInterface, OptionsAccountInterf
                     opt_txn, expert_id, underlying, symbol, share_qty)
                 now = datetime.now(timezone.utc)
                 txn_meta = {"origin": TXN_ORIGIN_CSP_ASSIGNMENT,
-                            "activity_id": activity_id, "contract": symbol}
+                            "activity_id": activity_id, "contract": symbol,
+                            # Lets a long put of the SAME structure (a put spread) exercised
+                            # later in the batch take its shares off THIS lot first.
+                            _SOURCE_OPTION_TXN_KEY: getattr(opt_txn, "id", None)}
                 equity_txn = Transaction(
                     symbol=underlying,
                     quantity=share_qty,
@@ -7822,7 +7867,11 @@ class AlpacaAccount(CoverProtectionMixin, AccountInterface, OptionsAccountInterf
                     open_date=now,
                     expert_id=expert_id,
                     close_reason=None,
-                    meta_data=txn_meta if hold else pending_meta(txn_meta),
+                    # Not held -> flagged in the SAME insert. PENDING for a single-leg put; a
+                    # put SPREAD whose long put has not been reported yet WAITS for it, since
+                    # that exercise takes these very shares away (_liquidation_meta).
+                    meta_data=(txn_meta if hold else self._liquidation_meta(
+                        txn_meta, opt_txn, expiry, excluding=symbol)),
                 )
                 equity_txn_id = add_instance(equity_txn)
                 # The assignment's ENTRY order row. Without it the shares exist only as a
@@ -7844,37 +7893,57 @@ class AlpacaAccount(CoverProtectionMixin, AccountInterface, OptionsAccountInterf
                         f"{share_qty}@{strike}; {leg_note}; {hold_note}")
 
             if right == OptionRight.CALL and is_short:
-                # Short call assigned -> shares called away. The held equity long is
-                # SPLIT when it is bigger than the assignment (see _settle_called_away),
-                # never erased.
-                held = self._find_open_equity_long(underlying, expert_id)
-                # A partial call-away leaves a remainder lot that keeps the held lot's member
-                # tag (stage-2 E2). Read HERE, before the option leg or the lot is touched, so
-                # a corrupt stored tag is a retryable refusal rather than a half-applied split.
-                remainder_entry_data = None
-                if held is not None:
-                    remainder_entry_data, refusal = self._member_tag_entry_data(
-                        held, "called-away lot")
+                # Short call assigned -> 100 x contracts shares leave. They come off the held
+                # equity long(s) first -- the SAME structure's exercise lot before anything
+                # else, then wheel stock, then the newest lot -- each SPLIT when bigger than
+                # what is taken (see _settle_called_away), never erased. Whatever no long
+                # absorbs is SHORT stock at the broker (a naked call, a butterfly's second
+                # short) and is booked as a short lot under the CSP's hold policy.
+                shares = 100.0 * abs(float(contracts))
+                lots = self._open_equity_lots(underlying, expert_id, side=OrderDirection.BUY,
+                                              source_option_transaction_id=getattr(
+                                                  opt_txn, "id", None))
+                # Every read that can refuse happens HERE, before the option leg or any lot
+                # is touched, so a corrupt stored tag is a retryable refusal rather than a
+                # half-applied split.
+                plan, residual, refusal = self._plan_share_offsets(lots, shares,
+                                                                   "called-away lot")
+                if refusal is not None:
+                    return refusal
+                residual_entry_data, hold, hold_note = None, True, ""
+                if residual > self._SHARE_EPS:
+                    residual_entry_data, refusal = self._member_tag_entry_data(
+                        opt_txn, "assigned call")
                     if refusal is not None:
                         return refusal
+                    hold, hold_note = self._assigned_stock_disposition(
+                        opt_txn, expert_id, underlying, symbol, residual)
                 leg_note = self._settle_option_leg(
                     opt_txn, contract=symbol, contracts=contracts,
                     close_reason=OptionCloseReason.ASSIGNED.value, activity_id=activity_id,
                     underlying=underlying, right=right, strike=strike, expiry=expiry,
                     closed_note="closed short call txn",
                     open_note="settled the short call LEG; structure still OPEN")
-                if held is not None:
-                    return self._settle_called_away(
-                        held=held, underlying=underlying, contracts=contracts,
-                        strike=strike, contract=symbol, activity_id=activity_id,
-                        leg_note=leg_note, remainder_entry_data=remainder_entry_data)
-                logger.error(
-                    f"[Account {self.id}] Short CALL {symbol} assigned but no OPENED "
-                    f"equity long found for {underlying} (expert {expert_id}). A NAKED call "
-                    f"delivers SHORT stock at the broker; live does not book it and the "
-                    f"assigned-stock policy cannot liquidate it (the backtest books it and buys "
-                    f"it back at the next open) -- cover the short {underlying} position by hand.")
-                return f"called_away_no_long: {leg_note}, no equity long to close"
+                notes = [self._settle_called_away(
+                    held=lot, underlying=underlying, contracts=take / 100.0,
+                    strike=strike, contract=symbol, activity_id=activity_id,
+                    leg_note=leg_note, remainder_entry_data=entry_data)
+                    for lot, take, entry_data in plan]
+                if residual <= self._SHARE_EPS:
+                    return notes[0] if len(notes) == 1 else "; ".join(notes)
+                logger.warning(
+                    f"[Account {self.id}] Short CALL {symbol} assigned: {residual:g} of the "
+                    f"{shares:g} delivered shares had no OPENED equity long of expert "
+                    f"{expert_id} to come off -- booking SHORT {residual:g} {underlying} @ "
+                    f"{strike} ({hold_note}).")
+                short_id = self._book_delivered_lot(
+                    opt_txn=opt_txn, expert_id=expert_id, underlying=underlying,
+                    side=OrderDirection.SELL, shares=residual, strike=strike, contract=symbol,
+                    activity_id=activity_id, expiry=expiry, origin=TXN_ORIGIN_CALL_ASSIGNMENT,
+                    liquidate=not hold, entry_data=residual_entry_data)
+                prefix = "called_away_no_long" if not plan else "; ".join(notes)
+                return (f"{prefix}: booked SHORT {underlying} {residual:g}@{strike} as "
+                        f"transaction {short_id}; {leg_note}; {hold_note}")
 
             # Long option assigned is not a normal flow; record + log.
             logger.warning(
@@ -7896,19 +7965,334 @@ class AlpacaAccount(CoverProtectionMixin, AccountInterface, OptionsAccountInterf
 
         # --- OPEXC: exercise ---
         if atype == "OPEXC":
-            if opt_txn is not None:
-                # Equity-leg handling for exercise is best-effort/minimal for now.
-                return "exercised: " + self._settle_option_leg(
-                    opt_txn, contract=symbol, contracts=contracts,
-                    close_reason=OptionCloseReason.EXERCISED.value, activity_id=activity_id,
-                    underlying=underlying, right=right, strike=strike, expiry=expiry,
-                    closed_note="closed option txn (equity leg not reconciled)",
-                    open_note=("settled the exercised LEG; structure still OPEN "
-                               "(equity leg not reconciled)"))
-            return "unhandled: exercise with no matching option txn"
+            if opt_txn is None:
+                logger.error(
+                    f"[Account {self.id}] Option EXERCISE {activity_id} of {symbol}: no "
+                    f"option transaction on this account holds that contract, so the "
+                    f"{underlying} shares it delivered cannot be attributed or booked -- they "
+                    f"are UNMANAGED at the broker until the option ledger is repaired (the "
+                    f"activity is retried every refresh).")
+                return "unhandled: exercise with no matching option txn"
+            return self._apply_exercise(
+                opt_txn=opt_txn, expert_id=expert_id, activity_id=activity_id, symbol=symbol,
+                contracts=contracts, underlying=underlying, right=right, strike=strike,
+                expiry=expiry)
 
         # --- OPCSH / anything else: no specific handler ---
         return f"unhandled: no handler for activity_type {atype!r}"
+
+    def _apply_exercise(self, *, opt_txn, expert_id, activity_id: str, symbol: str, contracts,
+                        underlying: str, right, strike, expiry) -> str:
+        """OPEXC: settle the exercised LONG leg and book the shares it delivered.
+
+        THE GAP THIS CLOSES. Exercise used to settle only the option leg ("equity leg not
+        reconciled"): the shares Alpaca delivered were never booked and never sold (200 GILD
+        from a 2026-11-20 call exercise sat at the broker, unmanaged, for a month). The
+        backtest never exercises a long -- an ITM long is cash-settled at intrinsic -- so the
+        live twin of "no shares" is: book them and ALWAYS liquidate them at the next open.
+        There is no hold policy here (contrast the assignment branches).
+
+        SIZE. OPEXC carries no reliable quantity, so the shares are 100 x the contracts the
+        leg actually settles: the broker's count when given, capped at the open leg (the same
+        cap ``_settle_option_leg`` applies), the whole open leg otherwise.
+
+        DIRECTION. A long CALL delivers +shares: they first cover a SHORT lot of the SAME
+        structure booked by an earlier batch (its short call was assigned before this
+        exercise was reported), the rest becomes a BUY lot. A long PUT delivers shares AWAY:
+        they come off the expert's held long(s) exactly like a called-away (same structure,
+        wheel stock, newest), the rest becomes a SHORT lot. Every refusable read happens
+        before the first write.
+        """
+        from ba2_common.core.utils import OPTION_CONTRACT_EPS, option_contract_net
+        from ...core.types import OptionCloseReason, OptionRight
+
+        with get_db() as session:
+            orders = session.exec(
+                select(TradingOrder).where(TradingOrder.transaction_id == opt_txn.id)).all()
+        open_qty = option_contract_net(orders).get(symbol, 0.0)
+        settle = dict(contract=symbol, contracts=contracts,
+                      close_reason=OptionCloseReason.EXERCISED.value, activity_id=activity_id,
+                      underlying=underlying, right=right, strike=strike, expiry=expiry)
+        if open_qty <= OPTION_CONTRACT_EPS:
+            # Nothing LONG on this leg in the ledger: an exercise of a short (impossible) or of
+            # a leg already recorded flat. Settle the leg as before; book no shares, loudly.
+            logger.error(
+                f"[Account {self.id}] Option EXERCISE {activity_id} of {symbol}: transaction "
+                f"{opt_txn.id} holds {open_qty:g} contracts of it (not a long), so NO delivered "
+                f"{underlying} shares are booked -- check the broker position by hand.")
+            return "exercised: " + self._settle_option_leg(
+                opt_txn, **settle, closed_note="closed option txn (no long leg: no shares booked)",
+                open_note="settled the exercised LEG; structure still OPEN (no shares booked)")
+        n = (min(abs(float(contracts)), open_qty) if contracts is not None else open_qty)
+        shares = 100.0 * n
+        tx_id = opt_txn.id
+        entry_data, refusal = self._member_tag_entry_data(opt_txn, "exercised option")
+        if refusal is not None:
+            return refusal
+
+        if right == OptionRight.CALL:
+            lots = [l for l in self._open_equity_lots(
+                underlying, expert_id, side=OrderDirection.SELL,
+                source_option_transaction_id=tx_id) if self._lot_source(l) == tx_id]
+            close_reason, residual_side = "covered_by_exercise", OrderDirection.BUY
+        else:
+            lots = self._open_equity_lots(underlying, expert_id, side=OrderDirection.BUY,
+                                          source_option_transaction_id=tx_id)
+            close_reason, residual_side = "put_exercised", OrderDirection.SELL
+        plan, residual, refusal = self._plan_share_offsets(lots, shares, "exercise-offset lot")
+        if refusal is not None:
+            return refusal
+
+        leg_note = self._settle_option_leg(
+            opt_txn, **settle, closed_note="closed option txn",
+            open_note="settled the exercised LEG; structure still OPEN")
+        notes = [self._settle_called_away(
+            held=lot, underlying=underlying, contracts=take / 100.0, strike=strike,
+            contract=symbol, activity_id=activity_id, leg_note=leg_note,
+            remainder_entry_data=lot_data, close_reason=close_reason)
+            for lot, take, lot_data in plan]
+        if residual <= self._SHARE_EPS:
+            return "exercised: " + "; ".join(notes)
+        lot_id = self._book_delivered_lot(
+            opt_txn=opt_txn, expert_id=expert_id, underlying=underlying, side=residual_side,
+            shares=residual, strike=strike, contract=symbol, activity_id=activity_id,
+            expiry=expiry, origin=TXN_ORIGIN_OPTION_EXERCISE, liquidate=True,
+            entry_data=entry_data)
+        verb = "BUY" if residual_side == OrderDirection.BUY else "SHORT"
+        logger.warning(
+            f"[Account {self.id}] Option EXERCISE of {symbol} (option txn {tx_id}, expert "
+            f"{expert_id}) delivered {residual:g} {underlying} -> booked {verb} lot {lot_id} @ "
+            f"{strike}, flagged for liquidation (the backtest never exercises a long).")
+        return "; ".join(
+            [f"exercised: booked {verb} {underlying} {residual:g}@{strike} as transaction "
+             f"{lot_id} (LIQUIDATE)", leg_note] + notes)
+
+    def _order_option_activities(self, activities: List[dict]) -> List[dict]:
+        """The batch in the order that makes one structure's deliveries net (stable sort).
+
+        Expiries first (they deliver nothing and settle the sibling legs a waiting lot looks
+        at), then deliveries that ADD shares (long call exercised, short put assigned), then
+        deliveries that TAKE shares (short call assigned, long put exercised) -- so a fully-ITM
+        vertical's assignment finds the exercise lot it cancels. Anything unparseable keeps its
+        place after them; the per-activity handlers report it.
+        """
+        from ...core.types import OptionRight
+
+        def rank(activity) -> int:
+            atype = str(activity.get("activity_type") or "").upper()
+            if atype == "OPEXP":
+                return 0
+            try:
+                right = self._parse_occ_symbol(activity.get("symbol") or "")[2]
+            except (ValueError, TypeError, IndexError):
+                return 3
+            if (atype, right) in (("OPEXC", OptionRight.CALL), ("OPASN", OptionRight.PUT)):
+                return 1
+            if (atype, right) in (("OPASN", OptionRight.CALL), ("OPEXC", OptionRight.PUT)):
+                return 2
+            return 3
+        return sorted(activities, key=rank)
+
+    @staticmethod
+    def _lot_source(txn) -> "Optional[int]":
+        meta = txn.meta_data if isinstance(txn.meta_data, dict) else {}
+        return meta.get(_SOURCE_OPTION_TXN_KEY)
+
+    def _plan_share_offsets(self, lots, shares: float, what: str) -> "tuple":
+        """``(plan, residual, refusal)``: which ``lots`` (in order) absorb ``shares``.
+
+        ``plan`` = ``[(lot, shares taken, remainder entry data)]``; ``residual`` = what no lot
+        absorbs. A lot only partly taken is SPLIT, so its member tag is read HERE (before any
+        write) -- a corrupt tag refuses the whole activity retryably (``_member_tag_entry_data``).
+        A lot recorded with no size is already broken: it absorbs the rest whole and
+        ``_settle_called_away`` reports it (the pre-existing behaviour).
+        """
+        eps = self._SHARE_EPS
+        plan, remaining = [], float(shares)
+        for lot in lots:
+            if remaining <= eps:
+                break
+            # A lot with NO recorded size (None, or zero) is broken, not empty: it absorbs
+            # the rest whole and _settle_called_away names it.
+            broken = lot.quantity is None or abs(float(lot.quantity)) <= eps
+            take = remaining if broken else min(abs(float(lot.quantity)), remaining)
+            entry_data = None
+            if not broken and abs(float(lot.quantity)) - take > eps:
+                entry_data, refusal = self._member_tag_entry_data(lot, what)
+                if refusal is not None:
+                    return [], 0.0, refusal
+            plan.append((lot, take, entry_data))
+            remaining -= take
+        return plan, (remaining if remaining > eps else 0.0), None
+
+    def _book_delivered_lot(self, *, opt_txn, expert_id, underlying: str, side, shares: float,
+                            strike, contract: str, activity_id: str, expiry, origin: str,
+                            liquidate: bool, entry_data) -> int:
+        """Book the equity lot an exercise/assignment delivered: an OPENED Transaction at the
+        STRIKE plus its filled EXTERNAL entry order (``_record_assignment_equity_order`` -- share
+        counts are read off order rows). A lot to be liquidated is flagged IN THE SAME INSERT
+        (``_liquidation_meta``), so a crash can never leave an unflagged one."""
+        from ...core.types import AssetClass, TransactionStatus
+        now = datetime.now(timezone.utc)
+        meta = {"origin": origin, "activity_id": activity_id, "contract": contract,
+                _SOURCE_OPTION_TXN_KEY: getattr(opt_txn, "id", None)}
+        if liquidate:
+            meta = self._liquidation_meta(meta, opt_txn, expiry)
+        lot_id = add_instance(Transaction(
+            symbol=underlying, quantity=shares, side=side, open_price=strike,
+            status=TransactionStatus.OPENED, open_date=now, expert_id=expert_id,
+            asset_class=AssetClass.EQUITY, close_reason=None, meta_data=meta))
+        event = "exercise" if origin == TXN_ORIGIN_OPTION_EXERCISE else "assignment"
+        self._record_assignment_equity_order(
+            transaction_id=lot_id, symbol=underlying, side=side, shares=shares, price=strike,
+            contract=contract, activity_id=activity_id, created_at=now, origin=origin,
+            is_exit=False, data=entry_data,
+            comment=(f"{origin}: option {event} of {contract} at strike {strike} (broker "
+                     f"activity {activity_id}) — synthetic fill, no broker order exists"))
+        return lot_id
+
+    def _liquidation_meta(self, meta: dict, opt_txn, expiry, excluding=None) -> dict:
+        """``meta`` flagged for liquidation: ``PENDING_META`` (the next sweep trades it), or
+        ``LIQUIDATION_AWAITING_LEGS`` while the structure still has a same-expiry leg open --
+        that leg's own exercise/assignment may yet net these shares away. ``excluding``: the
+        contract being settled right now, when the caller books before settling its leg."""
+        if opt_txn is not None and self._structure_has_open_legs_expiring(
+                opt_txn, expiry, excluding=excluding):
+            return {**meta, LIQUIDATION_META_KEY: LIQUIDATION_AWAITING_LEGS,
+                    _AWAITING_EXPIRY_KEY: expiry.isoformat()}
+        return pending_meta(meta)
+
+    def _structure_has_open_legs_expiring(self, opt_txn, expiry, excluding=None) -> bool:
+        """Does option transaction ``opt_txn`` still net open on any contract expiring ``expiry``?"""
+        from ba2_common.core.utils import OPTION_CONTRACT_EPS, option_contract_net
+        with get_db() as session:
+            orders = session.exec(
+                select(TradingOrder).where(TradingOrder.transaction_id == opt_txn.id)).all()
+        for contract, net in option_contract_net(orders).items():
+            if abs(net) <= OPTION_CONTRACT_EPS or contract == excluding:
+                continue
+            try:
+                if self._parse_occ_symbol(contract)[1] == expiry:
+                    return True
+            except (ValueError, TypeError, IndexError):
+                # An unreadable contract on the structure: assume it may still deliver.
+                return True
+        return False
+
+    def _release_awaiting_liquidations(self) -> None:
+        """Promote this account's ``LIQUIDATION_AWAITING_LEGS`` lots to ``PENDING_META`` once
+        their structure has no same-expiry leg left open (or after ``_AWAITING_LEGS_MAX_DAYS``,
+        with an ERROR: a sibling the ledger never settles must not strand the stock)."""
+        from datetime import date as _date
+        from ...core.types import TransactionStatus
+        for lot in self._owned_equity_lots_flagged(LIQUIDATION_AWAITING_LEGS, side=None):
+            meta = dict(lot.meta_data)
+            src = meta.get(_SOURCE_OPTION_TXN_KEY)
+            try:
+                expiry = _date.fromisoformat(str(meta.get(_AWAITING_EXPIRY_KEY)))
+                opt = get_instance(Transaction, src) if src is not None else None
+            except (ValueError, TypeError, InstanceNotFound) as e:
+                logger.error(f"[Account {self.id}] lot {lot.id} awaiting its structure's legs "
+                             f"has unreadable source/expiry ({e}); releasing it to the sweep.")
+                expiry, opt = None, None
+            waiting = (opt is not None and expiry is not None
+                       and opt.status != TransactionStatus.CLOSED
+                       and self._structure_has_open_legs_expiring(opt, expiry))
+            opened = lot.open_date
+            if opened is not None and opened.tzinfo is None:
+                opened = opened.replace(tzinfo=timezone.utc)
+            age_days = ((datetime.now(timezone.utc) - opened).total_seconds() / 86400.0
+                        if opened is not None else float("inf"))
+            if waiting and age_days < _AWAITING_LEGS_MAX_DAYS:
+                logger.warning(
+                    f"[Account {self.id}] {lot.symbol} lot {lot.id} ({lot.quantity:g}, "
+                    f"{lot.side.value}) is NOT liquidated yet: option transaction {src} still "
+                    f"has a leg expiring {expiry} unsettled, whose exercise/assignment may net it.")
+                continue
+            if waiting:
+                logger.error(
+                    f"[Account {self.id}] {lot.symbol} lot {lot.id} waited {age_days:.1f} days "
+                    f"for option transaction {src}'s legs expiring {expiry} to settle; they "
+                    f"never did in the ledger -- releasing it to the liquidation sweep anyway.")
+            meta.pop(_AWAITING_EXPIRY_KEY, None)
+            lot.meta_data = pending_meta(meta)
+            update_instance(lot)
+
+    def _owned_equity_lots_flagged(self, flag: str, side) -> List[Transaction]:
+        """This account's OPENED/CLOSING equity lots with ``meta_data[LIQUIDATION_META_KEY] ==
+        flag`` (``side`` None: both sides). Ownership is read off the lots' order rows, as the
+        shared sweep does (``Transaction`` has no account column)."""
+        from ...core.types import AssetClass, TransactionStatus
+        with get_db() as session:
+            stmt = (select(Transaction)
+                    .where(Transaction.asset_class == AssetClass.EQUITY)
+                    .where(Transaction.status.in_([TransactionStatus.OPENED,
+                                                   TransactionStatus.CLOSING])))
+            if side is not None:
+                stmt = stmt.where(Transaction.side == side)
+            rows = [t for t in session.exec(stmt).all()
+                    if isinstance(t.meta_data, dict)
+                    and t.meta_data.get(LIQUIDATION_META_KEY) == flag]
+            owned = []
+            for t in rows:
+                acct = session.exec(select(TradingOrder.account_id)
+                                    .where(TradingOrder.transaction_id == t.id)).first()
+                if acct == self.id:
+                    owned.append(t)
+            return owned
+
+    def _sweep_pending_short_liquidations(self) -> List[dict]:
+        """Buy back the SHORT lots flagged ``PENDING_META`` (a naked call's assignment, a long
+        put's exercise, a butterfly residual) -- the short-side twin of the shared
+        ``sweep_pending_liquidations``, which only sells long lots. Same contract:
+        ``close_transaction`` (one MARKET BUY for the open quantity; Alpaca queues it for the
+        next open outside the session); a failure is an ERROR + FAILURE activity and the lot
+        stays pending for the next sweep. Never raises."""
+        from ...core.types import ActivityLogSeverity, ActivityLogType
+        results: List[dict] = []
+        try:
+            pending = self._owned_equity_lots_flagged(PENDING_META, side=OrderDirection.SELL)
+        except Exception as e:
+            logger.error(f"[Account {self.id}] short-lot liquidation sweep could not list its "
+                         f"pending lots: {e}", exc_info=True)
+            return results
+        for txn in pending:
+            try:
+                res = self.close_transaction(txn.id)
+            except Exception as e:
+                res = {"success": False, "message": f"exception: {e}", "close_order_id": None}
+                logger.error(f"[Account {self.id}] buy-to-cover of short lot {txn.id} "
+                             f"({txn.symbol} x {txn.quantity}) raised: {e}", exc_info=True)
+            results.append({"transaction_id": txn.id, **res})
+            if res["success"]:
+                if res["close_order_id"] is not None:
+                    from ...core.utils import log_close_order_activity
+                    logger.warning(
+                        f"[Account {self.id}] assignment_liquidation: submitted market BUY of "
+                        f"{txn.quantity:g} x {txn.symbol} to cover short lot {txn.id} (close "
+                        f"order {res['close_order_id']}); fills at the next open if the market "
+                        f"is closed.")
+                    log_close_order_activity(
+                        transaction=txn, account_id=self.id, success=True,
+                        close_order_id=res["close_order_id"], quantity=float(txn.quantity),
+                        side=OrderDirection.BUY)
+                continue
+            msg = (f"[Account {self.id}] assignment_liquidation buy-to-cover of "
+                   f"{txn.quantity:g} x {txn.symbol} (short lot {txn.id}, expert "
+                   f"{txn.expert_id}) FAILED: {res['message']} -- the account is still SHORT "
+                   f"at the broker; retried on the next refresh.")
+            logger.error(msg)
+            try:
+                from ...core.db import log_activity
+                log_activity(severity=ActivityLogSeverity.FAILURE,
+                             activity_type=ActivityLogType.TRANSACTION_CLOSED, description=msg,
+                             data={"transaction_id": txn.id, "symbol": txn.symbol,
+                                   "error": res["message"], "assignment_liquidation": True},
+                             source_account_id=self.id, source_expert_id=txn.expert_id)
+            except Exception as e:
+                logger.error(f"[Account {self.id}] could not record the short-lot liquidation "
+                             f"failure activity: {e}")
+        return results
 
     def _assigned_stock_disposition(self, opt_txn, expert_id, underlying: str, contract: str,
                                     share_qty: float) -> "tuple[bool, str]":
@@ -7965,8 +8349,22 @@ class AlpacaAccount(CoverProtectionMixin, AccountInterface, OptionsAccountInterf
     def process_pending_assignment_liquidations(self) -> List[dict]:
         """Sell the assignment-delivered lots flagged for liquidation (live twin of
         ``BacktestAccount.process_pending_assignment_liquidations``); see
-        ``ba2_common.core.assignment_liquidation``. Called by ``TradeManager`` on every refresh."""
-        return sweep_pending_liquidations(self)
+        ``ba2_common.core.assignment_liquidation``. Called by ``TradeManager`` on every refresh,
+        AFTER the option-activity batch is reconciled, so a structure whose deliveries net to
+        zero has nothing left to sell.
+
+        Three steps: release the lots that were waiting for their structure's same-expiry legs
+        (``_release_awaiting_liquidations``), SELL the pending long lots (the shared sweep), then
+        BUY BACK the pending short lots (``_sweep_pending_short_liquidations``; the shared sweep
+        selects long lots only)."""
+        try:
+            self._release_awaiting_liquidations()
+        except Exception as e:
+            logger.error(f"[Account {self.id}] releasing lots awaiting their structure's legs "
+                         f"failed: {e}", exc_info=True)
+        results = list(sweep_pending_liquidations(self) or [])
+        results.extend(self._sweep_pending_short_liquidations())
+        return results
 
     def _settle_option_leg(self, opt_txn, *, contract: str, contracts, close_reason: str,
                            activity_id: str, underlying: str, right, strike, expiry,
@@ -8171,7 +8569,8 @@ class AlpacaAccount(CoverProtectionMixin, AccountInterface, OptionsAccountInterf
     def _settle_called_away(self, *, held, underlying: str, contracts: float,
                             strike: float, contract: str, activity_id: str,
                             leg_note: str = "closed short call txn",
-                            remainder_entry_data: "Optional[dict]" = None) -> str:
+                            remainder_entry_data: "Optional[dict]" = None,
+                            close_reason: str = "called_away") -> str:
         """Take the called-away shares off ONE equity lot, SPLITTING it when the lot is
         larger than the assignment.
 
@@ -8224,6 +8623,11 @@ class AlpacaAccount(CoverProtectionMixin, AccountInterface, OptionsAccountInterf
         does not close the structure). It is quoted verbatim so the two halves of one
         assignment can never describe themselves inconsistently.
 
+        BOTH SIDES. The same split takes shares off a SHORT lot (``held.side == SELL``) when an
+        exercise delivers stock against it (``close_reason="covered_by_exercise"``): the exit
+        row is then a BUY and the remainder stays short. ``close_reason`` also names a long
+        put's exercise delivering shares away (``"put_exercised"``).
+
         Returns the audit string recorded on the ``OptionActivity`` row.
         """
         called_qty = 100.0 * float(contracts)
@@ -8257,7 +8661,7 @@ class AlpacaAccount(CoverProtectionMixin, AccountInterface, OptionsAccountInterf
             remainder_id = self._open_called_away_remainder(
                 held=held, underlying=underlying, remainder_qty=remainder_qty,
                 exit_qty=exit_qty, contract=contract, activity_id=activity_id,
-                entry_data=remainder_entry_data)
+                entry_data=remainder_entry_data, split_reason=close_reason)
             # The original row now describes ONLY the shares that left. Persisted by the
             # _close_txn below (update_instance writes the whole object).
             held.quantity = exit_qty
@@ -8273,23 +8677,27 @@ class AlpacaAccount(CoverProtectionMixin, AccountInterface, OptionsAccountInterf
 
         # Mirror of the CSP entry: the shares LEFT the book, so the closing order row must
         # exist too or the transaction is a filled BUY with no matching SELL.
+        exit_side = (OrderDirection.BUY if held.side == OrderDirection.SELL
+                     else OrderDirection.SELL)
         self._record_assignment_equity_order(
-            transaction_id=held.id, symbol=underlying, side=OrderDirection.SELL,
+            transaction_id=held.id, symbol=underlying, side=exit_side,
             shares=exit_qty, price=strike, contract=contract, activity_id=activity_id,
-            created_at=datetime.now(timezone.utc), origin="called_away")
-        self._close_txn(held, close_reason="called_away", close_price=strike)
+            created_at=datetime.now(timezone.utc), origin=close_reason, is_exit=True)
+        self._close_txn(held, close_reason=close_reason, close_price=strike)
 
         if remainder_id is not None:
-            return (f"called_away: {exit_qty:g} of {held_qty:g} {underlying} left at "
+            return (f"{close_reason}: {exit_qty:g} of {held_qty:g} {underlying} left at "
                     f"{strike} (transaction {held.id} closed); {remainder_qty:g} shares "
                     f"stay open as transaction {remainder_id}; {leg_note}")
-        return (f"called_away: closed equity long {underlying} @ {strike}; "
+        noun = "equity short" if held.side == OrderDirection.SELL else "equity long"
+        return (f"{close_reason}: closed {noun} {underlying} @ {strike}; "
                 f"{leg_note}")
 
     def _open_called_away_remainder(self, *, held, underlying: str, remainder_qty: float,
                                     exit_qty: float, contract: str,
                                     activity_id: str,
-                                    entry_data: "Optional[dict]" = None) -> "Optional[int]":
+                                    entry_data: "Optional[dict]" = None,
+                                    split_reason: str = "called_away") -> "Optional[int]":
         """Open the transaction that holds the shares a partial called-away LEFT BEHIND.
 
         It is the same position as before, only smaller: same symbol, side, cost basis,
@@ -8315,7 +8723,7 @@ class AlpacaAccount(CoverProtectionMixin, AccountInterface, OptionsAccountInterf
         # just called away and the remainder carries no stop/take-profit of its own to re-arm.
         meta.pop(PROTECTION_SUSPENDED_KEY, None)
         meta["split_from_transaction_id"] = held.id
-        meta["split_reason"] = "called_away"
+        meta["split_reason"] = split_reason
         meta["split_activity_id"] = activity_id
 
         remainder_id = add_instance(Transaction(
@@ -8332,13 +8740,13 @@ class AlpacaAccount(CoverProtectionMixin, AccountInterface, OptionsAccountInterf
             meta_data=meta,
         ))
         entry_id = self._record_assignment_equity_order(
-            transaction_id=remainder_id, symbol=underlying, side=OrderDirection.BUY,
+            transaction_id=remainder_id, symbol=underlying, side=held.side,
             shares=remainder_qty, price=held.open_price, contract=contract,
             activity_id=activity_id,
             created_at=(held.open_date or datetime.now(timezone.utc)),
-            origin="called_away_remainder",
-            comment=(f"called_away_remainder: {remainder_qty:g} of {held.symbol} kept "
-                     f"after {exit_qty:g} were called away by {contract} (broker activity "
+            origin=f"{split_reason}_remainder", is_exit=False,
+            comment=(f"{split_reason}_remainder: {remainder_qty:g} of {held.symbol} kept "
+                     f"after {exit_qty:g} were taken by {contract} (broker activity "
                      f"{activity_id}) — the un-called part of transaction {held.id}, "
                      f"synthetic fill, no broker order exists"),
             data=entry_data)
@@ -8362,7 +8770,8 @@ class AlpacaAccount(CoverProtectionMixin, AccountInterface, OptionsAccountInterf
                                         shares: float, price, contract: str,
                                         activity_id: str, created_at, origin: str,
                                         comment: "Optional[str]" = None,
-                                        data: "Optional[dict]" = None) -> "Optional[int]":
+                                        data: "Optional[dict]" = None,
+                                        is_exit: "Optional[bool]" = None) -> "Optional[int]":
         """Persist the equity ``TradingOrder`` that an option ASSIGNMENT produced.
 
         WHY THIS ROW MUST EXIST. Almost nothing in the platform reads share counts off
@@ -8428,8 +8837,12 @@ class AlpacaAccount(CoverProtectionMixin, AccountInterface, OptionsAccountInterf
         """
         from ...core.types import AssetClass
 
+        # ``is_exit``: does this row take shares OFF the transaction (then it depends on the
+        # entry)? None keeps the historical reading "a SELL is the exit" (long lots); a SHORT
+        # lot's entry is a SELL and its exit a BUY, so its callers say so explicitly.
+        exit_row = (side == OrderDirection.SELL) if is_exit is None else bool(is_exit)
         depends_on = None
-        if side == OrderDirection.SELL and transaction_id is not None:
+        if exit_row and transaction_id is not None:
             depends_on = self._entry_order_id_for_transaction(transaction_id)
 
         try:
@@ -8509,7 +8922,8 @@ class AlpacaAccount(CoverProtectionMixin, AccountInterface, OptionsAccountInterf
             row = session.exec(stmt).first()
             return row.id if row is not None else None
 
-    def _find_open_equity_long(self, underlying: str, expert_id):
+    def _find_open_equity_long(self, underlying: str, expert_id,
+                               source_option_transaction_id=None):
         """Find the OPENED equity LONG (side BUY) Transaction a short call was written on.
 
         When ``expert_id`` is known (the usual case - the short call was written
@@ -8527,14 +8941,32 @@ class AlpacaAccount(CoverProtectionMixin, AccountInterface, OptionsAccountInterf
         destroying its cost basis and leaving the assigned lot on the books forever.
         Provenance is the only signal available here — quantity does not disambiguate
         (both lots are round hundreds) and there is no lot linkage on the contract.
+        See ``_open_equity_lots`` for the full order (a lot delivered by the SAME option
+        structure ranks first of all).
         """
-        from ...core.types import OrderDirection, TransactionStatus, TXN_ORIGIN_CSP_ASSIGNMENT
+        lots = self._open_equity_lots(underlying, expert_id, side=OrderDirection.BUY,
+                                      source_option_transaction_id=source_option_transaction_id)
+        return lots[0] if lots else None
+
+    def _open_equity_lots(self, underlying: str, expert_id, *, side,
+                          source_option_transaction_id=None) -> List[Transaction]:
+        """The expert's OPENED equity lots of ``side`` in ``underlying``, in the order a
+        delivery takes shares off them (scoping as ``_find_open_equity_long``):
+
+          1. lots delivered by the SAME option structure (``meta_data[source_option_
+             transaction_id]``) -- a fully-ITM vertical's assignment must cancel its OWN
+             exercise lot, never the expert's unrelated wheel stock;
+          2. assignment-origin (wheel) lots;
+          3. everything else; newest first within each group.
+        """
+        from ...core.types import AssetClass, TransactionStatus, TXN_ORIGIN_CSP_ASSIGNMENT
         with get_db() as session:
             stmt = (
                 select(Transaction)
                 .where(Transaction.symbol == underlying)
-                .where(Transaction.side == OrderDirection.BUY)
+                .where(Transaction.side == side)
                 .where(Transaction.status == TransactionStatus.OPENED)
+                .where(Transaction.asset_class == AssetClass.EQUITY)
                 .order_by(Transaction.id.desc())
             )
             if expert_id is not None:
@@ -8542,13 +8974,16 @@ class AlpacaAccount(CoverProtectionMixin, AccountInterface, OptionsAccountInterf
             else:
                 stmt = stmt.where(Transaction.expert_id.is_(None))
             candidates = session.exec(stmt).all()
-            if not candidates:
-                return None
-            for txn in candidates:
-                if (isinstance(txn.meta_data, dict)
-                        and txn.meta_data.get("origin") == TXN_ORIGIN_CSP_ASSIGNMENT):
-                    return txn
-            return candidates[0]
+
+        def rank(txn) -> int:
+            if (source_option_transaction_id is not None
+                    and self._lot_source(txn) == source_option_transaction_id):
+                return 0
+            if (isinstance(txn.meta_data, dict)
+                    and txn.meta_data.get("origin") == TXN_ORIGIN_CSP_ASSIGNMENT):
+                return 1
+            return 2
+        return sorted(candidates, key=rank)
 
     def _close_txn(self, txn, close_reason: str, close_price=None) -> None:
         """Close a Transaction (set CLOSED + reason + optional close_price + date)
