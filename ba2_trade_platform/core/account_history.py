@@ -160,8 +160,19 @@ def _refresh_clients(accounts: List[Dict[str, Any]]):
     from ba2_providers.ohlcv.alpaca_history.corporate_actions import AlpacaCorporateActions
     from ba2_providers.ohlcv.alpaca_history.live_fetch import AlpacaLiveBars
     first = accounts[0]
-    return (AlpacaCorporateActions(first["api_key"], first["api_secret"]),
-            AlpacaLiveBars(first["api_key"], first["api_secret"]).daily)
+    bars = AlpacaLiveBars(first["api_key"], first["api_secret"])
+
+    def daily_finished(symbol: str, start: date, end_exclusive: date):
+        # ``decide_events`` asks for ``today + 1 day``: a request ending in the future, which the free market-data plan
+        # refuses (HTTP 403 "recent SIP data"). Stop at the last finished NY calendar day; an event dated today stays
+        # "pending: no bar on or after the ex-date yet" and is judged on the next run.
+        return bars.daily(symbol, start, min(end_exclusive, _ny_today()))
+    return AlpacaCorporateActions(first["api_key"], first["api_secret"]), daily_finished
+
+
+def _ny_today() -> date:
+    from zoneinfo import ZoneInfo
+    return datetime.now(ZoneInfo("America/New_York")).date()
 
 
 def run_corporate_actions_refresh(now: Optional[datetime] = None) -> Optional[dict]:
