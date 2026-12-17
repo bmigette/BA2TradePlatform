@@ -513,3 +513,75 @@ def test_the_refresh_liquidates_only_after_the_whole_batch_is_reconciled(
 
     assert calls == ["reconcile", "sweep"]
     assert closed == [] and _equity(mock_expert_instance.id, TransactionStatus.OPENED) == []
+
+
+# ---- 9. review follow-ups: loud edges --------------------------------------------------------- #
+def _capture(monkeypatch, level):
+    import sys
+    module = sys.modules["ba2_trade_platform.modules.accounts.AlpacaAccount"]
+    seen = []
+    monkeypatch.setattr(module.logger, level, lambda msg, *a, **k: seen.append(str(msg)))
+    return seen
+
+
+def test_an_exercise_of_a_leg_the_ledger_does_not_hold_long_is_a_FAILURE_activity(
+        mock_account_def, mock_expert_instance, monkeypatch, _quiet_activities):
+    """The delivered stock is UNMANAGED: an ERROR in a log nobody reads is not enough."""
+    _owner(monkeypatch, LIQUIDATE)
+    acct = _make_alpaca(mock_account_def.id)
+    _seed(mock_account_def.id, mock_expert_instance.id, [(C, 160.0, SELL, 1)])
+
+    acct.reconcile_option_assignments([_act("nolong-x", "OPEXC", C, 160.0, qty="1")])
+
+    assert _equity(mock_expert_instance.id) == []
+    (act,) = [a for a in _quiet_activities
+              if (a.get("data") or {}).get("contract") == _occ(C, 160.0)]
+    assert act["severity"].value == "failure"
+    assert act["data"]["underlying"] == "AAPL" and act["data"]["shares"] == 100.0
+    assert act["source_expert_id"] == mock_expert_instance.id
+
+
+def test_an_exercise_reporting_ZERO_contracts_is_refused_and_retried(
+        mock_account_def, mock_expert_instance, monkeypatch):
+    """100 x 0 is not "no shares were delivered": refuse BEFORE any write, retry next pass."""
+    _owner(monkeypatch, LIQUIDATE)
+    acct = _make_alpaca(mock_account_def.id)
+    opt = _seed(mock_account_def.id, mock_expert_instance.id, [(C, 160.0, BUY, 1)])
+
+    (res,) = acct.reconcile_option_assignments([_act("zero-x", "OPEXC", C, 160.0, qty="0")])
+    assert res["result"].startswith("unhandled:") and "exception" not in res["result"]
+    assert _equity(mock_expert_instance.id) == []
+    assert get_instance(Transaction, opt).status == TransactionStatus.OPENED
+
+    (res,) = acct.reconcile_option_assignments([_act("zero-x", "OPEXC", C, 160.0, qty="1")])
+    (lot,) = _equity(mock_expert_instance.id)
+    assert lot.quantity == 100.0 and get_instance(Transaction, opt).status == TransactionStatus.CLOSED
+
+
+def test_a_HELD_short_lot_is_an_error_and_a_failure_activity(
+        mock_account_def, mock_expert_instance, monkeypatch, _quiet_activities):
+    _owner(monkeypatch, HOLD)
+    errors = _capture(monkeypatch, "error")
+    acct = _make_alpaca(mock_account_def.id)
+    _seed(mock_account_def.id, mock_expert_instance.id, [(C, 160.0, SELL, 1)])
+
+    acct.reconcile_option_assignments([_act("held-short", "OPASN", C, 160.0, qty="1")])
+
+    (lot,) = _equity(mock_expert_instance.id)
+    assert lot.side == SELL and not _pending(lot)
+    assert any("SHORT" in e and "no cover" in e for e in errors), errors
+    (act,) = [a for a in _quiet_activities if "no cover" in a["description"]]
+    assert act["severity"].value == "failure" and act["source_expert_id"] == mock_expert_instance.id
+
+
+def test_the_liquidate_message_names_a_buy_to_cover_for_a_short_lot(
+        mock_account_def, mock_expert_instance, monkeypatch):
+    _owner(monkeypatch, LIQUIDATE)
+    warnings = _capture(monkeypatch, "warning")
+    acct = _make_alpaca(mock_account_def.id)
+    _seed(mock_account_def.id, mock_expert_instance.id, [(C, 160.0, SELL, 1)])
+
+    acct.reconcile_option_assignments([_act("cover-msg", "OPASN", C, 160.0, qty="1")])
+
+    liquidate = [w for w in warnings if "LIQUIDATE" in w]
+    assert liquidate and "BUY to cover" in liquidate[0] and "market SELL" not in liquidate[0]

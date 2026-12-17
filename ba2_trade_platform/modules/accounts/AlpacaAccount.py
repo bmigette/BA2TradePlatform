@@ -7917,7 +7917,8 @@ class AlpacaAccount(CoverProtectionMixin, AccountInterface, OptionsAccountInterf
                     if refusal is not None:
                         return refusal
                     hold, hold_note = self._assigned_stock_disposition(
-                        opt_txn, expert_id, underlying, symbol, residual)
+                        opt_txn, expert_id, underlying, symbol, residual,
+                        side=OrderDirection.SELL)
                 leg_note = self._settle_option_leg(
                     opt_txn, contract=symbol, contracts=contracts,
                     close_reason=OptionCloseReason.ASSIGNED.value, activity_id=activity_id,
@@ -8013,13 +8014,32 @@ class AlpacaAccount(CoverProtectionMixin, AccountInterface, OptionsAccountInterf
         settle = dict(contract=symbol, contracts=contracts,
                       close_reason=OptionCloseReason.EXERCISED.value, activity_id=activity_id,
                       underlying=underlying, right=right, strike=strike, expiry=expiry)
+        # A REPORTED zero is not "no shares were delivered" -- an exercise of 0 contracts does
+        # not exist. Refused BEFORE any write as a RETRYABLE ``unhandled:`` result (the OPASN
+        # missing-qty rule), never marked processed with a zero settlement. An ABSENT quantity
+        # is different and stays the documented reading: OPEXC carries none, so the whole
+        # open leg was exercised.
+        if contracts is not None and abs(float(contracts)) <= OPTION_CONTRACT_EPS:
+            logger.error(
+                f"[Account {self.id}] Option EXERCISE {activity_id} of {symbol} reports "
+                f"{contracts!r} contracts. Refusing to ledger it -- an exercise of zero is not a "
+                f"settlement. It will be retried on a later pass.")
+            return "unhandled: exercise reports zero contracts"
         if open_qty <= OPTION_CONTRACT_EPS:
             # Nothing LONG on this leg in the ledger: an exercise of a short (impossible) or of
-            # a leg already recorded flat. Settle the leg as before; book no shares, loudly.
-            logger.error(
-                f"[Account {self.id}] Option EXERCISE {activity_id} of {symbol}: transaction "
-                f"{opt_txn.id} holds {open_qty:g} contracts of it (not a long), so NO delivered "
-                f"{underlying} shares are booked -- check the broker position by hand.")
+            # a leg already recorded flat. Settle the leg as before; book no shares, loudly --
+            # the delivered stock is UNMANAGED at the broker, so it goes to the UI too.
+            shares_hint = (100.0 * abs(float(contracts)) if contracts is not None else None)
+            msg = (f"[Account {self.id}] Option EXERCISE {activity_id} of {symbol}: transaction "
+                   f"{opt_txn.id} holds {open_qty:g} contracts of it (not a long), so NO "
+                   f"delivered {underlying} shares are booked"
+                   + (f" ({shares_hint:g} reported)" if shares_hint is not None else "")
+                   + " -- they are UNMANAGED at the broker; check the position by hand.")
+            logger.error(msg)
+            self._record_failure_activity(
+                msg, {"contract": symbol, "underlying": underlying, "shares": shares_hint,
+                      "option_transaction_id": opt_txn.id, "activity_id": activity_id},
+                expert_id)
             return "exercised: " + self._settle_option_leg(
                 opt_txn, **settle, closed_note="closed option txn (no long leg: no shares booked)",
                 open_note="settled the exercised LEG; structure still OPEN (no shares booked)")
@@ -8295,8 +8315,9 @@ class AlpacaAccount(CoverProtectionMixin, AccountInterface, OptionsAccountInterf
         return results
 
     def _assigned_stock_disposition(self, opt_txn, expert_id, underlying: str, contract: str,
-                                    share_qty: float) -> "tuple[bool, str]":
-        """``(hold, note)`` for the stock a short put's assignment delivers.
+                                    share_qty: float, side=None) -> "tuple[bool, str]":
+        """``(hold, note)`` for the stock an assignment delivers (``side``: the delivered lot's
+        side; None/BUY = a short put's long stock, SELL = a short call's SHORT stock).
 
         The SAME decision the backtest makes (``assignment_hold``): policy from the owning
         expert instance's ``hold_assigned_stock`` / ``hold_assigned_stock_tags`` settings, keyed
@@ -8305,8 +8326,13 @@ class AlpacaAccount(CoverProtectionMixin, AccountInterface, OptionsAccountInterf
         tags) is NEVER guessed: the stock is HELD and the problem is logged as an ERROR plus a
         FAILURE activity naming the instance -- the shares are at the broker either way, and an
         unintended sale is the irreversible mistake. Never raises.
+
+        A HELD SHORT lot (``side == SELL`` under a hold policy) is honoured -- it is the policy --
+        but it is an ERROR plus a FAILURE activity, not a warning: a short stock position with
+        no cover has unbounded risk, and nothing in the platform manages it.
         """
         from ...core.utils import get_expert_instance_from_id
+        is_short = side == OrderDirection.SELL
         from ba2_common.core.assignment_hold import LiveAssignedStockDecision
         where = (f"[Account {self.id}] assignment of {contract} (option txn "
                  f"{getattr(opt_txn, 'id', None)}, expert {expert_id}) delivering "
@@ -8326,25 +8352,42 @@ class AlpacaAccount(CoverProtectionMixin, AccountInterface, OptionsAccountInterf
             msg = (f"{decision.problem} -- HOLDING the delivered stock (no sale was attempted). "
                    f"Set hold_assigned_stock / hold_assigned_stock_tags on the instance and "
                    f"liquidate by hand if it should not be held.")
+            if is_short:
+                msg += " The delivered stock is a SHORT position, no cover."
             logger.error(msg)
-            try:
-                from ...core.db import log_activity
-                from ...core.types import ActivityLogSeverity, ActivityLogType
-                log_activity(severity=ActivityLogSeverity.FAILURE,
-                             activity_type=ActivityLogType.TRANSACTION_CREATED, description=msg,
-                             data={"contract": contract, "underlying": underlying,
-                                   "shares": share_qty, "assigned_stock_policy": "unresolved"},
-                             source_account_id=self.id, source_expert_id=expert_id)
-            except Exception as e:
-                logger.error(f"[Account {self.id}] could not record the assigned-stock policy "
-                             f"activity: {e}")
+            self._record_failure_activity(
+                msg, {"contract": contract, "underlying": underlying, "shares": share_qty,
+                      "assigned_stock_policy": "unresolved"}, expert_id)
             return True, "assigned stock: HOLD (policy unresolved, see ERROR)"
+        if decision.hold and is_short:
+            msg = (f"{where}: holding a SHORT stock position, no cover (policy: hold). Nothing "
+                   f"in the platform manages it -- buy {share_qty:g} {underlying} back by hand "
+                   f"unless the short is intended.")
+            logger.error(msg)
+            self._record_failure_activity(
+                msg, {"contract": contract, "underlying": underlying, "shares": share_qty,
+                      "assigned_stock_policy": "hold_short"}, expert_id)
+            return True, "assigned stock: HOLD SHORT (no cover, see ERROR)"
         if decision.hold:
             logger.warning(f"{where}: HOLDING the delivered stock (policy: hold).")
             return True, "assigned stock: HOLD"
-        logger.warning(f"{where}: policy is to LIQUIDATE -- a market SELL of exactly the "
+        trade = "market BUY to cover" if is_short else "market SELL"
+        logger.warning(f"{where}: policy is to LIQUIDATE -- a {trade} of exactly the "
                        f"delivered shares is queued for the next refresh sweep.")
         return False, "assigned stock: LIQUIDATE (queued)"
+
+    def _record_failure_activity(self, description: str, data: dict, expert_id) -> None:
+        """A FAILURE activity (visible in the UI) for a live-ledger problem; never raises."""
+        try:
+            from ...core.db import log_activity
+            from ...core.types import ActivityLogSeverity, ActivityLogType
+            log_activity(severity=ActivityLogSeverity.FAILURE,
+                         activity_type=ActivityLogType.TRANSACTION_CREATED,
+                         description=description, data=data,
+                         source_account_id=self.id, source_expert_id=expert_id)
+        except Exception as e:
+            logger.error(f"[Account {self.id}] could not record the FAILURE activity "
+                         f"({description[:120]}...): {e}")
 
     def process_pending_assignment_liquidations(self) -> List[dict]:
         """Sell the assignment-delivered lots flagged for liquidation (live twin of
