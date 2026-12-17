@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import inspect
 import itertools
+import threading
 from collections import OrderedDict
 from datetime import datetime, timedelta
 from typing import Any, Dict, List, NamedTuple, Optional, Tuple
@@ -75,6 +76,10 @@ _OHLCV_EPOCH = itertools.count()
 # the SPY window was rebuilt once per (symbol, bar).
 _INDEX_CLOSES_MEMO: "OrderedDict[tuple, tuple]" = OrderedDict()
 _INDEX_CLOSES_MAX = 8
+# Live analyses run on worker threads and share this memo: the first pass of a session finds
+# yesterday's entry stale on several threads at once. Every MUTATION goes under this lock and
+# tolerates a key another thread already moved or dropped (it is a cache, not a ledger).
+_INDEX_CLOSES_LOCK = threading.Lock()
 _STATEMENTS_CACHE = TTLCache(_TTL_SECONDS)
 _GRADES_CACHE = TTLCache(_TTL_SECONDS)
 _MACRO_CACHE = TTLCache(3600)
@@ -663,7 +668,9 @@ def fetch_index_closes(providers, as_of: Optional[datetime],
             live_now = replay_now(None)
             fresh = entry.live_day == _live_session_day(live_now)
         if fresh:
-            _INDEX_CLOSES_MEMO.move_to_end(key)
+            with _INDEX_CLOSES_LOCK:
+                if key in _INDEX_CLOSES_MEMO:
+                    _INDEX_CLOSES_MEMO.move_to_end(key)
             if as_of is None and _capturing():
                 # The memo spares the slice, not the READ: this analysis still read the index frame (and the
                 # clock for its window), so record both exactly where ``fetch_ohlcv`` would have.
@@ -672,17 +679,19 @@ def fetch_index_closes(providers, as_of: Optional[datetime],
                 _record_memoised_ohlcv(providers, index_symbol, need_from, now,
                                        entry.df)   # the frame the hit's view was built from
             return closes
-        del _INDEX_CLOSES_MEMO[key]
+        with _INDEX_CLOSES_LOCK:
+            _INDEX_CLOSES_MEMO.pop(key, None)
     df, entry = _fetch_ohlcv_entry(providers, index_symbol, as_of, OHLCV_LOOKBACK_DAYS, live_now)
     if df is None or "Close" not in df.columns:
         return None
     closes = df["Close"]
     view = entry.view if entry is not None else None
     if view is not None:
-        _INDEX_CLOSES_MEMO[key] = (view.fingerprint, closes)
-        _INDEX_CLOSES_MEMO.move_to_end(key)
-        while len(_INDEX_CLOSES_MEMO) > _INDEX_CLOSES_MAX:
-            _INDEX_CLOSES_MEMO.popitem(last=False)
+        with _INDEX_CLOSES_LOCK:
+            _INDEX_CLOSES_MEMO[key] = (view.fingerprint, closes)
+            _INDEX_CLOSES_MEMO.move_to_end(key)
+            while len(_INDEX_CLOSES_MEMO) > _INDEX_CLOSES_MAX:
+                _INDEX_CLOSES_MEMO.popitem(last=False)
     return closes
 
 
