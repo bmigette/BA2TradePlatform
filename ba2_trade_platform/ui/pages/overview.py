@@ -54,6 +54,7 @@ from ..utils.overview_label_scope import (
 from ..components import ProfitPerExpertChart, InstrumentDistributionChart, BalanceUsagePerExpertChart
 from ..components.FloatingPLPerExpertWidget import FloatingPLPerExpertWidget
 from ..components.FloatingPLPerAccountWidget import FloatingPLPerAccountWidget
+from ..components.BrokerBalancesWidget import BrokerBalancesWidget
 from ..components.PositionHeatmapTab import PositionHeatmapTab
 from ..components.MarketAnalysisDetailDialog import MarketAnalysisDetailDialog
 from ..components.account_scope import scope_transactions_to_account
@@ -496,6 +497,10 @@ class OverviewTab:
                 self._render_combined_jobs_reco_widget()
                 self._render_order_statistics_widget()
                 self._render_trade_performance_widget()
+
+            # Broker balances: the broker's own money fields, one card per account, read live.
+            # Full width so its cards can sit side by side on a desktop and stack on a phone.
+            BrokerBalancesWidget()
 
             # Row 2: Profit Per Expert and Balance Usage Per Expert (double width each)
             with ui.grid(columns=2).classes('w-full gap-4'):

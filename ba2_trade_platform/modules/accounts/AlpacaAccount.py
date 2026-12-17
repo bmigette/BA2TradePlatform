@@ -2180,6 +2180,30 @@ class AlpacaAccount(CoverProtectionMixin, AccountInterface, OptionsAccountInterf
             logger.error(f"Error fetching Alpaca account info: {e}", exc_info=True)
             return None
 
+    def get_broker_balances(self):
+        """Alpaca's own ``TradeAccount`` money fields, raw names and values, for the
+        Overview widget (``broker_balances.ALPACA_FIELDS``).
+
+        Calls ``client.get_account()`` directly -- not ``get_account_info()``, which turns
+        a failure into ``None`` -- and bypasses the 5 s snapshot cache: this is a person
+        asking what the broker says NOW. Read-only. Raises ``BrokerBalancesError``
+        (redacted: no key, no secret).
+        """
+        from .broker_balances import (
+            BrokerBalancesError, alpaca_rows, raise_redacted, redact_error_text, sensitive_values,
+        )
+        values = sensitive_values(self.settings)
+        if not self._check_authentication():
+            raise BrokerBalancesError(redact_error_text(
+                f'not authenticated with Alpaca: {self._authentication_error}', values))
+        try:
+            account = self.client.get_account()
+        except Exception as e:
+            raise_redacted(self.id, e, str(e).strip() or 'the broker gave no reason', values)
+        if account is None:
+            raise BrokerBalancesError('Alpaca returned no account object')
+        return alpaca_rows(account)
+
     def get_account_snapshot(self) -> AccountSnapshot:
         """Broker-agnostic cash / equity / buying-power view of this Alpaca account.
 
