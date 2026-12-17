@@ -263,6 +263,24 @@ class TestTheRealClass:
         (leg,) = row['orders']
         assert leg['category'] == 'Entry' and leg['type'].endswith('XYZ_C95'), leg
 
+    def test_the_value_column_carries_no_float_noise(self):
+        # 5.10 x 1 x 100 is 509.99999999999994 in binary floating point; the "Value / CapReq"
+        # cell printed exactly that. It stays NUMERIC ('value' is in the numeric sort list).
+        assert 5.1 * 1 * 100 != 510.0
+        instance = tab()
+        account = MagicMock(spec=OptionsAccountInterface)
+        account.get_option_quote.return_value = NS(bid=13.3, ask=13.4, last=13.35)
+        single = Transaction(
+            symbol='XYZ', quantity=1, open_price=5.1, multiplier=100,
+            asset_class=AssetClass.OPTION, option_strategy='long_call',
+            status=TransactionStatus.OPENED, side=OrderDirection.BUY,
+            created_at=datetime(2026, 9, 1, 14, 0), open_date=datetime(2026, 9, 1, 14, 0),
+        )
+        with patch.object(option_trades, 'get_account_instance_from_id', lambda *a, **k: account):
+            (row,) = OptionTradesTab._build_rows(instance, [single], {}, _OrdersOnly([order(1, 1)]))
+        assert row['value'] == 510.0 and isinstance(row['value'], float)
+        assert repr(row['value']) == '510.0'
+
 
 class _OrdersOnly:
     """A session that serves the per-transaction order lookup `_build_rows` performs."""

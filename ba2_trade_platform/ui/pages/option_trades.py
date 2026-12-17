@@ -450,7 +450,10 @@ class OptionTradesTab:
                 'quantity': txn.quantity,
                 'open_price': txn.open_price,
                 'current_price': current_price,
-                'value': cost,
+                # Rounded to cents for display: 5.10 x 1 x 100 is 509.99999999999994 in binary
+                # floating point. Kept numeric ('value' is a numeric sort column); the totals
+                # above sum the unrounded cost.
+                'value': None if cost is None else round(cost, 2),
                 'close_price': txn.close_price,
                 # Premium levels x contracts x multiplier (see bracket_level_cell).
                 'take_profit': bracket_level_cell(txn.take_profit, txn.open_price,
