@@ -536,6 +536,178 @@ def test_get_positions_intraday_pl_is_mark_minus_close_not_realized_day_gain():
 
 
 # ---------------------------------------------------------------------------
+# P/L Day: measured from the position's own DAY BASIS (average_daily_market_close_price): the previous
+# close for shares held overnight, the fill price for shares opened today. The instrument's own day
+# change (lastday_price / change_today) stays measured from the previous close.
+# ---------------------------------------------------------------------------
+
+def _with_day_basis(pos, value):
+    pos.average_daily_market_close_price = None if value is None else Decimal(value)
+    return pos
+
+
+def test_the_installed_sdk_carries_the_day_basis_field():
+    from tastytrade.account import CurrentPosition
+    assert "average_daily_market_close_price" in CurrentPosition.model_fields
+
+
+def test_shares_bought_today_measure_pl_day_from_their_fill_price():
+    acct = _bare_account()
+    acct._account.get_positions = AsyncMock(return_value=[_with_day_basis(
+        _tt_position(symbol="AAPL", quantity="10", close_price="150", mark_price="155"), "152")])
+
+    p = acct.get_positions()[0]
+
+    assert p.unrealized_intraday_pl == pytest.approx(30.0)            # (155 - 152) x 10
+    assert p.unrealized_intraday_plpc == pytest.approx(30.0 / 1520.0)
+    # the INSTRUMENT's day is unchanged: previous close and its move
+    assert p.lastday_price == pytest.approx(150.0)
+    assert p.change_today == pytest.approx(5.0 / 150.0)
+
+
+def test_a_short_opened_today_measures_pl_day_from_its_fill_price():
+    acct = _bare_account()
+    acct._account.get_positions = AsyncMock(return_value=[_with_day_basis(
+        _tt_position(symbol="AAPL", quantity="10", direction="Short", close_price="150",
+                     mark_price="155"), "152")])
+
+    p = acct.get_positions()[0]
+
+    assert p.unrealized_intraday_pl == pytest.approx(-30.0)           # rose 3 from the fill on 10 short
+    assert p.unrealized_intraday_plpc == pytest.approx(-30.0 / 1520.0)
+
+
+def test_a_day_basis_equal_to_the_close_is_the_overnight_figure():
+    acct = _bare_account()
+    acct._account.get_positions = AsyncMock(return_value=[_with_day_basis(
+        _tt_position(symbol="AAPL", quantity="10", close_price="150", mark_price="155"), "150")])
+
+    p = acct.get_positions()[0]
+
+    assert p.unrealized_intraday_pl == pytest.approx(50.0)
+    assert p.unrealized_intraday_plpc == pytest.approx(50.0 / 1500.0)
+
+
+@pytest.mark.parametrize("basis", [None, "0", "-1"])
+def test_a_missing_or_unusable_day_basis_keeps_the_previous_close(basis):
+    acct = _bare_account()
+    acct._account.get_positions = AsyncMock(return_value=[_with_day_basis(
+        _tt_position(symbol="AAPL", quantity="10", close_price="150", mark_price="155"), basis)])
+
+    p = acct.get_positions()[0]
+
+    assert p.unrealized_intraday_pl == pytest.approx(50.0)            # (155 - 150) x 10
+    assert p.unrealized_intraday_plpc == pytest.approx(50.0 / 1500.0)
+
+
+def test_realized_day_gain_is_never_added_to_pl_day():
+    acct = _bare_account()
+    acct._account.get_positions = AsyncMock(return_value=[_with_day_basis(
+        _tt_position(symbol="AAPL", quantity="10", close_price="150", mark_price="155",
+                     realized_day_gain="500"), "152")])
+
+    assert acct.get_positions()[0].unrealized_intraday_pl == pytest.approx(30.0)
+
+
+# ---------------------------------------------------------------------------
+# The position's PRICE is the broker's QUOTE mark (/market-data/by-type), not the positions endpoint's
+# ``mark_price``, which is a raw bid/ask midpoint. Live account, 2026-11-26 (market closed): HUMN bid 23.00 /
+# ask 36.62 -> positions mark 29.81, quote mark 24.71; the Live View showed +20.64% and +$39.90 on a flat day.
+# ---------------------------------------------------------------------------
+
+def _quote(symbol, mark=None, last=None, close=None, bid=None, ask=None, mid=None):
+    def dec(v):
+        return None if v is None else Decimal(v)
+    return SimpleNamespace(symbol=symbol, mark=dec(mark), last=dec(last), close=dec(close), bid=dec(bid),
+                           ask=dec(ask), mid=dec(mid))
+
+
+def _quotes(monkeypatch, rows=None, error=None):
+    """Patch the SDK's bulk quote read; returns the list of symbol batches it was asked for."""
+    asked = []
+
+    async def fake(session, equities=None, **kwargs):
+        asked.append(list(equities or []))
+        if error is not None:
+            raise error
+        return [r for r in (rows or []) if r.symbol in (equities or [])]
+
+    monkeypatch.setattr("tastytrade.market_data.get_market_data_by_type", fake)
+    return asked
+
+
+def test_a_held_equity_is_priced_at_the_quote_mark_not_the_positions_midpoint(monkeypatch):
+    _quotes(monkeypatch, [_quote("HUMN", mark="24.71", last="24.71", close="24.71", bid="23.0", ask="36.62",
+                                 mid="29.81")])
+    acct = _bare_account()
+    acct._account.get_positions = AsyncMock(return_value=[_with_day_basis(
+        _tt_position(symbol="HUMN", quantity="7.8241", average_open_price="27.77", close_price="24.71",
+                     mark_price="29.81"), "24.71")])
+
+    p = acct.get_positions()[0]
+
+    assert p.current_price == pytest.approx(24.71)
+    assert p.market_value == pytest.approx(24.71 * 7.8241)
+    assert p.unrealized_pl == pytest.approx((24.71 - 27.77) * 7.8241)
+    assert p.change_today == pytest.approx(0.0) and p.unrealized_intraday_pl == pytest.approx(0.0)
+
+
+def test_one_bulk_quote_read_covers_every_held_equity_and_nothing_else(monkeypatch):
+    asked = _quotes(monkeypatch, [_quote("AAPL", mark="151"), _quote("MSFT", mark="402")])
+    acct = _bare_account()
+    acct._account.get_positions = AsyncMock(return_value=[
+        _tt_position(symbol="AAPL"), _tt_position(symbol="MSFT"),
+        _tt_position(symbol="FLAT", quantity="0"),
+        _tt_position(symbol="AAPL  260918C00150000", multiplier=100, instrument_type=TTInstrumentType.EQUITY_OPTION)])
+
+    prices = {p.symbol: p.current_price for p in acct.get_positions()}
+
+    assert asked == [["AAPL", "MSFT"]]
+    assert prices == {"AAPL": 151.0, "MSFT": 402.0}
+
+
+def test_a_flat_account_reads_no_quotes(monkeypatch):
+    asked = _quotes(monkeypatch)
+    acct = _bare_account()
+    acct._account.get_positions = AsyncMock(return_value=[])
+
+    assert acct.get_positions() == [] and asked == []
+
+
+def test_a_quote_without_a_mark_uses_its_last_trade_then_its_close(monkeypatch):
+    _quotes(monkeypatch, [_quote("AAPL", last="149.5", close="150"), _quote("MSFT", close="400")])
+    acct = _bare_account()
+    acct._account.get_positions = AsyncMock(return_value=[_tt_position(symbol="AAPL"),
+                                                          _tt_position(symbol="MSFT")])
+
+    prices = {p.symbol: p.current_price for p in acct.get_positions()}
+
+    assert prices == {"AAPL": 149.5, "MSFT": 400.0}
+
+
+def test_a_failed_quote_read_keeps_the_positions_own_mark(monkeypatch):
+    _quotes(monkeypatch, error=RuntimeError("quote service down"))
+    acct = _bare_account()
+    acct._account.get_positions = AsyncMock(return_value=[
+        _tt_position(symbol="AAPL", quantity="10", close_price="150", mark_price="155")])
+
+    p = acct.get_positions()[0]
+
+    assert p.current_price == pytest.approx(155.0)      # the book is still readable; the log names the fallback
+
+
+def test_a_symbol_the_quote_read_left_out_keeps_the_positions_own_mark(monkeypatch):
+    _quotes(monkeypatch, [_quote("AAPL", mark="151")])
+    acct = _bare_account()
+    acct._account.get_positions = AsyncMock(return_value=[
+        _tt_position(symbol="AAPL"), _tt_position(symbol="ODD", mark_price="12.5", close_price="12")])
+
+    prices = {p.symbol: p.current_price for p in acct.get_positions()}
+
+    assert prices == {"AAPL": 151.0, "ODD": 12.5}
+
+
+# ---------------------------------------------------------------------------
 # Pagination: the SDK only walks every page when page_offset is None
 # (tastytrade/session.py:389-419). Omitting it truncates silently.
 # ---------------------------------------------------------------------------
@@ -4780,16 +4952,20 @@ def _capture_all(monkeypatch):
     from ba2_trade_platform.modules.accounts.TastyTradeAccount import TastyTradeAccount
 
     TT = sys.modules[TastyTradeAccount.__module__]
-    seen = {"info": [], "error": [], "traceback": []}
+    seen = {"info": [], "warning": [], "error": [], "traceback": []}
 
     def _info(msg, *a, **k):
         seen["info"].append(str(msg))
+
+    def _warning(msg, *a, **k):
+        seen["warning"].append(str(msg))
 
     def _error(msg, *a, **k):
         seen["error"].append(str(msg))
         seen["traceback"].append(bool(k.get("exc_info")))
 
     monkeypatch.setattr(TT.logger, "info", _info)
+    monkeypatch.setattr(TT.logger, "warning", _warning)
     monkeypatch.setattr(TT.logger, "error", _error)
     return seen
 
@@ -4837,3 +5013,65 @@ def test_a_real_preview_failure_is_still_a_loud_error(monkeypatch):
                                         is_closing_order=False) is None
     assert len(seen["error"]) == 1 and seen["traceback"] == [True]
     assert not seen["info"]
+
+
+#: The broker's own words, as the SDK renders them ("{code}: {message}\n").
+_CLOSING_ONLY_REPLY = ("closing_only: IDVO is currently set to closing only.  Only closing trades "
+                       "may be submitted at this time.\n")
+
+
+def _raise_closing_only(_coro):
+    from tastytrade.utils import TastytradeError
+
+    raise TastytradeError(_CLOSING_ONLY_REPLY)
+
+
+def test_a_closing_only_preview_is_the_brokers_refusal_not_a_missing_precheck(monkeypatch):
+    """Prod, 2026-11-23: the dry run of an allocation previewed 58 buys and the broker answered
+    "closing_only" for 27 of them. Each answer was returned as ``None`` -- "no precheck" -- so the
+    plan kept all 27 buys, Submit sent them, and the broker refused every one again in the same
+    words (27 failed rows, 27 ERROR orders, about $2,000 the plan showed as invested).
+
+    The broker saying "I will not take an opening order in this symbol" is its VERDICT on the
+    order, not a failure to price it: an ``OrderImpact`` with ``accepted=False`` and the broker's
+    sentence, which ``apply_order_impacts`` turns into a row that carries no order. Nothing was
+    sent by the dry run, and it must not read like a failed submission: one WARNING, no traceback.
+    """
+    seen = _capture_all(monkeypatch)
+    account = _preview_account(_raise_closing_only)
+
+    impact = account.preview_order_impact(SimpleNamespace(symbol="IDVO"), is_closing_order=False)
+
+    assert impact is not None, "a refusal returned as None is sent to the broker again on Submit"
+    assert impact.accepted is False
+    assert impact.symbol == "IDVO"
+    assert impact.errors == [_CLOSING_ONLY_REPLY.strip()], "the broker's own words, verbatim"
+    # A refused order costs nothing, and no figure is invented for it.
+    assert impact.change_in_buying_power == 0.0 and impact.bp_cost == 0.0
+    assert impact.margin_requirement is None and impact.estimated_fees is None
+    assert not seen["error"], "a refused DRY RUN at ERROR reads as a failed submission"
+    assert len(seen["warning"]) == 1, seen["warning"]
+    message = seen["warning"][0]
+    assert "IDVO" in message and "closing only" in message
+    assert "Nothing was submitted" in message
+
+
+@pytest.mark.parametrize("reply", [
+    # Another refusal code: nobody has characterised it, so it stays "no precheck" and LOUD.
+    "margin_check_failed: Account does not have enough buying power.\n",
+    # The words inside a sentence are not the broker's code: the code LEADS a line.
+    "Couldn't parse response: {'note': 'closing_only: maybe'}",
+])
+def test_only_the_characterised_refusal_code_is_a_refusal(monkeypatch, reply):
+    def _boom(_coro):
+        from tastytrade.utils import TastytradeError
+
+        raise TastytradeError(reply)
+
+    seen = _capture_all(monkeypatch)
+    account = _preview_account(_boom)
+
+    assert account.preview_order_impact(SimpleNamespace(symbol="IDVO"),
+                                        is_closing_order=False) is None
+    assert len(seen["error"]) == 1 and seen["traceback"] == [True]
+    assert not seen["warning"]

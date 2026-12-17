@@ -202,7 +202,7 @@ def _driver():
 
 def _discovery_args(M):
     return M.resolve_args(M.build_parser(), ["--profile", "discovery", "--screener-gate-store",
-                                             "test-store", "--max-stock-price", "0"])
+                                             "test-store", "--no-wheel-genes", "--max-stock-price", "0"])
 
 
 def test_the_driver_reads_the_same_rule_the_launcher_applies():
@@ -325,8 +325,10 @@ def test_the_handler_folds_the_run_settings_into_its_checkpoint_fingerprint():
 def test_explicit_default_settings_helper():
     from ba2_common.core.deploy_parity import explicit_default_settings
     from ba2_experts.DeterministicScorer import DeterministicScorer
-    assert explicit_default_settings(DeterministicScorer, {}) == {"macro_short_side": "same", "screener_symbol_universe": ""}
-    assert explicit_default_settings(DeterministicScorer, {"macro_short_side": "mirror"}) == {"screener_symbol_universe": ""}
+    assert explicit_default_settings(DeterministicScorer, {}) == {
+        "macro_short_side": "same", "screener_symbol_universe": "", "downtrend_overlay_enabled": False}
+    assert explicit_default_settings(DeterministicScorer, {"macro_short_side": "mirror"}) == {
+        "screener_symbol_universe": "", "downtrend_overlay_enabled": False}
 
     class _NoList:
         pass

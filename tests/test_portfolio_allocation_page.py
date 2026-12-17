@@ -1008,7 +1008,8 @@ def _payload(views, mode=VALUATION_MODE_COST, *, base_notional=None,
             'base_notional': base_notional,
             'available_buying_power': available_buying_power,
             'account_value': account_value,
-            'unallocated_pct': unallocated_pct}
+            'unallocated_pct': unallocated_pct,
+            'dividends_as_of': None, 'dividends_stale': False}
 
 
 def test_the_managed_value_headline_counts_a_two_label_symbol_once(nicegui_client):
@@ -1094,9 +1095,10 @@ def test_content_draws_the_whole_page_for_a_manual_account(
     text = ' '.join(_texts(nicegui_client.layout))
     assert 'Portfolio Allocation' in text
     # MARKET is the default mode (W1): 10 shares at 800 is 8,000, not the 6,000
-    # they cost. The headline names the mode it used right next to the number.
+    # they cost. The caption is the plain name (owner, 2026-11-19); the Valuation
+    # selector says which mode.
     assert '$8,000.00' in text
-    assert 'market value (qty x price)' in text
+    assert 'Managed value' in text and 'market value (qty x price)' not in text
     assert '$6,000.00' not in text
     assert 'Managed labels' in text
 
@@ -1487,6 +1489,99 @@ def test_submit_opens_NO_results_dialog_and_reports_into_the_dry_run_table(
     assert [el for el in nicegui_client.layout.descendants()
             if isinstance(el, ui.dialog)] == []
     assert not hasattr(page, 'render_outcomes')
+
+
+def _retry_flow(monkeypatch, nicegui_client, account_id):
+    """Run a real submit against a fake wizard, then hand back what the Retry needs."""
+    account = _AllocAccount(account_id, {'manual_trading_enabled': True},
+                            positions=[], prices={'AAPL': 100.0})
+    _use_account(monkeypatch, account)
+    notes = _capture_notifications(monkeypatch)
+    set_managed_label(account_id, 'ARK26', target_pct=100.0)
+    add_label_to_instruments(['AAPL'], 'ARK26')
+    set_symbol_weight(account_id, 'ARK26', 'AAPL', weight_pct=100.0)
+    events = []
+
+    class _Wizard:
+        finished = None
+
+        def set_row_outcome(self, outcome):
+            pass
+
+        def finish_submit(self, summary, **kwargs):
+            self.finished = (summary, kwargs)
+
+        def retry_progress(self, done, total):
+            events.append(('progress', done, total))
+
+        def close_for_retry(self):
+            events.append('closed')
+
+        def retry_failed(self):
+            events.append('retry_failed')
+
+    wizard, opened, pending = _Wizard(), {}, []
+
+    def _open_wizard(*a, **kw):
+        events.append('opened')
+        opened.update(kw, base=a[0], plan=a[1])
+        return wizard
+
+    monkeypatch.setattr(page, 'open_allocation_wizard', _open_wizard)
+    monkeypatch.setattr(page.ui, 'timer',
+                        lambda _delay, callback, once=False: pending.append(callback)
+                        or type('T', (), {'deactivate': lambda self: None})())
+    _run_in_client(nicegui_client, lambda: page._open_allocation_flow(
+        account_id, VALUATION_MODE_COST, _noop_refresh))
+    opened['on_submit'](opened['plan'])
+    _run_in_client(nicegui_client, pending.pop(0))
+    del events[:], pending[:]
+    return wizard, events, pending, notes
+
+
+def test_retry_re_solves_with_the_dry_run_open_and_closes_it_only_to_open_the_fresh_one(
+        monkeypatch, nicegui_client, account_id):
+    """Prod, 2026-11-23: Retry closed the dry run FIRST and re-solved for 30 seconds behind a
+    blank page. The old dry run now stays until the fresh one is ready to take its place, and
+    the re-solve reports its broker previews to it."""
+    wizard, events, pending, _notes = _retry_flow(monkeypatch, nicegui_client, account_id)
+    seen = []
+    real_solve = page._solve_plan
+
+    def _solve(*a, **kw):
+        seen.append(kw.get('on_progress'))
+        solved = real_solve(*a, **kw)
+        kw['on_progress'](3, 7, 'AAPL')              # what precheck_plan reports per preview
+        assert events == [], "nothing may close or open while the plan is still being solved"
+        return solved
+
+    monkeypatch.setattr(page, '_solve_plan', _solve)
+
+    wizard.finished[1]['on_retry'](['AAPL'])
+    resolve = pending.pop(0)
+    _run_in_client(nicegui_client, resolve)
+
+    assert events == ['closed', 'opened']
+    assert callable(seen[0])
+    paint = pending.pop(0)                           # the painter the re-solve started
+    paint()
+    assert events[-1] == ('progress', 3, 7)
+
+
+def test_a_retry_whose_re_solve_fails_leaves_the_dry_run_open(monkeypatch, nicegui_client,
+                                                              account_id):
+    wizard, events, pending, notes = _retry_flow(monkeypatch, nicegui_client, account_id)
+
+    def _boom(*a, **kw):
+        raise RuntimeError("broker unreachable")
+
+    monkeypatch.setattr(page, '_solve_plan', _boom)
+
+    wizard.finished[1]['on_retry'](['AAPL'])
+    _run_in_client(nicegui_client, pending.pop(0))
+
+    assert events == ['retry_failed'], "the dry run must not close on a solve that failed"
+    assert any('broker unreachable' in str(n) for n in notes)
 
 
 def test_pressing_allocate_opens_NO_dialog_before_the_dry_run(monkeypatch,
@@ -7722,7 +7817,7 @@ def test_the_three_money_figures_share_ONE_card(nicegui_client, account_id):
     cards = _marked(root, page.MARKER_MONEY_CARD)
     assert len(cards) == 1
     texts = _texts(cards[0])
-    assert 'Managed value — market value (qty x price)' in texts
+    assert 'Managed value' in texts
     assert 'Account value' in texts
     assert 'Free buying power' in texts
 
@@ -7802,17 +7897,18 @@ def test_an_UNKNOWN_figure_is_painted_NEUTRAL_and_not_as_a_number(
     assert 'color' not in measured[0]._style
 
 
-def test_the_managed_value_caption_still_names_WHICH_valuation(nicegui_client,
-                                                               account_id):
-    """The parenthetical is a definition, not decoration -- the Valuation selector
-    sits two inches away and changes what the figure means."""
+def test_the_managed_value_caption_is_the_same_plain_name_in_cost_mode(nicegui_client,
+                                                                       account_id):
+    """Owner, 2026-11-19: the caption is "Managed value" and nothing more. The
+    Valuation selector on the page says which valuation the figure is measured in."""
     views = _views([ManagedLabel('ARK26', 40.0)], {'ARK26': ['AAPL']})
     with nicegui_client:
         page._render_labels(account_id, _payload(views, VALUATION_MODE_COST),
                             _noop_refresh)
 
-    assert 'Managed value — cost basis (what you paid)' in \
-        _texts(_money_card(nicegui_client.layout))
+    texts = _texts(_money_card(nicegui_client.layout))
+    assert 'Managed value' in texts
+    assert not any('what you paid' in t or 'cost basis' in t for t in texts)
 
 
 def test_the_leverage_line_still_sits_under_the_account_value(nicegui_client,
@@ -8295,7 +8391,8 @@ def test_EVERY_price_fetch_on_this_page_asks_for_the_mark():
     from ba2_trade_platform.services import portfolio as portfolio_svc
 
     sources = {
-        "services/portfolio.py::load_view_payload": inspect.getsource(portfolio_svc.load_view_payload),
+        # the body of ``load_view_payload`` (which only wraps it in the load-timing report)
+        "services/portfolio.py::_view_payload": inspect.getsource(portfolio_svc._view_payload),
         "portfolio_allocation_service.py::build_position_states":
             inspect.getsource(svc.build_position_states),
     }
@@ -8548,12 +8645,14 @@ def _column_names(root, index=0):
     return [c['name'] for c in _tables(root)[index].columns]
 
 
-def test_the_held_quantity_sits_immediately_after_the_current_value(nicegui_client,
-                                                                    account_id):
+def test_there_is_no_current_value_column_and_the_held_quantity_follows_the_symbol(nicegui_client,
+                                                                                   account_id):
+    # "Current value" always duplicated the cost basis (cost mode) or the market value (market mode).
     root = _draw(nicegui_client, account_id, _one_label(account_id))
     names = _column_names(root)
 
-    assert names[names.index('current_value') + 1] == 'quantity'
+    assert 'current_value' not in names
+    assert names[names.index('info') + 1] == 'quantity'
 
 
 def test_the_target_quantity_sits_immediately_after_the_target_value(nicegui_client,
@@ -8894,6 +8993,8 @@ def test_a_dialog_opened_from_the_income_panel_is_built_outside_what_refresh_cle
         monkeypatch, nicegui_client, account_id):
     """The Invest button's timer must be parented to the page's dialog host, not to the
     income panel: invest-scope and the dry run opened from it hang off that parent."""
+    from ba2_trade_platform.ui.pages import portfolio_allocation_wizard as wiz
+    monkeypatch.setattr(wiz, 'SHOW_INCOME_ACTIONS', True)
     ui = _ui()
     monkeypatch.setattr(page.svc, 'refresh_symbol_stats', lambda *a, **k: None)
     root = _drawn_page(monkeypatch, nicegui_client, account_id)

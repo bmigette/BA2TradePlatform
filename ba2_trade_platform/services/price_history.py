@@ -6,6 +6,7 @@ is no yfinance here and no silent fallback to another source: a symbol the sourc
 result (the caller reports it as unpriced), never a 0; if the source answers nothing at all it is
 ``PriceSourceUnreachable`` (503). The whole batch is bounded by ``PRICE_DEADLINE_S``."""
 import threading
+from contextlib import contextmanager
 import time
 from datetime import date, datetime, timedelta
 from typing import Dict, Iterable, List, Optional
@@ -19,6 +20,24 @@ PRICE_DEADLINE_S = 45.0
 MAX_CONCURRENT = 4
 WORKERS = 4
 _SLOTS = threading.BoundedSemaphore(MAX_CONCURRENT)
+
+
+#: Of the ``MAX_CONCURRENT`` slots, BACKGROUND work -- the Overview heatmap's loader (``services.heatmap_loader``) and
+#: its split checks (``services.split_calendar_store``) -- holds at most this many TOGETHER, so the interactive readers
+#: (``fetch_closes``: Account Growth, label growth, the overview, the API), which are refused at once when no slot is
+#: free, always find the rest. A background call rate-limited by FMP holds its slot through ``fmp_http_get``'s backoff.
+BACKGROUND_SLOTS = 2
+_BACKGROUND = threading.BoundedSemaphore(BACKGROUND_SLOTS)
+
+
+@contextmanager
+def background_slot():
+    """Hold ONE of the shared download slots for ONE background provider call (not a ``fetch_closes``), WAITING with
+    no deadline -- never refused: first for one of the ``BACKGROUND_SLOTS`` background turns, then for a free shared
+    slot. A thread that is still waiting holds no shared slot. Daemon / worker threads only."""
+    with _BACKGROUND:
+        with _SLOTS:
+            yield
 
 #: yfinance-style ``period`` names the page's cache ranks by, as the number of calendar days each covers.
 _PERIOD_DAYS = {'6mo': 190, '1y': 370, '3y': 3 * 370}
@@ -64,6 +83,22 @@ def _provider(account_id: int):
     return history_provider_for_account(account_id)
 
 
+def history_provider(account_id: int):
+    """The account's own history provider (FMP or its Alpaca store), the one every fetch on this path reads."""
+    return _provider(account_id)
+
+
+def daily_closes(provider, symbol: str, start: date, *, now: Optional[datetime] = None) -> Dict[str, float]:
+    """ONE symbol's ``{YYYY-MM-DD: close}`` from ``start`` through ``now`` from ``provider`` (see
+    :func:`history_provider`). The single per-symbol read of this module: ``fetch_closes`` runs it in its workers and the
+    allocator's rebalance tester calls it symbol by symbol. The provider's own request path applies (for FMP:
+    ``ba2_providers.fmp_common.fmp_http_get`` -- 429/5xx backoff and the process-wide FMP gate); nothing here retries.
+    Raises whatever the provider raises; ``{}`` = the source has nothing for the window."""
+    begin = datetime.combine(start, datetime.min.time())
+    return closes_from_frame(provider.get_ohlcv_data(symbol, start_date=begin, end_date=now or datetime.now(),
+                                                     interval='1d'))
+
+
 def redact_message(text: str) -> str:
     """``text`` with credentials masked: FMP's ``apikey=`` (``fmp_common.redact``) and every other URL / header
     secret the platform log redaction knows (``log_redaction.redact_text``). Idempotent."""
@@ -85,7 +120,6 @@ class Closes(dict):
 
 
 def fetch_closes(by_account: Dict[int, List[str]], start: date, *,
-                 deadline_s: Optional[float] = None,
                  errors: Optional[Dict[str, str]] = None) -> Closes:
     """``{symbol: {date: close}}`` from ``start`` through today, each account's symbols from that account's history
     source.
@@ -102,8 +136,11 @@ def fetch_closes(by_account: Dict[int, List[str]], start: date, *,
 
     ``errors``: OPT-IN. A caller that must tell "the fetch FAILED" from "the source has nothing" passes a dict; every
     symbol whose provider call raised (before the deadline) is recorded in it as ``{symbol: "<Type>: <message>"}``,
-    credentials redacted. The returned ``Closes`` is identical either way, so a caller passing nothing sees no change."""
-    deadline = PRICE_DEADLINE_S if deadline_s is None else deadline_s
+    credentials redacted. The returned ``Closes`` is identical either way, so a caller passing nothing sees no change.
+
+    (The Overview heatmap does not use this: its background loader, ``services.heatmap_loader``, reads one symbol per
+    ``background_slot`` through :func:`daily_closes`.)"""
+    deadline = PRICE_DEADLINE_S
     jobs = [(aid, sym) for aid, syms in by_account.items() for sym in syms]
     out = Closes()
     out.unfetched = []
@@ -111,7 +148,6 @@ def fetch_closes(by_account: Dict[int, List[str]], start: date, *,
         return out
     providers = {aid: _provider(aid) for aid in by_account}     # a bad source setting is a ValueError (Unmeasurable)
     now = datetime.now()
-    begin = datetime.combine(start, datetime.min.time())
     slots = sum(1 for _ in range(min(WORKERS, len(jobs))) if _SLOTS.acquire(blocking=False))
     if slots == 0:
         raise PriceSourceUnreachable("The price source is busy: every download slot is in use",
@@ -129,8 +165,7 @@ def fetch_closes(by_account: Dict[int, List[str]], start: date, *,
                         return
                     aid, sym = queue.pop(0)
                 try:
-                    closes = closes_from_frame(providers[aid].get_ohlcv_data(
-                        sym, start_date=begin, end_date=now, interval='1d'))
+                    closes = daily_closes(providers[aid], sym, start, now=now)
                 except Exception as e:  # noqa: BLE001 -- a provider raises its own types; one symbol's failure = unpriced
                     reason = _redacted(e)
                     logger.warning(f"price history fetch failed for {sym}: {reason}")

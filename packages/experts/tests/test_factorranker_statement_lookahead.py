@@ -91,8 +91,12 @@ def test_statement_cache_depth_is_caller_independent():
     # Strip comments so the explanatory prose about the old behaviour does not
     # count as the old behaviour.
     code = "\n".join(l.split("#")[0] for l in inspect.getsource(M).splitlines())
-    assert code.count("limit=STATEMENT_HISTORY_DEPTH") == 3, \
-        "income/balance/cashflow must all fetch at the fixed cache depth"
+    # ONE shared reader (``statement_history``) fetches every statement kind at the fixed depth, and each of the three
+    # statement methods goes through it (2026-12: the screener's quality filter reads the same payload).
+    assert code.count("limit=STATEMENT_HISTORY_DEPTH") == 1, \
+        "the shared statement reader must fetch at the fixed cache depth"
+    for kind in ("balance", "income", "cashflow"):
+        assert f'statement_history(symbol, "{kind}", frequency, self.api_key)' in code, kind
     assert "limit=lookback_periods" not in code, (
         "caller-dependent fetch depth poisons a depth-agnostic cache key")
     assert M.STATEMENT_HISTORY_DEPTH >= 6, (

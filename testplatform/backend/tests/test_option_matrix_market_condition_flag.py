@@ -28,7 +28,7 @@ _spec.loader.exec_module(matrix)
 _LAUNCHER = os.path.join(_REPO, "testplatform", "ba2test_launcher.py")
 _ARGV = ["--profile", "discovery", "--strategies", "O_LC", "--experts", "FMPRating",
          "--launcher", _LAUNCHER, "--start", "2020-01-01", "--end", "2025-12-31",
-         "--screener-gate-store", "store.parquet", "--max-stock-price", "0"]
+         "--screener-gate-store", "store.parquet", "--no-wheel-genes", "--max-stock-price", "0"]
 
 
 def _args(extra=()):

@@ -20,14 +20,27 @@ def _interface_defs():
 
 
 def test_the_key_table_is_live_s_table_and_the_interface_s_table():
+    from ba2_common.core.deploy_parity import SCREENER_OPTIONAL_KEYS, SCREENER_OPTIONAL_OFF_VALUES
     live = {k[len("screener_"):]: v for k, v in StockScreener._DEFAULTS.items() if k.startswith("screener_")}
     for k in ("provider",):
         live.pop(k)
-    assert set(SCREENER_SELECTION_KEYS) == set(live), set(live) ^ set(SCREENER_SELECTION_KEYS)
+    assert set(SCREENER_SELECTION_KEYS) | set(SCREENER_OPTIONAL_KEYS) == set(live), \
+        set(live) ^ (set(SCREENER_SELECTION_KEYS) | set(SCREENER_OPTIONAL_KEYS))
+    assert not set(SCREENER_SELECTION_KEYS) & set(SCREENER_OPTIONAL_KEYS)
     defs = _interface_defs()
-    for k in SCREENER_SELECTION_KEYS:
+    for k in SCREENER_SELECTION_KEYS + SCREENER_OPTIONAL_KEYS:
         d = defs[f"screener_{k}"]["default"]
         assert d == live[k] or (isinstance(d, bool) and bool(live[k]) == d), (k, d, live[k])
+    # the OPTIONAL keys: absent = OFF on every side, and live's default IS that OFF value (backward compatibility)
+    for k, off in SCREENER_OPTIONAL_OFF_VALUES.items():
+        assert live[k] == off, (k, live[k], off)
+
+
+def test_an_absent_optional_key_is_not_refused_and_is_off():
+    """Settings from before the wheel keys (every stored row / running job) stay valid and unchanged."""
+    full = {k: 1 for k in SCREENER_SELECTION_KEYS}
+    ls.require_complete_settings(full)                     # no optional key: still complete
+    assert missing_screener_keys(full) == []
 
 
 def test_every_key_resolves_the_same_value_in_live_and_in_the_simulation():
@@ -56,9 +69,16 @@ def test_the_deploy_writes_every_key_and_never_invents_a_gene():
     got = complete_screener_settings({"screener_market_cap_min": 5e9, "screener_max_stocks": 20,
                                       "screener_relative_volume_min": 1.0, "screener_price_drop_pct": 10.0,
                                       "screener_price_drop_days": 5, "screener_weinstein_stage2_only": 0})
-    assert set(got) == {f"screener_{k}" for k in SCREENER_SELECTION_KEYS}
+    from ba2_common.core.deploy_parity import SCREENER_OPTIONAL_KEYS, SCREENER_OPTIONAL_OFF_VALUES
+    assert set(got) == {f"screener_{k}" for k in SCREENER_SELECTION_KEYS + SCREENER_OPTIONAL_KEYS}
     for k, v in SCREENER_OFF_VALUES.items():
         assert got[f"screener_{k}"] == v          # the bounds the backtest never stated are written as OFF, explicitly
+    for k, v in SCREENER_OPTIONAL_OFF_VALUES.items():
+        assert got[f"screener_{k}"] == v          # the wheel keys too: a deploy never inherits an earlier genome's filter
+    on = complete_screener_settings({**{f"screener_{k}": 1 for k in SCREENER_SELECTION_KEYS},
+                                     "trend_filter": 1, "screener_avg_volume_min": 2e6})
+    assert on["screener_trend_filter"] == 1 and on["screener_avg_volume_min"] == 2e6
+    assert on["screener_quality_filter"] == 0 and on["screener_avg_volume_days"] == 30
     assert got["screener_price_min"] == 0 and got["screener_volume_min"] == 0 and got["screener_float_min"] == 0
     # an explicit value wins
     assert complete_screener_settings({**{f"screener_{k}": 1 for k in SCREENER_SELECTION_KEYS},

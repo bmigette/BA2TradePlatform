@@ -28,7 +28,7 @@ from .models import ExpertInstance, Transaction, TradingOrder
 from .portfolio_allocation import (
     ACTION_ADJUST, ACTION_CLOSE, ACTION_NEW, ACTION_SELL_UNTRACKED, ACTION_SKIP,
     ACTION_UNACTIONABLE,
-    ALLOCATION_BASIS_POSITION,
+    ALLOCATION_BASIS_POSITION, ALLOCATION_MODE_REBALANCE_LABEL,
     FRACTIONAL_PATH_WHOLE,
     AllocationPlan, BaseSnapshot, FilledTotals, MarginInfo, OrderFill,
     PositionFetchFailed, PositionState,
@@ -1973,7 +1973,9 @@ INELIGIBLE_ACCOUNT_BLOCK_FMT = (
     "account {account_id} is no longer eligible for portfolio allocation: {why}")
 OVER_BUDGET_BLOCK_FMT = (
     "the plan needs ${required:,.2f} of buying power against ${available:,.2f} "
-    "available now. Deselect buys or add funds, then review again.")
+    "available now{freed}. Deselect buys or add funds, then review again.")
+#: The ``freed`` clause of the line above, only when the plan sells something.
+OVER_BUDGET_FREED_FMT = " plus ${released:,.2f} freed by its own sells"
 
 
 def _submission_lock(account_id: int) -> threading.Lock:
@@ -2015,7 +2017,8 @@ def _eligibility_block(account) -> Optional[str]:
 
 
 def _stale_plan_block(account, plan: AllocationPlan,
-                      current: Dict[str, PositionState]) -> Optional[str]:
+                      current: Dict[str, PositionState],
+                      fresh_out: Optional[Dict[str, PositionState]] = None) -> Optional[str]:
     """PA-01. Refuse a plan whose world has moved since it was reviewed.
 
     ``run_allocation`` used to submit the deltas exactly as the dry run computed
@@ -2031,6 +2034,9 @@ def _stale_plan_block(account, plan: AllocationPlan,
     Positions are re-read for the ROWS THAT WOULD TRADE only. A symbol the plan
     leaves alone can drift without changing anything this run does, and blocking
     on it would make Submit unusable on an account someone else also touches.
+
+    ``fresh_out``, when given, receives the freshly read states, so the "Don't sell at a loss" re-check can
+    measure on the SAME read instead of asking the broker a second time.
     """
     symbols = sorted({row.symbol for row in plan.rows
                       if row.side is not None and row.delta_quantity})
@@ -2043,6 +2049,8 @@ def _stale_plan_block(account, plan: AllocationPlan,
         # only safe direction: the whole point of this gate is that submitting
         # blind is what caused the defect.
         return f"current positions could not be re-read before submitting ({e})"
+    if fresh_out is not None:
+        fresh_out.update(fresh)
     for row in plan.rows:
         if row.side is None or not row.delta_quantity:
             continue
@@ -2093,7 +2101,8 @@ def _working_orders_block(account_id: int, plan: AllocationPlan) -> Optional[str
     return None
 
 
-def _budget_block(account, plan: AllocationPlan) -> Optional[str]:
+def _budget_block(account, plan: AllocationPlan,
+                  current: Dict[str, PositionState]) -> Optional[str]:
     """The documented-but-advisory budget check, made binding at submission.
 
     The engine deliberately lets the BROKER refuse buys as capacity runs out,
@@ -2102,11 +2111,30 @@ def _budget_block(account, plan: AllocationPlan) -> Optional[str]:
     leave $1,000 of buys against $0, and the validator says so while Submit sends
     them anyway. Re-measured against buying power read NOW, not at solve time, so
     a plan that fitted an hour ago is judged on today's account.
+
+    THE BUDGET IS THE DRY RUN'S OWN: what the broker publishes PLUS what this plan's own sells
+    free (``AllocationPlan.total_buying_power``; sells are submitted before any buy). Measuring
+    against the published figure alone refused every sell-to-buy plan on an account with less
+    free buying power than its buys -- a rebalance inside a fully invested account, which the
+    dry run had just shown as fitting. ``bp_released`` is read per SUBMITTED sell row, so a
+    funding sell the user un-ticked funds nothing, and neither does one the engine marked
+    unroutable (its ``bp_released`` is 0).
+
+    ONLY A SELL THIS RUN WILL REALLY SEND counts: ``decide_symbol_action`` against ``current`` (the
+    positions the submission consumes) must route it to a close, an adjust or an untracked sell.
+    An UNACTIONABLE sell -- an equity holding whose transactions are option-classed -- is reported
+    and never sent, so its proceeds are not money. A sell dropped LATER (its protective order could
+    not be cancelled, ``_prepare_protected_rows``) is not knowable here; the broker then refuses
+    the buy it would have funded, which is the documented per-row outcome.
     """
     required = sum(row.bp_cost or 0.0 for row in plan.rows
                    if row.side == OrderDirection.BUY and row.delta_quantity)
     if required <= 0:
         return None
+    released = sum(row.bp_released for row in plan.rows
+                   if row.side == OrderDirection.SELL and row.delta_quantity
+                   and decide_symbol_action(row, (current or {}).get(row.symbol))
+                   in (ACTION_CLOSE, ACTION_ADJUST, ACTION_SELL_UNTRACKED))
     try:
         snapshot = account.get_account_snapshot()
     except Exception as e:  # noqa: BLE001 - an unreadable account is not a budget
@@ -2118,8 +2146,10 @@ def _budget_block(account, plan: AllocationPlan) -> Optional[str]:
     available = getattr(snapshot, "buying_power", None)
     if available is None:
         return "the broker published no buying power, so the plan cannot be checked against it"
-    if required > float(available) + MONEY_EPSILON:
-        return OVER_BUDGET_BLOCK_FMT.format(required=required, available=float(available))
+    if required > float(available) + released + MONEY_EPSILON:
+        freed = OVER_BUDGET_FREED_FMT.format(released=released) if released > 0 else ""
+        return OVER_BUDGET_BLOCK_FMT.format(required=required, available=float(available),
+                                            freed=freed)
     return None
 
 
@@ -2194,6 +2224,36 @@ def _strip_frozen_symbols(account, plan: AllocationPlan) -> Tuple[AllocationPlan
                 for sym in ordering]
     logger.warning(f"Allocation for account {account.id}: frozen by the operator, not traded: "
                    f"{', '.join(ordering)}")
+    return _drop_symbols(plan, ordering), outcomes
+
+
+KEPT_AT_A_LOSS_FMT = (
+    "{symbol}: not traded -- kept by \"Don't sell at a loss\" ({why}). The dry run kept it as it is; an order "
+    "for it in the submitted plan is refused.")
+
+
+def _strip_kept_losers(account, plan: AllocationPlan) -> Tuple[AllocationPlan, List[RowOutcome]]:
+    """Remove every row that would ORDER something for a symbol the "Don't sell at a loss" option KEPT.
+
+    The solve made each kept row a no-op (``allocator_keep_losers``) and the dry run cannot tick one, so on the
+    plan the operator reviewed this finds nothing. It is the boundary guarantee that a plan carrying the option's
+    record (``plan.keep_losers``, which ``filter_plan_rows`` keeps) can never sell a kept loser, whatever path it
+    came by. Option off (no record): nothing to do, today's run exactly.
+    """
+    from .allocator_keep_losers import kept_symbols
+    kept = kept_symbols(plan.keep_losers)
+    if not kept:
+        return plan, []
+    ordering = [r.symbol for r in plan.rows
+                if r.symbol.strip().upper() in kept and (r.side is not None or r.delta_quantity)]
+    if not ordering:
+        return plan, []
+    outcomes = [RowOutcome(symbol=sym, action=ACTION_SKIP, status=OUTCOME_SKIPPED,
+                           message=KEPT_AT_A_LOSS_FMT.format(symbol=sym, why=kept[sym.strip().upper()]["why"]))
+                for sym in ordering]
+    # Cannot happen on a plan the dry run produced: ERROR, and the run's activity is raised to a WARNING.
+    logger.error(f"Allocation for account {account.id}: the submitted plan ORDERS symbols that \"Don't sell at a "
+                 f"loss\" kept ({', '.join(ordering)}); those rows are dropped, not traded")
     return _drop_symbols(plan, ordering), outcomes
 
 
@@ -2367,7 +2427,9 @@ def _run_allocation_locked(account, plan: AllocationPlan, current: Dict[str, Pos
     plan, excluded_outcomes = _strip_excluded_symbols(account, plan)
     # A FROZEN symbol is never ordered either (a plan solved before the freeze may still carry one).
     plan, frozen_outcomes = _strip_frozen_symbols(account, plan)
-    excluded_outcomes = excluded_outcomes + frozen_outcomes
+    # Nor a symbol "Don't sell at a loss" kept for this run (a no-op unless the plan carries the option's record).
+    plan, kept_outcomes = _strip_kept_losers(account, plan)
+    excluded_outcomes = excluded_outcomes + frozen_outcomes + kept_outcomes
 
     # Market-hours gate, FIRST, before anything is written. Disabling the Submit
     # button is a courtesy; this is the enforcement -- the wizard can sit open across
@@ -2430,10 +2492,17 @@ def _run_allocation_locked(account, plan: AllocationPlan, current: Dict[str, Pos
             reason = INELIGIBLE_ACCOUNT_BLOCK_FMT.format(account_id=account.id, why=why)
     if reason is None:
         reason = _working_orders_block(account.id, plan)
+    # "Don't sell at a loss" (only when the plan carries the option's record): the stale-plan gate's fresh read is
+    # kept, and every planned SELL is re-measured on it. A sale that is now a loss BLOCKS the whole submission --
+    # dropping it would leave the buys it funds short and break the fixed point the plan was solved to.
+    fresh_states: Optional[Dict[str, PositionState]] = {} if plan.keep_losers is not None else None
     if reason is None:
-        reason = _stale_plan_block(account, plan, current)
+        reason = _stale_plan_block(account, plan, current, fresh_out=fresh_states)
+    if reason is None and fresh_states is not None:
+        from .allocator_keep_losers import recheck_planned_sells
+        reason = recheck_planned_sells(plan, fresh_states)
     if reason is None:
-        reason = _budget_block(account, plan)
+        reason = _budget_block(account, plan, current)
     if reason is not None:
         logger.warning(f"Allocation run for account {account.id} BLOCKED: {reason}; "
                        f"nothing was submitted and no run was recorded")
@@ -2469,7 +2538,10 @@ def _run_allocation_locked(account, plan: AllocationPlan, current: Dict[str, Pos
     run = record_allocation_run(
         account.id, mode, plan.to_dict(),
         scope_label=scope_label,
-        base_notional=base.base_notional,
+        # The money THIS run divided. A label-only run splits its label's own money
+        # (``plan.base_notional``), not the account's allocatable base.
+        base_notional=(plan.base_notional if mode == ALLOCATION_MODE_REBALANCE_LABEL
+                       else base.base_notional),
         available_buying_power=base.available_buying_power,
         allow_fractional=bool(plan.allow_fractional),
     )
@@ -2574,6 +2646,9 @@ def _run_allocation_locked(account, plan: AllocationPlan, current: Dict[str, Pos
     else:
         # Nothing at all got out. WARNING would read as "mostly fine".
         severity = ActivityLogSeverity.FAILURE
+    if kept_outcomes and severity == ActivityLogSeverity.SUCCESS:
+        # The boundary dropped an order for a symbol "Don't sell at a loss" kept: a plan that should not exist.
+        severity = ActivityLogSeverity.WARNING
 
     description = RUN_ACTIVITY_FMT.format(
         run_id=run_id,
@@ -2592,19 +2667,25 @@ def _run_allocation_locked(account, plan: AllocationPlan, current: Dict[str, Pos
         description += RUN_REFRESH_FAILED_FMT
     elif not totals.settled:
         description += RUN_UNSETTLED_FMT.format(orders=len(totals.working_order_ids))
+    activity_data = {
+        "run_id": run_id,
+        "mode": mode,
+        "scope_label": scope_label,
+        "filled": totals.to_dict(),
+        "income_consumed": income_consumed,
+        "rows": [o.to_dict() for o in outcomes],
+    }
+    if plan.keep_losers is not None:
+        kept_names = [k["symbol"] for k in plan.keep_losers["kept"]]
+        description += (f"; Don't sell at a loss: kept {len(kept_names)}"
+                        + (f" ({', '.join(kept_names)})" if kept_names else ""))
+        activity_data["keep_losers"] = plan.keep_losers
 
     log_activity(
         severity,
         ActivityLogType.ORDER_SUBMITTED,
         description,
-        data={
-            "run_id": run_id,
-            "mode": mode,
-            "scope_label": scope_label,
-            "filled": totals.to_dict(),
-            "income_consumed": income_consumed,
-            "rows": [o.to_dict() for o in outcomes],
-        },
+        data=activity_data,
         source_account_id=account.id,
     )
 

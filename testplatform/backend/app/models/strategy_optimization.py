@@ -79,6 +79,61 @@ class StrategyOptimization(Base):
         }
 
 
+class StrategyOptimizationRunner(Base):
+    """WHO is running (or ran) an optimization row, so an interrupted job can be resumed without
+    ever hijacking a live one (app.services.optimization_resume). One row per optimization,
+    written by the handler when the job starts.
+
+    ``host`` + ``pid`` + ``pid_started`` (the process creation time, epoch seconds) +
+    ``proc_identity`` (Linux boot id + kernel start tick, command-line hash) identify the process:
+    on the same host a pid that no longer exists, or whose ``proc_identity`` proves reuse, is dead;
+    a start-time mismatch alone is UNKNOWN (a clock step moves it), never dead. A row owned by
+    another host is never judged here (optimization_resume.judge).
+    ``code_versions`` = the TEST app version + package minimums the job started under (a resume
+    across a code change is refused by default). ``resumed_from_id`` = the interrupted row this
+    one continues. ``topn_done_at`` = when the launcher's end-of-job TOP-N persist ran to its
+    end (NULL while it is running or after it was killed). A table of its own, not columns on
+    ``strategy_optimizations``: that row carries the multi-MB ``all_results`` blob, and old code
+    never reads this table. Migration 033 mirrors it."""
+
+    __tablename__ = "strategy_optimization_runners"
+
+    optimization_id = Column(Integer, ForeignKey("strategy_optimizations.id"), primary_key=True)
+    # The row's random key (also in its optimization_config): binds this record to THAT row
+    # (SQLite reuses a deleted max-id row's id); a record whose key does not match is purged.
+    row_key = Column(String(64), nullable=True)
+    host = Column(String(255), nullable=False)
+    pid = Column(Integer, nullable=False)
+    pid_started = Column(Float, nullable=False)
+    proc_identity = Column(JSON, nullable=True)       # boot id + kernel start tick / cmdline hash
+    # Random per RUN, written into every checkpoint of it: a checkpoint is this run's only if the
+    # tokens match (SQLite reuses the id of a deleted max-id row, so the id alone is not proof).
+    run_token = Column(String(64), nullable=True)
+    code_versions = Column(JSON, nullable=True)
+    resumed_from_id = Column(Integer, nullable=True)
+    started_at = Column(DateTime(timezone=True), server_default=func.now())
+    topn_done_at = Column(DateTime(timezone=True), nullable=True)
+    # When the handler of this run returned (any outcome). NULL while it runs or after a kill.
+    ended_at = Column(DateTime(timezone=True), nullable=True)
+    ended_as = Column(String(16), nullable=True)      # paused | returned | abandoned
+
+
+class BacktestWriter(Base):
+    """The process writing a re-run Backtest row (end-of-job TOP-N, walk-forward out-of-sample),
+    recorded with the row: a row left non-completed is only retired once this writer is proven
+    dead (optimization_resume.retire_dead_backtest). Migration 033 mirrors it."""
+
+    __tablename__ = "backtest_writers"
+
+    backtest_id = Column(Integer, ForeignKey("backtests.id"), primary_key=True)
+    row_key = Column(String(300), nullable=True)   # "<created_at>|<name>": binds it to THAT row
+    host = Column(String(255), nullable=False)
+    pid = Column(Integer, nullable=False)
+    pid_started = Column(Float, nullable=False)
+    proc_identity = Column(JSON, nullable=True)
+    started_at = Column(DateTime(timezone=True), server_default=func.now())
+
+
 class StrategyOptimizationPopulation(Base):
     """The FINAL evaluated population of a completed GA job (walk-forward chain seeding).
 

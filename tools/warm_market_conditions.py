@@ -28,6 +28,13 @@ ONE preparation for a whole search (design section 4.4). Typical use:
     # 3. Prove a published snapshot (re-hashes every referenced object).
     python tools/warm_market_conditions.py verify --manifest <digest> --ohlcv-history-source fmp
 
+    # 1c. A CHAIN profile (iv-v1) also reads an EOD option store, READ-ONLY, named explicitly with
+    #     --option-source thetadata|alphavantage; the OHLCV steps are the same.
+    python tools/warm_market_conditions.py plan --profile iv-v1 --option-source alphavantage --universe-file U.txt \
+        --start 2020-01-02 --end 2025-12-31 --ohlcv-history-source alpaca --out iv_plan.json
+    python tools/warm_market_conditions.py build --plan iv_plan.json --cache-only --concurrency 1 \
+        --ohlcv-history-source alpaca --print-digest
+
     # 4. Prepare THIS host: verify, then build the memory-mapped arrays every worker maps.
     #    Run it on the master and on every worker before dispatching a search.
     python tools/warm_market_conditions.py prepare-host --manifest <digest> --jobs 4 --ohlcv-history-source fmp
@@ -182,7 +189,9 @@ def cmd_plan(args) -> int:
     try:
         plan = W.plan(args.profile, universe, args.start, args.end, source_profile, root,
                       source=make_source(root, args.ohlcv_history_source), log=_logger(args),
-                      gap_fill=args.gap_fill)
+                      gap_fill=args.gap_fill,
+                      **({"option_root": os.path.abspath(args.option_root)} if args.option_root else {}),
+                      **({"option_source": args.option_source} if args.option_source else {}))
     except W.WarmupConfigError as e:  # includes a source whose provider writes elsewhere
         print(f"configuration error: {e}", file=sys.stderr)
         return EXIT_CONFIG
@@ -264,14 +273,39 @@ def cmd_verify(args) -> int:
             print(f"verification failed: {refusal}", file=sys.stderr)
             return EXIT_ACTIONABLE
         report = W.verify(args.manifest, root)
+        quality = _chain_quality_verdict(root, args)
     except FileNotFoundError as e:
         print(f"verification failed: {e}", file=sys.stderr)
         return EXIT_ACTIONABLE
     except ManifestError as e:
         print(f"verification failed: {e}", file=sys.stderr)
         return EXIT_ACTIONABLE
-    _out(report.to_dict())
+    out = report.to_dict()
+    if quality is not None:
+        out["chain_quality"] = quality
+    _out(out)
+    if quality is not None and quality["refused"]:
+        print("verification failed: chain quality -- " + " | ".join(quality["refused"]), file=sys.stderr)
+        return EXIT_ACTIONABLE
     return EXIT_OK if report.ok else EXIT_ACTIONABLE
+
+
+def _chain_quality_verdict(root: str, args):
+    """For a CHAIN-profile manifest (iv-v1): the recorded chain quality against the thresholds
+    (``market_condition_iv_quality``), else None. Refused symbols fail the verification."""
+    from ba2_common.core.market_condition_iv_quality import quality_from_manifest, quality_problems
+    from ba2_common.core.market_condition_store import MarketConditionStore
+    from ba2_common.core.market_conditions import is_chain_profile
+
+    bare = args.manifest.split(":", 1)[1] if args.manifest.startswith("sha256:") else args.manifest
+    manifest = MarketConditionStore(root).read_manifest(bare)
+    if not is_chain_profile(manifest["profile"]):
+        return None
+    accept = [x.strip().upper() for x in (args.iv_accept_symbols or "").split(",") if x.strip()]
+    refused, accepted = quality_problems(quality_from_manifest(manifest), max_run=args.iv_max_run,
+                                         max_rate=args.iv_max_rate, accept=accept)
+    return {"max_run": args.iv_max_run, "max_rate": args.iv_max_rate, "accepted_symbols": accept,
+            "refused": refused, "accepted": accepted}
 
 
 def cmd_prepare_host(args) -> int:
@@ -340,6 +374,14 @@ def build_parser() -> argparse.ArgumentParser:
                         "forward into a missing/invalid session inside its own listed range "
                         "(never before its first bar or after its last). Default: no fill, "
                         "byte-identical to every plan/manifest built before this flag existed.")
+    p.add_argument("--option-source", default=None, choices=("thetadata", "alphavantage"),
+                   help="CHAIN profiles only (iv-v1), REQUIRED for them: the option chain store the rows "
+                        "are built from, read READ-ONLY and recorded in the manifest (option_source). Name "
+                        "the store the option jobs will read (--options-store); the launcher refuses a "
+                        "mismatch. Refused for a profile computed from bars alone.")
+    p.add_argument("--option-root", default=None,
+                   help="CHAIN profiles only: the store's root (default <CACHE>/ThetaDataOptionsProvider or "
+                        "<CACHE>/AlphaVantageOptionsProvider per --option-source).")
     p.set_defaults(func=cmd_plan)
 
     r = sub.add_parser("repair", parents=[common, hs],
@@ -381,6 +423,14 @@ def build_parser() -> argparse.ArgumentParser:
     v = sub.add_parser("verify", parents=[common, hs], help="re-hash every object a manifest references")
     v.add_argument("--manifest", required=True)
     v.add_argument("--cache-root", default=None)
+    from ba2_common.core.market_condition_iv_quality import MAX_RATE, MAX_RUN
+    v.add_argument("--iv-max-run", type=int, default=MAX_RUN,
+                   help=f"CHAIN profiles (iv-v1): refuse a symbol whose IV30/IV60 is unknown for more than "
+                        f"this many consecutive sessions while the stock trades (default {MAX_RUN})")
+    v.add_argument("--iv-max-rate", type=float, default=MAX_RATE,
+                   help=f"CHAIN profiles: ... or on more than this share of them (default {MAX_RATE})")
+    v.add_argument("--iv-accept-symbols", default=None, metavar="SYM[,SYM...]",
+                   help="CHAIN profiles: symbols whose chain-quality breach is ACCEPTED (reported, not refused)")
     v.set_defaults(func=cmd_verify)
 
     h = sub.add_parser("prepare-host", parents=[common, hs],

@@ -1278,6 +1278,42 @@ def assigned_stock_lots(expert_instance_id: int) -> List[Any]:
                   key=lambda t: t.id)
 
 
+def member_stock_lots(expert_instance_id: int) -> List[Any]:
+    """This expert's equity transactions that still hold capital (WAITING, OPENED, CLOSING) and were
+    opened by a style member's own stock BUY (O_CC / O_PP), oldest first: everything
+    :func:`assigned_stock_lots` does NOT return, so a lot is counted by exactly one of the two.
+    Dual-path like it: the in-mem store in a backtest, SQLite live."""
+    from ba2_common.core.trade_store import transactions_where
+    from ba2_common.core.types import (AssetClass, CAPITAL_HOLDING_TRANSACTION_STATUSES,
+                                       TXN_ORIGIN_CSP_ASSIGNMENT)
+
+    rows = transactions_where(expert_id=expert_instance_id,
+                              statuses=list(CAPITAL_HOLDING_TRANSACTION_STATUSES))
+    return sorted((t for t in rows
+                   if t.asset_class == AssetClass.EQUITY
+                   and not (isinstance(t.meta_data, dict)
+                            and t.meta_data.get("origin") == TXN_ORIGIN_CSP_ASSIGNMENT)),
+                  key=lambda t: t.id)
+
+
+def _stock_lot_cost(lot_txn) -> Optional[float]:
+    """Cost of a member's stock lot: ``open_price * quantity``. A lot not yet filled has no
+    ``open_price``; its entry order's price stands in. None (unmeasurable, never 0) when neither exists."""
+    from ba2_common.core.trade_store import orders_where
+
+    if lot_txn.quantity is None:
+        return None
+    price = lot_txn.open_price
+    if price is None:
+        for order in orders_where(transaction_id=lot_txn.id):
+            price = order.open_price or order.limit_price
+            if price:
+                break
+    if price is None:
+        return None
+    return abs(float(price)) * abs(float(lot_txn.quantity))
+
+
 def _build_share_cache(account, expert_instance_id: int, stamp: Any) -> _ShareCache:
     """Committed capital per entry tag from the book, the assigned stock and the in-flight
     charges. A covered call contributes 0: its capital is the lot's cost basis."""
@@ -1314,6 +1350,16 @@ def _build_share_cache(account, expert_instance_id: int, stamp: Any) -> _ShareCa
                       f"(open_price={lot_txn.open_price!r}, quantity={lot_txn.quantity!r})")
         else:
             add(tag, abs(float(lot_txn.open_price)) * abs(float(lot_txn.quantity)))
+    for lot_txn in member_stock_lots(expert_instance_id):
+        tag = transaction_entry_tag(lot_txn.id)
+        if tag is None:
+            continue
+        cost = _stock_lot_cost(lot_txn)
+        if cost is None:
+            lose(tag, f"transaction {lot_txn.id}: stock lot has no cost basis "
+                      f"(open_price={lot_txn.open_price!r}, quantity={lot_txn.quantity!r})")
+        else:
+            add(tag, cost)
     for charge in _prune_pending_charges(expert_instance_id, structures):
         if charge.entry_tag is None or charge.candidate.strategy == COVERED_CALL_STRATEGY:
             continue
@@ -1336,6 +1382,41 @@ def _share_view(cache: _ShareCache, entry_tag: int) -> MemberShare:
         return MemberShare(entry_tag, None, cache.equity, None, tuple(why))
     amount = cache.committed.get(entry_tag, 0.0)
     return MemberShare(entry_tag, amount, cache.equity, amount / cache.equity * 100.0)
+
+
+@dataclass(frozen=True)
+class MemberHeadroom:
+    """What a share-capped stock member may still be granted, in dollars. ``room`` is None -- never
+    0 -- whenever the member's share is unmeasurable; ``unmeasurable`` says why."""
+    entry_tag: int
+    cap_pct: float
+    committed: Optional[float]
+    granted: float
+    equity: Optional[float]
+    room: Optional[float]
+    unmeasurable: Tuple[str, ...] = ()
+
+
+def member_share_snapshot(account, expert_instance_id: int) -> _ShareCache:
+    """A FRESH (uncached) per-member committed-capital map, for the equity sizing pass.
+
+    Not the per-cycle cache of :func:`member_share`: stock is sized AFTER the rule-time pass and
+    submitted right after, so a cache stamped at rule time (or left over from the same minute) would
+    not see lots the previous pass opened. Same builder, so the same arithmetic and denominator."""
+    return _build_share_cache(account, expert_instance_id, None)
+
+
+def member_headroom(snapshot: _ShareCache, entry_tag: int, cap_pct: float,
+                    granted: float = 0.0) -> MemberHeadroom:
+    """``cap_pct`` % of the sleeve's equity, less the member's committed capital and less what the
+    sizing pass has already ``granted`` it. ONE definition for live and backtest (the sizing loop
+    calls it). Negative room is reported as is (the caller refuses at <= 0)."""
+    view = _share_view(snapshot, entry_tag)
+    if view.share_pct is None:
+        return MemberHeadroom(entry_tag, cap_pct, view.committed, granted, view.equity, None,
+                              view.unmeasurable)
+    room = cap_pct / 100.0 * view.equity - view.committed - granted
+    return MemberHeadroom(entry_tag, cap_pct, view.committed, granted, view.equity, room)
 
 
 def member_share(account, expert_instance_id: int, entry_tag: int, as_of: Any) -> MemberShare:

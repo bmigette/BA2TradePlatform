@@ -731,7 +731,19 @@ class LiveMarketConditionResolver:
         operator may legitimately run un-pinned -- but it must be impossible to miss, so the
         decision scope reports it once per PASS rather than once per process.
         """
-        return tuple(p for p, mapped in zip(self.profiles, self.mapped_readers) if mapped is None)
+        unavailable = set(self.live_unavailable_profiles())
+        readers = getattr(self.reader, "readers", None) or (self.reader,)
+        # A CHAIN reader (iv-v1 live) is not "computing on a miss from the FMP cache": it is the live
+        # source of that profile by design, so it is not reported as an unpinned research profile.
+        chain = {r.profile for r in readers if getattr(r, "live_chain", False)}
+        return tuple(p for p, mapped in zip(self.profiles, self.mapped_readers)
+                     if mapped is None and p not in unavailable and p not in chain)
+
+    def live_unavailable_profiles(self) -> Tuple[str, ...]:
+        """The served profiles live cannot serve for this expert (a refusing reader, see
+        ``market_conditions.live_unavailable_reason``). Reported once per decision pass, by name."""
+        readers = getattr(self.reader, "readers", None) or (self.reader,)
+        return tuple(r.profile for r in readers if getattr(r, "live_unavailable", False))
 
     def no_context_reason_for(self, symbol: Any) -> Optional[str]:
         """Why THIS symbol has no context, or None to fall back to the generic reason.
@@ -946,10 +958,19 @@ def _report_unpinned_profiles(resolver: "LiveMarketConditionResolver",
     profile being warmed). It is raised to an ERROR, per pass, naming the expert and the
     profiles, so it cannot be mistaken for the pinned configuration the design assumes.
     """
+    from ba2_common.logger import logger
+
+    unavailable = resolver.live_unavailable_profiles()
+    if unavailable:
+        readers = getattr(resolver.reader, "readers", None) or (resolver.reader,)
+        reasons = [r.reason for r in readers if getattr(r, "live_unavailable", False)]
+        logger.error(
+            f"expert instance {expert_instance_id} gates on market-condition profile(s) "
+            f"{list(unavailable)} that live cannot serve for it; every entry gate on their fields "
+            f"refuses this pass. " + " ".join(reasons))
     unpinned = resolver.research_mode_profiles()
     if not unpinned:
         return
-    from ba2_common.logger import logger
 
     logger.error(
         f"market-condition profile(s) {list(unpinned)} serve expert instance "
@@ -997,6 +1018,30 @@ def market_condition_decision_scope(*, expert_instance_id: Optional[Any] = None,
         yield state
     finally:
         _DECISION.reset(token)
+        _flush_chain_pass_summaries(resolver, state)
+
+
+def _flush_chain_pass_summaries(resolver: Any, state: Any = None) -> None:
+    """End of a decision pass: each CHAIN reader (iv-v1 live) logs its one-per-reason refusal
+    summary. A resolver without a chain reader -- every other expert -- does nothing here."""
+    try:
+        readers = getattr(resolver.reader, "readers", None) or (resolver.reader,)
+    except Exception:  # noqa: BLE001 -- see below: never raises
+        return
+    for r in readers:
+        flush = getattr(r, "flush_pass_summary", None) if getattr(r, "live_chain", False) else None
+        if flush is not None:
+            try:
+                flush(state)
+            except Exception as e:  # noqa: BLE001 -- NEVER raises: this runs in the scope's finally,
+                # after orders may have been created; a log summary must not skip the pass's own
+                # completion. Reported instead.
+                try:
+                    from ba2_common.logger import logger
+                    logger.error(f"iv-v1 live: the pass refusal summary could not be written: "
+                                 f"{type(e).__name__}: {e}")
+                except Exception:  # noqa: BLE001
+                    pass
 
 
 def run_in_decision_context(fn: Callable) -> Callable:
@@ -1029,6 +1074,63 @@ def submit_in_decision_context(executor: Any, fn: Callable, *args, **kwargs):
     (``contextvars.copy_context().run``), so the decision state AND any capture context follow."""
     ctx = contextvars.copy_context()
     return executor.submit(ctx.run, functools.partial(fn, *args, **kwargs))
+
+
+def is_chain_profile(profile: str) -> bool:
+    from ba2_common.core.market_conditions import is_chain_profile as _is
+
+    return _is(profile)
+
+
+_UNSET = object()
+
+
+def _chain_live_reader(profile: str, option_source: Optional[str], cache_root: Optional[str],
+                       source_profile: str, live_chain_source: Any = _UNSET,
+                       unavailable_reason: Optional[str] = None) -> Any:
+    """The live reader of a CHAIN profile for gates trained on ``option_source``, served by the
+    configured LIVE IV CHAIN SOURCE (app setting ``iv_live_chain_source``: ``alphavantage`` or
+    ``tastytrade``), or a :class:`LiveUnavailableMarketConditionReader` naming why not: the trained source
+    is unknown, the setting is unset or malformed, no reader is wired, the source cannot serve (blank
+    credentials), the pairing (trained -> serving source) is not certified, or ``unavailable_reason`` (the
+    expert's universe is unbounded for a captured source)."""
+    from ba2_common.core.market_conditions import live_unavailable_reason, pairing_unavailable_reason
+    from ba2_common.core.market_condition_iv_live import (
+        LIVE_CHAIN_SOURCE_SETTING, configured_live_chain_source_value, live_chain_reader_factory,
+        parse_live_chain_source,
+    )
+    from ba2_common.core.market_condition_readers import LiveUnavailableMarketConditionReader
+
+    def unavailable(why: str) -> Any:
+        return LiveUnavailableMarketConditionReader(profile, why)
+
+    reason = live_unavailable_reason(profile, option_source)
+    if reason is not None:
+        return unavailable(reason)
+    raw = configured_live_chain_source_value() if live_chain_source is _UNSET else live_chain_source
+    try:
+        choice = parse_live_chain_source(raw)
+    except ValueError as e:
+        return unavailable(f"market-condition profile {profile!r}: app setting {LIVE_CHAIN_SOURCE_SETTING} is "
+                           f"malformed ({e}); its gates refuse every live entry")
+    if choice is None:
+        return unavailable(f"market-condition profile {profile!r}: app setting {LIVE_CHAIN_SOURCE_SETTING} is not "
+                           f"set -- choose where live reads the prior session's option chain ('alphavantage' or "
+                           f"'tastytrade', Settings > Data providers); its gates refuse every live entry")
+    if unavailable_reason and choice.captured:
+        return unavailable(f"market-condition profile {profile!r}: {unavailable_reason}; its gates refuse every "
+                           f"live entry")
+    factory = live_chain_reader_factory(choice.source)
+    if factory is None:
+        return unavailable(f"market-condition profile {profile!r}: no live reader is wired for live IV chain "
+                           f"source {choice.source!r} in this process (ba2_trade_platform seam_wiring registers "
+                           f"it); its gates refuse every live entry")
+    reader = factory(profile, cache_root=cache_root, source_profile=source_profile)
+    if getattr(reader, "live_unavailable", False):
+        return reader
+    kind = getattr(reader, "serving_kind", "") or getattr(reader, "option_source", "")
+    why = pairing_unavailable_reason(profile, option_source, kind)
+    return unavailable(why) if why else reader
 
 
 def certify_cache_root(cache_root: Optional[str] = None) -> Tuple[str, Any]:
@@ -1079,7 +1181,10 @@ def resolver_for_profiles(profiles: Sequence[str], *,
                           source_profile: str = SOURCE_PROFILE_FMP_DAILY,
                           manifest_digests: Optional[Mapping[str, str]] = None,
                           cache_root: Optional[str] = None,
-                          gap_fill: Optional[str] = None) -> "LiveMarketConditionResolver":
+                          gap_fill: Optional[str] = None,
+                          option_source: Optional[str] = None,
+                          live_chain_source: Any = _UNSET,
+                          chain_unavailable_reason: Optional[str] = None) -> "LiveMarketConditionResolver":
     """A live resolver serving ``profiles``: ONE reader per profile, joined by
     ``market_condition_reader_for`` (the reader itself for a single profile, a
     ``CompositeMarketConditionReader`` for several -- the same join the backtest seam makes, so
@@ -1116,7 +1221,12 @@ def resolver_for_profiles(profiles: Sequence[str], *,
     if source_profile != SOURCE_PROFILE_FMP_DAILY:
         # the reader must read the cache of the profile the resolver stamps on its capture
         reader_kwargs["source_profile"] = source_profile
-    readers = [_fmp_cache_reader(name, cache_root, manifest_digest=digests.get(name), **reader_kwargs)
+    # A CHAIN profile (iv-v1) is never served by the FMP-cache reader (it cannot compute it) nor from
+    # a historical snapshot (no row for the session a live decision reads): it gets the live reader of
+    # the option source its gates were trained on, or a reader that refuses with the reason.
+    readers = [_chain_live_reader(name, option_source, cache_root, source_profile, live_chain_source,
+                                  chain_unavailable_reason) if is_chain_profile(name)
+               else _fmp_cache_reader(name, cache_root, manifest_digest=digests.get(name), **reader_kwargs)
                for name in names]
     return LiveMarketConditionResolver(
         names, reader=market_condition_reader_for(readers), source_profile=source_profile,
@@ -1279,6 +1389,16 @@ class PerInstanceMarketConditionResolver:
         if not profiles:
             return None
         key = (int(expert_instance_id), profiles)
+        option_source = None
+        chain_extra: Dict[str, Any] = {}
+        if any(is_chain_profile(p) for p in profiles):
+            # ONLY for an expert gating on a chain profile (iv-v1): every other expert's key, build and
+            # settings reads are exactly what they were before chain profiles existed.
+            option_source = self.option_source_for(expert_instance_id)
+            live_source = self._live_chain_source_value()
+            bound_reason = self.universe_unbounded_reason(expert_instance_id, live_source)
+            chain_extra = {"live_chain_source": live_source, "chain_unavailable_reason": bound_reason}
+            key = key + (option_source, live_source, bound_reason)
         with self._lock:
             hit = self._resolvers.get(key)
         # ``_build`` never returns None, so a plain ``.get`` is unambiguous. The empty-setting
@@ -1286,14 +1406,57 @@ class PerInstanceMarketConditionResolver:
         # dict the host already caches is cheaper than a second cache to invalidate.
         if hit is not None:
             return hit
-        resolver = self._build(profiles)
+        resolver = self._build(profiles) if option_source is None and len(key) == 2 \
+            else self._build(profiles, option_source=option_source, **chain_extra)
         with self._lock:
             # Another thread may have built it first; either object is correct, and keeping the
             # one already published means concurrent passes share a reader (and its memo).
             resolver = self._resolvers.setdefault(key, resolver)
         return resolver
 
-    def _build(self, profiles: Tuple[str, ...]) -> Any:
+    def option_source_for(self, expert_instance_id: Any) -> Optional[str]:
+        """The option source the expert's chain-profile gates were trained on (the undeclared,
+        optional setting ``market_condition_option_source``); None when absent or unreadable --
+        the chain reader then refuses with that reason."""
+        from ba2_common.core.instance_resolver import get_instance_resolver
+        from ba2_common.core.market_condition_rules import OPTION_SOURCE_SETTING
+
+        try:
+            expert = get_instance_resolver().get_expert_instance(int(expert_instance_id))
+            value = expert.settings.get(OPTION_SOURCE_SETTING)
+        except Exception as e:  # noqa: BLE001 -- same contract as profiles_for
+            absorb_if_benign(e, ValueError, LookupError, InstanceResolverNotConfigured)
+            return None
+        value = str(value or "").strip()
+        return value or None
+
+    def _live_chain_source_value(self) -> Optional[str]:
+        from ba2_common.core.market_condition_iv_live import configured_live_chain_source_value
+
+        return configured_live_chain_source_value()
+
+    def universe_unbounded_reason(self, expert_instance_id: Any, live_source: Optional[str]) -> Optional[str]:
+        """For a CAPTURED live source only (``tastytrade``): why the expert's universe is not bounded (a
+        screener with an empty ``screener_symbol_universe``, an analysis-time selection), else None."""
+        from ba2_common.core.instance_resolver import get_instance_resolver
+        from ba2_common.core.market_condition_iv_live import bounded_iv_universe, parse_live_chain_source
+
+        try:
+            choice = parse_live_chain_source(live_source)
+        except ValueError:
+            return None                    # the reader refuses with the malformed-setting reason
+        if choice is None or not choice.captured:
+            return None
+        try:
+            expert = get_instance_resolver().get_expert_instance(int(expert_instance_id))
+            symbols, reason = bounded_iv_universe(expert)
+        except Exception as e:  # noqa: BLE001 -- same contract as profiles_for
+            absorb_if_benign(e, ValueError, LookupError, InstanceResolverNotConfigured)
+            return f"expert instance {expert_instance_id}'s universe could not be read ({type(e).__name__}: {e})"
+        return None if symbols else f"expert instance {expert_instance_id}: {reason}"
+
+    def _build(self, profiles: Tuple[str, ...], *, option_source: Optional[str] = None,
+               live_chain_source: Any = _UNSET, chain_unavailable_reason: Optional[str] = None) -> Any:
         from ba2_common.logger import logger
 
         try:
@@ -1324,8 +1487,11 @@ class PerInstanceMarketConditionResolver:
                 f"{SourceCertificationError(report)}")
             return degraded
         digests = manifest_digests_from_env(profiles, self._environ)
+        extra = {"option_source": option_source} if option_source is not None else {}
+        if live_chain_source is not _UNSET:
+            extra.update(live_chain_source=live_chain_source, chain_unavailable_reason=chain_unavailable_reason)
         resolver = resolver_for_profiles(profiles, source_profile=self.source_profile,
-                                         manifest_digests=digests, cache_root=root)
+                                         manifest_digests=digests, cache_root=root, **extra)
         # Best effort, and only now: this runs on the first decision pass for the expert, when
         # the DB is open, so an operator finds the uncovered symbols in the log before the pass
         # decides rather than after a week of a sleeve not entering.

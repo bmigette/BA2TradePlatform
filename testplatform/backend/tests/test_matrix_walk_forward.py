@@ -514,3 +514,82 @@ def test_by_default_a_cell_that_cannot_pass_stops_early(env, monkeypatch):
     monkeypatch.setattr(sys, "argv", _argv(env, experts=("DeterministicScorer",)))
     assert M.main() == 0
     assert [n[-4:] for n in env.fake.order] == ["-wf1", "-wf2"]
+
+
+# ------------------------------------------------------------------ pass rule changed mid-grid (2026-11-12)
+
+
+def _name_with(env, monkeypatch, mult, *extra):
+    env.fake.order.clear()
+    env.fake.completed.clear()
+    argv = _argv(env, *extra, experts=("DeterministicScorer",))
+    argv[argv.index("--pass-max-dd-mult") + 1] = mult
+    monkeypatch.setattr(sys, "argv", argv)
+    assert M.main() == 0
+    return env.fake.order[0][:-4]
+
+
+def test_a_changed_multiple_renames_the_cell_unless_the_name_is_pinned(env, monkeypatch):
+    old = _name_with(env, monkeypatch, "1.5")
+    assert _name_with(env, monkeypatch, "2.5") != old                       # a new rule is a new cell...
+    assert _name_with(env, monkeypatch, "2.5", "--wf-name-pass-max-dd-mult", "1.5") == old   # ...unless pinned
+
+
+def test_the_absolute_cap_is_not_part_of_the_cell_name_and_reaches_the_plan(env, monkeypatch):
+    old = _name_with(env, monkeypatch, "1.5")
+    seen = []
+    from app.services import walk_forward as WF
+    from app.services import wf_chain as WFC
+    real = WFC.run_cells
+    monkeypatch.setattr(WFC, "run_cells", lambda specs, *a, **k: (seen.extend(specs), real(specs, *a, **k))[1])
+    assert _name_with(env, monkeypatch, "1.5", "--pass-max-oos-dd", "35") == old
+    assert seen[-1].thresholds == WF.Thresholds(0.0, 1.5, 2, 35.0)
+
+
+@pytest.mark.parametrize("flag", [("--pass-max-oos-dd", "35"), ("--wf-name-pass-max-dd-mult", "1.5")])
+def test_the_new_flags_need_walk_forward(env, monkeypatch, flag, capsys):
+    argv = [a for a in _argv(env, experts=("DeterministicScorer",))]
+    i = argv.index("--walk-forward")
+    monkeypatch.setattr(sys, "argv", argv[:i] + list(flag))
+    with pytest.raises(SystemExit):
+        M.main()
+    assert "need --walk-forward" in capsys.readouterr().err
+
+
+# ------------------------------------------------------------------ phase B: the daily screener panel
+
+
+def test_a_stated_panel_does_not_rename_a_deferring_cell(env, monkeypatch):
+    """Phase A trains on the newest panel of its machine (no flag). In January the deferred 2026 test
+    needs the REBUILT panel, stated with --screener-panel (``_rebase_run_data`` re-points a stored job
+    only at a panel the command names). Stating it must still find phase A's jobs."""
+    a = _cell_name(env, monkeypatch, "--wf-defer-last-test", "--wf-data-end", "2025-12-31")
+    jan = _cell_name(env, monkeypatch, "--wf-defer-last-test", "--screener-panel", "/c/daily_panel/P2027")
+    assert a == jan
+
+
+def test_the_stated_panel_reaches_every_daily_panel_job_and_its_deferred_test(env, monkeypatch):
+    seen = []
+
+    class Recording(Fake):
+        def run_oos(self, train_name, fold, picks, name_prefix, labels, parallel, data_args=None):
+            seen.append(list(data_args or []))
+            return super().run_oos(train_name, fold, picks, name_prefix, labels, parallel)
+
+    fake = Recording()
+    monkeypatch.setattr(M, "_make_wf_runner", lambda args: fake)
+    monkeypatch.setattr(sys, "argv", _argv(env, "--wf-defer-last-test", "--screener-panel", "/c/daily_panel/P2027",
+                                           experts=("DeterministicScorer",)))
+    assert M.main() == 0
+    assert fake.trained and all(_flag(cmd, "--screener-panel") == "/c/daily_panel/P2027"
+                                for _name, cmd in fake.trained)
+    assert seen and all(_flag(args, "--screener-panel") == "/c/daily_panel/P2027" for args in seen)
+
+
+def test_a_factorranker_job_never_carries_the_panel(env, monkeypatch):
+    """FactorRanker reads the weekly store, not the daily panel: its stored block names no panel, and a
+    deferred test handed one is refused ("has no daily-panel screener block")."""
+    monkeypatch.setattr(sys, "argv", _argv(env, "--wf-defer-last-test", "--screener-panel", "/c/daily_panel/P2027",
+                                           experts=("FactorRanker",)))
+    assert M.main() == 0
+    assert env.fake.trained and all("--screener-panel" not in cmd for _name, cmd in env.fake.trained)

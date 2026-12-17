@@ -340,7 +340,7 @@ def _matrix():
 _MATRIX_ARGV = [
     "--profile", "discovery",
     "--start", "2024-01-02", "--end", "2024-12-31",
-    "--screener-gate-store", "/tmp/store", "--max-stock-price", "0",
+    "--screener-gate-store", "/tmp/store", "--no-wheel-genes", "--max-stock-price", "0",
 ]
 
 

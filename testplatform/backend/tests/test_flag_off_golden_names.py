@@ -4,6 +4,7 @@ changed name would resume or skip the wrong completed job."""
 import os
 import subprocess
 import sys
+from types import SimpleNamespace
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
 _DRIVER = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(_HERE))), "tools", "run_screener_capband_matrix.py")
@@ -40,6 +41,36 @@ def test_flag_off_names_are_the_pre_goal2027_names():
         got = _names(case)
         assert got == golden[case], case
         assert len(got) > 5
+
+
+def _dry_run(args):
+    r = subprocess.run([sys.executable, _DRIVER, *args.split(), "--dry-run"], capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr[-600:]
+    return r.stdout
+
+
+def test_band_lattice_min_renames_and_anchors_only_the_small_band():
+    """--band-lattice-min: the small band (5e7..2e9 step 1e8, off the zero lattice) gets --lattice-anchor min and a new
+    name; mid and large keep their argv and names."""
+    args = "--name-suffix goal2027 --strategies S1 --bands large,mid,small --skip-experts FactorRanker"
+    base, flagged = _names(args), _names(args + " --band-lattice-min")
+    small = [n for n in base if n.startswith("scr-small-")]
+    assert small and len(base) == len(flagged)
+    for b, f in zip(base, flagged):
+        assert (b == f) != b.startswith("scr-small-"), (b, f)
+    out = _dry_run(args + " --band-lattice-min --print-commands")
+    anchored = [ln for ln in out.splitlines() if "--lattice-anchor min" in ln]
+    assert len(anchored) == len(small) and all("scr-small-" in ln for ln in anchored)
+
+
+def test_band_lattice_tokens_follow_the_band_geometry():
+    sys.path.insert(0, os.path.dirname(_DRIVER))
+    import run_screener_capband_matrix as m
+    on, off = SimpleNamespace(band_lattice_min=True), SimpleNamespace(band_lattice_min=False)
+    assert m.band_lattice_tokens(on, "small") == ["--lattice-anchor", "min"]
+    assert m.band_lattice_tokens(on, "mid") == [] and m.band_lattice_tokens(on, "large") == []
+    assert m.band_lattice_tokens(on, "xl") == [] and m.band_lattice_tokens(on, "senate") == []
+    assert m.band_lattice_tokens(off, "small") == []
 
 
 def test_the_new_flags_change_the_names_they_apply_to_and_only_those():

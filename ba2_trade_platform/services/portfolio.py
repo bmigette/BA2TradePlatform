@@ -7,6 +7,7 @@ The page calls these with their default arguments and keeps its old private name
 ``asyncio.to_thread``."""
 import threading
 import time
+from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
 from sqlmodel import select
@@ -22,6 +23,8 @@ from ..core.portfolio_allocation import (
 from ..core.portfolio_allocation_store import (
     get_allocation_config, get_managed_labels, get_previous_symbol_weights, get_symbol_comments, get_symbol_rows)
 from ..logger import logger
+from . import growth_snapshot
+from .load_timing import LoadBreakdown, rows_note
 from ..ui.utils.portfolio_allocation_view import (
     GateResult, ManagedLabel, account_value_from_snapshot, build_label_views, collect_managed_symbols,
     evaluate_gate, positions_by_symbol)
@@ -176,6 +179,19 @@ def load_view_payload(account_id: int, valuation_mode: str,
         PositionFetchFailed: the broker position fetch failed (NOT a flat account).
         RuntimeError: the account could not be instantiated.
     """
+    # ONE "[PERF:page:load] AllocatorPayload(...)" log line per call says where its time went, a failed
+    # broker read included (services.load_timing).
+    timing = LoadBreakdown("AllocatorPayload", f"account={account_id}, read_only={read_only}")
+    try:
+        return _view_payload(account_id, valuation_mode, base_override, timing, read_only=read_only,
+                             account=account, config=config, dividends_source=dividends_source)
+    finally:
+        timing.log()
+
+
+def _view_payload(account_id: int, valuation_mode: str, base_override: Optional[float], timing, *,
+                  read_only: bool, account, config, dividends_source) -> Dict[str, Any]:
+    """The body of ``load_view_payload``; ``timing`` collects the duration of each read."""
     from ..core.utils import (get_account_instance_from_id, get_company_names,
                                get_symbols_by_label)
 
@@ -202,9 +218,12 @@ def load_view_payload(account_id: int, valuation_mode: str,
     if account is None:
         raise RuntimeError(f"Account {account_id} could not be instantiated")
 
-    positions = positions_by_symbol(account.get_positions())
+    with timing.step("positions") as entry:
+        positions = positions_by_symbol(account.get_positions())
+        entry.note = f"{len(positions)} held"
 
-    protection = load_protection_payload(account, account_id, positions)
+    with timing.step("protection"):
+        protection = load_protection_payload(account, account_id, positions)
 
     prices: Dict[str, Optional[float]] = {}
     if symbols:
@@ -213,7 +232,8 @@ def load_view_payload(account_id: int, valuation_mode: str,
         # build_position_states, the label table prices here, and fixing only the first left
         # MAGY still reading 16.86 on the very screen the discrepancy was reported from.
         # Both are valuations and both must ask for the same thing.
-        fetched = account.get_instrument_current_price(symbols, price_type='mark')
+        with timing.step("prices", f"{len(symbols)} symbols"):
+            fetched = account.get_instrument_current_price(symbols, price_type='mark')
         if isinstance(fetched, dict):
             prices = dict(fetched)
         else:
@@ -234,10 +254,11 @@ def load_view_payload(account_id: int, valuation_mode: str,
     # survive a broker that will not answer: a failed fetch falls back to the last
     # stored answer rather than blanking facts that were true five minutes ago.
     # Never fatal -- the page's job is the label table, and the chips are on top.
-    if read_only:
-        facts = read_symbol_facts_strict(account_id, symbols)
-    else:
-        facts = refresh_symbol_facts(account, account_id, symbols)
+    with timing.step("symbol facts"):
+        if read_only:
+            facts = read_symbol_facts_strict(account_id, symbols)
+        else:
+            facts = refresh_symbol_facts(account, account_id, symbols)
     # READ ONLY. The yield and the 1Y/3Y return need several FMP calls per symbol,
     # far too slow for a render, so the page draws whatever is already cached (nothing
     # on a cold start) and the top-up runs from the PAGE's refresh handler instead.
@@ -246,7 +267,8 @@ def load_view_payload(account_id: int, valuation_mode: str,
     # the page tests, and a daemon thread doing DB work outlives the test that started
     # it -- which raced the fixture's teardown into a Windows access violation. A
     # loader that spawns background work is a loader that cannot be called safely.
-    stats = read_symbol_stats_strict(symbols) if read_only else load_symbol_stats(symbols)
+    with timing.step("symbol stats"):
+        stats = read_symbol_stats_strict(symbols) if read_only else load_symbol_stats(symbols)
 
     comments: Dict[tuple, str] = {}
     weights: Dict[str, Dict[str, float]] = {}
@@ -277,7 +299,8 @@ def load_view_payload(account_id: int, valuation_mode: str,
         # ONE snapshot for both figures. A second ``get_account_snapshot()`` for
         # the account value would double the REST cost of every refresh -- and on
         # Alpaca that call is two endpoints, not one.
-        snapshot = account.get_account_snapshot()
+        with timing.step("snapshot"):
+            snapshot = account.get_account_snapshot()
         # Extracted FIRST, so a failure in the base arithmetic below costs the
         # reserve row (as it always has) and not the account-value card as well.
         account_value = account_value_from_snapshot(snapshot)
@@ -337,52 +360,76 @@ def load_view_payload(account_id: int, valuation_mode: str,
         if managed_real is not None:
             buying_power = base_notional - managed_real
 
-    dividends = account.get_dividends() if dividends_source is None else dividends_source()
+    # THE PAGE reads the STORED dividend rows when they are at most a day old (they only feed the display-only
+    # "w/ div" figure, and the broker read is the slowest step of the payload); the page's ``_refresh`` tops them
+    # up in the background when they are older than ``STORED_DIVIDENDS_FRESH_S``. The API path (``read_only`` /
+    # ``dividends_source``) never reads nor writes the stored copy.
+    page_path = not read_only and dividends_source is None
+    dividends_as_of = None
+    dividends_stale = False
+    with timing.step("dividends") as entry:
+        stored = _usable_stored_dividends(account_id) if page_path else None
+        if stored is not None:
+            dividends = stored.rows
+            age_s = stored.age_seconds()
+            dividends_as_of = stored.fetched_at
+            dividends_stale = age_s > STORED_DIVIDENDS_FRESH_S
+            entry.note = f"{rows_note(dividends)}, stored {int(age_s // 60)} min old"
+        else:
+            fetched_at = datetime.now(timezone.utc)
+            dividends = account.get_dividends() if dividends_source is None else dividends_source()
+            entry.note = rows_note(dividends)
+            if page_path:
+                # A live read is fresh: ``dividends_stale`` stays False (no second get_dividends right behind it).
+                # An EMPTY answer is not stored (``save_dividends``): it is also what a failed fetch returns.
+                _store_dividends(account_id, dividends, fetched_at)
     # Market mode values an unpriced managed holding at 0 inside ``compute_base_notional``, so the base above is a
     # LOWER BOUND whenever one exists (the page does not flag this; the API does).
     unpriced_managed = sorted(sym for sym in enabled_symbols
                               if sym in positions and valuation_mode == VALUATION_MODE_MARKET
                               and positions[sym].quantity and positions[sym].price is None)
+    with timing.step("label views"):
+        views = build_label_views(managed, symbols_by_label, positions, prices, comments,
+                                      valuation_mode=valuation_mode,
+                                      base_notional=base_notional,
+                                      symbol_weights=weights,
+                                      symbol_previous_weights=previous_weights,
+                                      # One indexed query over the managed set, not one per
+                                      # row: the ⓘ tooltip is the only consumer and it is
+                                      # not worth a lookup per cell.
+                                      company_names=get_company_names(symbols),
+                                      # The "w/ div" half of the P&L column: the
+                                      # broker's FULL dividend history, cash only.
+                                      #
+                                      # NOT the income ledger. get_dividends_by_symbol
+                                      # answers "what cash is waiting to be deployed"
+                                      # and is synced over a rolling
+                                      # INCOME_WINDOW_DAYS=30 window, so it held six
+                                      # weeks of a six-month position and reported a
+                                      # fifth of what the holding had paid
+                                      # (WHEEL_L1_HR, 2026-09-07: 46.98 against ~189).
+                                      # It stays the source for CONSUMPTION, which is
+                                      # the question it is right for.
+                                      #
+                                      # Cash only, via the same helper the growth
+                                      # charts use: a reinvested dividend is already
+                                      # in market value and cost basis, so counting it
+                                      # here would book the money twice.
+                                      #
+                                      # This one costs a REST call, unlike the ledger
+                                      # read it replaces. It is on the same background
+                                      # thread as the rest of this payload, and a
+                                      # broker that will not answer costs the "w/ div"
+                                      # figure, not the page: get_dividends returns []
+                                      # on failure and every row simply has no
+                                      # dividend-adjusted number.
+                                      dividends_by_symbol=cash_dividends_by_symbol(dividends),
+                                      unallocated_pct=unallocated_pct,
+                                      excluded=exclusions,
+                                      frozen=frozen,
+                                      freed_labels=exclusion_store.labels_with_weight_changes(account_id))
     return {
-        'views': build_label_views(managed, symbols_by_label, positions, prices, comments,
-                                   valuation_mode=valuation_mode,
-                                   base_notional=base_notional,
-                                   symbol_weights=weights,
-                                   symbol_previous_weights=previous_weights,
-                                   # One indexed query over the managed set, not one per
-                                   # row: the ⓘ tooltip is the only consumer and it is
-                                   # not worth a lookup per cell.
-                                   company_names=get_company_names(symbols),
-                                   # The "w/ div" half of the P&L column: the
-                                   # broker's FULL dividend history, cash only.
-                                   #
-                                   # NOT the income ledger. get_dividends_by_symbol
-                                   # answers "what cash is waiting to be deployed"
-                                   # and is synced over a rolling
-                                   # INCOME_WINDOW_DAYS=30 window, so it held six
-                                   # weeks of a six-month position and reported a
-                                   # fifth of what the holding had paid
-                                   # (WHEEL_L1_HR, 2026-09-07: 46.98 against ~189).
-                                   # It stays the source for CONSUMPTION, which is
-                                   # the question it is right for.
-                                   #
-                                   # Cash only, via the same helper the growth
-                                   # charts use: a reinvested dividend is already
-                                   # in market value and cost basis, so counting it
-                                   # here would book the money twice.
-                                   #
-                                   # This one costs a REST call, unlike the ledger
-                                   # read it replaces. It is on the same background
-                                   # thread as the rest of this payload, and a
-                                   # broker that will not answer costs the "w/ div"
-                                   # figure, not the page: get_dividends returns []
-                                   # on failure and every row simply has no
-                                   # dividend-adjusted number.
-                                   dividends_by_symbol=cash_dividends_by_symbol(dividends),
-                                   unallocated_pct=unallocated_pct,
-                                   excluded=exclusions,
-                                   frozen=frozen,
-                                   freed_labels=exclusion_store.labels_with_weight_changes(account_id)),
+        'views': views,
         'symbols_by_label': symbols_by_label,
         'valuation_mode': valuation_mode,
         'base_notional': base_notional,
@@ -419,7 +466,160 @@ def load_view_payload(account_id: int, valuation_mode: str,
         #: How many rows ``get_dividends`` returned. It returns ``[]`` on a failed fetch too, so 0 cannot tell
         #: "pays nothing" from "could not ask"; the API says so next to the figure.
         'dividend_payments': len(dividends or []),
+        #: When the dividend rows were fetched, for a STORED copy; None for a live read (and on the API path).
+        'dividends_as_of': dividends_as_of,
+        #: True when the page should top the stored copy up (``refresh_stored_dividends``): a STORED copy was used
+        #: and it is older than ``STORED_DIVIDENDS_FRESH_S``. False after a live read, and always on the API path.
+        'dividends_stale': dividends_stale,
     }
+
+
+#: The page uses a stored dividend copy up to this old (``_view_payload``) ...
+STORED_DIVIDENDS_MAX_AGE_S = 24 * 3600
+#: ... and asks for a background top-up once it is older than this.
+STORED_DIVIDENDS_FRESH_S = 15 * 60
+_DIVIDEND_REFRESH_LOCKS: Dict[int, threading.Lock] = {}
+_DIVIDEND_REFRESH_GUARD = threading.Lock()
+
+
+def _usable_stored_dividends(account_id: int):
+    """The stored dividend rows when they are at most ``STORED_DIVIDENDS_MAX_AGE_S`` old, else None (the loader
+    logs an unreadable row)."""
+    stored = growth_snapshot.load_dividends(account_id)
+    if stored is None or stored.age_seconds() > STORED_DIVIDENDS_MAX_AGE_S:
+        return None
+    return stored
+
+
+#: How long the "Don't sell at a loss" dividend read may take before the dry run gives up on it (the dialog is waiting,
+#: with Submit locked, while it runs).
+LOSS_TEST_DIVIDENDS_TIMEOUT_S = 20.0
+
+
+def dividends_for_loss_test(account_id: int, account, *, timeout_s: float = LOSS_TEST_DIVIDENDS_TIMEOUT_S):
+    """The cash dividends per symbol for the dry run's "Don't sell at a loss" test (``allocator_keep_losers``).
+
+    The SAME rows the page's "w/ div" figure is drawn from, summed by the same helper (``cash_dividends_by_symbol``):
+    the stored copy when it is at most ``STORED_DIVIDENDS_MAX_AGE_S`` old (the page's own rule; its age is stated),
+    else the broker's history read now through the STRICT variant (``get_dividends_strict``), whose ``[]`` really
+    means "no dividends". An adapter without it falls back to the lenient ``get_dividends``, whose ``[]`` cannot be
+    told from a failed fetch and is therefore reported as unavailable. The broker read is bounded by ``timeout_s``:
+    a read that does not answer is unavailable too (the worker thread is abandoned, not joined). Unavailable means
+    the test uses the price result alone, and the dry run says so. Read-only: nothing is stored. The page calls it
+    ONCE per dry-run flow and reuses the answer on re-solves. Blocking; never raises.
+    """
+    from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
+    from ..core.allocator_keep_losers import DividendFacts
+
+    try:
+        stored = _usable_stored_dividends(account_id)
+    except Exception as e:  # noqa: BLE001 -- an unreadable stored copy falls through to the broker
+        logger.warning(f"Don't sell at a loss: the stored dividends of account {account_id} are unreadable ({e})")
+        stored = None
+    if stored is not None:
+        return DividendFacts(available=True, by_symbol=cash_dividends_by_symbol(stored.rows),
+                             source='stored', as_of=stored.fetched_at)
+    fetched_at = datetime.now(timezone.utc)
+    strict = getattr(account, 'get_dividends_strict', None)
+    read = strict if strict is not None else account.get_dividends
+    pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix='loss-test-dividends')
+    try:
+        rows = pool.submit(read).result(timeout=timeout_s)
+    except FutureTimeout:
+        logger.warning(f"Don't sell at a loss: the dividend history of account {account_id} did not answer within "
+                       f"{timeout_s:.0f} s; the loss test uses the price result alone")
+        return DividendFacts.unavailable(f"the broker's dividend history did not answer within {timeout_s:.0f} s")
+    except Exception as e:  # noqa: BLE001 -- every adapter failure is "could not be read"
+        logger.warning(f"Don't sell at a loss: the dividend history of account {account_id} could not be read "
+                       f"({type(e).__name__}: {e}); the loss test uses the price result alone")
+        return DividendFacts.unavailable(f"the broker's dividend history could not be read: {type(e).__name__}")
+    finally:
+        pool.shutdown(wait=False)
+    if rows is None:
+        logger.warning(f"Don't sell at a loss: the dividend read of account {account_id} returned None; "
+                       f"the loss test uses the price result alone")
+        return DividendFacts.unavailable("the broker's dividend read returned nothing at all")
+    if strict is None and not rows:
+        logger.warning(f"Don't sell at a loss: account {account_id} returned no dividend rows and has no strict "
+                       f"read to tell that from a failed fetch; the loss test uses the price result alone")
+        return DividendFacts.unavailable("the broker returned no dividend rows, which this account type cannot "
+                                         "tell apart from a failed fetch")
+    return DividendFacts(available=True, by_symbol=cash_dividends_by_symbol(rows), source='broker',
+                         as_of=fetched_at)
+
+
+def _store_dividends(account_id: int, rows, fetched_at) -> bool:
+    """Store the account's dividend rows; True when stored. An EMPTY answer is never stored (``save_dividends``' rule,
+    shared with the growth tab): the lenient ``get_dividends`` returns ``[]`` on a failed fetch too, so it neither
+    replaces stored rows nor is served later as a fresh "pays nothing". A failure is a WARNING, never an exception."""
+    try:
+        stored = growth_snapshot.save_dividends(account_id, rows, fetched_at)
+        if not stored:
+            logger.warning(f"Dividends of account {account_id}: the broker returned none; nothing stored "
+                           f"(a failed fetch returns none too), any stored rows are kept")
+        return stored
+    except Exception as e:  # noqa: BLE001 -- a stored copy must never cost the page
+        logger.warning(f"Could not store the dividends of account {account_id} ({type(e).__name__}: {e})")
+        return False
+
+
+def refresh_stored_dividends(account_id: int) -> None:
+    """The allocator page's background top-up (a daemon thread started by the page's ``_refresh``, never by a
+    loader): fetch ``get_dividends()`` in full and store it. One run per account at a time; never raises."""
+    from ..core.utils import get_account_instance_from_id
+
+    with _DIVIDEND_REFRESH_GUARD:
+        lock = _DIVIDEND_REFRESH_LOCKS.setdefault(int(account_id), threading.Lock())
+    if not lock.acquire(blocking=False):
+        return                              # a top-up of this account is already running
+    try:
+        try:
+            account = get_account_instance_from_id(account_id)
+            if account is None:
+                raise RuntimeError(f"Account {account_id} could not be instantiated")
+            fetched_at = datetime.now(timezone.utc)
+            rows = account.get_dividends()
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"Background dividends refresh of account {account_id} failed ({e}); "
+                           f"the stored copy stays in use")
+            return
+        _store_dividends(account_id, rows, fetched_at)
+    finally:
+        lock.release()
+
+
+_DIVIDEND_REFRESH_THREADS: set = set()
+
+
+def start_dividends_refresh(account_id: int) -> threading.Thread:
+    """Start ``refresh_stored_dividends(account_id)`` in a daemon thread (the PAGE's ``_refresh`` calls this; a loader
+    never does) and keep a handle, so ``join_dividends_refresh`` can wait for every such thread (tests: a daemon
+    thread doing DB work must not outlive its test)."""
+    return start_tracked_refresh(refresh_stored_dividends, account_id, name='dividends-refresh')
+
+
+def start_tracked_refresh(target, *args, name: str) -> threading.Thread:
+    """Start ``target(*args)`` in a daemon thread and keep a handle for ``join_dividends_refresh``. Every
+    background DB writer the allocator PAGE starts goes through here (the dividends top-up, the symbol-stats
+    top-up): one started bare outlived its test and, calling ``get_engine()`` between two tests, installed an
+    engine without tables under the next one. Production behaviour is the bare thread's: never joined."""
+    thread = threading.Thread(target=target, args=args, name=name, daemon=True)
+    with _DIVIDEND_REFRESH_GUARD:
+        _DIVIDEND_REFRESH_THREADS.difference_update({t for t in _DIVIDEND_REFRESH_THREADS if not t.is_alive()})
+        _DIVIDEND_REFRESH_THREADS.add(thread)      # registered BEFORE it starts: a join can never miss it
+    thread.start()
+    return thread
+
+
+def join_dividends_refresh(timeout: Optional[float] = None) -> None:
+    """TEST HOOK (``tests/conftest.py`` and the tests call it; production never does): wait for every running
+    ``start_tracked_refresh`` thread (the dividends and the symbol-stats top-ups), so no thread doing DB work
+    outlives its test."""
+    with _DIVIDEND_REFRESH_GUARD:
+        threads = list(_DIVIDEND_REFRESH_THREADS)
+    for thread in threads:
+        if thread.is_alive():
+            thread.join(timeout)
 
 
 def load_valuation_mode(account_id: int) -> str:
@@ -473,8 +673,14 @@ def load_income_panel(account_id: int):
     account = get_account_instance_from_id(account_id)
     if account is None:
         raise RuntimeError(f"Account {account_id} could not be instantiated")
-    svc.sync_income_events(account)
-    return read_income_panel(account_id)
+    timing = LoadBreakdown("AllocatorIncome", f"account={account_id}")
+    try:
+        with timing.step("income sync"):
+            svc.sync_income_events(account)
+        with timing.step("ledger read"):
+            return read_income_panel(account_id)
+    finally:
+        timing.log()
 
 
 # ---------------------------------------------------------------------------

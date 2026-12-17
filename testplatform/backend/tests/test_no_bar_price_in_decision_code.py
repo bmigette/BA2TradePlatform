@@ -129,8 +129,9 @@ SITES = {
         "LIVE-ONLY expert: its own live 1m-bar price (never runs in a backtest; not in the backtest expert list)",
     ("packages/experts/ba2_experts/PullbackReversion.py", "last-row",
      'close = float(bars["Close"].iloc[-1]) if len(bars) else None'):
-        "last COMPLETED daily close of the decision session = the signal input by design (RSI/SMA gates) and the stored "
-        "rec price; the order anchor comes from the account -- OWNER QUESTION Q-PB (stored price_at_date is prior close)",
+        "last COMPLETED daily close of the decision session: history only (signal-side input; the RSI/SMA gates read "
+        "the same completed bars), carried solely by the skip recommendations, which are never persisted or staged. "
+        "NOT the stored rec price: that is _decision_price (owner decision Q-PB, resolved)",
     ("packages/experts/ba2_experts/ETFTrend.py", "last-row", "above_trend = bool(close.iloc[-1] > close.iloc[-trend:].mean())"):
         "ETFTrend signal: last COMPLETED close vs its SMA (trend gate, history by design; frame cut to rows < today)",
     ("packages/experts/ba2_experts/ETFTrend.py", "last-row", "momentum = float(close.iloc[-1] / close.iloc[-lookback - 1] - 1)"):
@@ -189,7 +190,7 @@ SITES[("packages/experts/ba2_experts/PullbackReversion.py", "last-element", "spy
 # clock the provider clamps it to finished sessions by default. Counted per file so a NEW read is a review event.
 OHLCV_SITES = {   # (file, first line of the call) -> (count, reason): a new read in an old file is a review event
     ("ba2_trade_platform/modules/experts/TradingAgentsUI.py", "price_data = provider.get_ohlcv_data("): (1, "UI chart history (live)"),
-    ("packages/common/ba2_common/core/TradeConditions.py", 'df = _get_provider("ohlcv", "yfinance").get_ohlcv_data('): (5, "recent high/low, relative volume, realised vol, pullback RSI/SMA200 closes: history of FINISHED sessions (clamped)"),
+    ("packages/common/ba2_common/core/TradeConditions.py", "df = _history_ohlcv_provider(self.account).get_ohlcv_data("): (5, "recent high/low, relative volume, realised vol, pullback RSI/SMA200 closes: history of FINISHED sessions (clamped)"),
     ("packages/common/ba2_common/core/backtest_context.py", 'df = prov.get_ohlcv_data(symbol, end_date=as_of, lookback_days=7, interval="1d")'): (1, "the bundle's historical close (see above)"),
     ("packages/common/ba2_common/core/interfaces/MarketDataProviderInterface.py", "df = self.get_ohlcv_data("): (1, "the provider's own implementation"),
     ("packages/experts/ba2_experts/ETFTrend.py", 'histories = {s: provider.get_ohlcv_data(s, end_date=as_of, lookback_days=calendar_days, interval="1d")'): (1, "signal history (completed closes)"),

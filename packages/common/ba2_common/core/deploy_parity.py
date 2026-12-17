@@ -253,6 +253,9 @@ LIVE_SCREENER_SETTINGS = frozenset((
     "screener_weinstein_stage2_only",
     # the option jobs' fixed candidate list (backtest ``screener_opt.universe_restriction``), comma-separated
     "screener_symbol_universe",
+    # the wheel/CSP screen (2026-12, ``ba2_providers.screener.wheel_filters``): optional, OFF by default
+    "screener_avg_volume_min", "screener_avg_volume_days",
+    "screener_trend_filter", "screener_quality_filter",
 ))
 
 
@@ -270,6 +273,14 @@ SCREENER_SELECTION_KEYS = (
 #: not enforced, and the enabled prod instances carry explicit zeros): what a deploy of a payload that omits them writes.
 SCREENER_OFF_VALUES = {"market_cap_max": 0, "price_min": 0, "price_max": 0, "volume_min": 0, "volume_max": 0,
                        "float_min": 0, "float_max": 0, "sort_metric": "market_cap"}
+#: OPTIONAL selection keys (the wheel/CSP screen, 2026-12, ``ba2_providers.screener.wheel_filters``): unlike
+#: ``SCREENER_SELECTION_KEYS`` they are NEVER required, because absent and OFF are the same value everywhere --
+#: ``StockScreener._DEFAULTS`` (live), the simulation and the store gate all read an absent key as this table's value
+#: (pinned by ``packages/providers/tests/test_screener_setting_keys.py``). That is what keeps every instance, stored
+#: backtest row and running job from before them bit-for-bit unchanged. A deploy still WRITES them (OFF when the
+#: payload states nothing), because a deploy never deletes: a later genome must not inherit an earlier one's filter.
+SCREENER_OPTIONAL_KEYS = ("avg_volume_min", "avg_volume_days", "trend_filter", "quality_filter")
+SCREENER_OPTIONAL_OFF_VALUES = {"avg_volume_min": 0, "avg_volume_days": 30, "trend_filter": 0, "quality_filter": 0}
 
 
 def missing_screener_keys(settings: Dict[str, Any]) -> list:
@@ -298,6 +309,11 @@ def complete_screener_settings(expert_params: Dict[str, Any]) -> Dict[str, Any]:
                 missing.append(k)
                 continue
         out[f"screener_{k}"] = v
+    for k in SCREENER_OPTIONAL_KEYS:                   # optional keys: OFF when not stated, but always written
+        v = expert_params.get(f"screener_{k}")
+        if v is None:
+            v = expert_params.get(k)
+        out[f"screener_{k}"] = SCREENER_OPTIONAL_OFF_VALUES[k] if v is None else v
     if missing:
         raise ValueError(f"screener setting(s) {missing} are neither in the payload nor have an 'off' value: refusing "
                          f"to leave them to StockScreener's defaults")

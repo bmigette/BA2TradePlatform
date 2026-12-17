@@ -539,14 +539,16 @@ def test_a_fractional_lot_keeps_its_fraction(mock_account_def, mock_expert_insta
 # ---------------------------------------------------------------------------
 def test_more_contracts_than_shares_never_mints_a_negative_remainder(
         monkeypatch, mock_account_def, mock_expert_instance):
-    """100 shares, 2 contracts assigned. This should be impossible; say what it does.
+    """100 shares, 2 contracts assigned: the lot absorbs 100, the broker is SHORT the rest.
 
-    A blind ``held - called`` writes a -100-share OPEN transaction (a phantom short that
+    A blind ``held - called`` writes a -100-share remainder on the LONG lot (a phantom that
     every sizing and P&L path then reads), and a 200-share exit order against a lot that
-    only ever held 100 drives ``get_current_open_qty`` to -100, which
-    ``close_transaction`` would try to BUY back.
+    only ever held 100 drives ``get_current_open_qty`` to -100. Neither happens: the lot
+    closes with exactly its 100, and the 100 shares no lot absorbed -- really short at the
+    broker -- are booked as their OWN short lot (origin ``call_assignment``), which the
+    assigned-stock policy holds or liquidates (it used to be dropped with an ERROR).
     """
-    errors = _capture_errors(monkeypatch)
+    warnings = _capture_warnings(monkeypatch)
     acct = _make_alpaca(mock_account_def.id)
     held_id = _assigned_equity_txn(mock_account_def.id, mock_expert_instance.id,
                                    shares=100.0)
@@ -557,13 +559,17 @@ def test_more_contracts_than_shares_never_mints_a_negative_remainder(
     held = get_instance(Transaction, held_id)
     assert held.status == TransactionStatus.CLOSED
     assert held.quantity == 100.0
-    assert _open_txns(mock_expert_instance.id) == [], "a negative remainder was created"
+    (short,) = _open_txns(mock_expert_instance.id)
+    assert short.side == OrderDirection.SELL and short.quantity == 100.0, (
+        "the 100 shares no lot absorbed must be booked SHORT, not as a negative long")
+    assert short.meta_data["origin"] == "call_assignment"
+    assert short.get_current_open_qty() == -100.0
     exits = [o for o in _orders_for(held_id) if o.side == OrderDirection.SELL]
     assert len(exits) == 1
     assert exits[0].filled_qty == 100.0, (
         "the exit order sold more shares than the lot ever held")
     assert held.get_current_open_qty() == 0.0
-    assert any("over-assign" in e.lower() for e in errors), errors
+    assert any("booking short 100" in w.lower() for w in warnings), warnings
 
 
 def test_a_lot_that_claims_to_hold_nothing_is_closed_and_reported(

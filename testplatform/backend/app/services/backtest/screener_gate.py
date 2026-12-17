@@ -80,6 +80,11 @@ def valid_mask(panel: ls.DailyPanel, excluded_symbols: Optional[Iterable[str]],
     return ok
 
 
+def panel_excluded(panel: ls.DailyPanel) -> set:
+    """The panel's reviewed exclusion list (``excluded_unusable``), upper-cased: names with knowingly unusable data."""
+    return {str(e["symbol"]).upper() for e in (panel.manifest.get("excluded_unusable") or [])}
+
+
 def _iso(d: Any) -> str:
     return d if isinstance(d, str) else d.isoformat()
 
@@ -130,6 +135,64 @@ def static_universe(panel: ls.DailyPanel, start_day: str, end_day: str, base: Di
         out.update(prune_symbols(panel, start_day, end_day, settings, excluded_symbols,
                                  intraday=intraday, beh=beh, restrict_to=restrict_to))
     return sorted(out)
+
+
+class WheelGate:
+    """The wheel trend / quality (/ N-session average volume) filters of a GATE-ONLY run (``screener_opt.gate_only``
+    with ``wheel_panel``: the option matrix, owner 2026-12-04). The weekly store gate keeps selecting exactly what it
+    always selected (each structure's price cap, read at the weekly scan); this drops, at the decision, the selected
+    names that fail the filters, through ``live_sim.wheel_stage_mask`` -- the stages the daily-panel gate runs, on the
+    finished bars of the screened morning (decision-day mapping as ``PanelGate``) and the statements filed by the
+    decision instant. Live (``StockScreener``) applies the same ``wheel_filters`` functions; no cut, no ordering."""
+
+    def __init__(self, runtime: Dict[str, Any], *, intraday: bool, history_source: str):
+        from ba2_providers.screener import wheel_filters as wf
+        self.settings = dict(runtime["settings"])
+        self.ws = wf.wheel_settings(self.settings, sort_metric=self.settings.get("sort_metric"))
+        if self.ws.sort_volatility:
+            raise ScreenerGateRefusal("sort_metric volatility_1m on a gate-only run: the weekly gate has no wheel cut to "
+                                      "rank for (only the trend / quality filters ride on it)")
+        self.panel = get_panel(ls.resolve_panel_path(runtime["wheel_panel"]), runtime["wheel_panel_fingerprint"],
+                               history_source=history_source)
+        if self.panel.manifest.get("criteria_version") != ls.CRITERIA_VERSION:
+            raise ScreenerGateRefusal(f"wheel panel {runtime['wheel_panel']} was built with criteria "
+                                      f"{self.panel.manifest.get('criteria_version')!r}, not {ls.CRITERIA_VERSION!r}")
+        self.intraday = intraday
+        self._cache: Dict[Any, List[str]] = {}
+        self.dropped: Dict[str, int] = {}
+
+    def screen_day(self, as_of_dt: datetime) -> str:
+        d = as_of_dt.date().isoformat()
+        return d if self.intraday else next_session(self.panel, d)
+
+    def filter(self, symbols: List[str], as_of_dt: datetime) -> List[str]:
+        """``symbols`` (the store gate's selection, its order kept) minus the names failing the active filters."""
+        from ba2_providers.screener import wheel_filters as wf
+        if not self.ws.active or not symbols:
+            return list(symbols)
+        day = self.screen_day(as_of_dt)
+        key = (day, as_of_dt.time(), tuple(symbols)) if self.intraday else (day, tuple(symbols))
+        got = self._cache.get(key)
+        if got is not None:
+            return got
+        excluded = panel_excluded(self.panel)
+        missing = [s for s in symbols if str(s).upper() not in self.panel.sym_index or str(s).upper() in excluded]
+        if missing:
+            raise ScreenerGateRefusal(f"{len(missing)} names selected by the gate are not in the wheel panel or are on "
+                                      f"its reviewed exclusion list, so the trend / quality filters cannot judge them: "
+                                      f"{missing[:15]} (rebuild the panel for them, or exclude them from the run)")
+        p = self.panel.pos(day)
+        idx = np.array([self.panel.sym_index[str(s).upper()] for s in symbols], dtype=np.int64)
+        dg: Dict[str, int] = {}
+        mask, _vol = ls.wheel_stage_mask(
+            idx, self.ws, lambda ix: self.panel.wheel_bar_criteria(p, ix, self.ws),
+            lambda ix: wf.panel_quality_states([str(self.panel.symbols[i]) for i in ix], as_of_dt, as_of_dt), dg)
+        for k, v in dg.items():
+            if k.startswith("dropped_"):
+                self.dropped[k] = self.dropped.get(k, 0) + v
+        out = [s for s, k in zip(symbols, mask) if k]
+        self._cache[key] = out
+        return out
 
 
 class PanelGate:
@@ -250,7 +313,9 @@ class PanelGate:
                 return np.array([ps.volume_so_far(str(syms[i]), as_of_dt) or 0.0 for i in idx])
         res = panel.select(day, self.settings, self.beh, now=_now, vol_today=vol, valid=self.valid,
                            band_at_now=self.intraday and not self._in_first_bar(as_of_dt),
-                           forming_hi=_forming_hi if self.intraday else None)
+                           forming_hi=_forming_hi if self.intraday else None,
+                           # the quality filter's point in time: the statements filed by the decision instant itself
+                           quality_window=(as_of_dt, as_of_dt))
         if outside:
             bset = self._bounds_memo.get(day)
             if bset is None:

@@ -63,6 +63,9 @@ SCREENER_KEYS: Tuple[str, ...] = (
     'screener_price_drop_pct', 'screener_price_drop_days',
     'screener_max_stocks', 'screener_sort_metric',
     'screener_weinstein_stage2_only',
+    # the wheel / cash-secured-put screen (2026-12)
+    'screener_avg_volume_min', 'screener_avg_volume_days',
+    'screener_trend_filter', 'screener_quality_filter',
 )
 
 #: Thresholds that are read as an ORDER OF MAGNITUDE rather than as a figure. A market

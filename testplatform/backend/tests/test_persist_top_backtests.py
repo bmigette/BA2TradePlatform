@@ -303,6 +303,28 @@ def test_persist_top_reruns_only_the_missing_members(monkeypatch, capsys):
     assert "(2/1)" not in out
 
 
+def test_a_failed_rerun_rank_is_expected_but_not_persisted(monkeypatch):
+    """The caller learns every rank the persist owed (``expected_ranks``) next to the ones it saved
+    (``persisted_ids``): the end-of-job stamp is set only when they agree."""
+    opt_id = _seed_opt_for_top_n()
+    db = SessionLocal()
+    try:
+        opt = db.query(StrategyOptimization).filter_by(id=opt_id).first()
+        opt.all_results = [{"params": {"model:x": 1}, "fitness": 2.0, "trades": 10, "key": "k1"},
+                           {"params": {"model:x": 2}, "fitness": 1.0, "trades": 5, "key": "k2"}]
+        db.commit()
+    finally:
+        db.close()
+    monkeypatch.setattr(_sync_client, "push_backtest", lambda bt, db: None)
+    monkeypatch.setattr(_soh, "_persist_trial_worker",
+                        lambda cfg: ({"ok": False, "error": "boom"} if cfg["name"].startswith("TOP2-")
+                                     else {"ok": True, "results": dict(_RESULTS)}))
+    expected, ids = [], []
+    assert mod._persist_top_backtests(opt_id, "FMPRating", n=2, parallel=1, expected_ranks=expected,
+                                      persisted_ids=ids) == 1
+    assert expected == [1, 2] and [r for r, _ in ids] == [1]
+
+
 def test_persist_top_no_buffer_falls_back_to_full_rerun(monkeypatch):
     """Backward compatibility: calling without last_gen_full_results (or with None) behaves
     exactly like today — every top-N individual is re-run."""

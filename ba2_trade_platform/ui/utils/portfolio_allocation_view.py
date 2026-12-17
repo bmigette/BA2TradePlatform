@@ -1950,6 +1950,45 @@ def symbol_target_values(weights, *, label_target_pct: float,
             for symbol, weight in (weights or {}).items()}
 
 
+def label_local_target_values(weights, current_values, *, frozen=()) -> Dict[str, Optional[float]]:
+    """``{symbol: target money}`` when ONE label's own CURRENT money is re-split by its shares. Pure.
+
+    The LOCAL counterpart of ``symbol_target_values`` (which splits the label's PORTFOLIO-target
+    money): this is what "Rebalance label" aims at, and it mirrors the engine's
+    ``compute_label_rebalance`` rule for rule (a test checks it against the engine itself):
+
+    * the money is the sum of ``current_values`` over the symbols in ``weights`` -- pass the
+      ENABLED symbols' solved shares, so an excluded symbol is outside both;
+    * shares totalling under 100% are scaled to 100% (the label's money stays in the label);
+      over 100% they are used as typed (the run itself is refused there);
+    * a ``frozen`` symbol keeps its current value and the others share what is left, in
+      proportion to their shares (never below 0).
+
+    ``None`` for every symbol when no share is above 0%: the label run is refused there, so there
+    is no target to print. A label holding nothing has local targets of 0.0, which is true.
+    """
+    shares = {symbol: max(0.0, float(weight or 0.0)) for symbol, weight in (weights or {}).items()}
+    total = sum(shares.values())
+    if total <= 0:
+        return {symbol: None for symbol in shares}
+    # A symbol absent from ``current_values`` is one the label does not hold: its value IS zero.
+    known = current_values or {}
+    held = {symbol: (float(known[symbol]) if known.get(symbol) is not None else 0.0)
+            for symbol in shares}
+    money = max(0.0, sum(held.values()))
+    scale = 100.0 / total if total < 100.0 else 1.0
+    targets = {symbol: money * share * scale / 100.0 for symbol, share in shares.items()}
+    frozen_names = {(f or '').strip().upper() for f in (frozen or ())}
+    fixed = {symbol for symbol in shares if (symbol or '').strip().upper() in frozen_names}
+    if fixed:
+        unfrozen_total = sum(v for symbol, v in targets.items() if symbol not in fixed)
+        remaining = max(0.0, money - sum(held[symbol] for symbol in fixed))
+        rest = (remaining / unfrozen_total) if unfrozen_total > 0 else 0.0
+        targets = {symbol: (held[symbol] if symbol in fixed else value * rest)
+                   for symbol, value in targets.items()}
+    return targets
+
+
 # ---------------------------------------------------------------------------
 # "FILL 100%" -- the deliberate replacement for automatic recalculation
 #
@@ -3919,17 +3958,11 @@ def account_value_card(*, account_value: Optional[float],
 # structural rather than remembered.
 # ---------------------------------------------------------------------------
 
-#: The managed-value caption. The parenthetical is a DEFINITION, not decoration:
-#: this page carries a Valuation selector, so "managed value" alone does not say
-#: whether it is what you paid or what it is worth.
-MANAGED_VALUE_TITLE_FMT = 'Managed value — {mode}'
-
-#: The two readings the Valuation selector chooses between, in the words the
-#: caption states them in. Owned here rather than in the renderer: which of the two
-#: a mode means is a decision, and the page must not be able to answer it
-#: differently from the card.
-VALUATION_CAPTION_COST = 'cost basis (what you paid)'
-VALUATION_CAPTION_MARKET = 'market value (qty x price)'
+#: The managed-value caption: the plain name, in both valuation modes. It used to
+#: carry the mode ("Managed value — cost basis (what you paid)"); the owner found
+#: that unclear (2026-11-19). Which valuation the figure is measured in is the
+#: Valuation selector's to say, on the same page.
+MANAGED_VALUE_TITLE = 'Managed value'
 
 #: Why the managed value could not be measured. Not reachable from the page today
 #: -- ``managed_total_value`` sums what it can and an unpriced holding gets its own
@@ -3966,16 +3999,9 @@ class SummaryFigure:
     available: bool
 
 
-def valuation_caption(valuation_mode: str) -> str:
-    """The Valuation selector's mode, in the words the caption uses. Pure."""
-    return (VALUATION_CAPTION_COST if valuation_mode == VALUATION_MODE_COST
-            else VALUATION_CAPTION_MARKET)
-
-
-def managed_value_figure(managed_value: Optional[float], *,
-                         valuation_mode: str) -> SummaryFigure:
-    """The managed positions' worth, under the mode that measured it. Pure."""
-    title = MANAGED_VALUE_TITLE_FMT.format(mode=valuation_caption(valuation_mode))
+def managed_value_figure(managed_value: Optional[float]) -> SummaryFigure:
+    """The managed positions' worth. Pure."""
+    title = MANAGED_VALUE_TITLE
     if managed_value is None:
         return SummaryFigure(title=title, text=FIGURE_UNKNOWN_TEXT,
                              detail=MANAGED_VALUE_UNAVAILABLE_DETAIL,
@@ -4002,7 +4028,7 @@ def buying_power_figure(available_buying_power: Optional[float]) -> SummaryFigur
                          detail='', available=True)
 
 
-def summary_figures(*, managed_value: Optional[float], valuation_mode: str,
+def summary_figures(*, managed_value: Optional[float],
                     account_value: Optional[float],
                     available_buying_power: Optional[float]) -> List[SummaryFigure]:
     """The merged card's three lines, in reading order. Pure; never raises.
@@ -4019,11 +4045,30 @@ def summary_figures(*, managed_value: Optional[float], valuation_mode: str,
     card = account_value_card(account_value=account_value,
                               managed_value=float(managed_value or 0.0))
     return [
-        managed_value_figure(managed_value, valuation_mode=valuation_mode),
+        managed_value_figure(managed_value),
         SummaryFigure(title=card.title, text=card.text, detail=card.detail,
                       available=card.available),
         buying_power_figure(available_buying_power),
     ]
+
+
+def managed_symbol_count(views) -> Tuple[int, int]:
+    """``(distinct symbols across the managed labels, how many of them are excluded)``.
+
+    A symbol carrying two labels is ONE holding, so it is counted once; an excluded symbol
+    is still a member (its row is drawn), so it is in the total and counted apart too."""
+    rows = {}
+    for view in views:
+        for row in view.rows:
+            rows.setdefault(row.symbol, row)
+    return len(rows), sum(1 for r in rows.values() if r.excluded)
+
+
+def managed_symbol_count_text(views) -> str:
+    """The Managed-labels card's symbol line: ``"98 symbols · 3 excluded"``."""
+    total, excluded = managed_symbol_count(views)
+    text = f"{total} symbol{'' if total == 1 else 's'}"
+    return f"{text} · {excluded} excluded" if excluded else text
 
 
 def missing_quote_symbols(views) -> List[str]:

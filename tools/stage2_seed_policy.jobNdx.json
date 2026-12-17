@@ -1,0 +1,348 @@
+{
+ "fill": {
+  "cond:*-spy-trend:mode": "off",
+  "cond:*-spy-vol:mode": "off",
+  "cond:*-structure_share:value": 60,
+  "model:circuit_breaker_pct": 50,
+  "model:max_deployment_pct": 100,
+  "model:max_notional_leverage": 5
+ },
+ "individuals": [
+  {
+   "contributions": [
+    {
+     "mandatory": [
+      {
+       "off_value": -100,
+       "toggle": "exit:opt_sl:enabled",
+       "value": "cond:sl:value"
+      }
+     ],
+     "member": "O_WHEEL",
+     "source": {
+      "opt_id": 121,
+      "pick": "distinct",
+      "rank": 1
+     }
+    }
+   ],
+   "other_members": "off",
+   "shared_from": 0
+  },
+  {
+   "contributions": [
+    {
+     "mandatory": [
+      {
+       "off_value": -100,
+       "toggle": "exit:opt_sl:enabled",
+       "value": "cond:sl:value"
+      }
+     ],
+     "member": "O_WHEEL",
+     "source": {
+      "opt_id": 121,
+      "pick": "distinct",
+      "rank": 2
+     }
+    }
+   ],
+   "other_members": "off",
+   "shared_from": 0
+  },
+  {
+   "contributions": [
+    {
+     "mandatory": [
+      {
+       "off_value": -100,
+       "toggle": "exit:opt_sl:enabled",
+       "value": "cond:sl:value"
+      }
+     ],
+     "member": "O_WHEEL",
+     "source": {
+      "opt_id": 121,
+      "pick": "distinct",
+      "rank": 3
+     }
+    }
+   ],
+   "other_members": "off",
+   "shared_from": 0
+  },
+  {
+   "contributions": [
+    {
+     "mandatory": [
+      {
+       "off_value": -100,
+       "toggle": "exit:opt_sl:enabled",
+       "value": "cond:sl:value"
+      }
+     ],
+     "member": "O_WHEEL",
+     "source": {
+      "opt_id": 121,
+      "pick": "distinct",
+      "rank": 4
+     }
+    }
+   ],
+   "other_members": "off",
+   "shared_from": 0
+  },
+  {
+   "contributions": [
+    {
+     "mandatory": [
+      {
+       "off_value": -100,
+       "toggle": "exit:opt_sl:enabled",
+       "value": "cond:sl:value"
+      }
+     ],
+     "member": "O_CSP",
+     "source": {
+      "opt_id": 127,
+      "pick": "distinct",
+      "rank": 1
+     }
+    }
+   ],
+   "other_members": "off",
+   "set": {
+    "cond:o_csp-spy-trend:mode": "pullback",
+    "cond:o_wheel-structure_share:value": 30
+   },
+   "shared_from": 0
+  },
+  {
+   "contributions": [
+    {
+     "mandatory": [
+      {
+       "off_value": -100,
+       "toggle": "exit:opt_sl:enabled",
+       "value": "cond:sl:value"
+      }
+     ],
+     "member": "O_CSP",
+     "source": {
+      "opt_id": 127,
+      "pick": "distinct",
+      "rank": 2
+     }
+    }
+   ],
+   "other_members": "off",
+   "set": {
+    "cond:o_csp-spy-trend:mode": "pullback",
+    "cond:o_wheel-structure_share:value": 30
+   },
+   "shared_from": 0
+  },
+  {
+   "contributions": [
+    {
+     "mandatory": [
+      {
+       "off_value": -100,
+       "toggle": "exit:opt_sl:enabled",
+       "value": "cond:sl:value"
+      }
+     ],
+     "member": "O_CSP",
+     "source": {
+      "opt_id": 127,
+      "pick": "distinct",
+      "rank": 3
+     }
+    }
+   ],
+   "other_members": "off",
+   "set": {
+    "cond:o_wheel-structure_share:value": 30
+   },
+   "shared_from": 0
+  },
+  {
+   "contributions": [
+    {
+     "mandatory": [
+      {
+       "off_value": -100,
+       "toggle": "exit:opt_sl:enabled",
+       "value": "cond:sl:value"
+      }
+     ],
+     "member": "O_CSP",
+     "source": {
+      "opt_id": 127,
+      "pick": "distinct",
+      "rank": 4
+     }
+    }
+   ],
+   "other_members": "off",
+   "set": {
+    "cond:o_wheel-structure_share:value": 30
+   },
+   "shared_from": 0
+  },
+  {
+   "contributions": [
+    {
+     "mandatory": [
+      {
+       "off_value": -100,
+       "toggle": "exit:opt_sl:enabled",
+       "value": "cond:sl:value"
+      }
+     ],
+     "member": "O_WHEEL",
+     "source": {
+      "opt_id": 121,
+      "pick": "distinct",
+      "rank": 1
+     }
+    },
+    {
+     "mandatory": [
+      {
+       "off_value": -100,
+       "toggle": "exit:opt_sl:enabled",
+       "value": "cond:sl:value"
+      }
+     ],
+     "member": "O_CSP",
+     "source": {
+      "opt_id": 127,
+      "pick": "distinct",
+      "rank": 1
+     }
+    }
+   ],
+   "other_members": "off",
+   "set": {
+    "cond:o_csp-spy-trend:mode": "pullback"
+   },
+   "shared_from": 0
+  },
+  {
+   "contributions": [
+    {
+     "mandatory": [
+      {
+       "off_value": -100,
+       "toggle": "exit:opt_sl:enabled",
+       "value": "cond:sl:value"
+      }
+     ],
+     "member": "O_WHEEL",
+     "source": {
+      "opt_id": 121,
+      "pick": "distinct",
+      "rank": 2
+     }
+    },
+    {
+     "mandatory": [
+      {
+       "off_value": -100,
+       "toggle": "exit:opt_sl:enabled",
+       "value": "cond:sl:value"
+      }
+     ],
+     "member": "O_CSP",
+     "source": {
+      "opt_id": 127,
+      "pick": "distinct",
+      "rank": 2
+     }
+    }
+   ],
+   "other_members": "off",
+   "set": {
+    "cond:o_csp-spy-trend:mode": "pullback"
+   },
+   "shared_from": 0
+  },
+  {
+   "contributions": [
+    {
+     "mandatory": [
+      {
+       "off_value": -100,
+       "toggle": "exit:opt_sl:enabled",
+       "value": "cond:sl:value"
+      }
+     ],
+     "member": "O_WHEEL",
+     "source": {
+      "opt_id": 121,
+      "pick": "distinct",
+      "rank": 3
+     }
+    },
+    {
+     "mandatory": [
+      {
+       "off_value": -100,
+       "toggle": "exit:opt_sl:enabled",
+       "value": "cond:sl:value"
+      }
+     ],
+     "member": "O_CSP",
+     "source": {
+      "opt_id": 127,
+      "pick": "distinct",
+      "rank": 3
+     }
+    }
+   ],
+   "other_members": "off",
+   "shared_from": 0
+  },
+  {
+   "contributions": [
+    {
+     "mandatory": [
+      {
+       "off_value": -100,
+       "toggle": "exit:opt_sl:enabled",
+       "value": "cond:sl:value"
+      }
+     ],
+     "member": "O_WHEEL",
+     "source": {
+      "opt_id": 121,
+      "pick": "distinct",
+      "rank": 4
+     }
+    },
+    {
+     "mandatory": [
+      {
+       "off_value": -100,
+       "toggle": "exit:opt_sl:enabled",
+       "value": "cond:sl:value"
+      }
+     ],
+     "member": "O_CSP",
+     "source": {
+      "opt_id": 127,
+      "pick": "distinct",
+      "rank": 4
+     }
+    }
+   ],
+   "other_members": "off",
+   "shared_from": 0
+  }
+ ],
+ "note": "DRAFT for the owner (2026-11-12): seed policy of small-account job 6 (style wheel50k_ndx: O_WHEEL > O_CSP, $50k, the 30 largest NASDAQ-listed names). jobPstop's WHEEL and CSP individuals, unchanged in sources and in the mandatory fold: the DS-native stage-1 winners O_WHEEL opt 121 and O_CSP opt 127, behaviour-distinct ranks 1-4 alone (other member off; the wheel is nevertheless ON in every seed because its entry is mandatory, so a CSP-only seed sets the wheel's share to 30, the tightest, as jobPstop does), plus ranks 1-4 of both together (shared genes from the wheel). Every contribution carries the `mandatory` entry for opt_sl: the stage-1 toggle is removed, the source's own cond:sl:value is kept when its stop was ON, -100 (1x the credit) when it was OFF. The SPY pullback gate is seeded ON for the rank 1-2 CSP and combined seeds (as in jobPstop); ranks 3-4 stay ungated controls. The stage-2 premium winners (opt 41/42 on the grid host, 1041/1042 in the local test DB) are NOT sources: a style genome carries member-namespaced keys, other members' genes and screener genes, which the seed translator refuses and the bundle tool cannot rename. Fill: jobPstop's (SPY gates off, structure_share at its loosest 60, RM rails at their loosest). Stage-1 DTE centres above 30 clamp to 30. The job has NO screener genes (fixed screen --screen-preset ndx30), so no screener fill applies.",
+ "out_of_range": "clamp",
+ "schema": 1,
+ "style": "wheel50k_ndx"
+}

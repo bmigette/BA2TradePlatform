@@ -16,6 +16,8 @@
 GA_NEUTRAL_GLOBS = [
     "packages/common/ba2_common/core/ibkr_*.py",
     "packages/common/ba2_common/core/protective_legs.py",
+    # TastyTrade share-class symbol spelling (BRK.B <-> BRK/B): imported only by the live TastyTradeAccount adapter.
+    "packages/common/ba2_common/core/tastytrade_symbols.py",
     # the manual portfolio allocator (live page only; no backtest or GA trial calls compute_allocation)
     "packages/common/ba2_common/core/portfolio_allocation.py",
     "packages/common/tests/test_ibkr_*.py",

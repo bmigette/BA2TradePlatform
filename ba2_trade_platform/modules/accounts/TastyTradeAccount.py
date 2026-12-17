@@ -1,7 +1,7 @@
 import json
 import asyncio
 import threading
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 from datetime import datetime, date, timedelta
 from decimal import Decimal, ROUND_DOWN
 from concurrent.futures import TimeoutError as FutureTimeoutError
@@ -14,6 +14,11 @@ from tastytrade.order import OrderType as TTOrderType
 from tastytrade.utils import TastytradeError
 
 from sqlmodel import select
+
+from ba2_common.core.tastytrade_symbols import (
+    UnmappableTastytradeSymbol, from_tastytrade_equity_symbol, is_tastytrade_equity_symbol,
+    to_tastytrade_equity_symbol,
+)
 
 from ...logger import logger
 from ...core.db import add_instance, get_db, get_instance, update_instance, InstanceNotFound
@@ -45,6 +50,25 @@ from ...core.interfaces import AccountInterface
 MIN_FRACTIONAL_NOTIONAL_USD = 5.0
 
 
+# SHARE-CLASS SPELLING. The platform writes ``BRK.B``, TastyTrade ``BRK/B``, and TastyTrade silently leaves a dotted
+# symbol out of its replies (``/market-data/by-type``, probed 2026-12-05) -- so every symbol SENT to the broker goes
+# through ``to_tastytrade_equity_symbol`` and every equity symbol READ from it through
+# ``from_tastytrade_equity_symbol`` (``ba2_common.core.tastytrade_symbols``). A symbol without a defined spelling is
+# refused and named, never sent as-is.
+
+def _platform_symbol_of(raw, instrument_type=None):
+    """An order / history row's symbol in the PLATFORM's spelling.
+
+    An equity (or the equity underlying of an equity option) in TastyTrade's spelling becomes the platform's
+    (``BRK/B`` -> ``BRK.B``). Anything else -- a future ``/ESZ6``, a crypto pair, an OCC string, a row of another
+    instrument type -- is not a platform equity and is returned exactly as the broker wrote it, as before: it
+    matches no equity transaction either way."""
+    if instrument_type is not None and instrument_type not in (TTInstrumentType.EQUITY,
+                                                               TTInstrumentType.EQUITY_OPTION):
+        return raw
+    return from_tastytrade_equity_symbol(raw) if is_tastytrade_equity_symbol(raw) else raw
+
+
 class EmptyTastytradeError(TastytradeError):
     """A ``TastytradeError`` the SDK raised with NO message, re-raised carrying a diagnostic.
 
@@ -65,6 +89,167 @@ class _ZeroQuantityAfterRounding(Exception):
     its own type precisely so it can be caught BEFORE the broad
     ``except Exception -> _handle_order_submit_error`` that owns real broker faults.
     """
+
+
+
+
+# ---------------------------------------------------------------------------
+# SHARE MOVEMENTS (the Overview heatmap's "My P/L" from the broker's own history)
+#
+# One RAW row of TastyTrade's ``/accounts/<n>/transactions`` (https://developer.tastytrade.com/reference/transactions/;
+# values are strings, ``id`` / ``reverses-id`` numbers) -> a share movement, a refusal, or None (ignored). Parsed from
+# the JSON on purpose: tastytrade 12.4.1's ``Transaction`` model rejects documented values (action ``Allocate``,
+# instrument ``Event Contract``), which would fail the whole read for one row.
+#
+# CASH FIRST: a ``Money Movement`` row with no quantity (missing, empty or zero) moves cash only -- a cash dividend,
+# interest, a fee, a withholding, a deposit -- and is IGNORED whatever its instrument type, symbol or sub-type (a
+# dividend ETF pays every month: refusing these would make every month / year n/a). A ``Money Movement`` WITH a
+# non-zero quantity falls through to the rules below.
+#
+# THE RULE IS THE INSTRUMENT: a tile is an EQUITY position and only an ``Equity`` row can change it.
+#   (a) a row of a KNOWN non-Equity instrument (``_NON_EQUITY_INSTRUMENTS``) is IGNORED whatever its transaction type,
+#       with two exceptions that can move shares without a provable ``Equity`` row (kind ``tile_only``: they refuse
+#       the tile of their symbol / underlying when one is held, and nothing when none is -- never the whole account):
+#       an ``Equity Option`` ASSIGNMENT or EXERCISE (sub-type / description containing "assign" or "exercis", or any
+#       ``Receive Deliver`` that is not recognisably an expiration, "expir"; one without an underlying symbol is
+#       ``other``, which refuses the whole account), and any ``Equity Offering`` or ``Warrant`` row. Option TRADES and
+#       EXPIRATIONS stay ignored;
+#   (b) an ``Equity`` row is a MOVEMENT when it is a ``Trade`` with a recognised action (Buy / Buy to Open / Buy to
+#       Close = +, Sell / Sell to Open / Sell to Close = -) or a reinvested dividend (``Trade`` or ``Receive Deliver``
+#       with sub-type ``Dividend``, no action or a buy action = +), with a positive quantity, a positive price, a
+#       timezone and no ``reverses-id``;
+#   (c) ANY OTHER ``Equity`` row (a Receive Deliver that is not a reinvested dividend, ``Allocate``, no price, zero
+#       quantity, a ``reverses-id``, anything unrecognised) is a REFUSAL of its symbol (kind ``other``); a row whose
+#       sub-type or description marks a split, symbol change, merger or spin-off refuses the whole account (``split``)
+#       -- except a plain SHARE SPLIT of a named symbol (sub-type ``Forward Split`` / ``Reverse Split``, nothing in
+#       the row marking another corporate action), which changes that one symbol's share count and refuses only its
+#       tile (``tile_only``; seen on the live account: SOXX 3-for-1, 2026-11-05, one row out and one row in);
+#   (d) a row with a MISSING or ``Unknown`` instrument is ignored only when it carries no symbol, no underlying symbol
+#       and no quantity (plain cash: interest, fees, deposits, cash dividends); otherwise it is a REFUSAL of its symbol /
+#       underlying (the heatmap refuses the whole account when that maps to no tile). An instrument type the reference
+#       does not list is refused the same way.
+# ---------------------------------------------------------------------------
+
+_NON_EQUITY_INSTRUMENTS = frozenset({"Bond", "Cryptocurrency", "Currency Pair", "Event Contract",
+                                     "Fixed Income Security", "Future", "Future Option", "Index", "Liquidity Pool"})
+#: Instruments whose every row refuses the held tile of its symbol / underlying (rule (a)'s exceptions).
+_TILE_REFUSING_INSTRUMENTS = frozenset({"Equity Offering", "Warrant"})
+OPTION_DELIVERY_REASON = "an option assignment or exercise in the period: the share delivery cannot be verified"
+_SHARE_ACTIONS = {"Buy": 1.0, "Buy to Open": 1.0, "Buy to Close": 1.0,
+                  "Sell": -1.0, "Sell to Open": -1.0, "Sell to Close": -1.0}
+_CORPORATE_ACTION_WORDS = ("split", "symbol change", "merger", "spin", "reorganization", "name change")
+#: Sub-types of a plain share split: the row names the one symbol whose share count changed (rule (c)).
+_SHARE_SPLIT_SUB_TYPES = frozenset({"Forward Split", "Reverse Split"})
+#: Rows asked per page (the server may answer with fewer: its ``pagination`` block says how many).
+SHARE_HISTORY_PER_PAGE = 250
+#: Pages read at most; more = an incomplete read (``ShareHistoryPageCap``).
+SHARE_HISTORY_MAX_PAGES = 40
+#: One page request may take this long (not the adapter's generic 180 s); the event loop is the trading code's.
+SHARE_HISTORY_PAGE_TIMEOUT_S = 10.0
+
+
+class ShareHistoryIncomplete(ValueError):
+    """The share-movement read could not PROVE it read every row of the requested range."""
+    heatmap_kind = "incomplete"
+
+
+class ShareHistoryPageCap(ShareHistoryIncomplete):
+    """The history did not end within ``SHARE_HISTORY_MAX_PAGES`` pages."""
+    heatmap_kind = "page_cap"
+
+
+class ShareHistoryStopped(TimeoutError):
+    """The caller's stop flag ended the read between two pages."""
+    heatmap_kind = "stopped"
+
+
+class ShareHistoryReadFailed(RuntimeError):
+    """A page request failed (``heatmap_kind`` ``page_timeout`` when it ran out of time). The message carries no
+    account number."""
+    heatmap_kind = "failed"
+
+
+def _text(value) -> Optional[str]:
+    if value is None:
+        return None
+    text = str(value).strip()
+    return text or None
+
+
+def _number(value) -> Optional[float]:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    return number if number == number and number not in (float("inf"), float("-inf")) else None
+
+
+def _instant(value) -> Optional[datetime]:
+    """A tz-aware UTC instant from the API's ISO string, or None (missing, unparsable, no timezone)."""
+    from datetime import timezone as _tz
+    if not isinstance(value, str):
+        return None
+    try:
+        moment = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return moment.astimezone(_tz.utc) if moment.tzinfo is not None and moment.utcoffset() is not None else None
+
+
+def classify_transaction(item: Dict) -> Optional[Dict]:
+    """``None`` for an ignored row, else ``{id, symbol, underlying, quantity (signed | None), price | None,
+    executed_at (UTC | None), kind (trade | split | other | tile_only), detail, transaction_type, sub_type,
+    instrument_type,
+    action, reverses_id}`` -- the rule is in the block comment above."""
+    instrument = _text(item.get("instrument-type"))
+    if instrument in _NON_EQUITY_INSTRUMENTS:
+        return None
+    ttype, sub = _text(item.get("transaction-type")), _text(item.get("transaction-sub-type"))
+    action, description = _text(item.get("action")), _text(item.get("description")) or ""
+    symbol, underlying = _text(item.get("symbol")), _text(item.get("underlying-symbol"))
+    qty, price = _number(item.get("quantity")), _number(item.get("price"))
+    rid, reverses = item.get("id"), item.get("reverses-id")
+    executed = _instant(item.get("executed-at"))
+    if ttype == "Money Movement" and not qty:
+        return None                                       # cash only (see CASH FIRST above)
+    if instrument in (None, "Unknown") and not symbol and not underlying and not qty:
+        return None                                       # plain cash: interest, fees, deposits, cash dividends
+    detail = f"{ttype or '?'} / {sub or '?'}"
+    out = {"id": rid if isinstance(rid, int) and not isinstance(rid, bool) else None, "symbol": symbol,
+           "underlying": underlying, "quantity": qty, "price": price if price and price > 0 else None,
+           "executed_at": executed, "kind": "other", "detail": f"unrecognised transaction row ({detail})",
+           "transaction_type": ttype, "sub_type": sub, "instrument_type": instrument, "action": action,
+           "reverses_id": reverses if isinstance(reverses, int) and not isinstance(reverses, bool) else None}
+    marks = f"{sub or ''} {description}".lower()
+    if instrument == "Equity Option":
+        delivery = ("assign" in marks or "exercis" in marks
+                    or (ttype == "Receive Deliver" and "expir" not in marks))
+        if not delivery:
+            return None                                    # an option trade or an expiration
+        if not underlying:
+            return dict(out, detail=f"an option assignment or exercise without an underlying symbol ({detail})")
+        return dict(out, kind="tile_only", price=None, detail=OPTION_DELIVERY_REASON)
+    if instrument in _TILE_REFUSING_INSTRUMENTS:
+        return dict(out, kind="tile_only", price=None,
+                    detail=f"an {instrument} row in the period ({detail}): its effect on the shares cannot be verified")
+    if (instrument == "Equity" and symbol and sub in _SHARE_SPLIT_SUB_TYPES
+            and not any(word in marks for word in _CORPORATE_ACTION_WORDS if word != "split")):
+        return dict(out, kind="tile_only", price=None,
+                    detail=f"a share split of this symbol ({detail}): the broker's history cannot price it")
+    if any(word in marks for word in _CORPORATE_ACTION_WORDS):
+        return dict(out, kind="split", price=None, detail=f"a corporate action ({detail})")
+    if instrument != "Equity":
+        return out                                         # (d) and instrument types the reference does not list
+    clean = (executed is not None and qty is not None and qty > 0 and out["price"] is not None
+             and out["reverses_id"] is None)
+    if clean and ttype == "Trade" and sub != "Dividend" and action in _SHARE_ACTIONS:
+        return dict(out, quantity=_SHARE_ACTIONS[action] * qty, kind="trade", detail=detail)
+    if clean and ttype in ("Trade", "Receive Deliver") and sub == "Dividend" and (
+            action is None or _SHARE_ACTIONS.get(action) == 1.0):
+        return dict(out, quantity=qty, kind="trade", detail=f"{detail} (reinvested dividend)")
+    return out
 
 
 class TastyTradeAccount(AccountInterface):
@@ -265,6 +450,30 @@ class TastyTradeAccount(AccountInterface):
     #: Matched as a SUBSTRING of the broker's own message, which is returned verbatim
     #: by _describe_broker_error.
     _CLOSED_MARKET_PREVIEW_CODE = "tif_no_after_hours_opening_market_orders"
+
+    #: TastyTrade's refusal codes that are the broker's VERDICT on the order itself: it will not
+    #: take this order however it is priced or sized, and it answers a DRY RUN in exactly the
+    #: words it answers the submission in. A preview that raises one of them is therefore a
+    #: refusal (``OrderImpact.accepted=False``), not a preview that could not be made.
+    #:
+    #: ``closing_only`` -- "<SYM> is currently set to closing only. Only closing trades may be
+    #: submitted at this time." Prod, 2026-11-23: 27 of an allocation's 58 previews, returned as
+    #: "no precheck", so all 27 buys were sent and refused again.
+    #:
+    #: ONLY codes observed live, one by one. Any other reply stays "no precheck" and is logged
+    #: at ERROR: a code nobody has characterised may be transient, and a row dropped from a plan
+    #: on a guess is a buy the user never sees refused.
+    #:
+    #: Matched at the START of a line of the broker's message, which is where the SDK puts the
+    #: code ("{code}: {message}\n" per error, tastytrade/utils.py ``validate_response``).
+    _ORDER_REFUSAL_PREVIEW_CODES = ("closing_only",)
+
+    @classmethod
+    def _order_refusal_in(cls, described: str) -> bool:
+        """Whether the broker's message carries one of ``_ORDER_REFUSAL_PREVIEW_CODES``."""
+        return any(line.strip().startswith(f"{code}:")
+                   for line in described.splitlines()
+                   for code in cls._ORDER_REFUSAL_PREVIEW_CODES)
 
     @classmethod
     def _describe_broker_error(cls, exc: Exception, operation: str) -> str:
@@ -542,6 +751,31 @@ class TastyTradeAccount(AccountInterface):
                 f"{self._describe_broker_error(e, 'the position fetch')}", exc_info=True)
             return None
 
+        # THE PRICE is the broker's QUOTE mark, read once for the whole book. The positions endpoint's own
+        # ``mark_price`` is a raw bid/ask MIDPOINT: with a wide or stale quote (thin ETFs, any closed market)
+        # it is not a price anyone can trade at -- live account, 2026-11-26: HUMN bid 23.00 / ask 36.62 gave
+        # 29.81 against a quote mark and last trade of 24.71, and every open-P/L view showed +20% on a flat day.
+        #
+        # THE PLATFORM SPELLING (``BRK/B`` -> ``BRK.B``), decided once per held equity before anything is priced: the
+        # positions, their quotes and every caller (transactions, the allocator, reconciliation) speak ``BRK.B``. An
+        # equity the platform cannot spell keeps its RAW broker symbol (what every row got before the mapping) and
+        # is named at ERROR. Never a guessed spelling, and never the whole book made unreadable for one row: that
+        # would blind the refresh, the allocator, floating P/L and the protective sweeps while it is held. The
+        # quote read refuses an unmapped symbol, so such a row is valued at the positions endpoint's own mark
+        # (the existing "no quote mark" fallback, logged below).
+        platform_symbol = {}
+        for pos in tt_positions:
+            if pos.instrument_type != TTInstrumentType.EQUITY or float(pos.quantity) == 0:
+                continue
+            try:
+                platform_symbol[pos.symbol] = from_tastytrade_equity_symbol(pos.symbol)
+            except UnmappableTastytradeSymbol as e:
+                logger.error(f"[Account {self.id}] equity position with quantity {pos.quantity}: {e}; reported "
+                             f"under its raw broker symbol {pos.symbol!r}, which no platform symbol matches")
+                platform_symbol[pos.symbol] = pos.symbol
+        quote_marks = self._held_quote_marks(list(platform_symbol.values()))
+        unquoted = []
+
         positions = []
         skipped_non_equity = 0
         for pos in tt_positions:
@@ -552,18 +786,24 @@ class TastyTradeAccount(AccountInterface):
             qty = float(pos.quantity)
             if qty == 0:
                 continue
+            symbol = platform_symbol[pos.symbol]
 
             multiplier = int(pos.multiplier) if pos.multiplier else 1
             avg_price = float(pos.average_open_price)
             close_price = float(pos.close_price) if pos.close_price is not None else None
-            # mark_price is per-share (`mark` is the whole position); fall back to the
-            # previous close, then to the entry price. Never a fabricated constant.
-            if pos.mark_price is not None:
-                current = float(pos.mark_price)
-            elif close_price is not None:
-                current = close_price
+            # The quote mark; without one (the quote read failed or left the symbol out) the position's own
+            # per-share mark, then the previous close, then the entry price. Never a fabricated constant.
+            quoted = quote_marks.get(symbol)
+            if quoted is not None:
+                current = quoted
             else:
-                current = avg_price
+                unquoted.append(symbol)
+                if pos.mark_price is not None:
+                    current = float(pos.mark_price)
+                elif close_price is not None:
+                    current = close_price
+                else:
+                    current = avg_price
 
             # DIRECTION. TastyTrade publishes ``quantity`` as an ABSOLUTE number and the direction in
             # ``quantity_direction`` ("Long" / "Short"). The platform's Position contract (Alpaca's, and
@@ -593,14 +833,21 @@ class TastyTradeAccount(AccountInterface):
             unrealized_pl = market_val - cost_basis
             unrealized_plpc = (unrealized_pl / abs(cost_basis)) if cost_basis else 0.0
 
-            # INTRADAY = move since the previous close, on the position still OPEN.
-            # (`realized_day_gain` is CLOSED-out P&L for the day -- a different number,
-            # and what this used to report.)
+            # The INSTRUMENT's day: its move since the previous close.
             lastday_price = close_price if close_price is not None else current
             change_today = ((current - lastday_price) / lastday_price) if lastday_price else 0.0
-            intraday_pl = (current - lastday_price) * signed_qty * multiplier
-            lastday_value = lastday_price * abs_qty * multiplier
-            intraday_plpc = (intraday_pl / lastday_value) if lastday_value else 0.0
+            # The POSITION's day (P/L Day), on the position still OPEN, measured from its day basis:
+            # ``average_daily_market_close_price`` is the previous close for shares held overnight and the
+            # fill price for shares opened today (so a buy at 152 after a 150 close is not credited the 2).
+            # Absent / non-positive -> the previous close, as before. (`realized_day_gain` is CLOSED-out
+            # P&L for the day -- a different number, and never added here.)
+            raw_day_basis = getattr(pos, "average_daily_market_close_price", None)
+            day_basis = float(raw_day_basis) if raw_day_basis is not None else None
+            if day_basis is None or not day_basis > 0:
+                day_basis = lastday_price
+            intraday_pl = (current - day_basis) * signed_qty * multiplier
+            day_basis_value = day_basis * abs_qty * multiplier
+            intraday_plpc = (intraday_pl / day_basis_value) if day_basis_value else 0.0
 
             side = OrderDirection.BUY if sign > 0 else OrderDirection.SELL
 
@@ -618,17 +865,38 @@ class TastyTradeAccount(AccountInterface):
                 qty_available=signed_qty,
                 side=side,
                 swap_rate=None,
-                symbol=pos.symbol,
+                symbol=symbol,
                 unrealized_intraday_pl=intraday_pl,
                 unrealized_intraday_plpc=intraday_plpc,
                 unrealized_pl=unrealized_pl,
                 unrealized_plpc=unrealized_plpc,
             ))
 
+        if unquoted:
+            logger.warning(
+                f"[Account {self.id}] {len(unquoted)} of {len(positions)} position(s) have no quote mark and "
+                f"are priced from the positions endpoint's bid/ask midpoint (or their close): "
+                f"{', '.join(unquoted[:8])}{' ...' if len(unquoted) > 8 else ''}")
         logger.debug(
             f"[Account {self.id}] Retrieved {len(positions)} equity positions from "
             f"TastyTrade ({skipped_non_equity} non-equity rows skipped)")
         return positions
+
+    def _held_quote_marks(self, symbols: List[str]) -> Dict[str, float]:
+        """``{symbol: quote mark}`` for the held equities, from ONE bulk quote read per 100 symbols (the same
+        read and ladder as ``get_instrument_current_price(..., 'mark')``: mark, then last trade, then close;
+        never cached, so a polling view sees each read). A symbol with no usable quote is left out; a failed
+        read returns what it got (possibly nothing) and never fails the positions read."""
+        wanted = list(dict.fromkeys(symbols))
+        if not wanted:
+            return {}
+        try:
+            got = self._get_instrument_current_price_impl(wanted, 'mark') or {}
+        except Exception as e:  # noqa: BLE001 -- deliberate: the book stays readable on the positions' own marks
+            logger.warning(f"[Account {self.id}] quote read for {len(wanted)} held position(s) failed: "
+                           f"{self._describe_broker_error(e, 'the position quote fetch')}")
+            return {}
+        return {symbol: price for symbol, price in got.items() if price is not None and price > 0}
 
     def get_broker_floating_pl(self) -> Optional[float]:
         """TastyTrade's OWN open P/L on the equity book: its equity value minus cost basis.
@@ -864,7 +1132,8 @@ class TastyTradeAccount(AccountInterface):
 
         return TradingOrder(
             broker_order_id=str(raw_id) if raw_id not in (None, -1) else None,
-            symbol=getattr(order, "underlying_symbol", None),
+            symbol=_platform_symbol_of(getattr(order, "underlying_symbol", None),
+                                       getattr(order, "underlying_instrument_type", None)),
             quantity=float(size) if size is not None else filled_qty,
             side=side,
             order_type=self._map_order_type(getattr(order, "order_type", None), side),
@@ -933,28 +1202,42 @@ class TastyTradeAccount(AccountInterface):
                 f"{self._describe_broker_error(e, 'the single-order fetch')}", exc_info=True)
             return None
 
+    def _tt_symbols(self, symbols, purpose: str) -> Dict[str, str]:
+        """``{caller symbol: TastyTrade symbol}`` (``BRK.B`` -> ``BRK/B``) for every symbol with a TastyTrade spelling.
+        One without is named at ERROR and LEFT OUT: the caller reports it unknown / unpriced / undescribed, exactly
+        what it would have got from the broker, but loudly and without a round trip."""
+        out: Dict[str, str] = {}
+        for symbol in symbols:
+            try:
+                out[symbol] = to_tastytrade_equity_symbol(symbol)
+            except UnmappableTastytradeSymbol as e:
+                logger.error(f"[Account {self.id}] {purpose}: {e}; not sent to TastyTrade")
+        return out
+
     def symbols_exist(self, symbols: List[str]) -> Dict[str, bool]:
         if not self._check_authentication():
             return {s: False for s in symbols}
         try:
             from tastytrade.instruments import Equity
             result = {}
-            try:
-                # page_offset=None -> all pages; the default of 0 caps the lookup at 250.
-                equities = self._run_async(
-                    Equity.get(self._session, symbols, page_offset=None))
-                if isinstance(equities, list):
-                    found_symbols = {e.symbol for e in equities}
-                else:
-                    found_symbols = {equities.symbol}
-            except Exception as e:
-                logger.warning(
-                    f"[Account {self.id}] Symbol lookup failed: "
-                    f"{self._describe_broker_error(e, 'the symbol lookup')}")
-                found_symbols = set()
+            tt_of = self._tt_symbols(symbols, "symbol lookup")
+            found_symbols = set()
+            if tt_of:
+                try:
+                    # page_offset=None -> all pages; the default of 0 caps the lookup at 250.
+                    equities = self._run_async(
+                        Equity.get(self._session, list(dict.fromkeys(tt_of.values())), page_offset=None))
+                    if isinstance(equities, list):
+                        found_symbols = {e.symbol for e in equities}
+                    else:
+                        found_symbols = {equities.symbol}
+                except Exception as e:
+                    logger.warning(
+                        f"[Account {self.id}] Symbol lookup failed: "
+                        f"{self._describe_broker_error(e, 'the symbol lookup')}")
 
             for s in symbols:
-                result[s] = s in found_symbols
+                result[s] = s in tt_of and tt_of[s] in found_symbols
             return result
         except Exception as e:
             logger.error(f"[Account {self.id}] Error checking symbols: "
@@ -1019,8 +1302,13 @@ class TastyTradeAccount(AccountInterface):
 
         if isinstance(symbol_or_symbols, str):
             try:
+                tt_symbol = to_tastytrade_equity_symbol(symbol_or_symbols)
+            except UnmappableTastytradeSymbol as e:
+                logger.error(f"[Account {self.id}] quote fetch: {e}; not sent to TastyTrade")
+                return None
+            try:
                 data = self._run_async(
-                    get_market_data(self._session, symbol_or_symbols, TTInstrumentType.EQUITY))
+                    get_market_data(self._session, tt_symbol, TTInstrumentType.EQUITY))
                 return self._pick_price(data, price_type)
             except Exception as e:
                 logger.error(
@@ -1031,8 +1319,13 @@ class TastyTradeAccount(AccountInterface):
 
         symbols = list(symbol_or_symbols)
         result = {s: None for s in symbols}
-        for start in range(0, len(symbols), self._MARKET_DATA_CHUNK):
-            chunk = symbols[start:start + self._MARKET_DATA_CHUNK]
+        # Asked in TastyTrade's spelling, answered in the caller's: {TastyTrade symbol: [caller spellings]}.
+        callers_of: Dict[str, List[str]] = {}
+        for caller, tt_symbol in self._tt_symbols(symbols, "bulk quote fetch").items():
+            callers_of.setdefault(tt_symbol, []).append(caller)
+        tt_symbols = list(callers_of)
+        for start in range(0, len(tt_symbols), self._MARKET_DATA_CHUNK):
+            chunk = tt_symbols[start:start + self._MARKET_DATA_CHUNK]
             try:
                 rows = self._run_async(
                     get_market_data_by_type(self._session, equities=chunk))
@@ -1042,8 +1335,8 @@ class TastyTradeAccount(AccountInterface):
                     f"starting at {chunk[0]}: {self._describe_broker_error(e, 'the bulk quote fetch')}")
                 continue
             for row in rows:
-                if row.symbol in result:
-                    result[row.symbol] = self._pick_price(row, price_type)
+                for caller in callers_of.get(row.symbol, ()):
+                    result[caller] = self._pick_price(row, price_type)
         return result
 
     #: platform TradingOrder.good_for -> TastyTrade TIF, keyed by the NORMALISED
@@ -1206,7 +1499,8 @@ class TastyTradeAccount(AccountInterface):
         # BEFORE the Equity lookup: this refusal must not cost a broker round trip.
         self._refuse_fractional_priced_order(trading_order)
 
-        equity = self._run_async(Equity.get(self._session, trading_order.symbol))
+        # ``BRK.B`` -> ``BRK/B``; a symbol without a TastyTrade spelling raises here (named, nothing sent).
+        equity = self._run_async(Equity.get(self._session, to_tastytrade_equity_symbol(trading_order.symbol)))
         action = self._tt_action(trading_order.side, is_closing_order)
         leg = equity.build_leg(self._tradable_quantity(equity, trading_order.quantity), action)
 
@@ -1452,7 +1746,9 @@ class TastyTradeAccount(AccountInterface):
         Returns:
             Optional[OrderImpact]: ``None`` when the preview call failed. ``None``
             means "no precheck", NOT "the order is free" -- a zero impact is never
-            fabricated.
+            fabricated. A reply that REFUSES the order itself
+            (``_ORDER_REFUSAL_PREVIEW_CODES``) is not a failed call: it comes back as an
+            impact with ``accepted=False`` and the broker's words in ``errors``.
         """
         if not self._check_authentication():
             return None
@@ -1477,6 +1773,22 @@ class TastyTradeAccount(AccountInterface):
                     f"order out of hours. Nothing was submitted; the row simply has no "
                     f"broker-measured buying power or margin requirement.")
                 return None
+            if self._order_refusal_in(described):
+                # THE BROKER'S ANSWER, not a failure to get one. Returned as None it read
+                # as "no precheck": the plan kept the buy, Submit sent it, and the broker
+                # refused it again in the same words. No traceback: nothing went wrong here.
+                logger.warning(
+                    f"[Account {self.id}] The broker refuses {trading_order.symbol} in the "
+                    f"dry run: {described} Nothing was submitted; the plan carries no order "
+                    f"for it.")
+                return OrderImpact(
+                    symbol=trading_order.symbol,
+                    # A refused order moves no buying power. Not a measurement: the
+                    # consumer zeroes a refused row before it reads any figure.
+                    change_in_buying_power=0.0,
+                    accepted=False,
+                    errors=[described],
+                )
             logger.error(
                 f"[Account {self.id}] Order preview failed for {trading_order.symbol}: "
                 f"{described}", exc_info=True)
@@ -1601,7 +1913,7 @@ class TastyTradeAccount(AccountInterface):
         from tastytrade.instruments import Equity
         if not self._check_authentication():
             return None
-        equity = self._run_async(Equity.get(self._session, symbol))
+        equity = self._run_async(Equity.get(self._session, to_tastytrade_equity_symbol(symbol)))
         return getattr(equity, "tick_sizes", None)
 
     def dry_run_protective(self, symbol: str, quantity: int, sl_price: float,
@@ -1624,7 +1936,7 @@ class TastyTradeAccount(AccountInterface):
         if qty <= 0 or not sl_price > 0:
             return ProtectiveDryRun(False, None, f"quantity {quantity} and stop {sl_price} must be positive")
         try:
-            equity = self._run_async(Equity.get(self._session, symbol))
+            equity = self._run_async(Equity.get(self._session, to_tastytrade_equity_symbol(symbol)))
             tag = "ba2prot:dryrun"
             stop_order = NewOrder(
                 time_in_force=OrderTimeInForce.GTC, order_type=TTOrderType.STOP,
@@ -1718,7 +2030,7 @@ class TastyTradeAccount(AccountInterface):
         self._check_protective_vs_market(symbol, sl_price, tp_price)
 
         try:
-            equity = self._run_async(Equity.get(self._session, symbol))
+            equity = self._run_async(Equity.get(self._session, to_tastytrade_equity_symbol(symbol)))
             tp_order = NewOrder(
                 time_in_force=OrderTimeInForce.GTC, order_type=TTOrderType.LIMIT,
                 legs=[equity.build_leg(qty, OrderAction.SELL_TO_CLOSE)],
@@ -1931,7 +2243,7 @@ class TastyTradeAccount(AccountInterface):
         self._check_protective_vs_market(symbol, sl_price)
 
         try:
-            equity = self._run_async(Equity.get(self._session, symbol))
+            equity = self._run_async(Equity.get(self._session, to_tastytrade_equity_symbol(symbol)))
             order = NewOrder(
                 time_in_force=OrderTimeInForce.GTC, order_type=TTOrderType.STOP,
                 legs=[equity.build_leg(qty, OrderAction.SELL_TO_CLOSE)],
@@ -2504,11 +2816,12 @@ class TastyTradeAccount(AccountInterface):
         call this from the UI loop: it blocks on the broker (use a worker thread).
         """
         syms = sorted({str(s).strip().upper() for s in (symbols or []) if s})
-        if not syms or not self._check_authentication():
+        tt_syms = list(self._tt_symbols(syms, "dividend metadata").values())
+        if not tt_syms or not self._check_authentication():
             return {}
         try:
             from tastytrade.metrics import get_market_metrics
-            items = self._run_async(get_market_metrics(self._session, syms))
+            items = self._run_async(get_market_metrics(self._session, tt_syms))
         except Exception as e:
             logger.warning(f"[Account {self.id}] dividend metadata unavailable: "
                            f"{self._describe_broker_error(e, 'the market-metrics request')}")
@@ -2519,9 +2832,9 @@ class TastyTradeAccount(AccountInterface):
         out: Dict[str, Dict] = {}
         for m in items or []:
             sym = str(getattr(m, 'symbol', '') or '').upper()
-            if not sym:
+            if not is_tastytrade_equity_symbol(sym):
                 continue
-            out[sym] = {'rate': num(getattr(m, 'dividend_rate_per_share', None)),
+            out[from_tastytrade_equity_symbol(sym)] = {'rate': num(getattr(m, 'dividend_rate_per_share', None)),
                         'ex_date': getattr(m, 'dividend_ex_date', None),
                         'next_date': getattr(m, 'dividend_next_date', None),
                         'pay_date': getattr(m, 'dividend_pay_date', None),
@@ -2529,13 +2842,16 @@ class TastyTradeAccount(AccountInterface):
         return out
 
     def _dividends_impl(self, symbol, start_date, end_date, strict: bool):
+        # Asked in TastyTrade's spelling (raises for a symbol it has none for); rows answered in the platform's.
+        tt_symbol = to_tastytrade_equity_symbol(symbol) if symbol else None
+
         def _range(p):
             if start_date:
                 p["start_date"] = start_date.date() if isinstance(start_date, datetime) else start_date
             if end_date:
                 p["end_date"] = end_date.date() if isinstance(end_date, datetime) else end_date
-            if symbol:
-                p["symbol"] = symbol
+            if tt_symbol:
+                p["symbol"] = tt_symbol
             return p
 
         # DRIP share-receipt legs (enrichment only): Receive Deliver / Dividend.
@@ -2546,7 +2862,8 @@ class TastyTradeAccount(AccountInterface):
                                          "sub_types": ["Dividend"], "sort": "Asc",
                                          "page_offset": None})))
             for txn in rd_txns:
-                sym = getattr(txn, 'underlying_symbol', None) or getattr(txn, 'symbol', None)
+                sym = _platform_symbol_of(getattr(txn, 'underlying_symbol', None) or getattr(txn, 'symbol', None),
+                                          getattr(txn, 'instrument_type', None))
                 d = getattr(txn, 'transaction_date', None)
                 qty = float(getattr(txn, 'quantity', 0) or 0)
                 if sym and d and qty > 0:
@@ -2569,7 +2886,8 @@ class TastyTradeAccount(AccountInterface):
         for mm in mm_txns:
             if getattr(mm, 'transaction_sub_type', None) != 'Dividend':
                 continue
-            sym = getattr(mm, 'underlying_symbol', None) or getattr(mm, 'symbol', None)
+            sym = _platform_symbol_of(getattr(mm, 'underlying_symbol', None) or getattr(mm, 'symbol', None),
+                                      getattr(mm, 'instrument_type', None))
             d = getattr(mm, 'transaction_date', None)
             if not sym or not d:
                 continue
@@ -2692,7 +3010,8 @@ class TastyTradeAccount(AccountInterface):
             if getattr(txn, "transaction_sub_type", None) != "Dividend":
                 continue
             net_value = float(getattr(txn, "net_value", 0) or 0)
-            key = (getattr(txn, "underlying_symbol", None) or getattr(txn, "symbol", None),
+            key = (_platform_symbol_of(getattr(txn, "underlying_symbol", None) or getattr(txn, "symbol", None),
+                                       getattr(txn, "instrument_type", None)),
                    getattr(txn, "transaction_date", None))
             if net_value > 0:
                 gross_legs.setdefault(key, []).append((index, net_value))
@@ -2722,7 +3041,8 @@ class TastyTradeAccount(AccountInterface):
             if sub_type == "Dividend":
                 if net_value <= 0:
                     continue  # a tax leg -- already netted across its key's gross rows
-                symbol = getattr(txn, "underlying_symbol", None) or getattr(txn, "symbol", None)
+                symbol = _platform_symbol_of(getattr(txn, "underlying_symbol", None) or getattr(txn, "symbol", None),
+                                             getattr(txn, "instrument_type", None))
                 amount = net_by_index[index]
                 transfers.append(CashTransfer(
                     external_id=external_id, event_date=event_date,
@@ -2952,10 +3272,20 @@ class TastyTradeAccount(AccountInterface):
         is_margin = self._is_margin_account()
         multiplier = 2.0 if is_margin else 1.0
 
+        # Asked in TastyTrade's spelling (``BRK/B``), keyed by the platform's (``BRK.B``); a symbol without a
+        # TastyTrade spelling is named and omitted (the documented "you must fall back").
+        tt_of = self._tt_symbols(wanted, "margin metadata")
         equities = {}
         try:
-            found = self._run_async(Equity.get(self._session, wanted, page_offset=None))
-            equities = {e.symbol.strip().upper(): e for e in found}
+            if tt_of:
+                found = self._run_async(Equity.get(self._session, list(dict.fromkeys(tt_of.values())),
+                                                   page_offset=None))
+                for equity in found:
+                    try:
+                        equities[from_tastytrade_equity_symbol(equity.symbol)] = equity
+                    except UnmappableTastytradeSymbol as bad:
+                        # ONE odd row of the reply is skipped and named; the rest of the batch stays described.
+                        logger.error(f"[Account {self.id}] equity metadata: {bad}; that row is skipped")
         except Exception as e:
             logger.warning(
                 f"[Account {self.id}] Equity metadata fetch failed: "
@@ -2996,7 +3326,7 @@ class TastyTradeAccount(AccountInterface):
                 symbol = getattr(group, "underlying_symbol", None)
                 initial = getattr(group, "initial_requirement", None)
                 if symbol and initial is not None:
-                    requirement[symbol.strip().upper()] = abs(float(initial))
+                    requirement[_platform_symbol_of(symbol.strip().upper())] = abs(float(initial))
         except Exception as e:
             logger.warning(
                 f"[Account {self.id}] Margin requirement fetch failed: "
@@ -3045,7 +3375,8 @@ class TastyTradeAccount(AccountInterface):
             # grid, and reporting False would claim the broker refused a symbol it
             # actually approved.
             eligibility = getattr(equity, "is_fractional_quantity_eligible", None)
-            precision = precisions.get(symbol, precisions.get(None))
+            # The precision table is keyed in the BROKER's spelling (``BRK/B``), like ``_tradable_quantity`` reads it.
+            precision = precisions.get(tt_of[symbol], precisions.get(None))
             if eligibility is False:
                 # Whole shares BY DEFINITION -- a fact about the symbol, not a reading,
                 # so it survives the precision table being unreachable.
@@ -3413,6 +3744,97 @@ class TastyTradeAccount(AccountInterface):
                 f"{self._describe_broker_error(e, 'the balance-history fetch')}", exc_info=True)
             return []
 
+    async def _transactions_page(self, params: Dict) -> Tuple[List, Any]:
+        """ONE page of ``/accounts/<n>/transactions`` through the session's OWN authenticated client and base URL --
+        what the SDK's ``Session._paginate`` does (``tastytrade/session.py:403``), minus the model parsing and minus
+        throwing the server's ``pagination`` block away. Returns the RAW items."""
+        from tastytrade.utils import validate_response
+        await self._session.refresh()
+        response = await self._session._client.get(f"/accounts/{self._account.account_number}/transactions",
+                                                   params=params)
+        validate_response(response)
+        body = response.json()
+        return body["data"]["items"], body.get("pagination")
+
+    def _masked(self, text: str) -> str:
+        number = _text(getattr(self._account, "account_number", None))
+        return text.replace(number, "***") if number else text
+
+    def read_share_movements(self, start_date: date, *, stop: Optional[threading.Event] = None,
+                             per_page: int = SHARE_HISTORY_PER_PAGE,
+                             max_pages: int = SHARE_HISTORY_MAX_PAGES) -> Dict:
+        """Every share movement / refusal row (``classify_transaction``) the server holds from ``start_date`` on,
+        oldest first, with COMPLETENESS PROVEN by the server's own ``pagination`` block (keys ``page-offset``,
+        ``total-pages``, ``total-items``, ``current-item-count``): every page reports the page-offset asked for and
+        its own item count, total-pages / total-items never change during the read, the last page read is the one
+        where page-offset + 1 >= total-pages, and the rows read equal total-items (an empty history only when
+        total-items is 0). A repeated or missing transaction id, or rows not in time order, also mean an incomplete
+        read. Raises ``ShareHistoryIncomplete`` (``ShareHistoryPageCap`` past ``max_pages``), ``ShareHistoryStopped``
+        when ``stop`` is set before a page, ``ShareHistoryReadFailed`` for a failed request (its message masked).
+
+        Requests are SEQUENTIAL (one page at a time, on the account's own event loop, which the trading code shares)
+        and each is bounded by ``SHARE_HISTORY_PAGE_TIMEOUT_S``: after a stop at most the one page already sent can
+        still complete. A SEPARATE read on purpose: ``get_filled_trades`` keeps its own behaviour for its callers.
+
+        Returns ``{"rows": [...], "pages": n, "total_items": n, "requested_from": start_date}``."""
+        self._require_session()
+        rows: List[Dict] = []
+        seen: set = set()
+        last_time = None
+        totals = None
+        read = 0
+        page = 0
+        while True:
+            if stop is not None and stop.is_set():
+                raise ShareHistoryStopped(f"[Account {self.id}] the share-movement read was stopped after {page} "
+                                          f"pages")
+            if page >= max_pages:
+                raise ShareHistoryPageCap(f"[Account {self.id}] the transaction history did not end within "
+                                          f"{max_pages} pages")
+            params = {"per-page": per_page, "page-offset": page, "sort": "Asc", "start-date": start_date.isoformat()}
+            try:
+                items, pagination = self._run_async(self._transactions_page(params),
+                                                    timeout=SHARE_HISTORY_PAGE_TIMEOUT_S)
+            except Exception as e:  # noqa: BLE001 -- re-raised without the account number
+                failure = ShareHistoryReadFailed(self._masked(f"page {page}: {type(e).__name__}: {e}"))
+                if isinstance(e, TimeoutError):
+                    failure.heatmap_kind = "page_timeout"
+                raise failure from None
+            if not isinstance(pagination, dict) or not isinstance(items, list):
+                raise ShareHistoryIncomplete(f"[Account {self.id}] page {page} came without a pagination block")
+            got = tuple(pagination.get(k) for k in ("page-offset", "total-pages", "total-items"))
+            if not all(isinstance(v, int) and not isinstance(v, bool) for v in got):
+                raise ShareHistoryIncomplete(f"[Account {self.id}] page {page}: unusable pagination block {got}")
+            offset, total_pages, total_items = got
+            count = pagination.get("current-item-count")
+            if offset != page or (count is not None and count != len(items)):
+                raise ShareHistoryIncomplete(f"[Account {self.id}] asked for page {page}, the server answered page "
+                                             f"{offset} with {count} of {len(items)} items")
+            if totals is None:
+                totals = (total_pages, total_items)
+            elif totals != (total_pages, total_items):
+                raise ShareHistoryIncomplete(f"[Account {self.id}] the history changed while it was read")
+            for raw in items:
+                rid = raw.get("id") if isinstance(raw, dict) else None
+                if not isinstance(rid, int) or isinstance(rid, bool) or rid in seen:
+                    raise ShareHistoryIncomplete(f"[Account {self.id}] a transaction id is missing or repeated")
+                seen.add(rid)
+                when = _instant(raw.get("executed-at"))
+                if when is not None:
+                    if last_time is not None and when < last_time:
+                        raise ShareHistoryIncomplete(f"[Account {self.id}] the rows are not in time order")
+                    last_time = when
+                moved = classify_transaction(raw)
+                if moved is not None:
+                    rows.append(moved)
+            read += len(items)
+            if page + 1 >= total_pages:
+                break
+            page += 1
+        if read != totals[1]:
+            raise ShareHistoryIncomplete(f"[Account {self.id}] read {read} rows, the server holds {totals[1]}")
+        return {"rows": rows, "pages": page + 1, "total_items": totals[1], "requested_from": start_date}
+
     def _filled_trades_impl(self, symbol, start_date, end_date):
         params = {
             "types": ["Trade"],
@@ -3421,7 +3843,8 @@ class TastyTradeAccount(AccountInterface):
             "page_offset": None,
         }
         if symbol:
-            params["symbol"] = symbol
+            # TastyTrade's spelling (``BRK/B``); raises for a symbol it has none for.
+            params["symbol"] = to_tastytrade_equity_symbol(symbol)
         if start_date:
             params["start_date"] = start_date.date() if isinstance(start_date, datetime) else start_date
         if end_date:
@@ -3431,7 +3854,8 @@ class TastyTradeAccount(AccountInterface):
 
         trades = []
         for txn in transactions:
-            txn_symbol = getattr(txn, 'underlying_symbol', None) or getattr(txn, 'symbol', None)
+            txn_symbol = _platform_symbol_of(getattr(txn, 'underlying_symbol', None) or getattr(txn, 'symbol', None),
+                                             getattr(txn, 'instrument_type', None))
             txn_qty = float(getattr(txn, 'quantity', 0) or 0)
             if txn_qty <= 0:
                 continue

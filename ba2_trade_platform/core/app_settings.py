@@ -50,9 +50,21 @@ APP_SETTINGS_DEFINITIONS: Dict[str, Dict[str, Any]] = {
     "data_provider_estimates": {"type": "str", "required": False, "default": "fmp",
                                 "choices": ["fmp", "alphavantage"],
                                 "description": "Analyst-estimates data provider"},
+    # LIVE IV CHAIN SOURCE of the iv-v1 market-condition gates (ba2_common.core.market_condition_iv_live):
+    # blank = unset (experts without an iv gate are unaffected; an ACTIVE iv gate refuses, naming this
+    # setting), "alphavantage" (HISTORICAL_OPTIONS) or "tastytrade" (market data with the TastyTrade
+    # market-data credentials below; never an account definition, never an order). No default.
+    "iv_live_chain_source": {"type": "str", "required": False, "choices": ["", "alphavantage", "tastytrade"],
+                             "description": "Live IV chain source (iv-v1 gates)"},
     # Broker API keys
     "alpaca_api_key": {"type": "str", "required": False, "description": "Alpaca API Key"},
     "alpaca_api_secret": {"type": "str", "required": False, "description": "Alpaca API Secret"},
+    # TastyTrade MARKET-DATA credentials (OAuth client secret + refresh token; a read-only token is
+    # enough). Used only by the iv-v1 chain capture (option chain listing + /market-data/by-type).
+    "tastytrade_market_client_secret": {"type": "str", "required": False,
+                                        "description": "TastyTrade market-data OAuth client secret"},
+    "tastytrade_market_refresh_token": {"type": "str", "required": False,
+                                        "description": "TastyTrade market-data OAuth refresh token"},
     # System settings
     "worker_count": {"type": "int", "required": False, "default": 4, "min": 1, "max": 20,
                      "description": "Worker Count"},
@@ -66,6 +78,11 @@ APP_SETTINGS_DEFINITIONS: Dict[str, Dict[str, Any]] = {
     "scheduled_session_guard_enabled": {
         "type": "bool", "required": False, "default": True,
         "description": "Skip scheduled passes outside the regular market session (session guard)"},
+    # Live capture for backtest replay (core.replay_capture): OFF by default. Read ONCE at startup
+    # (initialize_replay_capture), so a change needs an app restart.
+    "replay_capture_enabled": {
+        "type": "bool", "required": False, "default": False,
+        "description": "Record live expert inputs for replay in the backtest engine (needs a restart)"},
 }
 
 

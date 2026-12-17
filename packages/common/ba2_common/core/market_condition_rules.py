@@ -35,7 +35,7 @@ payload can carry it, whereas a registry entry is code that travels.
 """
 from __future__ import annotations
 
-from typing import Any, Iterable, Iterator, List, Mapping, Sequence, Tuple
+from typing import Any, Iterable, Iterator, List, Mapping, Optional, Sequence, Tuple
 
 from ba2_common.core.rule_builders import EXIT_ACTION
 from ba2_common.core.rule_models import MODE_OFF
@@ -73,6 +73,12 @@ STRICT_FIELD_NAMES = frozenset({
     "structure_state",
     "structure_bars_since_bos",
     "structure_bars_since_choch",
+    # iv-v1 (docs/plans/2026-11-15-option-iv-conditions.md): all five stored fields.
+    "underlying_iv_rv_ratio_30_20",
+    "underlying_iv_term_slope_30_60",
+    "underlying_atm_iv_30",
+    "underlying_atm_iv_60",
+    "underlying_realized_vol_20",
     # SPY benchmark regime gates (plan 2026-10-24-spy-regime-gate): no profile serves them.
     "spy_trend_regime",
     "spy_vol_regime",
@@ -365,16 +371,39 @@ def _unresolved_reason(leaf: Mapping) -> str:
     return ""
 
 
+def _iter_condition_leaves(node: Any, path: str) -> Iterator[Tuple[str, Mapping]]:
+    """Yield ``(label, leaf)`` for EVERY condition leaf under ``node``, whatever its field: a dict
+    naming a ``field`` (or its ``event_type`` alias) that is not a group. Labels as
+    :func:`iter_market_condition_leaves`."""
+    def walk(n: Any, p: str) -> Iterator[Tuple[str, Mapping]]:
+        if isinstance(n, dict):
+            field = n.get("field") or n.get("event_type")
+            if isinstance(field, str) and n.get("conditions") is None:
+                yield (str(n["id"]) if n.get("id") else p), n
+            for key, value in n.items():
+                yield from walk(value, f"{p}.{key}")
+        elif isinstance(n, (list, tuple)):
+            for i, value in enumerate(n):
+                yield from walk(value, f"{p}[{i}]")
+
+    yield from walk(node, path)
+
+
 def assert_market_conditions_resolved(rules: Any, where: str) -> None:
-    """Refuse an UNRESOLVED market-condition leaf (design section 5: live gets concrete rules)."""
+    """Refuse an UNRESOLVED condition leaf (design section 5: live gets concrete rules).
+
+    Every leaf is checked, not only market-condition fields: a mode or field gene can sit on any
+    field (the pullback RSI / below-high / vs-SMA200 gates, the option ``rec_direction`` leaf), and
+    the deploy converter ignores the template keys, so an undecoded leaf would go live as its
+    authored seed."""
     bad: List[str] = []
-    for label, leaf in iter_market_condition_leaves(rules, where):
+    for label, leaf in _iter_condition_leaves(rules, where):
         reason = _unresolved_reason(leaf)
         if reason:
-            bad.append(f"{label} ({leaf.get('field')}): {reason}")
+            bad.append(f"{label} ({leaf.get('field') or leaf.get('event_type')}): {reason}")
     if bad:
         raise ValueError(
-            f"{where}: unresolved market-condition gene(s) -- " + "; ".join(bad) +
+            f"{where}: unresolved condition gene(s) -- " + "; ".join(bad) +
             ". Live deployment receives resolved conditions only: export a DECODED genome (the "
             "optimizer's chosen mode written onto the leaf as an ordinary operator/threshold), "
             "never the search template.")
@@ -468,3 +497,53 @@ def assert_market_fields_served(rules: Any, profiles: Sequence[str], *, where: s
     assert_fields_served(((label, str(leaf.get("field")))
                           for label, leaf in iter_market_condition_leaves(rules, where)),
                          profiles, where=where, setting=setting)
+
+
+#: The expert setting recording which option store a CHAIN profile's gates were trained on
+#: (``thetadata`` | ``alphavantage``). OPTIONAL and UNDECLARED: absent on every expert that does not
+#: gate on a chain profile (nothing changes for them), written by the launcher onto iv-v1 jobs and
+#: carried by the deploy payload. Live serves a chain profile only for a source it can read.
+OPTION_SOURCE_SETTING = "market_condition_option_source"
+
+
+def assert_market_fields_live_servable(rules: Any, where: str = "rules",
+                                       option_source: Optional[str] = None) -> None:
+    """Refuse a market leaf of a CHAIN profile that live cannot serve for gates trained on
+    ``option_source`` (``market_conditions.live_unavailable_reason``): such a gate never passes live,
+    so the strategy would be deployed unable to enter on that rule. A leaf trained on a source live
+    reads (``alphavantage``) is accepted; a payload whose setting merely LISTS a chain profile while
+    no leaf reads it is fine -- nothing reads it."""
+    from ba2_common.core.market_conditions import CHAIN_COMPUTE_BY_PROFILE, PROFILES, live_unavailable_reason
+
+    owner = {f.name: p for p in CHAIN_COMPUTE_BY_PROFILE for f in PROFILES[p].fields}
+    hits = [(label, str(leaf.get("field"))) for label, leaf in iter_market_condition_leaves(rules, where)
+            if leaf.get("field") in owner]
+    reasons = {owner[f]: live_unavailable_reason(owner[f], option_source) for _l, f in hits}
+    bad = [(label, field) for label, field in hits if reasons[owner[field]]]
+    if not bad:
+        return
+    profiles = sorted({owner[f] for _l, f in bad})
+    shown = "; ".join(f"{label} ({field})" for label, field in bad)
+    raise ValueError(
+        f"{where}: market-condition leaf/leaves {shown} read profile(s) {profiles} that live cannot "
+        f"serve, so live would refuse every entry they gate. " + " ".join(reasons[p] for p in profiles))
+
+
+def drop_unread_chain_profiles(profiles: Sequence[str], *rule_sets: Any
+                               ) -> Tuple[Tuple[str, ...], Tuple[str, ...]]:
+    """``(kept, dropped)``: the CHAIN profiles (``iv-v1``) that no leaf of ``rule_sets`` reads are
+    dropped; every other profile is kept, in order.
+
+    For the deploy importer (review 2026-11-15): a genome whose iv genes all decoded OFF still
+    carries ``iv-v1`` in its setting, and live would then build a chain reader (or report a refusal)
+    every pass for a profile nothing reads. Dropping it changes no decision -- with no leaf on the
+    profile, its rows are never read in the backtest either."""
+    from ba2_common.core.market_conditions import CHAIN_COMPUTE_BY_PROFILE, PROFILES
+
+    read = {str(leaf.get("field")) for rules in rule_sets
+            for _label, leaf in iter_market_condition_leaves(rules)}
+    kept, dropped = [], []
+    for p in profiles:
+        unread = p in CHAIN_COMPUTE_BY_PROFILE and not ({f.name for f in PROFILES[p].fields} & read)
+        (dropped if unread else kept).append(p)
+    return tuple(kept), tuple(dropped)

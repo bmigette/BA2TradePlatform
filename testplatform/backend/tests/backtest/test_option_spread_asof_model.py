@@ -429,7 +429,7 @@ def _matrix():
 
 def test_matrix_passes_the_model_and_it_moves_the_discovery_identity():
     R = _matrix()
-    base = ["--profile", "discovery", "--screener-gate-store", "s", "--max-stock-price", "0"]
+    base = ["--profile", "discovery", "--screener-gate-store", "s", "--no-wheel-genes", "--max-stock-price", "0"]
     a = R.resolve_args(R.build_parser(), base)
     assert a.option_spread_model == M.SPREAD_MODEL_VERSION
     cmd = R.build_cmd(a, "launcher.py", "n", "FMPRating", "O_LC", "AAPL")

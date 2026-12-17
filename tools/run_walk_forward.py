@@ -23,6 +23,11 @@ The optimize args go after ``--`` and must NOT contain --start/--end/--name:
   --only-fold K        run fold K only (no overall verdict)
   --skip-train         the train jobs must already be completed; steps 2-4 only
   --chain-seed         fold k+1 starts from fold k's final population (stored GA state)
+  --wf-no-chain-seed / --wf-restarts K / --wf-verdict set-score --pass-min-oos-score X
+  --pass-min-oos-trades-per-year N / --wf-min-train-years Y
+                       the walk-forward matrices' redesign flags (tools/matrix_flags.py, one definition):
+                       --wf-no-chain-seed states this tool's default (cold folds; refused beside
+                       --chain-seed); --wf-min-train-years works with --test-years only
   --pass-require-fold Y   test year Y's fold winner must pass (repeatable)
   --test-parallel P    out-of-sample re-runs at a time (default 1; ~14 GB RAM each)
   --min-trade-rows / --min-return-rel-pct / --min-dd-pts / --min-trades-rel-pct
@@ -30,9 +35,18 @@ The optimize args go after ``--`` and must NOT contain --start/--end/--name:
   --min-free-gb / --force-memory                     same memory floor as that tool
 
 RESUME. A training job whose StrategyOptimization of that name is already ``completed`` is skipped
-(the rule tools/run_options2_matrix.py uses). A completed out-of-sample Backtest of the same name
-and window is reused rather than re-run. Exit codes: 0 verdict PASS / partial / dry-run, 1 a run
-failed, 2 refused, 3 verdict FAIL.
+(the rule tools/run_options2_matrix.py uses). A training job whose runner was KILLED (row left
+``running``; the recorded runner process is provably gone) is relaunched with
+``--resume-interrupted``: it continues from its last checkpoint with every trial it had finished
+(app.services.optimization_resume); a live, failed, ownerless or different job is refused. A
+completed job whose end-of-job TOP-N persist was killed, or left a rank unsaved (a failed / timed-out
+re-run: the launcher leaves it unstamped and logs the ranks at ERROR), gets the missing TOP rows the same
+way, ONE attempt per driver start: a job whose retry again ends incomplete is still used by the chain (it
+selects from all_results, not the TOP rows), with an ERROR line. A
+completed out-of-sample Backtest of the same name and window is reused rather than re-run; one left
+half-written is retired (renamed) and re-run only while this driver holds the prefix's OS lock
+(``<out-dir>/.lock``) AND the process recorded as the row's writer is proven dead. Exit codes: 0 verdict PASS / partial / dry-run,
+1 a run failed, 2 refused, 3 verdict FAIL.
 """
 from __future__ import annotations
 
@@ -41,6 +55,7 @@ import logging
 import os
 import subprocess
 import sys
+from contextlib import contextmanager, nullcontext
 from datetime import date
 from typing import Dict, List, Optional, Sequence
 
@@ -50,7 +65,9 @@ for _p in (_BACKEND, os.path.join(_REPO, "tools")):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
+from app.services import optimization_resume as RESUME  # noqa: E402
 from app.services import walk_forward as WF  # noqa: E402
+from matrix_flags import add_wf_redesign_flags, resolve_wf_redesign  # noqa: E402
 
 
 def selection_defaults() -> Dict[str, object]:
@@ -72,6 +89,16 @@ class RealRunner:
         self._persist_tool = None
         self._launcher = None
         self._opt: Dict[str, tuple] = {}       # train name -> (opt_id, expert)
+        self._exclusive: set = set()           # prefixes whose driver lock this process holds
+        # Jobs THIS driver launched that exited 0: a completed one still reading "TOP-N persist unfinished"
+        # then left ranks unsaved (the launcher logged which, _finish_topn_persist) -- it was not killed.
+        self._launched_ok: set = set()
+        self._topn_reported: set = set()
+        # Who drives the chain, recorded on its walk_forward_runs row (wf_store): the grid / CLI by
+        # default; the UI's driver (tools/run_wf_run.py) sets source "ui" and its task's token.
+        self.wf_source = "cli"
+        self.wf_token: Optional[str] = None
+        self.wf_task_id: Optional[str] = None
 
     # -- lazy bootstrap: dry-run and unit tests never touch the backend
     def _tool(self):
@@ -79,7 +106,47 @@ class RealRunner:
             import persist_distinct_topn as P
             self._persist_tool = P
             self._launcher = P._bootstrap()
+            from app.models.database import init_db
+            init_db()                          # an old DB gains the runner table (migration 033)
         return self._persist_tool
+
+    @contextmanager
+    def exclusive(self, prefix: str, lock_path: str):
+        """Hold the driver lock of ``prefix`` (a cell / a walk-forward prefix) for the block: a
+        second driver on the same prefix is refused, a dead driver's lock is taken over. Under it,
+        a non-completed out-of-sample row of this prefix can only be a killed driver's leftover."""
+        try:
+            with RESUME.exclusive(lock_path, prefix):
+                self._exclusive.add(prefix)
+                try:
+                    yield
+                finally:
+                    self._exclusive.discard(prefix)
+        except RESUME.ResumeRefused as e:
+            raise WF.WalkForwardError(str(e)) from e
+
+    def wf_store(self, spec, report_dir: str):
+        """The DB writer of this chain's ``walk_forward_runs`` row (app.services.wf_store), used by
+        ``wf_chain.run_cell`` in addition to the report files, so the UI shows the run. A write that
+        fails raises: the cell then fails loudly, it never runs on without its row."""
+        self._tool()                           # init_db(): the table exists (migration 034)
+        from app.services import wf_store as S
+        return S.RunStore(spec.name, source=self.wf_source, token=self.wf_token,
+                          task_id=self.wf_task_id, report_dir=report_dir)
+
+    def _owns(self, train_name: str) -> bool:
+        return any(train_name.startswith(p + "-wf") for p in self._exclusive)
+
+    def _assess(self, name: str) -> "RESUME.Assessment":
+        self._tool()
+        from app.models.database import SessionLocal
+        db = SessionLocal()
+        try:
+            return RESUME.assess(db, name)
+        except RESUME.ResumeRefused as e:
+            raise WF.WalkForwardError(str(e)) from e
+        finally:
+            db.close()
 
     def launcher_module(self):
         self._tool()
@@ -98,7 +165,8 @@ class RealRunner:
             db.close()
 
     def train_completed(self, name: str) -> bool:
-        """True when the job exists and is completed (the rule of the grid drivers). More than
+        """True when the job exists and is completed (the rule of the grid drivers) AND its
+        end-of-job TOP-N persist was not cut off by a kill (``run_train`` finishes that). More than
         one optimization of the name is REFUSED up front: ``persist_distinct_topn._load_opt`` would
         refuse it later, after the expensive part."""
         rows = self._opts_named(name)
@@ -106,9 +174,24 @@ class RealRunner:
             raise WF.WalkForwardError(
                 f"{len(rows)} optimizations are named {name!r} "
                 f"({', '.join(f'id={i} {st}' for i, st in rows)}). A failed train plus a re-run "
-                f"under the same name does this. Delete the unwanted row(s) from the test DB "
-                f"(or use a new --prefix) so exactly one remains.")
-        return bool(rows) and rows[0][1] == "completed"
+                f"under the same name does this. Give up each unwanted non-completed row with "
+                f"{RESUME.ABANDON_CMD} --id <id> --reason '...' (COSTS that row's finished "
+                f"trials; its checkpoint is retired, payload kept), or use a new --prefix.")
+        if not rows or rows[0][1] != "completed":
+            return False
+        kind = self._assess(name).kind
+        if kind == "topn" and name in self._launched_ok:
+            # The job's optimize run (or its --resume-interrupted TOP-N retry) ended normally in this driver
+            # and left some TOP ranks unsaved: the chain goes on (its selection reads all_results, not the TOP
+            # rows). The job stays unstamped, so the NEXT driver start retries those ranks once (run_train);
+            # one attempt per start, never a loop within a run.
+            if name not in self._topn_reported:
+                self._topn_reported.add(name)
+                print(f"ERROR: {name}: completed, but its TOP-N persist is INCOMPLETE (the launcher's ERROR above "
+                      f"names the ranks). The walk-forward chain continues: it selects from the job's all_results, "
+                      f"not the TOP rows. The next driver start retries the missing ranks once.", flush=True)
+            return True
+        return kind == "done"
 
     def seed_lineage(self, name: str) -> Optional[str]:
         """The seed source this job RECORDED (``optimization_config.seededFrom.name``), or None for
@@ -124,6 +207,25 @@ class RealRunner:
         if len(rows) != 1:
             raise WF.WalkForwardError(f"{len(rows)} optimizations are named {name!r}")
         return ((rows[0][0] or {}).get("seededFrom") or {}).get("name")
+
+    def train_best_fitness(self, name: str) -> float:
+        """The GA best fitness of the (single, completed) job of this name: how a fold's restarts are
+        ranked (training data only). A missing value raises, it is never defaulted."""
+        rows = self._opts_named(name)
+        if len(rows) != 1:
+            raise WF.WalkForwardError(f"{len(rows)} optimizations are named {name!r}")
+        if rows[0][1] != "completed":
+            raise WF.WalkForwardError(f"optimization {name!r} is {rows[0][1]!r}, not completed")
+        from app.models.database import SessionLocal
+        from app.models.strategy_optimization import StrategyOptimization as SO
+        db = SessionLocal()
+        try:
+            fit = db.query(SO.best_fitness).filter(SO.id == rows[0][0]).scalar()
+        finally:
+            db.close()
+        if fit is None:
+            raise WF.MissingMetric(f"missing metric: {name!r} best_fitness = None")
+        return float(fit)
 
     def train_identity(self, name: str) -> dict:
         """Optimization id + completion time of the (single) job of this name: a stored fold report
@@ -141,16 +243,24 @@ class RealRunner:
         return {"id": rows[0][0], "completed_at": done.isoformat() if done else None}
 
     def run_train(self, cmd: List[str], name: str) -> None:
-        stale = self._opts_named(name)
-        if stale:
-            raise WF.WalkForwardError(
-                f"optimization {name!r} already exists and is not completed "
-                f"({', '.join(f'id={i} {st}' for i, st in stale)}): re-running would create a "
-                f"duplicate name. Delete that row (or let a running job finish), or use a new "
-                f"--prefix.")
+        """Run the train job. A row its killed runner left (``resume``), or a completed job whose
+        TOP-N persist was cut off (``topn``), is continued with ``--resume-interrupted``: the
+        launcher re-checks liveness, proves it is the same job and resumes it under the same name.
+        Every other existing row is refused here with the reason (live runner, failed, no runner
+        recorded, other host, duplicates): re-running would create a duplicate name."""
+        a = self._assess(name)
+        if a.kind == "done":
+            return
+        if a.kind in ("resume", "topn"):
+            print(f"{name}: optimization #{a.opt_id} {a.detail} -- relaunching with "
+                  f"--resume-interrupted", flush=True)
+            cmd = [*cmd, "--resume-interrupted"]
         rc = subprocess.run(cmd, env=os.environ.copy()).returncode
         if rc != 0:
-            raise WF.WalkForwardError(f"training job {name!r} exited with code {rc}")
+            raise WF.WalkForwardError(
+                f"training job {name!r} exited with code {rc}"
+                + (" (refused: the launcher printed why)" if rc == 2 else ""))
+        self._launched_ok.add(name)
 
     def select(self, train_name: str, top_n: int) -> List[WF.IsPick]:
         P = self._tool()
@@ -231,10 +341,30 @@ class RealRunner:
                 todo.append(p)
                 continue
             if row[2] != "completed":
-                raise WF.WalkForwardError(
-                    f"Backtest {names[p.rank]!r} (id {row[0]}) exists with status {row[2]!r} (a "
-                    f"crashed or running earlier attempt). Delete it before resuming; re-running "
-                    f"would create a duplicate.")
+                if not self._owns(train_name):
+                    raise WF.WalkForwardError(
+                        f"Backtest {names[p.rank]!r} (id {row[0]}) exists with status {row[2]!r} "
+                        f"(a crashed or running earlier attempt) and this run holds no driver lock "
+                        f"on {train_name!r}: not touched (re-running would create a duplicate). Run "
+                        f"it through the walk-forward driver (it retires the row once its writer is "
+                        f"proven dead and re-runs only that genome), or, if you have checked that "
+                        f"no process writes it: {RESUME.ABANDON_CMD} --backtest-id {row[0]} "
+                        f"--confirm-not-running --reason '...'.")
+                # This driver holds the prefix lock (no other DRIVER runs it), and the row is only
+                # retired once the process recorded as its writer is proven dead: a writer that is
+                # alive or cannot be judged may still be saving it, so that is a refusal.
+                _db = SessionLocal()
+                try:
+                    RESUME.retire_dead_backtest(_db, row[0], names[p.rank],
+                                                "its out-of-sample result was being saved")
+                except RESUME.ResumeRefused as e:
+                    raise WF.WalkForwardError(str(e)) from e
+                finally:
+                    _db.close()
+                print(f"  retired half-written {names[p.rank]} (backtest {row[0]}, {row[2]}); "
+                      f"re-running it", flush=True)
+                todo.append(p)
+                continue
             same_window = (row[3].date().isoformat(), row[4].date().isoformat()) == window
             if not same_window or row[5] is None or abs(row[5] - p.fitness) > 1e-9:
                 raise WF.WalkForwardError(
@@ -313,6 +443,8 @@ def _parse(argv: Sequence[str]):
                     help="strict: a fold passes only if its OOS return is ABOVE the threshold "
                          "(default: at or above)")
     ap.add_argument("--pass-max-dd-mult", type=float, required=True)
+    ap.add_argument("--pass-max-oos-dd", type=float, default=None,
+                    help="percent, optional: OOS |maxDD| must also be <= this absolute cap")
     ap.add_argument("--pass-min-folds", type=int, required=True)
     ap.add_argument("--pass-require-fold", type=int, action="append", default=[], metavar="YEAR",
                     help="A test year whose fold winner MUST pass (repeatable), on top of "
@@ -335,13 +467,23 @@ def _parse(argv: Sequence[str]):
     ap.add_argument("--min-trades-rel-pct", type=float, default=None)
     ap.add_argument("--min-free-gb", type=float, default=20.0)
     ap.add_argument("--force-memory", action="store_true")
-    return ap.parse_args(argv), opt_args
+    add_wf_redesign_flags(ap, no_chain_seed_help=(
+        "Every fold a cold start: this tool's default, stated explicitly (the walk-forward matrices' "
+        "flag). Refused beside --chain-seed."))
+    a = ap.parse_args(argv)
+    if a.chain_seed and a.wf_no_chain_seed:
+        ap.error("--chain-seed and --wf-no-chain-seed contradict each other")
+    resolve_wf_redesign(ap, a, chained=a.chain_seed)
+    return a, opt_args
 
 
 def _folds_from_args(a) -> List[WF.Fold]:
     if a.fold and (a.train_start or a.test_years or a.test_end):
         raise WF.WalkForwardError("--fold cannot be combined with --train-start/--test-years/"
                                   "--test-end")
+    if a.fold and a.wf_min_train_years is not None:
+        raise WF.WalkForwardError("--wf-min-train-years works with --test-years only: with --fold, give "
+                                  "the folds you want")
     if a.fold:
         return [WF.parse_explicit_fold(t, i) for i, t in enumerate(a.fold, start=1)]
     if not (a.train_start and a.test_years):
@@ -351,7 +493,25 @@ def _folds_from_args(a) -> List[WF.Fold]:
     except ValueError as e:
         raise WF.WalkForwardError(f"--test-years {a.test_years!r} is not a year list") from e
     test_end = WF._iso(a.test_end, "--test-end") if a.test_end else None
-    return WF.build_year_folds(WF._iso(a.train_start, "--train-start"), years, test_end,
+    start = WF._iso(a.train_start, "--train-start")
+    folds = WF.build_year_folds(start, years, test_end, a.embargo_days)
+    if a.wf_min_train_years is None:
+        return folds
+    # --wf-min-train-years: drop the test years whose fold (embargo included) trains on fewer calendar years,
+    # then number the rest 1..n as the folds of the reduced year list (wf_chain.build_cell_folds' rule)
+    from app.services import wf_chain as C
+    short = [{"test_year": f.test_start.year, "train": [f.train_start.isoformat(), f.train_end.isoformat()],
+              "train_years": round(C.calendar_years(f.train_start, f.train_end), 4)}
+             for f in folds if C.calendar_years(f.train_start, f.train_end) < a.wf_min_train_years]
+    for s in short:
+        print(f"run_walk_forward: test year {s['test_year']} dropped: its fold would train {s['train'][0]}.."
+              f"{s['train'][1]} ({s['train_years']:.2f} years), less than --wf-min-train-years "
+              f"{a.wf_min_train_years:g}", flush=True)
+    a.wf_skipped = short
+    kept = [y for y in years if y not in {s["test_year"] for s in short}]
+    if not kept:
+        raise WF.WalkForwardError(f"--wf-min-train-years {a.wf_min_train_years:g} drops every test year")
+    return WF.build_year_folds(start, kept, test_end if test_end and test_end.year == kept[-1] else None,
                                a.embargo_days)
 
 
@@ -370,13 +530,22 @@ def main(argv=None, runner: Optional[WF.Runner] = None) -> int:
         if getattr(a, k) is None:
             setattr(a, k, v)
     selection = {k: getattr(a, k) for k in defaults}
+    out_dir = a.out_dir or os.path.join(_REPO, "reports", "walk_forward", a.prefix)
     try:
         plan = WF.make_plan(
             a.prefix, _folds_from_args(a), opt_args, _launcher_path(a), a.top_n,
-            WF.Thresholds(a.pass_min_oos_return, a.pass_max_dd_mult, a.pass_min_folds),
+            WF.Thresholds(a.pass_min_oos_return, a.pass_max_dd_mult, a.pass_min_folds,
+                          a.pass_max_oos_dd),
             test_parallel=a.test_parallel, skip_train=a.skip_train, only_fold=a.only_fold,
             embargo_days=a.embargo_days, selection=selection, seed_chain=a.chain_seed,
-            require_test_years=a.pass_require_fold, exclusive_return=a.pass_min_oos_return_exclusive)
+            require_test_years=a.pass_require_fold, exclusive_return=a.pass_min_oos_return_exclusive,
+            restarts=a.wf_restarts, verdict_mode=a.wf_verdict, min_oos_score=a.pass_min_oos_score,
+            min_oos_trades_per_year=a.pass_min_oos_trades_per_year)
+        # recorded on the report (report.json "settings"): only the non-default ones; the verdict mode and
+        # its two minimums are recorded by the engine itself
+        settings = {**({"restarts": a.wf_restarts} if a.wf_restarts != 1 else {}),
+                    **({"min_train_years": a.wf_min_train_years, "skipped_folds": a.wf_skipped}
+                       if a.wf_min_train_years is not None else {})}
         runner = runner or RealRunner(a)
         # Option-holdout rail, REUSED unchanged: refuse a fold whose TRAIN window reaches 2026
         # for a pure-option strategy BEFORE any run (the launcher would refuse it mid-run).
@@ -388,11 +557,12 @@ def main(argv=None, runner: Optional[WF.Runner] = None) -> int:
         if a.dry_run:
             print(WF.render_dry_run(plan))
             return 0
-        res = WF.run_walk_forward(plan, runner)
+        lock = getattr(runner, "exclusive", None)
+        with (lock(a.prefix, os.path.join(out_dir, ".lock")) if callable(lock) else nullcontext()):
+            res = WF.run_walk_forward(plan, runner, settings=settings)
     except WF.WalkForwardError as e:
         print(f"run_walk_forward: {e}", file=sys.stderr)
         return 2
-    out_dir = a.out_dir or os.path.join(_REPO, "reports", "walk_forward", a.prefix)
     jp, mp = WF.write_report(res, out_dir)
     print(WF.render_markdown(res))
     print(f"report: {mp}\n        {jp}")

@@ -36,7 +36,9 @@ def test_the_gene_is_declared_categorical_with_market_cap_first():
     spec = us.SCREENER_OPT[GENE]
     assert spec["type"] == "choice" and spec["choices"] == CHOICES and spec["optimize"] is True
     assert "min" not in spec and "max" not in spec
-    assert tuple(us.SORT_METRIC_CHOICES) == ls.SIMULATED_SORT_METRICS == tuple(CHOICES)
+    assert tuple(us.SORT_METRIC_CHOICES) == tuple(CHOICES)
+    # volatility_1m is simulated but only an OPT-IN choice (the wheel profile), appended after the default three
+    assert tuple(CHOICES) + tuple(us.OPT_IN_SORT_METRIC_CHOICES) == ls.SIMULATED_SORT_METRICS
 
 
 def test_the_launcher_alias_is_the_canonical_dict():

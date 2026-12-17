@@ -57,6 +57,13 @@ fold now and tests it when the same command later runs without --wf-data-end (ce
 docs/plans/2026-11-02-goal2027-two-phase-walk-forward.md). A cell that can no longer pass stops early
 as FAIL unless --wf-run-all-folds. Out-of-sample re-runs are local, ~14 GB each. Reports: per cell
 <--wf-report-dir>/<cell>/{cell,report}.json + report.md, grid-wide <--wf-report-dir>/summary.{json,md}.
+
+Redesign 2026-11-17 (each changes the cell name only when given): --wf-no-chain-seed (every fold and
+the refit start cold on --wf-first-generations), --wf-restarts K (K searches per fold and refit, the
+best training fitness is tested; needs --wf-no-chain-seed), --wf-verdict set-score with
+--pass-min-oos-score X and --pass-min-oos-trades-per-year N (every tested genome, scored like the CAR fitness; a
+fold whose median OOS trades are under N x its window fails the cell; N is not part of the name; no early elimination),
+--wf-min-train-years Y (folds training on fewer years are dropped, the rest numbered 1..n).
 """
 import argparse
 import json
@@ -76,7 +83,8 @@ from matrix_flags import (  # noqa: E402
     add_estimates_source_flag, add_history_source_flag, estimates_source_of, cap_passthrough, estimates_source_tokens, with_estimates_source_name, decision_times_plan, decision_times_split, decision_times_tokens,
     history_source_tokens,
     job_name_with_digest, screener_dry_run_universe_note, with_decision_times_name, with_history_source_name,
-    with_universe_rule_name)
+    with_universe_rule_name,
+    add_wf_redesign_flags, resolve_wf_redesign, wf_redesign_given, wf_redesign_name_tokens, wf_redesign_spec_kwargs)
 
 _STORE = r"C:\Users\basti\Documents\ba2\common\cache\screener\metric_store"
 # A real --universe is required by the CLI but is OVERRIDDEN by the screened union when --screener
@@ -277,6 +285,15 @@ def ds_factor_gene_tokens(args, expert) -> list:
     return []
 
 
+def ds_score_pin_tokens(args, expert) -> list:
+    """`--pin-ds-score-weights` for a DeterministicScorer job when the matrix PINS the DS score weights (owner
+    2026-11-14; the alternative to `--search-ds-factor-weights`), else []. Every other expert never reads those
+    settings and the launcher refuses the flag for them, so it is not forwarded (the caller prints a NOTE)."""
+    if getattr(args, "pin_ds_score_weights", False) and expert == "DeterministicScorer":
+        return ["--pin-ds-score-weights"]
+    return []
+
+
 #: Must equal ``ba2test_launcher._EXPLORATION_RANGE_PAIRS`` (pinned by test): the drivers cannot import the launcher.
 EXPLORATION_RANGE_PAIRS = {
     "FMPRating": {"S2"},
@@ -318,6 +335,26 @@ def regime_split_tokens(args, strat) -> list:
     return []
 
 
+def band_lattice_tokens(args, band) -> list:
+    """`--lattice-anchor min` under ``--band-lattice-min`` for a cap band whose market-cap gene ``min`` is NOT on its
+    step lattice counted from zero, else []. Opt-in so every older grid's names stay byte-identical (golden names).
+
+    The small band searches 5e7..2e9 step 1e8. On the legacy ``zero`` lattice (``round(v/step)*step``) a raw value at
+    the 5e7 floor -- where a bounded mutation clamps -- decodes to round(0.5)*1e8 = 0.0, outside the declared range, and
+    the launcher refuses the genome (ScreenerGenomeOutOfRange, job-fatal): goal2027's small cells died at generation 1
+    (2026-12-07). The ``min`` lattice decodes 5e7, 1.5e8, ... 1.95e9 and never leaves the range. Mid and large start on
+    their lattice, so they get nothing and keep their argv and names; a band that gets the token also gets a new name
+    (the digest), so no older zero-lattice job or checkpoint is ever resumed under it."""
+    if not getattr(args, "band_lattice_min", False):
+        return []
+    from ba2_providers.screener.universe_superset import SCREENER_CAP_BANDS
+    spec = SCREENER_CAP_BANDS.get(band)
+    if spec is None:
+        return []
+    ratio = spec["min"] / spec["step"]
+    return [] if abs(ratio - round(ratio)) < 1e-9 else ["--lattice-anchor", "min"]
+
+
 def exploration_range_tokens(args, expert, strat) -> list:
     """`--search-exploration-ranges` for a job whose (expert, strategy) pair the flag is defined for (goal2027 item
     2.9), else []. The launcher refuses the flag for any other pair, so it is not forwarded (the caller prints a
@@ -334,13 +371,36 @@ def exploration_range_tokens(args, expert, strat) -> list:
 _DATA_FLAGS = ("--market-condition-manifest", "--exclude-symbols", "--screener-store", "--universe")
 
 
+#: The daily screener-criteria panel a job reads. Phase A states none (a launch stamps the newest panel
+#: of its machine on the job); January states the REBUILT one, because a stored job is re-pointed only
+#: at a panel the command names (``_rebase_run_data``) and phase A's panel does not reach the 2026 test
+#: window. The flag AND its value are left out of the name digest, so a command that states a panel
+#: still finds the jobs of the one that stated none.
+_PANEL_FLAG = "--screener-panel"
+
+
 def mask_data_tokens(cmd) -> list:
-    """``cmd`` with the value of every ``_DATA_FLAGS`` flag replaced by ``<data>`` (for the name digest)."""
-    out = list(cmd)
-    for k, tok in enumerate(out[:-1]):
-        if tok in _DATA_FLAGS:
-            out[k + 1] = "<data>"
+    """``cmd`` with the value of every ``_DATA_FLAGS`` flag replaced by ``<data>`` and ``--screener-panel
+    <dir>`` removed (for the name digest)."""
+    out, skip = [], False
+    for k, tok in enumerate(cmd):
+        if skip:
+            skip = False
+            continue
+        if tok == _PANEL_FLAG and k + 1 < len(cmd):
+            skip = True
+            continue
+        out.append("<data>" if k and cmd[k - 1] in _DATA_FLAGS else tok)
     return out
+
+
+def panel_tokens(panel, band, expert) -> list:
+    """``--screener-panel <dir>`` for a job whose screen reads the daily panel, else nothing: the senate
+    band has no screen, and FactorRanker (the bypass expert) reads the weekly store -- its stored block
+    names no panel, and a deferred test handed one is refused."""
+    if not panel or band == SENATE_BAND or expert == _RANKER:
+        return []
+    return [_PANEL_FLAG, panel]
 
 
 def read_universe_file(path) -> str:
@@ -613,24 +673,10 @@ def load_strategy_plan(path, skip_experts=frozenset()) -> dict:
 _FAILED_JOBS: list = []   # (job name, exit code, reason) of every job that exited non-zero
 
 
-_WF_STRIP = ("--start", "--end", "--name", "--generations")
-
-
-def wf_optimize_args(cmd: list) -> list:
-    """A cell's base ``optimize`` args for the walk-forward chain: the command the plain driver
-    would run, minus the executable, ``optimize`` and the four flags the chain sets per job
-    (``--start --end --name --generations``). Everything else (cap band, screener, strategy,
-    spread, stress, time genes, early stop, ...) is the cell's own and rides on every job."""
-    out, skip = [], False
-    for tok in cmd[2:]:
-        if skip:
-            skip = False
-            continue
-        if tok in _WF_STRIP:
-            skip = True
-            continue
-        out.append(tok)
-    return out
+# A cell's base ``optimize`` args for the walk-forward chain (cap band, screener, strategy, spread,
+# stress, time genes, early stop, ... minus --start/--end/--name/--generations): shared with the
+# option driver, so it lives in matrix_flags.
+from matrix_flags import wf_optimize_args  # noqa: E402,F401
 
 
 def _wf_selection_defaults() -> dict:
@@ -779,6 +825,13 @@ def main() -> int:
                          "spread varies sharply by cap band). Default 0.0 (off).")
     ap.add_argument("--fitness", default="calmar_ratio")
     ap.add_argument("--store", default=_STORE)
+    ap.add_argument("--screener-panel", default=None,
+                    help="Daily screener-criteria panel directory (or its fingerprint) every daily-panel job "
+                         "reads; forwarded as `ba2-test optimize --screener-panel`. Unset: a launch takes the "
+                         "newest panel of its machine. REQUIRED in the January run of a two-phase year "
+                         "(--wf-defer-last-test without --wf-data-end): the deferred test of a job trained "
+                         "in phase A is re-pointed only at a panel this command names. Not part of a "
+                         "deferring cell's name.")
     ap.add_argument("--cadence-days", type=int, default=7)
     ap.add_argument("--include-no-data", action="store_true",
                     help="Also run EarningsDrift/Insider on the large band (default: skip — no data).")
@@ -816,6 +869,12 @@ def main() -> int:
                          "the analyst target window and minimum; w_analyst widened to 0.8) in every "
                          "DeterministicScorer job (goal2027 item 2.8). REQUIRES --name-suffix to contain 'dsfw'. "
                          "Not forwarded to any other expert's job; folds into the job's name digest.")
+    ap.add_argument("--pin-ds-score-weights", action="store_true", default=False,
+                    help="FIX the DeterministicScorer score weights (momentum, 200-day trend and Piotroski in equal "
+                         "thirds plus a small grades-dominant analyst section; launcher --pin-ds-score-weights) in "
+                         "every DeterministicScorer job instead of searching them. Mutually exclusive with "
+                         "--search-ds-factor-weights. REQUIRES --name-suffix to contain 'dspin' (and not 'dsfw'). "
+                         "Not forwarded to any other expert's job; folds into the job's name digest.")
     ap.add_argument("--benchmark-regime-gates", action="store_true", default=False,
                     help="Search the SPY regime ENTRY gates (spy-trend, spy-vol mode genes with an off value; goal2027 "
                          "2.3) on every S1-S7 job. REQUIRES --name-suffix to contain 'spyreg'. Not forwarded to the "
@@ -828,6 +887,11 @@ def main() -> int:
                     help="Search the per-symbol PULLBACK entry gates (RSI 2-5, below the 20-day high, price vs SMA200; "
                          "each with an off value; goal2027 design 2026-11-10 part 3) on every S1-S7 job. REQUIRES "
                          "--name-suffix to contain 'pullback'. Not forwarded to the FactorRanker job (bypass) or SQM.")
+    ap.add_argument("--band-lattice-min", action="store_true", default=False,
+                    help="Launch every job of a cap band whose market-cap gene min is off its step lattice counted "
+                         "from zero (today: small, 5e7..2e9 step 1e8) with --lattice-anchor min, under a new job name. "
+                         "On the legacy zero lattice the 5e7 floor decodes to 0.0 and the launcher refuses the genome. "
+                         "Other bands are unchanged. Absent = today's commands and names.")
     ap.add_argument("--regime-split-entry", default=None, choices=("context", "entry", "all"), metavar="SCOPE",
                     help="Split every S1-S7 entry rule into a SPY-above-200 rule and a SPY-below-200 rule with their "
                          "own '-dn' genes (launcher --regime-split-entry; SCOPE context|entry|all). REQUIRES "
@@ -952,11 +1016,24 @@ def main() -> int:
                          "--pass-min-oos-return (default: at or above).")
     ap.add_argument("--pass-max-dd-mult", type=float, default=None,
                     help="OOS |maxDD| must be <= this x IS |maxDD| (REQUIRED).")
+    ap.add_argument("--pass-max-oos-dd", type=float, default=None,
+                    help="Percent, optional: OOS |maxDD| must ALSO be <= this absolute cap. Not part of "
+                         "the cell names: stored fold reports are re-judged under it.")
+    ap.add_argument("--wf-name-pass-max-dd-mult", type=float, default=None,
+                    help="Name the cells as if --pass-max-dd-mult were this value. For a pass rule "
+                         "changed MID-GRID: the train jobs do not depend on the rule, so the cells "
+                         "keep the names (and completed jobs) they had under the old multiple, and "
+                         "their stored fold reports are re-judged under the new one. Default: the "
+                         "multiple itself.")
     ap.add_argument("--pass-min-folds", type=int, default=None,
                     help="Fold winners that must pass for the cell to pass (REQUIRED).")
     ap.add_argument("--pass-require-fold", type=int, action="append", default=[], metavar="YEAR",
                     help="A test year whose fold winner MUST pass (repeatable; the cell fails "
-                         "otherwise even when --pass-min-folds is met).")
+                         "otherwise even when --pass-min-folds is met). Under --wf-verdict set-score "
+                         "it is reported, not judged (the year must still be in the plan).")
+    # Redesign 2026-11-17 (matrix_flags, shared with the option drivers). Each enters the cell name ONLY when
+    # not the default, so cells launched without these flags keep their names and completed jobs.
+    add_wf_redesign_flags(ap)
     args = ap.parse_args()
 
     # Walk-forward flags: required with --walk-forward, refused without it.
@@ -964,12 +1041,16 @@ def main() -> int:
                "wf_next_generations", "wf_top_n", "wf_report_dir", "wf_test_parallel",
                "wf_min_free_gb", "pass_min_oos_return", "pass_max_dd_mult", "pass_min_folds")
     if not args.walk_forward:
+        _stray_new = wf_redesign_given(args)
         _stray = [("--" + k.replace("_", "-")) for k in _wf_opt if getattr(args, k) is not None]
         _stray += ["--wf-force-memory"] if args.wf_force_memory else []
         _stray += ["--wf-defer-last-test"] if args.wf_defer_last_test else []
         _stray += ["--wf-run-all-folds"] if args.wf_run_all_folds else []
         _stray += ["--pass-min-oos-return-exclusive"] if args.pass_min_oos_return_exclusive else []
         _stray += ["--pass-require-fold"] if args.pass_require_fold else []
+        _stray += ["--pass-max-oos-dd"] if args.pass_max_oos_dd is not None else []
+        _stray += ["--wf-name-pass-max-dd-mult"] if args.wf_name_pass_max_dd_mult is not None else []
+        _stray += _stray_new
         if _stray:
             ap.error(f"{', '.join(_stray)} need --walk-forward")
     else:
@@ -987,6 +1068,8 @@ def main() -> int:
         args.wf_next_generations = args.wf_next_generations or 15
         args.wf_test_parallel = args.wf_test_parallel or 1
         args.wf_min_free_gb = 20.0 if args.wf_min_free_gb is None else args.wf_min_free_gb
+        # Redesign defaults = the original chain (they then add nothing to the cell names).
+        resolve_wf_redesign(ap, args, chained=not args.wf_no_chain_seed)
         try:
             args.wf_train_start_d = date.fromisoformat(args.wf_train_start)
             args.wf_data_end_d = date.fromisoformat(args.wf_data_end) if args.wf_data_end else None
@@ -1076,6 +1159,15 @@ def main() -> int:
             ap.error(f"--search-ds-factor-weights requires --name-suffix to contain 'dsfw' "
                      f"(got {args.name_suffix!r}): its gene space differs from a fixed-weight run's, so it "
                      f"must not share a job name. Example: --name-suffix goal2027-dsfw")
+    if args.pin_ds_score_weights:
+        if args.search_ds_factor_weights:
+            ap.error("--pin-ds-score-weights and --search-ds-factor-weights are mutually exclusive (one pins the DS "
+                     "score weights, the other searches them)")
+        _sfx = args.name_suffix.replace("_", "").lower()
+        if "dspin" not in _sfx or "dsfw" in _sfx:
+            ap.error(f"--pin-ds-score-weights requires --name-suffix to contain 'dspin' and not 'dsfw' "
+                     f"(got {args.name_suffix!r}): its gene space differs from a searched-weight run's, so it "
+                     f"must not share or resemble a dsfw job name. Example: --name-suffix goal2027-dspin")
     if args.sizing_mode:
         token = "riskatr" if args.sizing_mode == "risk_atr" else "notional"
         if token not in args.name_suffix.replace("_", "").lower():
@@ -1173,12 +1265,19 @@ def main() -> int:
             WF, WFC = _wf_import()
             _floor = _EXPERT_MIN_START.get(expert)
             try:
+                _floor_d = date.fromisoformat(_floor) if _floor else None
                 wf_folds = WFC.build_cell_folds(args.wf_train_start_d, args.wf_years_l,
-                                                args.wf_data_end_d,
-                                                date.fromisoformat(_floor) if _floor else None,
-                                                args.wf_defer_last_test)
+                                                args.wf_data_end_d, _floor_d,
+                                                args.wf_defer_last_test, args.wf_min_train_years)
+                _short = WFC.short_train_folds(args.wf_train_start_d, args.wf_years_l, _floor_d,
+                                               args.wf_min_train_years)
             except WF.WalkForwardError as e:
                 raise SystemExit(f"--walk-forward: {e}")
+            if _short:
+                print(f"[{i}/{len(jobs)}] NOTE {expert}: test year(s) "
+                      f"{', '.join(str(s['test_year']) for s in _short)} dropped (training shorter than "
+                      f"--wf-min-train-years {args.wf_min_train_years:g}); folds run: "
+                      f"{', '.join(str(f.test_start.year) for f in wf_folds)}", flush=True)
             job_start = wf_folds[0].train_start.isoformat()
             job_end = WFC.refit_window(wf_folds)[1].isoformat()
         _ref_start = args.wf_train_start if args.walk_forward else args.start
@@ -1202,6 +1301,7 @@ def main() -> int:
             generations = budget.get("generations", generations)
         cmd = [exe, "optimize", "--expert", expert,
                *universe_tokens(band, args.store, senate_universe),
+               *panel_tokens(args.screener_panel, band, expert),
                # Per-expert floor, not the raw --start: see _EXPERT_MIN_START. An expert whose
                # signal data does not reach --start would otherwise burn the early years as dead
                # window and bucket empty calendar years into the consistency fitness.
@@ -1308,6 +1408,13 @@ def main() -> int:
         if args.search_ds_factor_weights and not ds_tokens:
             print(f"[{i}/{len(jobs)}] NOTE {name}: {expert} is not DeterministicScorer, DS factor genes not applied",
                   flush=True)
+        # --pin-ds-score-weights: appended right after (same reasoning); digest on its own. Only DS jobs get it, so every
+        # other job's command, and therefore its name, is unchanged.
+        dp_tokens = ds_score_pin_tokens(args, expert)
+        cmd += dp_tokens
+        if args.pin_ds_score_weights and not dp_tokens:
+            print(f"[{i}/{len(jobs)}] NOTE {name}: {expert} is not DeterministicScorer, DS score pin not applied",
+                  flush=True)
         # --search-exploration-ranges: appended last (same reasoning); digest on its own.
         er_tokens = exploration_range_tokens(args, expert, strat)
         cmd += er_tokens
@@ -1330,6 +1437,10 @@ def main() -> int:
         if args.regime_split_entry and not rs_tokens:
             print(f"[{i}/{len(jobs)}] NOTE {name}: {strat or 'bypass'} takes no regime split, flag not applied",
                   flush=True)
+        # --lattice-anchor min for a band whose market-cap gene min is off its zero lattice (small): appended last;
+        # digest on its own, so only those jobs change name.
+        la_tokens = band_lattice_tokens(args, band)
+        cmd += la_tokens
         job_name = name
         # The walk-forward budgets and fold spec are part of the cell identity: a changed budget,
         # window, top-N or pass rule must never resume an older cell's -wf/-refit names. Under
@@ -1339,10 +1450,16 @@ def main() -> int:
             "--wf-spec", args.wf_train_start, args.wf_test_years,
             "defer" if args.wf_defer_last_test else str(args.wf_data_end),
             str(args.wf_first_generations), str(args.wf_next_generations), str(args.wf_top_n),
-            str(args.pass_min_oos_return), str(args.pass_max_dd_mult), str(args.pass_min_folds),
+            str(args.pass_min_oos_return),
+            str(args.pass_max_dd_mult if args.wf_name_pass_max_dd_mult is None
+                else args.wf_name_pass_max_dd_mult),
+            str(args.pass_min_folds),
             ",".join(map(str, sorted(set(args.pass_require_fold)))) or "-",
-            "exclusive" if args.pass_min_oos_return_exclusive else "inclusive"])
-        if mc_tokens or excl_tokens or fr_tokens or dt_tokens or unc_tokens or sz_tokens or mp_tokens or ds_tokens or er_tokens or spy_tokens or pb_tokens or rs_tokens or wf_tokens:
+            "exclusive" if args.pass_min_oos_return_exclusive else "inclusive",
+            # redesign settings: tokens ONLY when not the default, so existing cells keep their names
+            # (the set-score trade floor is none: like --pass-max-oos-dd it decides no job)
+            *wf_redesign_name_tokens(args)])
+        if mc_tokens or excl_tokens or fr_tokens or dt_tokens or unc_tokens or sz_tokens or mp_tokens or ds_tokens or dp_tokens or er_tokens or spy_tokens or pb_tokens or rs_tokens or la_tokens or wf_tokens:
             ident = (mask_data_tokens(cmd) if args.walk_forward and args.wf_defer_last_test
                      else cmd)
             job_name = _job_name(name, ident + wf_tokens)
@@ -1354,14 +1471,15 @@ def main() -> int:
                 data_end=args.wf_data_end_d, first_generations=args.wf_first_generations,
                 next_generations=args.wf_next_generations, top_n=args.wf_top_n,
                 thresholds=WF.Thresholds(args.pass_min_oos_return, args.pass_max_dd_mult,
-                                         args.pass_min_folds),
+                                         args.pass_min_folds, args.pass_max_oos_dd),
                 require_test_years=tuple(args.pass_require_fold),
                 exclusive_return=args.pass_min_oos_return_exclusive,
                 defer_last_test=args.wf_defer_last_test, run_all_folds=args.wf_run_all_folds,
                 test_parallel=args.wf_test_parallel, selection=_wf_selection_defaults(),
                 expert=expert, strategy=strat, band=band,
                 floor=date.fromisoformat(_EXPERT_MIN_START[expert])
-                if expert in _EXPERT_MIN_START else None))
+                if expert in _EXPERT_MIN_START else None,
+                **wf_redesign_spec_kwargs(args)))
             try:
                 WFC.make_cell_plan(wf_specs[-1])      # refuse a bad spec before anything runs
             except WF.WalkForwardError as e:
@@ -1410,7 +1528,9 @@ def _run_walk_forward_cells(args, specs, WF, WFC) -> int:
                       f"TRAINS {WF.train_job_name(spec.name, later.index)}. Rerun the same command without "
                       f"--wf-data-end to test it, decide the cell and refit.")
                 continue
-            print("  refit (only if the cell passes): " + " ".join(WFC.refit_command(spec, folds)))
+            for j in range(1, spec.restarts + 1):
+                print(f"  refit{'' if spec.restarts == 1 else f' (restart {j})'} (only if the cell passes): "
+                      + " ".join(WFC.refit_command(spec, folds, j)))
         return 0
     runner = _make_wf_runner(args)
     cells = WFC.run_cells(specs, lambda _spec: runner, args.wf_report_dir)

@@ -30,6 +30,12 @@ from ba2_common.logger import logger
 # computed ONCE when the account builds its snapshot instead of via a per-bar DB query.
 _OpenedTxn = namedtuple("_OpenedTxn", ["id", "open_price", "open_qty"])
 
+# ``TradingOrder.data`` key on a sell that waits (WAITING_TRIGGER) for the cancel of its own
+# transaction's protective leg. The live dependent-order pass reads it (TradeManager's
+# ``STAGED_EXIT_KEY``, pinned equal by tests/test_factorranker_staged_rebalance_sell.py): it
+# sizes the sell at the broker when it sends it, and puts the stop back if the sell is refused.
+STAGED_EXIT_KEY = "staged_exit_behind_protection_cancel"
+
 
 class ProtectiveStopError(RuntimeError):
     """An ADD refused by the per-symbol max-loss rule.
@@ -564,15 +570,45 @@ class FactorPortfolioManager:
                 f"transactions {txn_ids}: {e}", exc_info=True)
             return []
 
+    def _status_after_cancel(self, leg) -> OrderStatus:
+        """What the ACCOUNT wrote on a leg it was just asked to cancel.
+
+        The backtest account cancels at once (``CANCELED``); a live broker only takes the
+        request (``PENDING_CANCEL``) and its refresh confirms it later. An unreadable row
+        counts as not confirmed."""
+        try:
+            return get_instance(TradingOrder, leg.id).status
+        except Exception as e:  # noqa: BLE001 -- unknown is "not confirmed", never "cancelled"
+            logger.error(
+                f"FactorRanker[{self.expert_instance_id}]: could not re-read protective order "
+                f"{leg.id} after its cancel ({e}); treating the cancel as not confirmed",
+                exc_info=True)
+            return leg.status
+
     def _release_protective_legs(self, legs: list) -> list:
-        """Cancel resting protective legs so their reserved shares become sellable."""
+        """Cancel resting protective legs so their reserved shares become sellable.
+
+        Returns the legs whose cancel went through or was accepted; each carries the status
+        the account left on it. ``CANCELED`` means the shares are free now. Anything else
+        means the cancel is only REQUESTED: the broker still holds the shares for the leg
+        (``_submit_sell`` then waits for the confirmation instead of selling into it)."""
         released = []
         for leg in legs:
             try:
                 if leg.broker_order_id:
-                    self.account.cancel_order(leg.broker_order_id)
-                leg.status = OrderStatus.CANCELED
-                update_instance(leg)
+                    if self.account.cancel_order(leg.broker_order_id) is False:
+                        # Refused, not raised (AlpacaAccount). The leg is still working, so
+                        # it is NOT written CANCELED and nothing waits on it.
+                        logger.error(
+                            f"FactorRanker[{self.expert_instance_id}]: the broker refused the "
+                            f"cancel of protective order {leg.id} for {leg.symbol}; the leg "
+                            f"keeps protecting the position")
+                        continue
+                    leg.status = self._status_after_cancel(leg)
+                else:
+                    # Never sent: there is no broker to ask, the row is closed here.
+                    leg.status = OrderStatus.CANCELED
+                    update_instance(leg)
                 released.append(leg)
                 logger.info(
                     f"FactorRanker[{self.expert_instance_id}]: released protective "
@@ -615,7 +651,40 @@ class FactorPortfolioManager:
             comment="FactorRanker rebalance sell",
             data={"fixed_quantity": True},
         )
-        result = self.account.submit_order(order, is_closing_order=True)
+
+        # A CANCEL IS A REQUEST AT A LIVE BROKER.
+        #
+        # Dev, 2026-11-16 14:45:10 UTC: stop 1861 was cancelled at .591 and the sell sent at
+        # .863 -- Alpaca still held the shares for the stop and refused it (40310000,
+        # related_orders = our own stops). 14 sells that minute; each position stayed open with
+        # its stop gone. The leg was also written CANCELED here straight after the request,
+        # which hid that the cancel had not landed.
+        #
+        # So while any leg's cancel is unconfirmed the sell is NOT sent: it is written
+        # WAITING_TRIGGER on that leg reaching CANCELED, exactly like the deferred close of
+        # ``AccountInterface.submit_close_order_for_transaction``. The platform's
+        # dependent-order pass submits it once the broker has confirmed the cancel AND released
+        # the quantity. The backtest account cancels at once, so there (and for a name with no
+        # resting leg) the sell is submitted in this call, as it always was.
+        unconfirmed = [leg for leg in released if leg.status != OrderStatus.CANCELED]
+        if unconfirmed:
+            order.status = OrderStatus.WAITING_TRIGGER
+            order.depends_on_order = unconfirmed[-1].id
+            order.depends_order_status_trigger = OrderStatus.CANCELED
+            if len(transactions) == 1:
+                # The leg can still FILL before its cancel lands. Marked, the sell is sized at
+                # the broker when it is finally sent (this transaction's entry fills minus its
+                # exit fills), so it never sells what the stop already sold. Not marked when
+                # the sell spans several transactions: that sizing reads one transaction.
+                order.data = {**order.data, STAGED_EXIT_KEY: True}
+            order.id = add_instance(order, expunge_after_flush=True)
+            logger.info(
+                f"FactorRanker[{self.expert_instance_id}]: sell of {qty} {symbol} (order "
+                f"{order.id}) waits for the broker to confirm the cancel of protective order "
+                f"{unconfirmed[-1].id}")
+            result = order
+        else:
+            result = self.account.submit_order(order, is_closing_order=True)
         self._reprotect_remainder(symbol, qty, transactions, released, result)
         return result
 
@@ -635,7 +704,10 @@ class FactorPortfolioManager:
         skipped, which is the common rebalance case (and exactly what order 630 was).
         """
         held = sum((t.open_qty or 0) for t in (transactions or []))
-        remaining = held - sold_qty
+        # No sell row = the account did not place it (``submit_order`` returned nothing): no
+        # share was sold, and the released leg was the position's only stop. It goes back over
+        # everything held -- also for a FULL exit, which is no exit until it trades.
+        remaining = held if sell_order is None else held - sold_qty
         if remaining <= 0 or not released:
             return
         # Prefer a stop price; a released TP-only leg has limit_price instead.
@@ -646,12 +718,27 @@ class FactorPortfolioManager:
                 f"FactorRanker[{self.expert_instance_id}]: released leg {source_leg.id} for "
                 f"{symbol} carried no usable price — {remaining} share(s) left UNPROTECTED")
             return
+        # THE LEG WAITS FOR THE REDUCE TO FILL.
+        #
+        # Dev 8080, every weekly rebalance 2026-10-12..2026-11-16 (experts 27 and 28, 24
+        # reduces): the leg was saved and that same object handed to ``submit_order``.
+        # ``add_instance`` detaches what it saves, so the submit raised ("not bound to a
+        # Session") and the remainder had no stop. Had it gone through, the leg would have
+        # reached the broker before the sell filled, and while the old stop's cancel was still
+        # only requested: no shares were free for it.
+        #
+        # So while the sell has not FILLED the leg is written WAITING_TRIGGER on it, like the
+        # staged sell above; the platform's dependent-order pass sends it. Nothing is sent
+        # here. With no sell row (``submit_order`` returned nothing) there is nothing to wait
+        # on, and with a sell that already filled nothing to wait for: the leg goes out now.
         try:
+            waits = sell_order is not None and sell_order.status != OrderStatus.FILLED
             replacement = TradingOrder(
                 account_id=self.account_id, symbol=symbol, quantity=remaining,
                 side=source_leg.side, order_type=source_leg.order_type,
                 stop_price=source_leg.stop_price, limit_price=source_leg.limit_price,
-                transaction_id=source_leg.transaction_id, status=OrderStatus.PENDING,
+                transaction_id=source_leg.transaction_id,
+                status=OrderStatus.WAITING_TRIGGER if waits else OrderStatus.PENDING,
                 open_type=OrderOpenType.AUTOMATIC,
                 # Depend on the reducing sell so the leg goes live only once the reduce has
                 # FILLED -- submitting it beforehand would reserve shares the sell still needs
@@ -666,7 +753,13 @@ class FactorPortfolioManager:
                     note=f"FactorRanker protective leg resized after partial reduce "
                          f"(replaces order {source_leg.id})"),
             )
-            add_instance(replacement)
+            replacement.id = add_instance(replacement, expunge_after_flush=True)
+            if waits:
+                logger.info(
+                    f"FactorRanker[{self.expert_instance_id}]: stop for the remaining "
+                    f"{remaining} {symbol} at {price} (order {replacement.id}, replaces released "
+                    f"order {source_leg.id}) waits for sell order {sell_order.id} to fill")
+                return
             self.account.submit_order(replacement)
             logger.info(
                 f"FactorRanker[{self.expert_instance_id}]: re-protected {symbol} x{remaining} at "

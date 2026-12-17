@@ -6,7 +6,7 @@ expert settings, rulesets, and trading permissions.
 """
 
 from typing import Dict, List, Optional, Any
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import math
 import threading
 from ..logger import logger
@@ -15,7 +15,8 @@ from .types import OrderRecommendation, OrderStatus, OrderDirection, OrderOpenTy
 from .db import get_instance, get_all_instances, add_instance, update_instance
 from ba2_common.core.replay.clock import replay_now
 from ba2_common.core.trade_cycle import (
-    entry_submit_stop, row_or_none, select_enter_candidates, stage_funded_entry,
+    cancel_waiting_trigger_dependents, entry_submit_stop, fail_unsent_entry,
+    fail_waiting_transaction, row_or_none, select_enter_candidates, stage_funded_entry,
     submit_funded_entry)
 from ba2_common.core.replay.decision_record import (
     note_funded, note_gate, note_pass_error, note_selection, pass_discard, pass_fail, pass_skip,
@@ -261,6 +262,60 @@ def is_staged_full_close(order) -> bool:
     """A full-position MARKET close of a transaction, staged by ``close_transaction``."""
     return bool(order.order_type == OrderType.MARKET and order.transaction_id
                 and (order.comment or "").startswith(_FULL_CLOSE_COMMENT_PREFIX))
+
+
+# ``TradingOrder.data`` key a caller sets on a MARKET reduce of an OPENED transaction that it
+# staged behind the cancel of that transaction's own protective leg. Written by FactorRanker's
+# rebalance sell (``ba2_experts.FactorRanker.portfolio.STAGED_EXIT_KEY``, the same string:
+# tests/test_factorranker_staged_rebalance_sell.py pins the two equal).
+STAGED_EXIT_KEY = "staged_exit_behind_protection_cancel"
+
+
+# How long a marked staged exit may wait for its leg's cancel. A cancel confirms within one
+# account refresh. One the broker never completes is given up on by
+# ``AlpacaAccount._reconcile_pending_cancel_orders`` after a day: the leg gets its working
+# status back and the exit would wait for ever, until some LATER cancel of that leg fired a
+# decision days old. Six hours keeps a morning rebalance inside its own session.
+STAGED_EXIT_MAX_WAIT_HOURS = 6.0
+
+
+def staged_exit_waited_too_long(order, now=None) -> bool:
+    """A marked staged exit older than ``STAGED_EXIT_MAX_WAIT_HOURS`` (``created_at`` is UTC)."""
+    created = order.created_at
+    if not is_marked_staged_exit(order) or created is None:
+        return False
+    if created.tzinfo is None:
+        created = created.replace(tzinfo=timezone.utc)
+    return (now or datetime.now(timezone.utc)) - created > timedelta(
+        hours=STAGED_EXIT_MAX_WAIT_HOURS)
+
+
+def is_marked_staged_exit(order) -> bool:
+    """A MARKET reduce staged behind the cancel of its own transaction's protection.
+
+    Unlike a ``close_transaction`` close, its transaction stays OPENED. The dependent-order
+    pass sizes it at the broker exactly like a staged full close (the leg may fill before its
+    cancel lands) and re-places the stop when the broker refuses it."""
+    return bool(order.order_type == OrderType.MARKET and order.transaction_id
+                and (order.data or {}).get(STAGED_EXIT_KEY))
+
+
+# ``TradingOrder.data`` marker of a protective exit staged while an ADD to an open position is
+# in flight as a complex order (the OTO/bracket of the wash-trade escape). The account stages
+# it on the add's FILL and cancels nothing: cancelling the add's own leg cancels the unfilled
+# add at the broker (dev 2026-11-16, SOLS order 2400 / VRT order 2405: buy and leg cancelled
+# 2 ms apart, 16 of FactorRanker's 21 such top-ups lost). The dependent-order pass then:
+#   * add FILLED: cancels the add's leg AND the position's other resting protection, chains
+#     the exit on their cancel, and sizes it on the position (its price is a level for the
+#     whole position, so it is NOT re-based to the add's fill);
+#   * add dead: drops the exit; the protection that was never cancelled keeps working.
+PROTECTION_AFTER_ADD_KEY = "protection_after_add"
+
+
+def is_protection_after_add(order) -> bool:
+    """A staged protective exit carrying ``PROTECTION_AFTER_ADD_KEY``."""
+    return bool(order.transaction_id and order.order_type != OrderType.MARKET
+                and isinstance(order.data, dict) and order.data.get(PROTECTION_AFTER_ADD_KEY))
 
 
 def _measured_qty(value):
@@ -1645,133 +1700,26 @@ class TradeManager:
     def _fail_unsent_entry(self, order, reason: str) -> bool:
         """Cancel an entry that never reached the broker, and release everything behind it.
 
-        WHY IT IS SHARED. Two places give up on an entry — the wash-trade lock expiry and a
-        failed submit in the funded-entry loop — and both leave the SAME debris: the entry row,
-        its WAITING_TRIGGER protective legs, and the Transaction that ``submit_order`` created
-        in WAITING before anything went wrong. The transaction is the expensive one. The
-        enter_market SAFETY CHECK refuses any symbol+expert that already has an OPENED or
-        WAITING transaction, and nothing sweeps a stranded WAITING — so one failed submit
-        retires that symbol for that expert permanently. Measured on PROD: CVS 2026-08-10 and
-        WSC 2026-08-24, both funded by the RM, both lost, both leaving the symbol blocked.
+        The body is ``trade_cycle.fail_unsent_entry`` -- SHARED with the backtest engine, which
+        calls it when ``submit_order`` refuses a funded entry, so a refused entry ends the same way
+        in both runtimes. Its docstring carries the WHY and the SAFETY rule (never cancels an order
+        that carries a broker id or is in a non-unsent status, in memory or on disk).
 
-        SAFETY — WHY THIS CAN NEVER CANCEL A LIVE ORDER. Writing CANCELED onto an order that is
-        actually working at the broker would be far worse than the leak it fixes: the position
-        opens and the platform cannot see it. So the compensation is refused unless the
-        in-memory object AND the row on disk BOTH agree that
-
-          * the order carries no ``broker_order_id`` (brokers hand one back on acceptance), and
-          * its status is one of ``OrderStatus.get_unsent_statuses()`` — PENDING,
-            WAITING_TRIGGER, WASHTRADE_LOCKED — i.e. states that exist only in this database.
-
-        Anything the broker has touched (NEW/ACCEPTED/FILLED/... ) or that the submit path has
-        already marked ERROR falls outside that set and is left strictly alone.
-
-        Returns True when it compensated, False when it refused or had nothing to do.
+        Two places here give up on an entry -- the wash-trade lock expiry and a failed submit in
+        the funded-entry loop. Returns True when it compensated, False when it refused or had
+        nothing to do.
         """
-        order_id = getattr(order, 'id', None)
-        if not order_id:
-            self.logger.error(f"Cannot compensate an unsaved entry order ({reason})")
-            return False
-
-        on_disk = row_or_none(TradingOrder, order_id)
-        if on_disk is None:
-            self.logger.warning(
-                f"Order {order_id} no longer exists — nothing to compensate ({reason})")
-            return False
-
-        unsent = OrderStatus.get_unsent_statuses()
-        for view, where in ((order, "in memory"), (on_disk, "on disk")):
-            broker_id = getattr(view, 'broker_order_id', None)
-            if broker_id:
-                self.logger.error(
-                    f"REFUSING to compensate order {order_id} ({order.symbol}): it carries "
-                    f"broker id {broker_id} ({where}), so it REACHED the broker — cancelling it "
-                    f"in the database would hide a live order. Reason was: {reason}")
-                return False
-            if view.status not in unsent:
-                self.logger.error(
-                    f"REFUSING to compensate order {order_id} ({order.symbol}): status is "
-                    f"{view.status} ({where}), which is not an unsent status — it may be working "
-                    f"at the broker. Reason was: {reason}")
-                return False
-
-        self.logger.warning(
-            f"Order {order_id} ({order.symbol} {order.side.value} {order.quantity}) never "
-            f"reached the broker — cancelling: {reason}"
-        )
-        order.status = OrderStatus.CANCELED
-        update_instance(order)
-
-        self._cancel_waiting_trigger_dependents(order_id)
-
-        # The transaction id is read from the IN-MEMORY object first: submit_order creates the
-        # Transaction and stamps trading_order.transaction_id, then persists it with a SEPARATE
-        # update_instance. When that update is what failed, the row on disk has no
-        # transaction_id at all while a WAITING transaction very much exists — and that orphan
-        # is precisely what would keep blocking the symbol.
-        transaction_id = getattr(order, 'transaction_id', None) or on_disk.transaction_id
-        self._fail_waiting_transaction(
-            transaction_id,
-            f"its entry order {order_id} never reached the broker",
-        )
-        return True
+        return fail_unsent_entry(order, reason, log=self.logger)
 
     def _cancel_waiting_trigger_dependents(self, order_id: int) -> int:
-        """Cancel every WAITING_TRIGGER order chained on ``order_id``.
-
-        Those legs wait on a parent status that will now never arrive, so leaving them
-        behind only moves the leak. WAITING_TRIGGER is an unsent status — the row exists
-        only in this database — so this can never hide a live broker order.
-        """
-        from sqlmodel import select
-        from .db import get_db
-
-        with get_db() as session:
-            dependents = session.exec(
-                select(TradingOrder).where(
-                    TradingOrder.depends_on_order == order_id,
-                    TradingOrder.status == OrderStatus.WAITING_TRIGGER,
-                )
-            ).all()
-            dependent_ids = [d.id for d in dependents]
-        cancelled = 0
-        for dep_id in dependent_ids:
-            dep = row_or_none(TradingOrder, dep_id)
-            if dep and dep.status == OrderStatus.WAITING_TRIGGER:
-                dep.status = OrderStatus.CANCELED
-                update_instance(dep)
-                cancelled += 1
-                self.logger.info(f"Cancelled protective leg {dep_id} of dead entry {order_id}")
-        return cancelled
+        """Cancel every WAITING_TRIGGER order chained on ``order_id``
+        (``trade_cycle.cancel_waiting_trigger_dependents``, shared with the backtest)."""
+        return cancel_waiting_trigger_dependents(order_id, log=self.logger)
 
     def _fail_waiting_transaction(self, transaction_id, reason: str) -> bool:
-        """Mark a WAITING transaction FAILED. THE single give-up transition.
-
-        WHY IT IS SHARED. Every way of giving up on an entry leaves the same expensive
-        debris: the Transaction that ``submit_order`` created in WAITING before anything
-        went wrong. The enter_market SAFETY CHECK refuses any symbol+expert that already
-        has an OPENED or WAITING transaction, and nothing sweeps a stranded WAITING — so
-        one lost entry retires that symbol for that expert permanently. Measured on PROD
-        (CVS 2026-08-10, WSC 2026-08-24, both unsent) and on dev (SHOP/UNH 2026-09-14,
-        NVDA/AVGO 2026-09-21, all four SENT and then cancelled by the broker).
-
-        Only a WAITING transaction is failed. An OPENED one has filled orders behind it
-        and a real position at the broker; the dead order was an add-on, not the position.
-        """
-        from .types import TransactionStatus
-
-        if not transaction_id:
-            return False
-        txn = row_or_none(Transaction, transaction_id)
-        if not txn or txn.status != TransactionStatus.WAITING:
-            return False
-        txn.status = TransactionStatus.FAILED
-        update_instance(txn)
-        self.logger.warning(
-            f"Transaction {txn.id} ({txn.symbol}) marked FAILED — {reason}; leaving it "
-            f"WAITING would block every future entry for this symbol+expert"
-        )
-        return True
+        """Mark a WAITING transaction FAILED. THE single give-up transition
+        (``trade_cycle.fail_waiting_transaction``, shared with the backtest)."""
+        return fail_waiting_transaction(transaction_id, reason, log=self.logger)
 
     def _settle_orphaned_children(self, account, txn_id: int, entry_ids) -> None:
         """Leave nothing non-terminal behind a dead entry.
@@ -2083,6 +2031,66 @@ class TradeManager:
         return submit_funded_entry(account, order, sl_price, retries=self._ENTRY_SUBMIT_RETRIES,
                                    backoff_s=self._ENTRY_SUBMIT_BACKOFF_S, log=self.logger)
 
+    def _live_protection_behind(self, order) -> list:
+        """The OTHER protective orders of ``order``'s transaction that are live at the broker:
+        what a staged exit for the whole position has to see cancelled before it can go in.
+
+        Left out, on purpose:
+          * a leg of an OCO container -- the container's own cancel takes it;
+          * a leg of a buy that is still working -- cancelling it cancels the buy at Alpaca
+            (the very thing ``PROTECTION_AFTER_ADD_KEY`` exists to avoid).
+        A leg of a FILLED entry or add is an ordinary standalone order and is included.
+        """
+        from ba2_common.core.TransactionHelper import TransactionHelper
+        from ba2_common.core.trade_store import orders_where
+        terminal = OrderStatus.get_terminal_statuses()
+        in_flight = (OrderStatus.get_unfilled_statuses() | OrderStatus.get_unsent_statuses()
+                     | {OrderStatus.PARTIALLY_FILLED})
+        rows = orders_where(transaction_id=order.transaction_id)
+        by_id = {o.id: o for o in rows}
+        live = []
+        for o in rows:
+            if (o.id == order.id or not o.broker_order_id or o.status in terminal
+                    or not TransactionHelper.is_resting_protection(o)):
+                continue
+            if o.parent_order_id is not None:
+                parent = by_id.get(o.parent_order_id) or row_or_none(TradingOrder, o.parent_order_id)
+                if parent is not None and (TransactionHelper.is_resting_protection(parent)
+                                           or parent.status in in_flight):
+                    continue
+            live.append(o)
+        return live
+
+    def _request_cancels(self, account, orders) -> list:
+        """Ask the broker to cancel ``orders`` (one already PENDING_CANCEL is with the broker).
+        Returns the ids whose cancel was not accepted."""
+        failed = []
+        for leg in orders:
+            if leg.status == OrderStatus.PENDING_CANCEL:
+                continue
+            try:
+                ok = account.cancel_order(leg.id)
+            except Exception as e:  # noqa: BLE001 -- reported by the caller
+                ok = False
+                self.logger.error(f"Failed to cancel protective order {leg.id}: {e}", exc_info=True)
+            if not ok:
+                failed.append(leg.id)
+        return failed
+
+    def _reask_cancels_behind_add(self, account, order) -> None:
+        """Ask the broker again to cancel the protection that still holds the shares of
+        ``order``, an exit staged behind an add (``PROTECTION_AFTER_ADD_KEY``) and chained on
+        a cancel. A cancel the broker refused at the add's fill is asked again here, every
+        pass, until it is accepted: the order the exit waits on included, or the exit never
+        reaches its trigger. Called while the exit waits on that order (it is still working)
+        and when the qty gate defers it (its cancel landed, another one did not)."""
+        failed = self._request_cancels(account, self._live_protection_behind(order))
+        if failed:
+            self.logger.error(
+                f"Replacement order {order.id} ({order.symbol}) cannot go in: the broker "
+                f"did not accept the cancel of protective order(s) {failed}, which still "
+                f"hold its shares; asked again at the next refresh")
+
     def _rechain_behind_entry_legs(self, account, dependent_order, parent_order_id) -> bool:
         """Chain an exit that fires on its ENTRY's fill behind the cancellation of that entry's
         own live OTO/bracket legs (the wash-trade escape path), and cancel those legs.
@@ -2090,7 +2098,11 @@ class TradeManager:
         Submitted while the legs still hold the shares, the exit is refused (2026-10-22 DY /
         APLD: 40310000 insufficient qty) and the position keeps only the leg. Returns True when
         the exit was re-chained (it then waits for the newest leg's CANCELED, the ordinary
-        cancel-and-replace path, qty gate included)."""
+        cancel-and-replace path, qty gate included).
+
+        An exit staged behind an ADD (``PROTECTION_AFTER_ADD_KEY``) covers the whole position,
+        so the position's other live protection is cancelled with the add's leg: it was left
+        working on purpose while the add was in flight (``_live_protection_behind``)."""
         trig = getattr(dependent_order.depends_order_status_trigger, "value",
                        dependent_order.depends_order_status_trigger)
         if str(trig).lower() != OrderStatus.FILLED.value:
@@ -2103,6 +2115,10 @@ class TradeManager:
                         TradingOrder.parent_order_id == parent_order_id,
                         TradingOrder.broker_order_id.isnot(None))).all()
                     if o.status not in terminal and o.id != dependent_order.id]
+        after_add = is_protection_after_add(dependent_order)
+        if after_add:
+            seen = {o.id for o in legs}
+            legs += [o for o in self._live_protection_behind(dependent_order) if o.id not in seen]
         if not legs:
             return False
         legs.sort(key=lambda o: o.id, reverse=True)
@@ -2111,25 +2127,311 @@ class TradeManager:
         dependent_order.comment = (f"{dependent_order.comment or ''} "
                                    f"(chained on cancel of entry leg {legs[0].id})")
         update_instance(dependent_order)
-        failed = []
-        for leg in legs:
-            try:
-                ok = account.cancel_order(leg.id)
-            except Exception as e:  # noqa: BLE001 -- reported below
-                ok = False
-                self.logger.error(f"Failed to cancel entry leg {leg.id}: {e}", exc_info=True)
-            if not ok:
-                failed.append(leg.id)
+        failed = self._request_cancels(account, legs)
         if failed:
             self.logger.error(
                 f"Exit {dependent_order.id} ({dependent_order.symbol}) waits on entry leg "
                 f"{legs[0].id}, but the broker did not accept the cancel of leg(s) {failed}: "
-                f"the leg keeps protecting the position and the exit is not submitted")
+                f"the leg keeps protecting the position and the exit is not submitted"
+                + ("; the cancel is asked again at the next refresh" if after_add else ""))
         else:
             self.logger.info(
                 f"Exit {dependent_order.id} ({dependent_order.symbol}) chained on the cancel of "
                 f"entry {parent_order_id}'s leg(s) {[leg.id for leg in legs]}, which hold the shares")
         return True
+
+    def _fit_staged_protection_to_position(self, order) -> str:
+        """Size a staged PROTECTIVE replacement on the position its transaction holds, just
+        before it is sent. Returns ``"gone"`` (cancelled here, never send it), ``"resized"``
+        or ``"kept"``.
+
+        A replacement stop is staged for the position once the transaction's working orders
+        fill (``TransactionHelper.post_fill_position_quantity``). When one of those orders
+        then dies, that size never exists: the available-quantity gate deferred the stop at
+        every refresh, at INFO, and the position had no stop at the broker (dev 2026-11-16,
+        SOLS order 2402: 11 wanted, 10 held). Worse, a stop whose transaction holds NOTHING
+        passed the gate as soon as the ACCOUNT held enough of the symbol for someone else.
+
+        * its transaction is CLOSED          -> cancelled, never sent, whatever its fills
+          add up to (dev 2026-11-18, CELH order 1851: transaction 72 was closed with 29 of 52
+          sold on its rows; sized on those fills the stale replacement went out for 23);
+        * nothing held and nothing in flight -> cancelled, never sent;
+        * larger than the position            -> shrunk to it;
+        * staged behind an add (``PROTECTION_AFTER_ADD_KEY``), nothing else in flight -> set
+          to it exactly (an add cancelled after a partial fill leaves more than was held and
+          less than was staged). With another order in flight it is never grown: the shares
+          that order would bring are not there to reserve.
+
+        Only a cancel-and-replace order (it waits on a CANCELED) or one staged behind an add:
+        those are sized by the account on ONE transaction's orders, as this is. A leg that
+        waits on a FILL is left alone -- FactorRanker's remainder leg is sized across every
+        transaction of the symbol. Equity only (a MARKET close is sized by
+        ``_size_staged_full_close``); an unmeasurable position (an executed order with no
+        ``filled_qty``) changes nothing -- except on a CLOSED transaction, whose order is
+        cancelled all the same, with an ERROR.
+        """
+        from ba2_common.core.TransactionHelper import TransactionHelper
+        from ba2_common.core.trade_store import orders_where
+        from .types import AssetClass, TransactionStatus
+        after_add = is_protection_after_add(order)
+        if (not order.transaction_id or order.order_type == OrderType.MARKET
+                or getattr(order, "asset_class", AssetClass.EQUITY) != AssetClass.EQUITY
+                or not TransactionHelper.is_resting_protection(order)):
+            return "kept"
+        if not after_add and (_as_order_status(order.depends_order_status_trigger)
+                              != OrderStatus.CANCELED):
+            return "kept"
+        txn = row_or_none(Transaction, order.transaction_id)
+        if txn is None:
+            return "kept"
+        txn_orders = orders_where(transaction_id=txn.id)
+        # A protective exit sells a long and buys back a short.
+        position_side = (OrderDirection.BUY if order.side == OrderDirection.SELL
+                         else OrderDirection.SELL)
+        closed = txn.status == TransactionStatus.CLOSED
+        try:
+            position = TransactionHelper.post_fill_position_quantity(
+                txn, position_side, txn_orders)
+        except ValueError as e:
+            if not closed:
+                self.logger.debug(
+                    f"Staged protection {order.id} ({order.symbol}) keeps its size: {e}")
+                return "kept"
+            # CLOSED wins over an unmeasurable position: the order is cancelled below.
+            # Loud: what the broker still holds for it cannot be told from its rows.
+            self.logger.error(
+                f"Transaction {txn.id} ({order.symbol}) is CLOSED and its order rows could not "
+                f"be measured ({e}): staged protective order {order.id} is NOT sent. Check the "
+                f"broker position: shares left there are managed by nothing.")
+            position = None
+        working = (OrderStatus.get_unfilled_statuses() | OrderStatus.get_unsent_statuses()
+                   | {OrderStatus.PARTIALLY_FILLED})
+        in_flight = [o.id for o in txn_orders
+                     if o.status in working and not TransactionHelper.is_resting_protection(o)]
+        staged = float(order.quantity or 0.0)
+        if closed and position is not None and position > 1e-9:
+            # Loud: the platform's books and its own order rows disagree. Shares may be
+            # stranded at the broker, and no order of a closed transaction will manage them.
+            self.logger.error(
+                f"Transaction {txn.id} ({order.symbol}) is CLOSED but its order rows leave "
+                f"{position:g} shares unsold: staged protective order {order.id} is NOT sent. "
+                f"Check the broker position: shares left there are managed by nothing.")
+        if closed or position <= 1e-9:
+            if in_flight and not closed:
+                return "kept"   # a close is working: the gate keeps this waiting on its outcome
+            fresh = get_instance(TradingOrder, order.id)
+            fresh.status = OrderStatus.CANCELED
+            note = "not sent: its transaction holds nothing"
+            fresh.comment = (f"{fresh.comment} | {note}" if fresh.comment else note)[:500]
+            update_instance(fresh)
+            self.logger.warning(
+                f"Staged protective order {order.id} ({order.symbol}, transaction {txn.id}, "
+                f"{staged:g} shares) NOT sent and cancelled: the transaction holds nothing "
+                f"(status {getattr(txn.status, 'value', txn.status)}), so it would have "
+                f"reserved shares it does not own.")
+            return "gone"
+        if staged > position + 1e-9 or (after_add and not in_flight
+                                        and abs(staged - position) > 1e-9):
+            self.logger.warning(
+                f"Staged protective order {order.id} ({order.symbol}, transaction {txn.id}) "
+                f"resized {staged:g} -> {position:g}: that is the position once its working "
+                f"orders {in_flight} fill -- an order it was sized for did not fill as staged.")
+            fresh = get_instance(TradingOrder, order.id)
+            fresh.quantity = position
+            update_instance(fresh)
+            order.quantity = position
+            return "resized"
+        return "kept"
+
+    def _settle_protection_after_dead_add(self, order) -> None:
+        """A protective exit staged behind an ADD (``PROTECTION_AFTER_ADD_KEY``) was dropped.
+
+        * Still waiting for the add's FILL: the add died unfilled. Nothing was cancelled for
+          it, so the position's previous protection is still at the broker -- but the
+          transaction already carries the level priced for the bigger position. It gets the
+          working order's level back, so the record and the broker agree. With NO protection
+          working (the add would have brought the first stop), the transaction's level is
+          placed for what it holds.
+        * Already chained on a cancel (the add filled): the order it waited on ended some
+          other way (expired, rejected, or it fired). The old protection was cancelled for
+          it, so the transaction's level is placed again for whatever is still held.
+        """
+        if not is_protection_after_add(order):
+            return
+        from ba2_common.core.TransactionHelper import TransactionHelper
+        from ba2_common.core.trade_store import orders_where
+        from .types import TransactionStatus
+        try:
+            txn = get_instance(Transaction, order.transaction_id)
+            if txn.status != TransactionStatus.OPENED or is_protection_suspended(txn):
+                return
+            waited_on = order.depends_on_order
+            add_died = (_as_order_status(order.depends_order_status_trigger)
+                        == OrderStatus.FILLED)
+            working = self._live_protection_behind(order)
+            what = (f"Add order {waited_on} ({order.symbol}, transaction {txn.id}) ended unfilled"
+                    if add_died else
+                    f"Protective order {order.id} ({order.symbol}, transaction {txn.id}) was "
+                    f"dropped: order {waited_on}, whose cancel it waited on, ended otherwise")
+            if add_died and len(working) == 1:
+                kept = working[0]
+                if kept.stop_price:
+                    txn.stop_loss = kept.stop_price
+                if kept.limit_price:
+                    txn.take_profit = kept.limit_price
+                update_instance(txn)
+                self.logger.warning(
+                    f"{what}: the position keeps its previous protection (order {kept.id}, "
+                    f"TP={kept.limit_price} SL={kept.stop_price}), and the transaction's "
+                    f"levels it holds are set back to it.")
+                # A one-sided order leaves the transaction's OTHER level unverified: the add
+                # may have stamped it, or it was there before (nothing records the pre-add
+                # levels). Deleting it on a guess could drop an approved stop or take-profit,
+                # so it is kept and reported: the next TP/SL adjustment places it.
+                unverified = [f"{name}={level}" for name, level, held in (
+                    ("TP", txn.take_profit, kept.limit_price),
+                    ("SL", txn.stop_loss, kept.stop_price)) if level and not held]
+                if unverified:
+                    self.logger.error(
+                        f"{what}: transaction {txn.id} still records {', '.join(unverified)}, "
+                        f"which no working order holds (order {kept.id} is one-sided). It may "
+                        f"have been staged by the add that died: it is NOT removed -- check "
+                        f"it, the next TP/SL adjustment places it at the broker.")
+                return
+            if add_died and working:
+                self.logger.error(
+                    f"{what} with {len(working)} protective orders working "
+                    f"({[o.id for o in working]}): levels left as they are, check them.")
+                return
+            if txn.stop_loss is None and txn.take_profit is None:
+                return
+            position_side = (OrderDirection.BUY if order.side == OrderDirection.SELL
+                             else OrderDirection.SELL)
+            try:
+                held = TransactionHelper.post_fill_position_quantity(
+                    txn, position_side, orders_where(transaction_id=txn.id))
+            except ValueError:
+                held = None
+            if held is not None and held <= 1e-9:
+                self.logger.info(f"{what}; nothing is held any more, nothing to protect.")
+                return
+            account = self._account_of(order)
+            ok = bool(account and account.adjust_tp_sl(
+                txn, txn.take_profit, txn.stop_loss, source="dropped_protection_reprotect"))
+            if ok:
+                self.logger.warning(
+                    f"{what}: placed TP={txn.take_profit} SL={txn.stop_loss} again for what "
+                    f"the position holds.")
+            else:
+                self.logger.error(
+                    f"{what} and its protection could NOT be placed (TP={txn.take_profit} "
+                    f"SL={txn.stop_loss}): the position is UNPROTECTED at the broker.")
+        except Exception as e:  # noqa: BLE001 -- one order must not stop the pass
+            self.logger.error(
+                f"Could not settle the protection of transaction {order.transaction_id} "
+                f"({order.symbol}) after order {order.id} was dropped: {e} -- check its stop "
+                f"at the broker", exc_info=True)
+
+    @staticmethod
+    def _account_of(order):
+        """The trading account of ``order``, or None when its provider cannot be resolved."""
+        from ..modules.accounts import get_account_class
+        from .models import AccountDefinition
+        account_def = get_instance(AccountDefinition, order.account_id)
+        account_class = get_account_class(account_def.provider)
+        return account_class(account_def.id) if account_class else None
+
+    def _reprotect_after_refused_exit(self, account, order) -> None:
+        """Put the stop back when a marked staged exit (``is_marked_staged_exit``) ended ERROR.
+
+        WHY. The exit was staged behind the cancel of its transaction's own protective leg,
+        so when it is finally submitted that leg is gone. If the broker then refuses the exit
+        the position is open with no stop, and nothing revisits it: the transaction is still
+        OPENED (``_retry_stuck_closes`` owns CLOSING only) and its owner does not look again
+        before its next rebalance -- a week for FactorRanker (dev 8080, 2026-11-16: 13
+        positions of experts 9 and 10 left that way).
+
+        THE RULE. An OPENED transaction that records a stop or a take-profit gets its exit
+        re-placed through ``account.adjust_tp_sl`` at the transaction's own levels (that path
+        sizes it on the position). Anything that prevents it -- no recorded level, no account,
+        a refusal -- is an ERROR naming the position UNPROTECTED and a FAILURE activity.
+        Called once, when the exit dies (refused, expired, cancelled with its leg, or failed
+        before it was sent); a dead order is not revisited. ``account`` None = the caller has
+        none: it is built here.
+        """
+        if not is_marked_staged_exit(order):
+            return
+        self._put_transaction_protection_back(
+            account, order,
+            f"staged exit order {order.id} ({order.symbol}, transaction "
+            f"{order.transaction_id}) was refused after protective order "
+            f"{order.depends_on_order} was cancelled for it")
+
+    def _reprotect_after_dead_reduce(self, order, parent_id, parent_status) -> None:
+        """Put the stop back when the REDUCING order a protective leg waited on died unsold.
+
+        A partial reduce cancels the position's stop, sells, and stages the stop for the
+        remainder behind the sell's FILL (FactorRanker's rebalance sell; a partial close).
+        When the sell ends without selling anything the leg can never fire and is cancelled
+        by the pass -- which left the whole position with no stop and one WARNING. The
+        transaction's own levels are re-placed instead, exactly as after a refused staged
+        exit. Only a protective leg that waits on a FILL: a cancel-and-replace leg (it waits
+        on a CANCELED) has its own sizing and retry.
+        """
+        from ba2_common.core.TransactionHelper import TransactionHelper
+        if (not order.transaction_id or order.order_type == OrderType.MARKET
+                or _as_order_status(order.depends_order_status_trigger) != OrderStatus.FILLED
+                or not TransactionHelper.is_resting_protection(order)):
+            return
+        self._put_transaction_protection_back(
+            None, order,
+            f"protective order {order.id} ({order.symbol}, transaction {order.transaction_id}) "
+            f"waited on reducing order {parent_id}, which ended "
+            f"{getattr(parent_status, 'value', parent_status)} without selling")
+
+    def _put_transaction_protection_back(self, account, order, what: str) -> None:
+        """Re-place an OPENED transaction's exit at its own recorded levels, or say loudly that
+        it could not be done (the rule of ``_reprotect_after_refused_exit``). ``what`` names
+        the event for the log and the activity; ``account`` None = built here."""
+        from .types import TransactionStatus, ActivityLogSeverity, ActivityLogType
+        from .db import log_activity
+
+        try:
+            txn = get_instance(Transaction, order.transaction_id)
+            if txn.status != TransactionStatus.OPENED:
+                return
+            if is_protection_suspended(txn):
+                self.logger.info(
+                    f"[Account {order.account_id}] {what}: not re-protected -- its shares are "
+                    f"pledged to an open short call (protection suspended)")
+                return
+            if txn.stop_loss is None and txn.take_profit is None:
+                reason = "the transaction records no stop or take-profit to re-place"
+            elif account is None and (account := self._account_of(order)) is None:
+                reason = "the account could not be built"
+            else:
+                self.logger.warning(
+                    f"[Account {order.account_id}] {what}: the position has no stop. "
+                    f"Re-placing its exit at TP={txn.take_profit} SL={txn.stop_loss}.")
+                if account.adjust_tp_sl(txn, txn.take_profit, txn.stop_loss,
+                                        source="refused_exit_reprotect"):
+                    return
+                reason = "the account did not place the replacement"
+        except Exception as e:  # noqa: BLE001 -- reported below; the pass must go on
+            self.logger.error(
+                f"[Account {order.account_id}] re-protecting after refused exit order "
+                f"{order.id} raised: {e}", exc_info=True)
+            reason = str(e)
+        msg = (f"{what}, and its stop could NOT be put back ({reason}): "
+               f"{order.symbol} transaction {order.transaction_id} is UNPROTECTED.")
+        self.logger.error(f"[Account {order.account_id}] {msg}")
+        try:
+            log_activity(ActivityLogSeverity.FAILURE, ActivityLogType.TP_SL_ADJUSTED, msg,
+                         data={"transaction_id": order.transaction_id, "symbol": order.symbol,
+                               "order_id": order.id},
+                         source_account_id=order.account_id)
+        except Exception as e:  # noqa: BLE001 -- the ERROR above already said it
+            self.logger.error(f"Could not record the unprotected-position activity: {e}")
 
     def _size_staged_full_close(self, account, close_order):
         """How many shares a staged full close may sell NOW, measured at the broker.
@@ -2244,6 +2546,9 @@ class TradeManager:
             # PHASE 1: Collect all orders to process WHILE session is open
             orders_to_submit = []  # List of (order, parent_order_id)
             status_updates = {}  # Map of order_id -> new_status
+            waiting_by_id = {}   # every row this pass read, to re-protect marked exits it ends
+            dead_reduces = {}    # protective order id -> (reducing parent id, its status): see below
+            reask_after_add = []  # exits behind an add still waiting on a cancel: see below
             # True if the SL-rebase or TP-floor-recheck blocks below wrote a Transaction field
             # (txn.stop_loss / txn.take_profit). Those updates live only in this Phase-1 session
             # and are otherwise silently lost on close: order.limit_price/stop_price mutations
@@ -2276,9 +2581,20 @@ class TradeManager:
                 self.logger.info(f"Checking {len(waiting_orders)} orders in WAITING_TRIGGER status")
                 
                 for dependent_order in waiting_orders:
+                    waiting_by_id[dependent_order.id] = dependent_order
                     try:
                         parent_order_id = dependent_order.depends_on_order
                         trigger_status = dependent_order.depends_order_status_trigger
+
+                        if staged_exit_waited_too_long(dependent_order):
+                            self.logger.error(
+                                f"Staged exit order {dependent_order.id} ({dependent_order.symbol}, "
+                                f"transaction {dependent_order.transaction_id}) has waited more than "
+                                f"{STAGED_EXIT_MAX_WAIT_HOURS:g} h for the cancel of order "
+                                f"{parent_order_id}: it is dropped, NOT sent -- the decision behind "
+                                f"it is stale.")
+                            status_updates[dependent_order.id] = OrderStatus.CANCELED
+                            continue
                         
                         # Get current parent order status
                         parent_order = session.get(TradingOrder, parent_order_id)
@@ -2296,8 +2612,27 @@ class TradeManager:
                         # explicit PARTIALLY_FILLED no-op).
                         action = classify_waiting_trigger(current_status, trigger_status,
                                                           parent_order.filled_qty)
-                        if action == "submit" and current_status != trigger_status \
-                                and current_status != OrderStatus.FILLED:
+                        after_add = is_protection_after_add(dependent_order)
+                        # The parent OPENS the position (the dependent is its exit) unless it
+                        # is on the dependent's own side: then it REDUCES the position (a
+                        # partial close, FactorRanker's rebalance sell) and the dependent
+                        # protects what the reduce leaves.
+                        parent_is_entry = parent_order.side != dependent_order.side
+                        part_filled_then_dead = (action == "submit" and current_status != trigger_status
+                                                 and current_status != OrderStatus.FILLED and not after_add)
+                        if part_filled_then_dead and not parent_is_entry:
+                            # A reduce that sold only part: the shares it did NOT sell are still
+                            # held, on top of what the leg was staged for. (Sizing it at the
+                            # parent's filled quantity, as behind an entry, protects the shares
+                            # that LEFT.)
+                            unsold = float(parent_order.quantity) - float(parent_order.filled_qty)
+                            self.logger.warning(
+                                f"Reducing order {parent_order_id} ended {current_status} after filling "
+                                f"{parent_order.filled_qty} of {parent_order.quantity}; protective order "
+                                f"{dependent_order.id} is resized {dependent_order.quantity} -> "
+                                f"{float(dependent_order.quantity) + unsold:g} for the {unsold:g} it did not sell")
+                            dependent_order.quantity = float(dependent_order.quantity) + unsold
+                        elif part_filled_then_dead:
                             # Partial fill, then cancelled: protect what filled, not what was ordered.
                             self.logger.warning(
                                 f"Parent order {parent_order_id} ended {current_status} after filling "
@@ -2342,7 +2677,15 @@ class TradeManager:
                             try:
                                 fill_px = parent_order.open_price
                                 data_dict = dependent_order.data if isinstance(dependent_order.data, dict) else None
-                                if fill_px:
+                                # Protection staged behind an ADD is a level for the whole
+                                # position: the add's own fill price is no anchor for it.
+                                #
+                                # Nor is the fill of a REDUCING order (same side as the
+                                # protection: a partial close, FactorRanker's rebalance sell).
+                                # The rule re-bases a level computed before the ENTRY filled;
+                                # applied to a trim it moved the stop by (trim price / anchor)
+                                # and rewrote the transaction's stop to match.
+                                if fill_px and not after_add and parent_is_entry:
                                     # -- reference anchor for the stop (recorded when the exit order was built)
                                     ref_val = None
                                     ref_raw = data_dict.get("tpsl_reference_price") if data_dict else None
@@ -2548,8 +2891,15 @@ class TradeManager:
                                 f"Syncing dependent order to CANCELED"
                             )
                             status_updates[dependent_order.id] = OrderStatus.CANCELED
+                            if not parent_is_entry:
+                                dead_reduces[dependent_order.id] = (parent_order_id, current_status)
                         else:
                             # action == "wait": parent still in flight (incl. PARTIALLY_FILLED) — keep waiting
+                            if after_add and _as_order_status(trigger_status) == OrderStatus.CANCELED:
+                                # Chained on a protective order whose cancel may have been
+                                # refused: that order stays working and this exit never
+                                # triggers unless the cancel is asked again (below).
+                                reask_after_add.append(dependent_order)
                             self.logger.debug(
                                 f"Dependent order {dependent_order.id} waiting: parent {parent_order_id} "
                                 f"status {current_status} has not reached trigger {trigger_status}"
@@ -2573,7 +2923,35 @@ class TradeManager:
                     if transaction_field_updates:
                         self.logger.debug("Committed SL-rebase/TP-floor Transaction field updates")
                 # Session will close here
-            
+
+            # A marked staged exit that this pass ended without sending it (expired, its leg
+            # ended other than CANCELED, an ERROR above) leaves a position whose stop was
+            # cancelled for it: put the stop back.
+            for order_id, new_status in status_updates.items():
+                self._reprotect_after_refused_exit(None, waiting_by_id[order_id])
+                if new_status == OrderStatus.CANCELED:
+                    self._settle_protection_after_dead_add(waiting_by_id[order_id])
+                if order_id in dead_reduces:
+                    self._reprotect_after_dead_reduce(waiting_by_id[order_id], *dead_reduces[order_id])
+
+            # An exit behind an add, still waiting on the cancel of a protective order: a
+            # cancel the broker refused is asked again (one already PENDING_CANCEL is skipped).
+            for dependent_order in reask_after_add:
+                try:
+                    account = self._account_of(dependent_order)
+                    if account is None:
+                        self.logger.error(
+                            f"Replacement order {dependent_order.id} ({dependent_order.symbol}): "
+                            f"its account provider cannot be resolved, so the cancels it waits "
+                            f"on are NOT asked again and it is not submitted")
+                        continue
+                    self._reask_cancels_behind_add(account, dependent_order)
+                except Exception as e:  # noqa: BLE001 -- one order must not stop the pass
+                    self.logger.error(
+                        f"Could not ask again for the cancels replacement order "
+                        f"{dependent_order.id} ({dependent_order.symbol}) waits on: {e}; it is "
+                        f"not submitted and the old protection keeps working", exc_info=True)
+
             # PHASE 2: Process all order submissions OUTSIDE of session context
             submitted_count = 0
             for dependent_order, parent_order_id in orders_to_submit:
@@ -2584,6 +2962,7 @@ class TradeManager:
                         f"Dependent order {dependent_order.id} is being submitted by another "
                         f"thread; skipping it in this pass")
                     continue
+                account = None   # read by the except below when the failure came before it was built
                 try:
                     # Phase 1 read this row before the claim: another pass may have submitted,
                     # failed, deferred-and-rechained or cancelled it since. Act only if it is
@@ -2605,6 +2984,7 @@ class TradeManager:
                         self.logger.error(f"Account definition {dependent_order.account_id} not found for dependent order {dependent_order.id}")
                         dependent_order.status = OrderStatus.ERROR
                         update_instance(dependent_order)
+                        self._reprotect_after_refused_exit(account, dependent_order)
                         continue
                     
                     account_class = get_account_class(account_def.provider)
@@ -2612,6 +2992,7 @@ class TradeManager:
                         self.logger.error(f"Account provider {account_def.provider} not found for dependent order {dependent_order.id}")
                         dependent_order.status = OrderStatus.ERROR
                         update_instance(dependent_order)
+                        self._reprotect_after_refused_exit(account, dependent_order)
                         continue
                     
                     account = account_class(account_def.id)
@@ -2620,6 +3001,7 @@ class TradeManager:
                         self.logger.error(f"Account {account_def.id} ({account_def.provider}) is read-only, cannot submit orders")
                         dependent_order.status = OrderStatus.ERROR
                         update_instance(dependent_order)
+                        self._reprotect_after_refused_exit(account, dependent_order)
                         continue
 
                     if self._rechain_behind_entry_legs(account, dependent_order, parent_order_id):
@@ -2628,7 +3010,7 @@ class TradeManager:
                     # A staged FULL close is sized NOW, from the broker's final word on the
                     # legs it waited on -- never from the quantity it was staged at (see
                     # _size_staged_full_close: NVDA transaction 468 sold 5 for 4).
-                    if is_staged_full_close(dependent_order):
+                    if is_staged_full_close(dependent_order) or is_marked_staged_exit(dependent_order):
                         verdict, close_qty, detail = self._size_staged_full_close(
                             account, dependent_order)
                         if verdict == "defer":
@@ -2663,6 +3045,11 @@ class TradeManager:
                             dependent_order.quantity = close_qty
                             update_instance(dependent_order)
 
+                    # A staged PROTECTIVE exit is sized on the position that exists now, and
+                    # dropped when its transaction holds nothing.
+                    if self._fit_staged_protection_to_position(dependent_order) == "gone":
+                        continue
+
                     # Gate cancel-and-replace orders (e.g. a trailing-stop OCO swap): only
                     # submit once the broker has ACTUALLY released the prior order's qty.
                     # Our DB can mark the prior order CANCELED before the broker frees the
@@ -2691,6 +3078,10 @@ class TradeManager:
                         dependent_order.depends_order_status_trigger, available_qty,
                         dependent_order.quantity,
                     ):
+                        # Behind an add, a cancel the broker refused at the fill (or protection
+                        # that appeared since) keeps the shares held: ask again, every pass.
+                        if is_protection_after_add(dependent_order):
+                            self._reask_cancels_behind_add(account, dependent_order)
                         self.logger.info(
                             f"Deferring replacement order {dependent_order.id} "
                             f"({dependent_order.symbol}): broker available qty {available_qty} < "
@@ -2736,6 +3127,7 @@ class TradeManager:
                             )
                             (fresh or dependent_order).status = OrderStatus.ERROR
                             update_instance(fresh or dependent_order)
+                        self._reprotect_after_refused_exit(account, dependent_order)
 
                 except Exception as submit_error:
                     self.logger.error(
@@ -2754,6 +3146,7 @@ class TradeManager:
                         update_instance(fresh)
                     except Exception as update_error:
                         self.logger.error(f"Could not update order {dependent_order.id} to ERROR status: {update_error}")
+                    self._reprotect_after_refused_exit(account, dependent_order)
                 finally:
                     _release_dependent_submit(dependent_order.id)
 
@@ -3596,10 +3989,12 @@ class TradeManager:
                         # candidate order (via the shared trade_cycle builder — same shape the
                         # backtest uses) for the in-memory RM sizing pass below; only the funded
                         # subset is executed + submitted (no qty=0 churn, no unfunded deletes).
-                        from .trade_cycle import build_entry_candidate, fired_entry_lot_size
+                        from .trade_cycle import (build_entry_candidate, fired_entry_lot_size,
+                                                  fired_entry_share_cap)
                         candidate = build_entry_candidate(
                             recommendation, account.id,
-                            lot_size=fired_entry_lot_size(evaluator))
+                            lot_size=fired_entry_lot_size(evaluator),
+                            share_cap=fired_entry_share_cap(evaluator))
                         entry_candidates.append((candidate, evaluator, recommendation))
 
                     except Exception as e:

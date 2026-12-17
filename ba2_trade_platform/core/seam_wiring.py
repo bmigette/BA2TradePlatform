@@ -91,6 +91,46 @@ def live_estimates_source_from_settings() -> str:
 
 
 
+def _register_live_chain_readers() -> None:
+    """Register each live option source's chain reader with ba2_common (which may not import providers).
+
+    An ImportError here must NOT abort startup (no iv gate may cost the platform its exits): it is
+    logged as ONE WARNING and the source is registered with a factory that serves a refusing reader
+    naming the import failure, so iv gates refuse with that reason and everything else runs."""
+    from ba2_common.core.market_condition_iv_live import register_live_chain_reader
+
+    try:
+        from ba2_providers.market_conditions.av_live_chain import make_reader
+    except ImportError as e:
+        reason = (f"market-condition profile iv-v1: the live Alpha Vantage chain reader could not be "
+                  f"imported ({type(e).__name__}: {e}); its gates refuse every live entry")
+        logger.warning(reason)
+
+        def make_reader(profile, **_kw):
+            from ba2_common.core.market_condition_readers import LiveUnavailableMarketConditionReader
+
+            return LiveUnavailableMarketConditionReader(profile, reason)
+
+    register_live_chain_reader("alphavantage", make_reader)
+
+    # TASTYTRADE market data (app setting iv_live_chain_source = tastytrade, app-level market-data credentials):
+    # the reader only reads what the capture job cached between the prior close and the next open; building
+    # it reads two settings and makes no call.
+    try:
+        from ..modules.dataproviders.options.iv_chain_prefetch import make_tastytrade_chain_reader
+    except ImportError as e:
+        tt_reason = (f"market-condition profile iv-v1: the live TastyTrade chain reader could not be imported "
+                     f"({type(e).__name__}: {e}); its gates refuse every live entry")
+        logger.warning(tt_reason)
+
+        def make_tastytrade_chain_reader(profile, **_kw):
+            from ba2_common.core.market_condition_readers import LiveUnavailableMarketConditionReader
+
+            return LiveUnavailableMarketConditionReader(profile, tt_reason)
+
+    register_live_chain_reader("tastytrade", make_tastytrade_chain_reader)
+
+
 def wire_all_seams() -> None:
     """Inject every live implementation into the package seams. Idempotent.
 
@@ -132,6 +172,11 @@ def wire_all_seams() -> None:
         from ..modules.dataproviders import get_provider
 
         TradeConditions.set_provider_resolver(get_provider)
+        #    ... and the HISTORY its data conditions read is the account's own (ohlcv_history_source),
+        #    not a vendor named in the condition.
+        from .account_history import history_provider_for_account
+
+        TradeConditions.set_account_history_provider_resolver(history_provider_for_account)
 
         # 4b) Per-account live OHLCV history source (plan 2026-10-24-history-source-task11): the expert bundle's
         #     OHLCV provider and the classic RM's ATR provider follow the expert's account setting.
@@ -188,6 +233,10 @@ def wire_all_seams() -> None:
         assert_profile_env_retired()
         market_condition_resolver = PerInstanceMarketConditionResolver()
         TradeConditions.set_market_condition_context_resolver(market_condition_resolver)
+        # The live reader of CHAIN-profile gates (iv-v1) trained on the Alpha Vantage store. Registering
+        # it reads nothing and calls nothing; it is only ever BUILT for an expert whose setting names
+        # iv-v1 with option source alphavantage. Silent on purpose (no new INFO line for anyone else).
+        _register_live_chain_readers()
         logger.info(
             "Market-condition context resolver installed (per expert instance, setting "
             "market_condition_profile; no data is served for an expert whose setting is empty)"

@@ -1,0 +1,13 @@
+# The ten names of tools/options_universe_nasdaq.txt that are NOT in the Alpha Vantage owner download
+# (options_universe_large_cap.txt + options_universe_top100.txt, docs/REPRODUCE-BACKTESTS.md 4.6): downloaded
+# separately into the same AV store for small-account job 6 (wheel50k_ndx), owner decision 2026-11-12.
+ADBE
+ADP
+ATVI
+CDNS
+CHTR
+INTU
+ISRG
+REGN
+SNPS
+VRTX

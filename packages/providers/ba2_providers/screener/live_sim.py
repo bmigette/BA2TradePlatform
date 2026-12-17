@@ -11,7 +11,9 @@ at the decision instant T of D, from stored data only.  Order of operations (ide
   2. volume / RVOL     ALWAYS: no finished bars -> dropped; ``rvol >= rvol_min`` (if > 0), ``avg_volume >= volume_min``,
                        ``avg_volume <= volume_max``
   3. Weinstein         (optional) stage 2 only
-  4. rank              by sort_metric, descending: the cap at the decision price (/quote ``marketCap`` = price now x vendor
+  3b. wheel            (optional, 2026-12, ``wheel_filters``) N-session average volume, trend, point-in-time quality;
+                       the ``volatility_1m`` rank key.  All off by default (absent keys = off): nothing changes for them
+  4. rank           by sort_metric, descending: the cap at the decision price (/quote ``marketCap`` = price now x vendor
                        shares; ties: symbol ascending), or relative_volume / price_drop_pct
                        (its drop stage runs on EVERY candidate first); these keep the vendor order on ties (live sorts stably)
   5. price drop        walk the ranked list, keep ``drop >= price_drop_pct``, stop after ``max_stocks`` passes
@@ -277,16 +279,23 @@ def require_complete_settings(settings: Dict[str, Any], *, where: str = "screene
 #: ``float_shares`` (live's key exists only when the float stage ran, i.e. a float bound > 0, and is the vendor's LATEST
 #: float table; the panel's float is effective-dated, so the ORDER of two names can differ, not only a threshold test) and
 #: ``composite`` (= cap x volume x float, with ``float or 1`` for an unknown float: the same float gap plus a hidden
-#: fallback that is not copied).  ``universe_superset.SORT_METRIC_CHOICES`` is pinned equal by a test.
-SIMULATED_SORT_METRICS = ("market_cap", "relative_volume", "price_drop_pct")
+#: fallback that is not copied).  ``universe_superset.SORT_METRIC_CHOICES`` (the default gene) plus
+#: ``universe_superset.OPT_IN_SORT_METRIC_CHOICES`` (the wheel profile's extra choice) are pinned equal by a test.
+#: ``volatility_1m`` (2026-12): the SAME ``wheel_filters`` functions on the same finished bars as live.
+SIMULATED_SORT_METRICS = ("market_cap", "relative_volume", "price_drop_pct", "volatility_1m")
 
 
 def check_settings(settings: Dict[str, Any], beh: LiveBehaviour) -> None:
     """Refuse (loudly) what the simulation does not reproduce."""
+    from ba2_providers.screener import wheel_filters as wf
     sm = settings.get("sort_metric") or "market_cap"
     if sm not in SIMULATED_SORT_METRICS:
         raise SimulationRefusal(f"sort_metric {sm!r} is not simulated (see SIMULATED_SORT_METRICS); "
                                 f"supported: {', '.join(SIMULATED_SORT_METRICS)}")
+    try:
+        wf.wheel_settings(settings, sort_metric=sm)
+    except ValueError as e:
+        raise SimulationRefusal(str(e)) from None
     if sm == "price_drop_pct" and int(_fnum(settings, "price_drop_days")) <= 0:
         raise SimulationRefusal("sort_metric price_drop_pct needs price_drop_days > 0 (live slices bars[-0:], the whole "
                                 "history, for 0: not simulated)")
@@ -295,6 +304,48 @@ def check_settings(settings: Dict[str, Any], beh: LiveBehaviour) -> None:
                                 "live ranks by a relative_volume it never computed there")
     if _fnum(settings, "dollar_volume_min") > 0:
         raise SimulationRefusal("dollar_volume_min is a backtest-only filter (live has no such stage)")
+
+
+def wheel_stage_mask(idx: np.ndarray, ws: Any, wheel_bars: Optional[Callable[[np.ndarray], list]],
+                     wheel_quality: Optional[Callable[[np.ndarray], list]],
+                     dg: Dict[str, int]) -> Tuple[np.ndarray, Dict[int, Optional[float]]]:
+    """THE backtest wheel stages (live's stage 2.6 then 2.7) over the candidates ``idx``, in order: the bar
+    criteria (N-session average volume, trend; the volatility rank key), then the point-in-time quality on the bar
+    stage's survivors. Returns the keep mask (aligned with ``idx``) and ``{index: volatility}``; ``dg`` receives the
+    counted drops. Called by ``select_from_columns`` (the daily-panel gate) and by the GATE-ONLY wheel filter
+    (``screener_gate.WheelGate``), so the two gates cannot apply the filters differently. More than
+    ``SCREENER_DATA_FAILURE_MAX_FRACTION`` of the candidates without a single finished bar = ``ScreenerDataOutage``."""
+    from ba2_providers.screener import wheel_filters as wf
+    keep = np.ones(idx.size, dtype=bool)
+    vol_by_index: Dict[int, Optional[float]] = {}
+    if idx.size and ws.bar_stage_runs:
+        if wheel_bars is None:
+            raise SimulationRefusal("the trend / average-volume filters and the volatility_1m ordering need the panel's "
+                                    "daily bars (wheel_bars)")
+        crit = wheel_bars(idx)
+        kb, st_b = wf.bar_filter_decisions(crit, ws)
+        if st_b["wheel_no_bars"] / idx.size > SCREENER_DATA_FAILURE_MAX_FRACTION:
+            raise ScreenerDataOutage(
+                f"no finished daily bar in the {wf.WHEEL_LOOKBACK_DAYS}-day window for {st_b['wheel_no_bars']}/"
+                f"{idx.size} screened candidates (limit {SCREENER_DATA_FAILURE_MAX_FRACTION:.0%}): the OHLCV cache is "
+                f"incomplete")
+        for k_, v_ in st_b.items():
+            dg[k_] = v_
+        vol_by_index = {int(i): cr.volatility for i, cr in zip(idx, crit)}
+        keep &= np.asarray(kb, dtype=bool)
+        dg["wheel_bars"] = int(keep.sum())
+    if ws.quality and keep.any():
+        if wheel_quality is None:
+            raise SimulationRefusal("the quality filter needs the decision instant (wheel_quality / quality_window): "
+                                    "statements are visible only once filed")
+        alive = idx[keep]
+        kq, st_q = wf.quality_decisions(wheel_quality(alive))
+        for k_, v_ in st_q.items():
+            dg[k_] = v_
+        sub = np.flatnonzero(keep)
+        keep[sub[~np.asarray(kq, dtype=bool)]] = False
+        dg["quality"] = int(keep.sum())
+    return keep, vol_by_index
 
 
 def select_from_columns(*, symbols: np.ndarray, shares: np.ndarray, last_close: np.ndarray, rvol: np.ndarray,
@@ -308,8 +359,17 @@ def select_from_columns(*, symbols: np.ndarray, shares: np.ndarray, last_close: 
                         forming_hi: Optional[Callable[[np.ndarray], np.ndarray]] = None,
                         band_at_now: bool = False,
                         forming_close: Optional[Callable[[np.ndarray], np.ndarray]] = None,
-                        day_lo: Optional[np.ndarray] = None, day_hi: Optional[np.ndarray] = None) -> np.ndarray:
+                        day_lo: Optional[np.ndarray] = None, day_hi: Optional[np.ndarray] = None,
+                        wheel_bars: Optional[Callable[[np.ndarray], list]] = None,
+                        wheel_quality: Optional[Callable[[np.ndarray], list]] = None) -> np.ndarray:
     """Indices (into the column arrays) of the symbols live would return, IN LIVE'S ORDER.
+
+    THE WHEEL STAGES (2026-12, ``wheel_filters``; after Weinstein, before the rank, exactly where live runs them):
+    ``wheel_bars(idx)`` -> one ``wheel_filters.BarCriteria`` per candidate (the N-session average volume, the trend, the
+    1-month volatility rank key, from the finished bars); ``wheel_quality(idx)`` -> one ``wheel_filters.QualityState``
+    per candidate (the point-in-time statements at the decision instant, or the best over a window for the superset).
+    A setting that needs one and finds it missing REFUSES (``SimulationRefusal``); with every wheel key off (or
+    absent) neither is called and the selection is the one this function always made.
 
     ``now(idx)`` -> ``(now_lo, now_hi)`` per candidate: the price knowable at T (equal arrays), or the session's
     low / high bounds for the SUPERSET (the same function, a looser input).  It is evaluated LAZILY, only when a
@@ -338,6 +398,15 @@ def select_from_columns(*, symbols: np.ndarray, shares: np.ndarray, last_close: 
     ``dropped_no_price``, ``dropped_rvol``, ``dropped_volume_min``, ``dropped_volume_max``, ``weinstein``,
     ``price_drop``, ``final``)."""
     check_settings(settings, beh)
+    from ba2_providers.screener import wheel_filters as wf
+    ws = wf.wheel_settings(settings, sort_metric=settings.get("sort_metric") or "market_cap")
+    # refused UP FRONT (whatever the day's candidates): a setting the inputs cannot serve is never "no candidate today"
+    if ws.bar_stage_runs and wheel_bars is None:
+        raise SimulationRefusal("the trend / average-volume filters and the volatility_1m ordering need the panel's "
+                                "daily bars (wheel_bars)")
+    if ws.quality and wheel_quality is None:
+        raise SimulationRefusal("the quality filter needs the decision instant (wheel_quality / quality_window): "
+                                "statements are visible only once filed")
     symbols = np.asarray(symbols)
     if symbols.dtype.kind != "U":
         symbols = symbols.astype(str)
@@ -485,6 +554,11 @@ def select_from_columns(*, symbols: np.ndarray, shares: np.ndarray, last_close: 
             k = w2[idx]
         keep(k)
         dg["weinstein"] = int(idx.size)
+    # --- the wheel stages (live's stage 2.6 / 2.7) ---
+    vol_by_index: Dict[int, Optional[float]] = {}
+    if idx.size and ws.active:
+        mask, vol_by_index = wheel_stage_mask(idx, ws, wheel_bars, wheel_quality, dg)
+        keep(mask)
     if idx.size == 0:
         dg["final"] = 0
         return idx
@@ -519,6 +593,9 @@ def select_from_columns(*, symbols: np.ndarray, shares: np.ndarray, last_close: 
     else:
         if sm == "relative_volume":
             key = np.nan_to_num(rvol[idx], nan=0.0)             # live: a name with no bars has rvol 0.0
+        elif sm == wf.VOLATILITY_SORT_METRIC:
+            # live's key (``wheel_filters.volatility_sort_key``): unknown ranks last; ties keep the vendor order (stable)
+            key = np.array([wf.volatility_sort_key(vol_by_index[int(i)]) for i in idx], dtype=float)
         else:
             # the refreshed cap = price now x the vendor's shares.  Ranking never DROPS a candidate (only the filters do): a name with no
             # price at T ranks on its previous-close cap.
@@ -657,22 +734,74 @@ class DailyPanel:
         a = self.arrays
         return np.asarray(a["l"][p]), np.asarray(a["h"][p]), np.asarray(a["v"][p])
 
+    # -- the wheel bar criteria (``wheel_filters``) -----------------------------------------------------------------
+    def wheel_bar_criteria(self, p: int, idx: np.ndarray, ws: Any) -> list:
+        """One ``wheel_filters.BarCriteria`` per candidate for the morning at position ``p``: the candidate's finished
+        bars (finite close AND volume, the builder's own rule) dated in live's window ``[D - (400 + 5) days, D)``,
+        through the SAME ``wheel_filters.bar_criteria`` live calls on the vendor's bars.
+
+        A panel whose first session lies INSIDE that window cannot see the bars live sees before it.  The criteria read
+        only the last n closes / volumes, so a candidate with enough bars is still exact; one that has too few AND was
+        already trading at the panel's first session cannot be decided (live may hold more bars): REFUSED, never
+        dropped as "no history"."""
+        from ba2_providers.screener import wheel_filters as wf
+        lo = int(self._lo_for(wf.WHEEL_LOOKBACK_DAYS)[p])
+        truncated = self.sessions[0] > wf.window_cutoff(self.sessions[p])
+        c_blk = np.asarray(self.arrays["c"][lo:p])[:, idx]
+        v_blk = np.asarray(self.arrays["v"][lo:p])[:, idx]
+        out = []
+        for j in range(len(idx)):
+            cj, vj = c_blk[:, j], v_blk[:, j]
+            ok = np.isfinite(cj) & np.isfinite(vj)
+            cr = wf.bar_criteria(np.ascontiguousarray(cj[ok], dtype=np.float64),
+                                 np.ascontiguousarray(vj[ok], dtype=np.float64), ws)
+            if truncated and ok.size and ok[0] and wf.insufficient(cr, ws):
+                raise SimulationRefusal(
+                    f"the daily panel starts {self.sessions[0]}, inside the {wf.WHEEL_LOOKBACK_DAYS}-day window of "
+                    f"{self.sessions[p]} ({wf.window_cutoff(self.sessions[p])}..), and {self.symbols[idx[j]]} (trading "
+                    f"since the panel's first session) has only {cr.n_bars} bars: whether live sees enough history for "
+                    f"the trend / average-volume / volatility criteria cannot be decided. Build the panel from an "
+                    f"earlier start or start the run later")
+            out.append(cr)
+        return out
+
     def select(self, day: str, settings: Dict[str, Any], beh: LiveBehaviour, *, now: _NOW,
                vol_today: Optional[Callable[[np.ndarray], np.ndarray]] = None, cut: bool = True,
                valid: Optional[np.ndarray] = None, diag: Optional[Dict[str, int]] = None,
                forming_hi: Optional[Callable[[np.ndarray], np.ndarray]] = None, band_at_now: bool = False,
-               forming_close: Optional[Callable[[np.ndarray], np.ndarray]] = None) -> List[str]:
+               forming_close: Optional[Callable[[np.ndarray], np.ndarray]] = None,
+               quality_window: Optional[Tuple[datetime, datetime]] = None) -> List[str]:
+        """``quality_window`` = ``(t0, t1)``: the decision instant (``t0 == t1``, the gate) or the span of every instant
+        that screens this morning (the superset); only read by the quality filter, which REFUSES without it."""
+        from ba2_providers.screener import wheel_filters as wf
         p = self.pos(day)
         cols = self.columns(p)
+        sm = settings.get("sort_metric") or "market_cap"
         dpct, ddays = _fnum(settings, "price_drop_pct"), int(_fnum(settings, "price_drop_days"))
-        by_drop = (settings.get("sort_metric") or "market_cap") == "price_drop_pct"
+        by_drop = sm == "price_drop_pct"
         peak = self.peak_row(ddays, p) if (dpct > 0 or by_drop) and ddays > 0 else None
         dlo, dhi, _v = self.day_bounds(p)
+        ws = wf.wheel_settings(settings, sort_metric=sm)
+        bars_fn = (lambda idx: self.wheel_bar_criteria(p, idx, ws)) if ws.bar_stage_runs else None
+        q_fn = None
+        if ws.quality and quality_window is not None:
+            t0, t1 = quality_window
+            q_fn = lambda idx: wf.panel_quality_states([str(self.symbols[i]) for i in idx], t0, t1)  # noqa: E731
         idx = select_from_columns(**cols, peak=peak, now=now, day_lo=dlo, day_hi=dhi, vol_today=vol_today, settings=settings, beh=beh,
                                   valid=valid, cut=cut, diag=diag,
                                   forming_hi=forming_hi, band_at_now=band_at_now,
-                                  forming_close=forming_close)
+                                  forming_close=forming_close, wheel_bars=bars_fn, wheel_quality=q_fn)
         return [str(self.symbols[i]) for i in idx]
+
+    def quality_bounds_window(self, day: str) -> Tuple[datetime, datetime]:
+        """Every decision instant that can screen the morning of ``day``: intraday clock = that session; daily clock =
+        the decisions stamped from the previous session up to it.  Widened by a day on each side (a superset only needs
+        to contain the gate; ``wheel_filters.QualityTimeline.state_over`` takes the best verdict inside)."""
+        p = self.pos(day)
+        prev = self.sessions[p - 1] if p > 0 else self.sessions[p]
+        t0 = datetime.fromisoformat(prev) - timedelta(days=1)
+        t1 = datetime.fromisoformat(day) + timedelta(days=2) - timedelta(microseconds=1)
+        return t0, t1
 
     def select_bounds(self, day: str, settings: Dict[str, Any], beh: LiveBehaviour, *, cut: bool = False,
                       valid: Optional[np.ndarray] = None, daily_clock: bool = False) -> List[str]:
@@ -698,7 +827,8 @@ class DailyPanel:
         def _now(idx):
             return lo[idx], hi[idx]
         return self.select(day, settings, beh, now=_now, vol_today=lambda idx: vol[idx], cut=cut, valid=valid,
-                           forming_hi=lambda idx: fh[idx], band_at_now=not daily_clock)
+                           forming_hi=lambda idx: fh[idx], band_at_now=not daily_clock,
+                           quality_window=self.quality_bounds_window(day))
 
 
 # ======================================================================================================

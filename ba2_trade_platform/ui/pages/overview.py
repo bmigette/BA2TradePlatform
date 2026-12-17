@@ -9,7 +9,7 @@ from ...core.db import get_all_instances, get_db, get_instance, update_instance
 from ...core.models import AccountDefinition, MarketAnalysis, ExpertRecommendation, ExpertInstance, AppSetting, TradingOrder, Transaction
 from ...core.types import MarketAnalysisStatus, OrderRecommendation, OrderStatus, OrderOpenType, OrderType
 from ...core.utils import get_expert_instance_from_id, get_market_analysis_id_from_order_id, get_account_instance_from_id, get_expert_options_for_ui, calculate_transaction_pnl
-from ...core.utils import get_labels_by_symbol, add_label_to_instruments, remove_label_from_instruments, get_all_instrument_labels, normalize_symbol
+from ...core.utils import get_labels_by_symbol, normalize_symbol
 from ...core.TransactionHelper import TransactionHelper
 from ...core.ModelBillingUsage import ModelBillingUsage
 from ...modules.accounts import providers
@@ -54,11 +54,14 @@ from ..utils.overview_label_scope import (
 from ..components import ProfitPerExpertChart, InstrumentDistributionChart, BalanceUsagePerExpertChart
 from ..components.FloatingPLPerExpertWidget import FloatingPLPerExpertWidget
 from ..components.FloatingPLPerAccountWidget import FloatingPLPerAccountWidget
+from ..components.PositionHeatmapTab import PositionHeatmapTab
 from ..components.MarketAnalysisDetailDialog import MarketAnalysisDetailDialog
 from ..components.account_scope import scope_transactions_to_account
 from ...services import stats as stats_service
 from ...services import growth as growth_service
 from ...services import price_history
+from ...services import growth_snapshot
+from ...services.load_timing import LoadBreakdown, rows_note, step as timed_step
 from ..account_filter_context import get_selected_account_id, get_expert_ids_for_account
 from .llm_usage import LLMUsagePage
 from ..components.refresh_button import refresh_button
@@ -229,6 +232,7 @@ class OverviewTab:
         """Check for quantity mismatches between broker positions and transactions asynchronously."""
         from ...core.models import Transaction
         from ...core.types import TransactionStatus
+        from ..utils.quantity_mismatch import find_quantity_mismatches
 
         try:
             session = get_db()
@@ -247,15 +251,6 @@ class OverviewTab:
                         # Get positions from broker (run in thread to avoid blocking event loop)
                         positions = await asyncio.to_thread(provider_obj.get_positions)
                         
-                        # Create a map of symbol -> broker quantity
-                        broker_positions = {}
-                        for pos in positions:
-                            pos_dict = pos if isinstance(pos, dict) else dict(pos)
-                            symbol = pos_dict.get('symbol')
-                            qty = pos_dict.get('qty', 0)
-                            if symbol and qty:
-                                broker_positions[symbol] = float(qty)
-                        
                         # Get all open transactions for this account
                         # First, get all trading orders for this account to find their transaction IDs
                         orders_stmt = select(TradingOrder).where(
@@ -263,10 +258,10 @@ class OverviewTab:
                             TradingOrder.transaction_id.isnot(None)
                         )
                         account_orders = session.exec(orders_stmt).all()
-                        
+
                         # Get unique transaction IDs
                         transaction_ids = list(set(o.transaction_id for o in account_orders if o.transaction_id))
-                        
+
                         # Get transactions
                         if transaction_ids:
                             txn_stmt = select(Transaction).where(
@@ -274,34 +269,12 @@ class OverviewTab:
                                 Transaction.status == TransactionStatus.OPENED
                             )
                             transactions = session.exec(txn_stmt).all()
-                            
-                            # Calculate total quantity per symbol from transactions
-                            transaction_quantities = {}
-                            for txn in transactions:
-                                if txn.symbol and txn.quantity:
-                                    if txn.symbol not in transaction_quantities:
-                                        transaction_quantities[txn.symbol] = 0
-                                    transaction_quantities[txn.symbol] += float(txn.quantity)
-                            
-                            # Compare broker positions with transaction quantities
-                            for symbol, broker_qty in broker_positions.items():
-                                txn_qty = transaction_quantities.get(symbol, 0)
-                                
-                                # Check if broker quantity is less than transaction quantity (potential issue)
-                                if abs(broker_qty) < abs(txn_qty) - 0.01:  # 0.01 tolerance for float comparison
-                                    # Get all transactions for this symbol
-                                    symbol_txns = [t for t in transactions if t.symbol == symbol]
-                                    
-                                    mismatches.append({
-                                        'account': acc.name,
-                                        'account_id': acc.id,
-                                        'symbol': symbol,
-                                        'broker_qty': broker_qty,
-                                        'transaction_qty': txn_qty,
-                                        'difference': txn_qty - broker_qty,
-                                        'transactions': symbol_txns
-                                    })
-                    
+
+                            # Shares against shares: an option transaction is filed under its
+                            # underlying's ticker in CONTRACTS and is never added to the share count.
+                            for found in find_quantity_mismatches(positions, transactions):
+                                mismatches.append({'account': acc.name, 'account_id': acc.id, **found})
+
                     except Exception as e:
                         logger.error(f"Error checking quantity mismatch for account {acc.name}: {e}", exc_info=True)
                 
@@ -375,9 +348,9 @@ class OverviewTab:
                 # Summary
                 with ui.card().classes('alert-banner info p-4'):
                     ui.label(f'Account: {account}').classes('text-sm font-bold')
-                    ui.label(f'Broker Position: {broker_qty:+.2f}').classes('text-sm')
-                    ui.label(f'Transaction Total: {txn_qty:+.2f}').classes('text-sm')
-                    ui.label(f'Difference: {txn_qty - broker_qty:+.2f}').classes('text-sm text-[#ff6b6b] font-bold')
+                    ui.label(f'Broker Position: {broker_qty:+.5f}').classes('text-sm')
+                    ui.label(f'Transaction Total: {txn_qty:+.5f}').classes('text-sm')
+                    ui.label(f'Difference: {txn_qty - broker_qty:+.5f}').classes('text-sm text-[#ff6b6b] font-bold')
                 
                 ui.label('Open Transactions:').classes('text-subtitle2 mt-4')
                 
@@ -391,15 +364,16 @@ class OverviewTab:
                             ui.label(f'{txn.symbol}').classes('w-24')
                             ui.label(f'Opened: {txn.open_date.strftime("%Y-%m-%d") if txn.open_date else "N/A"}').classes('w-32')
                             
-                            # Editable quantity
+                            # Editable quantity. Five decimals: brokers trade fractional shares, and
+                            # two rounded a broker's 1.70106 to 1.70 when the field lost focus.
                             qty_input = ui.number(
                                 label='Quantity',
                                 value=txn.quantity,
-                                format='%.2f'
+                                format='%.5f'
                             ).classes('w-32')
                             transaction_inputs[txn.id] = qty_input
-                            
-                            ui.label(f'Original: {txn.quantity:+.2f}').classes('text-xs text-gray-500')
+
+                            ui.label(f'Original: {txn.quantity:+.5f}').classes('text-xs text-gray-500')
                 
                 # Action buttons
                 with ui.row().classes('w-full justify-between mt-4'):
@@ -443,28 +417,43 @@ class OverviewTab:
         ui.notify('Quantities distributed proportionally', type='info')
     
     def _apply_quantity_changes(self, transactions, transaction_inputs, dialog):
-        """Apply quantity changes to transactions."""
-        from ...core.db import update_instance
-        
+        """Apply the dialog's quantities so that they STAY applied.
+
+        Writing ``Transaction.quantity`` alone (what this did) is undone by the next account refresh,
+        which re-derives the quantity from the filled orders: the banner came straight back. The
+        service records the difference as an order row instead; see
+        ``services.trades.reconcile_transaction_quantity``. A refused quantity is reported and the
+        dialog stays open; the other transactions are still applied. A field the user did not edit
+        is left alone: it holds the quantity read when the dialog opened, and reconciling that
+        against the orders would book a row nobody asked for.
+        """
+        from ...services import trades as trades_service
+        from ...services.errors import ServiceError
+
         try:
             updated_count = 0
+            refused = False
             for txn in transactions:
                 if txn.id in transaction_inputs:
                     new_qty = transaction_inputs[txn.id].value
-                    if new_qty != txn.quantity:
-                        # Add abs() safety for manual edits
-                        if new_qty < 0:
-                            logger.error(
-                                f"NEGATIVE QUANTITY DETECTED in manual edit for transaction {txn.id}: {new_qty}",
-                                
-                            )
-                        txn.quantity = abs(float(new_qty))
-                        update_instance(txn)
+                    if new_qty == txn.quantity:
+                        continue
+                    try:
+                        result = trades_service.reconcile_transaction_quantity(txn.id, new_qty)
+                    except ServiceError as e:
+                        refused = True
+                        ui.notify(f'{txn.symbol} (transaction {txn.id}): {e.message}', type='negative')
+                        continue
+                    if result.changed:
                         updated_count += 1
-            
+
+            if refused and not updated_count:
+                return
             ui.notify(f'Updated {updated_count} transaction(s)', type='positive')
+            if refused:
+                return
             dialog.close()
-            
+
             # Refresh the page to show updated data
             async def reload_page():
                 await ui.navigate.reload()
@@ -1349,228 +1338,13 @@ class AccountOverviewTab:
         self.container.clear()
         
         with self.container:
-            # Add refresh button at the top
-            with ui.row().classes('w-full justify-end mb-2'):
+            # The open positions moved to Live Trades -> Live View (the BROKER's positions, refreshed live); this
+            # tab no longer reads the brokers' positions. "Compare with Broker" (platform vs broker quantities)
+            # stays here, beside the refresh.
+            with ui.row().classes('w-full justify-end items-center gap-2 mb-2'):
+                ui.button('🔍 Compare with Broker', on_click=self._show_broker_comparison_dialog).props('outline color=primary')
                 refresh_button(lambda: self.render())
-            
-            # Get selected account filter
-            selected_account_id = get_selected_account_id()
-            
-            # Get accounts to display (filtered if account selected)
-            all_accounts = get_all_instances(AccountDefinition)
-            if selected_account_id is not None:
-                accounts = [acc for acc in all_accounts if acc.id == selected_account_id]
-            else:
-                accounts = all_accounts
-                
-            all_positions = []
-            # Keep unformatted positions for chart calculations
-            all_positions_raw = []
-            position_counter = 0  # Counter for unique row keys
-            
-            for acc in accounts:
-                try:
-                    provider_obj = get_account_instance_from_id(acc.id)
-                    if provider_obj:
-                        positions = provider_obj.get_positions()
-                        # get_positions() returns None (not []) on a fetch failure — a real
-                        # empty portfolio is [] and iterates fine; guard the failure case.
-                        for pos in (positions or []):
-                            pos_dict = pos if isinstance(pos, dict) else dict(pos)
-                            pos_dict['account'] = acc.name
-                            # Add unique row key combining account and symbol
-                            pos_dict['_row_key'] = f"{acc.name}_{pos_dict.get('symbol', '')}_{position_counter}"
-                            position_counter += 1
-                            
-                            # Keep raw copy for chart
-                            all_positions_raw.append(pos_dict.copy())
-                            
-                            # Store raw numeric values for sorting, add formatted versions for display
-                            for k, v in list(pos_dict.items()):
-                                if isinstance(v, float):
-                                    if k in ['unrealized_plpc', 'change_today', 'unrealized_intraday_plpc']:
-                                        # Keep raw value for sorting, add display version
-                                        pos_dict[f'{k}_display'] = f"{v * 100:.2f}%"
-                                        pos_dict[k] = v * 100  # Store as percentage number for sorting
-                                    else:
-                                        # Keep raw value for sorting, add display version
-                                        pos_dict[f'{k}_display'] = f"{v:.2f}"
-                            all_positions.append(pos_dict)
-                except Exception as e:
-                    logger.warning(f"Failed to load account {acc.name} (ID: {acc.id}): {e}")
-                    # Continue processing other accounts
 
-            # Attach instrument labels (by symbol) for the Labels column.
-            try:
-                labels_by_symbol = get_labels_by_symbol([p.get('symbol') for p in all_positions])
-            except Exception as e:
-                logger.warning(f"Failed to load instrument labels: {e}")
-                labels_by_symbol = {}
-            for p in all_positions:
-                lbls = labels_by_symbol.get(normalize_symbol(p.get('symbol')), [])
-                p['labels_list'] = lbls               # for chip rendering
-                p['labels'] = ', '.join(lbls)         # for filtering / fallback display
-
-            columns = [
-                {'name': 'account', 'label': 'Account', 'field': 'account', 'sortable': True, 'align': 'left', 'classes': 'mobile-hide', 'headerClasses': 'mobile-hide'},
-                {'name': 'symbol', 'label': 'Symbol', 'field': 'symbol', 'sortable': True, 'align': 'left'},
-                {'name': 'labels', 'label': 'Labels', 'field': 'labels', 'sortable': True, 'align': 'left', 'classes': 'mobile-hide', 'headerClasses': 'mobile-hide'},
-                {'name': 'exchange', 'label': 'Exchange', 'field': 'exchange', 'sortable': True, 'align': 'left', 'classes': 'mobile-hide', 'headerClasses': 'mobile-hide'},
-                {'name': 'asset_class', 'label': 'Asset Class', 'field': 'asset_class', 'sortable': True, 'align': 'left', 'classes': 'mobile-hide', 'headerClasses': 'mobile-hide'},
-                {'name': 'side', 'label': 'Side', 'field': 'side', 'sortable': True, 'align': 'center'},
-                {'name': 'qty', 'label': 'Quantity', 'field': 'qty', 'sortable': True, 'align': 'right'},
-                {'name': 'current_price', 'label': 'Current Price', 'field': 'current_price', 'sortable': True, 'align': 'right'},
-                {'name': 'avg_entry_price', 'label': 'Entry Price', 'field': 'avg_entry_price', 'sortable': True, 'align': 'right', 'classes': 'mobile-hide', 'headerClasses': 'mobile-hide'},
-                {'name': 'market_value', 'label': 'Market Value', 'field': 'market_value', 'sortable': True, 'align': 'right'},
-                {'name': 'unrealized_pl', 'label': 'Unrealized P/L', 'field': 'unrealized_pl', 'sortable': True, 'align': 'right'},
-                {'name': 'unrealized_plpc', 'label': 'P/L %', 'field': 'unrealized_plpc', 'sortable': True, 'align': 'right'},
-                {'name': 'change_today', 'label': 'Today Change %', 'field': 'change_today', 'sortable': True, 'align': 'right', 'classes': 'mobile-hide', 'headerClasses': 'mobile-hide'}
-            ]
-            # Open Positions Table
-            with ui.card():
-                ui.label('Open Positions Across All Accounts').classes('text-h6 mb-4')
-                
-                # Add built-in filter before the table
-                with ui.row().classes('w-full gap-2 mb-4 items-center'):
-                    filter_input = ui.input(label='Filter table', placeholder='Type to filter across all columns...').props('stack-label').classes('flex-grow')
-                    ui.button('Clear', on_click=lambda: filter_input.set_value('')).props('flat')
-
-                # Label management toolbar (operates on the selected rows' instruments)
-                with ui.row().classes('w-full gap-2 mb-2 items-center'):
-                    ui.button('🏷️ Manage Labels',
-                              on_click=lambda: self._show_manage_labels_dialog(positions_table)
-                              ).props('outline color=primary')
-                    ui.label('Tick rows, then add/remove a label for those instruments.').classes('text-xs text-secondary-custom')
-
-                # Create the table with sortable columns (multi-select enabled)
-                positions_table = ui.table(
-                    columns=columns,
-                    rows=all_positions,
-                    row_key='_row_key',  # Unique key for each position
-                    selection='multiple',
-                    pagination={'rowsPerPage': 20, 'sortBy': 'account', 'descending': False}
-                ).classes('w-full dark-pagination')
-
-                # Bind filter to table after table is created
-                filter_input.bind_value(positions_table, 'filter')
-
-                # Labels column: render each label as a chip
-                # WRAPS, and is bounded. A Quasar table cell is `white-space: nowrap`, so a
-                # symbol carrying eight expert labels rendered them on one endless line: the
-                # cell grew to fit, and every column after it (Exchange, the prices) was
-                # pushed off the right edge. The flex row wraps them onto as many lines as
-                # they need and the max-width stops one busy row from setting the width of
-                # the whole column.
-                #
-                # Inline styles rather than utility classes on purpose: this build ships a
-                # subset of them (see test_ui_colour_classes_paint), and a class that paints
-                # nothing here would fail silently and look like the same bug again.
-                positions_table.add_slot('body-cell-labels', r'''
-                    <q-td :props="props" style="white-space: normal; max-width: 20rem;">
-                        <div style="display: flex; flex-wrap: wrap; gap: 3px;">
-                            <q-chip v-for="l in props.row.labels_list" :key="l" dense size="sm"
-                                    color="indigo-5" text-color="white" class="q-ma-none">{{ l }}</q-chip>
-                        </div>
-                        <span v-if="!props.row.labels_list || props.row.labels_list.length === 0"
-                              class="text-grey-6">—</span>
-                    </q-td>
-                ''')
-                
-                # Add custom cell rendering for numeric columns with proper formatting
-                # Quantity, prices - format to 2 decimals
-                positions_table.add_slot('body-cell-qty', r'''
-                    <q-td :props="props">
-                        {{ props.row.qty_display || props.value.toFixed(2) }}
-                    </q-td>
-                ''')
-                
-                positions_table.add_slot('body-cell-current_price', r'''
-                    <q-td :props="props">
-                        {{ props.row.current_price_display || props.value.toFixed(2) }}
-                    </q-td>
-                ''')
-                
-                positions_table.add_slot('body-cell-avg_entry_price', r'''
-                    <q-td :props="props">
-                        {{ props.row.avg_entry_price_display || props.value.toFixed(2) }}
-                    </q-td>
-                ''')
-                
-                positions_table.add_slot('body-cell-market_value', r'''
-                    <q-td :props="props">
-                        {{ props.row.market_value_display || props.value.toFixed(2) }}
-                    </q-td>
-                ''')
-                
-                # Add custom cell rendering for P/L columns with color coding
-                positions_table.add_slot('body-cell-unrealized_pl', r'''
-                    <q-td :props="props">
-                        <span :style="props.value >= 0 ? 'color: #4ade80; font-weight: 500;' : 'color: #f87171; font-weight: 500;'">
-                            {{ props.row.unrealized_pl_display || '$' + props.value.toFixed(2) }}
-                        </span>
-                    </q-td>
-                ''')
-                
-                positions_table.add_slot('body-cell-unrealized_plpc', r'''
-                    <q-td :props="props">
-                        <span :style="props.value >= 0 ? 'color: #4ade80; font-weight: 500;' : 'color: #f87171; font-weight: 500;'">
-                            {{ props.row.unrealized_plpc_display || props.value.toFixed(2) + '%' }}
-                        </span>
-                    </q-td>
-                ''')
-                
-                positions_table.add_slot('body-cell-change_today', r'''
-                    <q-td :props="props">
-                        <span :style="props.value >= 0 ? 'color: #4ade80; font-weight: 500;' : 'color: #f87171; font-weight: 500;'">
-                            {{ props.row.change_today_display || props.value.toFixed(2) + '%' }}
-                        </span>
-                    </q-td>
-                ''')
-                
-                # Add totals row below table
-                ui.separator().classes('my-2')
-                
-                # Calculate totals from all positions
-                def calculate_totals():
-                    """Cost basis, unrealised P/L and market value across every position.
-
-                    COST, not quantity: summing share counts across different instruments adds
-                    apples to oranges -- 1 share at $410 and 44 at $3 total "45" of nothing. Cost
-                    basis is the money actually committed, so it pairs with market value to show
-                    the whole picture (committed -> worth now -> the difference).
-                    """
-                    def _num(v):
-                        return float(v) if isinstance(v, (int, float)) else 0.0
-
-                    total_cost = 0.0
-                    for pos in all_positions:
-                        cb = pos.get('cost_basis')
-                        if isinstance(cb, (int, float)):
-                            total_cost += float(cb)
-                        else:
-                            # Providers that do not report cost_basis (see TastyTradeAccount,
-                            # which derives it) -- reconstruct it rather than silently
-                            # under-reporting the total.
-                            total_cost += abs(_num(pos.get('qty'))) * _num(pos.get('avg_entry_price'))
-                    total_pl = sum(_num(pos.get('unrealized_pl')) for pos in all_positions)
-                    total_mv = sum(_num(pos.get('market_value')) for pos in all_positions)
-                    return total_cost, total_pl, total_mv
-
-                total_cost, total_pl, total_mv = calculate_totals()
-
-                with ui.row().classes('w-full justify-end items-center gap-6 px-4 py-3 bg-white/5 border-t border-white/10'):
-                    ui.label('TOTAL:').classes('text-sm font-bold text-secondary-custom')
-                    ui.label(f'Cost: ${total_cost:,.2f}').classes('text-sm font-semibold')
-                    pl_color = 'number-positive' if total_pl >= 0 else 'number-negative'
-                    ui.label(f'Unrealized P/L: ${total_pl:,.2f}').classes(f'text-sm font-bold {pl_color}')
-                    ui.label(f'Market Value: ${total_mv:,.2f}').classes('text-sm font-semibold')
-                    
-                ui.label('Note: Total reflects all positions. Use filter to view subsets.').classes('text-xs text-secondary-custom italic px-4 pb-2')
-                
-                # Compare with Broker button
-                with ui.row().classes('w-full justify-end px-4 pb-3'):
-                    ui.button('🔍 Compare with Broker', on_click=self._show_broker_comparison_dialog).props('outline color=primary')
-            
             # All Orders Table
             with ui.card().classes('mt-4'):
                 ui.label('Recent Orders from All Accounts (Past 15 Days)').classes('text-h6 mb-4')
@@ -1582,72 +1356,6 @@ class AccountOverviewTab:
                     ui.label('Pending Orders (PENDING, WAITING_TRIGGER, or ERROR)').classes('text-h6 mb-4')
                     ui.button('Clean Pending Orders', icon='delete_sweep', on_click=self._clean_pending_orders_dialog).props('outline color=warning')
                 self._render_pending_orders_table()
-
-    def _show_manage_labels_dialog(self, positions_table):
-        """Add or remove an instrument label across the currently-selected positions.
-
-        Labels live on the Instrument (by symbol), so the action applies to the
-        distinct symbols of the selected rows. Updates the table rows in place
-        afterwards (no full reload).
-        """
-        selected = list(getattr(positions_table, 'selected', None) or [])
-        symbols = sorted({r.get('symbol') for r in selected if r.get('symbol')})
-        if not symbols:
-            ui.notify('Select one or more positions first (tick the checkboxes)', type='warning')
-            return
-
-        existing_labels = get_all_instrument_labels()
-
-        with ui.dialog() as dialog, ui.card().classes('min-w-[420px]'):
-            ui.label('Manage Labels').classes('text-h6')
-            ui.label(f"{len(symbols)} instrument(s): {', '.join(symbols)}").classes(
-                'text-sm text-secondary-custom mb-2')
-            label_input = ui.input(
-                label='Label', placeholder='Type a new label, or click an existing one below'
-            ).classes('w-full')
-            if existing_labels:
-                ui.label('Existing labels (click to use):').classes('text-xs text-secondary-custom mt-2')
-                with ui.row().classes('gap-1 flex-wrap'):
-                    for _lbl in existing_labels:
-                        ui.chip(_lbl, on_click=lambda l=_lbl: label_input.set_value(l)).props(
-                            'clickable dense color=indigo-5 text-color=white')
-
-            def _apply(add: bool):
-                label = (label_input.value or '').strip()
-                if not label:
-                    ui.notify('Enter or pick a label', type='warning')
-                    return
-                try:
-                    if add:
-                        n = add_label_to_instruments(symbols, label)
-                        ui.notify(f"Added '{label}' to {n} instrument(s)", type='positive')
-                    else:
-                        n = remove_label_from_instruments(symbols, label)
-                        ui.notify(f"Removed '{label}' from {n} instrument(s)", type='positive')
-                except Exception as e:
-                    logger.error(f"Label update failed: {e}", exc_info=True)
-                    ui.notify(f'Error: {e}', type='negative')
-                    return
-                # Refresh labels on the affected rows in place.
-                try:
-                    refreshed = get_labels_by_symbol(symbols)
-                    for row in positions_table.rows:
-                        if row.get('symbol') in symbols:
-                            lbls = refreshed.get(normalize_symbol(row.get('symbol')), [])
-                            row['labels_list'] = lbls
-                            row['labels'] = ', '.join(lbls)
-                    positions_table.selected = []
-                    positions_table.update()
-                except Exception as e:
-                    logger.warning(f"Could not refresh label cells in place: {e}")
-                dialog.close()
-
-            with ui.row().classes('w-full justify-end gap-2 mt-4'):
-                ui.button('Cancel', on_click=dialog.close).props('flat')
-                ui.button('Remove', on_click=lambda: _apply(False)).props('outline color=negative')
-                ui.button('Add', on_click=lambda: _apply(True)).props('color=primary')
-
-        dialog.open()
 
     def _render_live_orders_table(self):
         """Render table with recent orders from database (past 15 days) with expert information."""
@@ -5096,6 +4804,51 @@ def merge_refresh(prev, new, failed, accept_empty=frozenset()):
 #: balance_floor before anything has been requested (None means the default window).
 _UNFETCHED = object()
 
+#: The four datasets of an account's stored "growth" snapshot (services.growth_snapshot).
+GROWTH_DATASETS = ('dividends', 'trades', 'positions', 'balance')
+
+
+def balance_fingerprint(balance) -> str:
+    '''One digest over the SORTED full balance rows (every key). Not part of ``rows_fingerprint`` (the chip is for
+    changed rows); used by the first refresh after a snapshot paint, which redraws when the balance moved too.'''
+    import hashlib
+
+    def f(v):
+        return '' if v is None else str(v)
+    rows = sorted(repr(sorted((str(k), f(v)) for k, v in r.items())) for r in balance)
+    return hashlib.md5(repr(rows).encode('utf-8')).hexdigest()
+
+
+def _load_growth_snapshots(account_ids):
+    '''``{account_id: GrowthSnapshot}`` for the accounts in order, stopping at the first one that has none (the
+    page then fetches from the broker anyway). Blocking DB reads: called off the event loop.'''
+    out = {}
+    for aid in account_ids:
+        snap = growth_snapshot.load_growth_snapshot(aid)
+        if snap is None:
+            break
+        out[aid] = snap
+    return out
+
+
+def _save_growth_snapshots(rows_by_account, balance_floor, fetched_at, confirmed_empty_by_account) -> list:
+    '''Store each account's "growth" snapshot; returns the ids stored. ``confirmed_empty_by_account``: ``{account_id:
+    {dataset}}`` the refresh ACCEPTED as truly empty (the manual refresh's "empty twice in a row"); without it the
+    store refuses an empty list over stored rows. A failure (a refusal included) is a WARNING and never fails the
+    load (the next cold page load simply waits for the broker again). Blocking: called off the event loop.'''
+    saved = []
+    for aid, data in rows_by_account.items():
+        try:
+            growth_snapshot.save_growth_snapshot(
+                aid, dividends=data['dividends'], trades=data['trades'], positions=data['positions'],
+                balance=data['balance'], balance_floor=balance_floor, fetched_at=fetched_at,
+                confirmed_empty=confirmed_empty_by_account.get(aid, ()))
+            saved.append(aid)
+        except Exception as e:  # noqa: BLE001 -- a stored copy must never cost the page
+            logger.warning(f"Could not store the growth snapshot of account {aid} ({type(e).__name__}: {e}); "
+                           f"the next cold page load will wait for the broker")
+    return saved
+
 
 _GROWTH_CSS_ONCE = CssOnce()
 
@@ -5189,6 +4942,13 @@ class AccountGrowthTab:
             self._broker_cache = {}
         self._refresh_warned = False
         self._bg_running = False
+        # Set by a load that painted from the stored snapshot: once the load lock is released, a background full
+        # refresh starts (see _start_refresh_after_snapshot).
+        self._refresh_after_snapshot = False
+        # The load being timed (services.load_timing), None between loads; and how the last price read was
+        # served ('cached' | 'downloaded' | 'download failed').
+        self._load_timing = None
+        self._price_read = None
         self._earliest = None            # first balance / trade / dividend date
         self._raw_range_start = None
         self._balance_first = None
@@ -5289,6 +5049,12 @@ class AccountGrowthTab:
                       ).props('outline dense no-caps').classes('ba2-ctl ba2-ctl-btn').tooltip('Select none')
         return select
 
+    @staticmethod
+    def _forecast_today():
+        """The day the dividend forecast counts from. Its own method so a test can pin it: the forecast tests
+        carry dated histories, and read against the real date they stop forecasting the months they assert."""
+        return date.today()
+
     def _compute_dividend_forecast(self, all_dividends, all_filled_trades, qty_by_account_symbol):
         """``{month: {'total': x, 'labels': {label: x}, 'sources': {source: x}}}`` for the next 2
         months; the per-symbol detail lands in ``self._forecast_detail``.
@@ -5317,7 +5083,7 @@ class AccountGrowthTab:
         def _ds(v):
             return v.strftime('%Y-%m-%d') if hasattr(v, 'strftime') else str(v)[:10]
 
-        today = date.today()
+        today = self._forecast_today()
         divs_by = defaultdict(list)
         for d in all_dividends or []:
             if d.get('symbol') and d.get('date'):
@@ -5466,19 +5232,48 @@ class AccountGrowthTab:
 
     def _provider_dividend_histories(self, symbols):
         """``{symbol: (history, date_kind)}`` from the FMP provider, for symbols that have one.
-        Per-symbol session cache (a failure is retried after ``PRICE_TTL_SECONDS``); the provider
-        has its own 24 h cache + global rate-limit gate; uncached symbols are fetched in a small
-        thread pool. No FMP key / any failure -> the symbol is simply absent (one warning)."""
+        Per-symbol session cache (a failure is retried after ``PRICE_TTL_SECONDS``). Behind it, the RAW
+        payloads are STORED (``services.growth_snapshot``, table ``symbol_dividend_history``) so a restart
+        does not refetch every held symbol: a stored payload is used whatever its age, only symbols with no
+        stored row are fetched now (small thread pool; the provider has its own 24 h memory cache + global
+        rate-limit gate) and stored -- an empty payload too, so a non-payer is not asked on every cold load.
+        Stored rows older than 24 h are refreshed AFTER this returns, in one background thread per process
+        (``growth_snapshot.start_dividend_history_refresh``). No FMP key / any failure -> the symbol is simply
+        absent (one warning) and the forecast falls back to the account's own history."""
         cache = self.__dict__.setdefault('_provider_div_cache', {})
         now = _clock()
         todo = [s for s in symbols if s not in cache or (cache[s][0] is None
                                                          and now - cache[s][1] > PRICE_TTL_SECONDS)]
+        stale = []
         if todo:
+            stored = growth_snapshot.load_dividend_histories(todo)
+            wall = datetime.now(timezone.utc)
+            fetch_now = []
+            for s in todo:
+                hit = stored.get(s.upper())
+                if hit is None:
+                    fetch_now.append(s)
+                    continue
+                payload, fetched_at = hit
+                try:
+                    hist, kind = parse_provider_history(payload)
+                except Exception as e:  # noqa: BLE001 -- an unreadable stored copy is refetched, not trusted
+                    logger.warning(f"Dividend forecast: stored history of {s} could not be parsed ({e}); "
+                                   f"asking FMP again")
+                    fetch_now.append(s)
+                    continue
+                cache[s] = (((hist, kind) if hist else None), now)
+                if (wall - fetched_at).total_seconds() > growth_snapshot.DIVIDEND_HISTORY_MAX_AGE_SECONDS:
+                    stale.append(s)
+            todo = fetch_now
+        api_key = None
+        if todo or stale:
             try:
                 from ...config import get_app_setting
                 api_key = get_app_setting('FMP_API_KEY')
             except Exception:
                 api_key = None
+        if todo:
             if not api_key:
                 for s in todo:
                     cache[s] = (None, now)
@@ -5486,19 +5281,35 @@ class AccountGrowthTab:
                 def one(sym):
                     try:
                         from ba2_providers.symbol_info import fetch_dividends
-                        hist, kind = parse_provider_history(fetch_dividends(api_key, sym))
-                        return sym, ((hist, kind) if hist else ()), None
+                        payload = fetch_dividends(api_key, sym)
+                        hist, kind = parse_provider_history(payload)
+                        return sym, ((hist, kind) if hist else ()), payload, None
                     except Exception as e:  # noqa: BLE001 -- a data source must not break the page
-                        return sym, None, e
+                        return sym, None, None, e
                 from concurrent.futures import ThreadPoolExecutor
                 warned = False
+                fetched = []
                 with ThreadPoolExecutor(max_workers=6) as pool:
-                    for sym, res, err in pool.map(one, todo):
+                    for sym, res, payload, err in pool.map(one, todo):
                         if err is not None and not warned:
                             warned = True
                             logger.warning(f"Dividend forecast: provider history unavailable ({err}); "
                                            f"falling back to the account's own history")
                         cache[sym] = ((res if res else None), now)
+                        if err is None:
+                            fetched.append((sym, payload))
+                stamp = datetime.now(timezone.utc)
+                for sym, payload in fetched:
+                    try:
+                        growth_snapshot.save_dividend_history(sym, payload, stamp)
+                    except Exception as e:  # noqa: BLE001 -- the forecast already has it; only the next cold load pays
+                        logger.warning(f"Dividend forecast: could not store the history of {sym} "
+                                       f"({type(e).__name__}: {e}); it will be fetched again after a restart")
+        if stale and api_key:
+            def refetch(sym, key=api_key):
+                from ba2_providers.symbol_info import fetch_dividends
+                return fetch_dividends(key, sym)
+            growth_snapshot.start_dividend_history_refresh(stale, refetch)
         return {s: cache[s][0] for s in symbols if s in cache and cache[s][0]}
 
     def _dividend_metadata(self, account_ids, held):
@@ -5750,12 +5561,17 @@ class AccountGrowthTab:
                 new_data_btn.set_visibility(False)
                 reload_page('Updating...')     # the cache already holds the new rows: no fetch
 
-            async def background_refresh():
+            async def background_refresh(after_snapshot=False):
                 # Under the load lock, so it never overlaps a load. Refetches IN FULL and
                 # stores the result; never redraws on its own (that would jump the scroll
                 # position and reset session-only selections) -- when ROWS changed it shows
                 # the "New data - tap to refresh" chip instead.
+                # EXCEPT the refresh that follows a paint from the STORED snapshot
+                # (``after_snapshot``): the user has only just opened the page, so when it
+                # succeeds and its rows OR balance differ from what is drawn, it redraws
+                # once, from the cache. Identical data: nothing visible but the stamp.
                 changed = False
+                redraw = False
                 try:
                     async with self._load_lock:
                         target, problem = self._resolve_target_accounts(selected_account_id)
@@ -5763,7 +5579,21 @@ class AccountGrowthTab:
                             return
                         if not self._cache_expired():
                             return                 # another load refreshed it meanwhile
-                        changed = await self._refresh_cache(target)
+                        self._load_timing = LoadBreakdown(
+                            'AccountGrowthBackground', f'accounts={[a.id for a, _ in target]}')
+                        try:
+                            changed = await self._refresh_cache(target)
+                        finally:
+                            self._load_timing.log()
+                            self._load_timing = None
+                        if after_snapshot and not self._broker_cache.get('failed'):
+                            redraw = changed or (balance_fingerprint(self._broker_cache['balance'])
+                                                 != getattr(self, '_drawn_balance_fp', None))
+                            if not redraw:
+                                # what is drawn IS what the broker has now: the stamp says so
+                                # (a snapshot from yesterday must not keep reading as yesterday)
+                                self._drawn_wall = self._broker_cache.get('updated_wall')
+                                self._update_age_label()
                 except RuntimeError:
                     return
                 except Exception as e:
@@ -5771,6 +5601,9 @@ class AccountGrowthTab:
                     return
                 finally:
                     self._bg_running = False
+                if redraw:
+                    on_new_data()                              # draws from the cache: no fetch
+                    return
                 new_data_btn.set_visibility(bool(changed))     # also hides it when the cache
                 #                                               is back to exactly what is drawn
 
@@ -5837,8 +5670,27 @@ class AccountGrowthTab:
                 return      # overtaken while waiting for the lock; the newer click owns the page
             await self._load_growth_data_locked(loading_label, charts_container,
                                                 selected_account_id, gen)
+        # AFTER the lock is released: the background refresh takes the lock itself.
+        self._start_refresh_after_snapshot()
+
+    def _start_refresh_after_snapshot(self):
+        '''A load that painted from the stored snapshot (``_hydrate_from_snapshot``) did not wait for the broker:
+        start the background FULL refresh now, flagged so that it redraws once by itself when the broker's data
+        differs from what is drawn. A tab built without ``render()`` (tests) has no background refresh: nothing
+        starts, and the next load's normal TTL logic applies.'''
+        if not getattr(self, '_refresh_after_snapshot', False):
+            return
+        self._refresh_after_snapshot = False
+        bg = getattr(self, '_background_refresh', None)
+        if bg is None or self._bg_running or not self._cache_expired():
+            return
+        self._bg_running = True
+        asyncio.create_task(bg(after_snapshot=True))
 
     async def _load_growth_data_locked(self, loading_label, charts_container, selected_account_id, gen):
+        # ONE "[PERF:page:load] AccountGrowth(...)" log line per load says where its time went: each broker
+        # dataset, the prices, the maths, each chart (services.load_timing). Server time only.
+        timing = self._load_timing = LoadBreakdown('AccountGrowth', f'range={self._range}')
         try:
             target_accounts, problem = self._resolve_target_accounts(selected_account_id)
             if problem:
@@ -5847,6 +5699,7 @@ class AccountGrowthTab:
                 return
 
             self._account_ids = [a.id for a, _ in target_accounts]
+            timing.detail = f'accounts={self._account_ids}, range={self._range}'
             self._single_account = selected_account_id if selected_account_id is not None else None
 
             # BROKER DATA IS FETCHED ONCE PER PAGE (per account selection). None of it depends
@@ -5858,9 +5711,17 @@ class AccountGrowthTab:
             if cache.get('key') != key:
                 cache.clear()
                 cache['key'] = key
+            # A page with no data yet paints from the STORED snapshot when every account has one
+            # (stale-while-revalidate): no broker wait before the first draw, and the full refresh
+            # runs in the background once this load has drawn (_start_refresh_after_snapshot).
+            hydrated = False
+            if 'dividends' not in cache:
+                hydrated = await self._hydrate_from_snapshot(target_accounts)
+                if hydrated:
+                    self._refresh_after_snapshot = True
             # TTL: past it everything is fetched again IN FULL (BROKER_DATA_TTL_SECONDS); within
             # it nothing is asked of the broker. A failed refresh keeps the old rows.
-            if 'dividends' not in cache or self._cache_expired():
+            if 'dividends' not in cache or (self._cache_expired() and not hydrated):
                 await self._refresh_cache(target_accounts)
             if gen != self._gen:
                 return      # stale: the raw data is cached above, nothing range-dependent is touched
@@ -5907,35 +5768,42 @@ class AccountGrowthTab:
             # Historical prices: re-download only when a LONGER period than already held is
             # needed (or new symbols appeared); a shorter range is just filtered.
             position_symbols = sorted(set(pos.symbol for pos in all_positions))
-            historical_prices = await self._ensure_prices(position_symbols)
+            with timed_step(timing, 'prices') as price_step:
+                historical_prices = await self._ensure_prices(position_symbols)
+                price_step.note = f'{len(historical_prices)} symbols, {self._price_read}'
             if gen != self._gen:
                 return
 
+            # The maths, one timed step each (a cold dividend forecast waits on FMP; the others are CPU).
             # Monthly realized income (closed-trade P&L + cash dividends), incl. per-label
             try:
-                months, monthly_income, monthly_by_label, income_labels = await asyncio.to_thread(
-                    self._compute_monthly_realized, all_filled_trades, all_dividends
-                )
-                monthly_global, monthly_label = await asyncio.to_thread(
-                    self._compute_value_denominators, all_balance_history, all_positions,
-                    historical_prices, all_filled_trades, all_dividends, months
-                )
+                with timed_step(timing, 'monthly realized'):
+                    months, monthly_income, monthly_by_label, income_labels = await asyncio.to_thread(
+                        self._compute_monthly_realized, all_filled_trades, all_dividends
+                    )
+                with timed_step(timing, 'value denominators'):
+                    monthly_global, monthly_label = await asyncio.to_thread(
+                        self._compute_value_denominators, all_balance_history, all_positions,
+                        historical_prices, all_filled_trades, all_dividends, months
+                    )
             except Exception as e:
                 logger.warning(f"Could not compute monthly realized income: {e}")
                 months, monthly_income, monthly_by_label, income_labels = [], {}, {}, []
                 monthly_global, monthly_label = {}, {}
 
             try:
-                scope_state = await asyncio.to_thread(
-                    self._compute_scope_inputs, target_accounts, all_filled_trades,
-                    all_dividends, positions_by_account)
+                with timed_step(timing, 'scope inputs'):
+                    scope_state = await asyncio.to_thread(
+                        self._compute_scope_inputs, target_accounts, all_filled_trades,
+                        all_dividends, positions_by_account)
             except Exception as e:
                 logger.warning(f"Could not compute the label scope inputs: {e}")
                 scope_state = {}
             try:
-                forecast = await asyncio.to_thread(
-                    self._compute_dividend_forecast, all_dividends, all_filled_trades,
-                    qty_by_account_symbol)
+                with timed_step(timing, 'dividend forecast'):
+                    forecast = await asyncio.to_thread(
+                        self._compute_dividend_forecast, all_dividends, all_filled_trades,
+                        qty_by_account_symbol)
             except Exception as e:
                 logger.warning(f"Could not compute the dividend forecast: {e}")
                 forecast = {}
@@ -5951,7 +5819,10 @@ class AccountGrowthTab:
                     scope_holder = ui.column().classes('w-full')
                     chart_holder = ui.column().classes('w-full')
 
+                first_draw = [timing]       # the load's own draw is timed; a later scope redraw is not
+
                 def draw_charts():
+                    drawing = first_draw[0]
                     chart_holder.clear()
                     # The ONE place the range reaches the monthly bars: months before the
                     # range start drop out (the FIFO/dividend compute above stays on the
@@ -5961,13 +5832,20 @@ class AccountGrowthTab:
                                               self._range_start, date.today())
                     with chart_holder:
                         # New monthly histograms at the top
-                        self._render_monthly_realized_income_chart(shown_months, monthly_income, monthly_global)
-                        self._render_monthly_profit_by_label_chart(shown_months, monthly_by_label, income_labels, monthly_label)
-                        self._render_total_growth_chart(all_balance_history, all_dividends, all_filled_trades)
-                        self._render_growth_by_label_charts(all_positions, historical_prices, all_dividends, all_filled_trades)
-                        self._render_growth_by_position_in_label_charts(all_positions, historical_prices, all_dividends, all_filled_trades)
-                        self._render_per_position_section(all_positions, account_map, all_filled_trades, all_dividends)
-                        self._render_dividend_history_table(all_dividends)
+                        with timed_step(drawing, 'draw monthly income'):
+                            self._render_monthly_realized_income_chart(shown_months, monthly_income, monthly_global)
+                        with timed_step(drawing, 'draw monthly by label'):
+                            self._render_monthly_profit_by_label_chart(shown_months, monthly_by_label, income_labels, monthly_label)
+                        with timed_step(drawing, 'draw total growth'):
+                            self._render_total_growth_chart(all_balance_history, all_dividends, all_filled_trades)
+                        with timed_step(drawing, 'draw growth by label'):
+                            self._render_growth_by_label_charts(all_positions, historical_prices, all_dividends, all_filled_trades)
+                        with timed_step(drawing, 'draw positions in label'):
+                            self._render_growth_by_position_in_label_charts(all_positions, historical_prices, all_dividends, all_filled_trades)
+                        with timed_step(drawing, 'draw per position'):
+                            self._render_per_position_section(all_positions, account_map, all_filled_trades, all_dividends)
+                        with timed_step(drawing, 'draw dividend table'):
+                            self._render_dividend_history_table(all_dividends)
 
                 def on_scope_change():
                     self._kick_refresh()
@@ -5977,7 +5855,9 @@ class AccountGrowthTab:
                 if scope_state:
                     self._render_scope_controls(scope_holder, scope_state, on_scope_change)
                 draw_charts()
+                first_draw[0] = None
                 self._drawn_fp = rows_fingerprint(all_dividends, all_filled_trades, all_positions)
+                self._drawn_balance_fp = balance_fingerprint(all_balance_history)
                 self._drawn_wall = cache.get('updated_wall')
                 self._hide_chip()
                 self._update_age_label()
@@ -5991,6 +5871,9 @@ class AccountGrowthTab:
                 loading_label.set_text(f'Error loading growth data: {str(e)}')
             except RuntimeError:
                 pass
+        finally:
+            timing.log()
+            self._load_timing = None
 
     def _resolve_target_accounts(self, selected_account_id):
         """``([(AccountDefinition, instance)], problem_message_or_None)``."""
@@ -6011,6 +5894,13 @@ class AccountGrowthTab:
             return [], 'No accounts available for growth data.'
         return target, None
 
+    async def _timed_read(self, account_id, dataset, read, **kwargs):
+        '''One broker read off the event loop, as a step of the load being timed (if any).'''
+        with timed_step(self._load_timing, f'acct{account_id} {dataset}') as entry:
+            rows = await asyncio.to_thread(read, **kwargs)
+            entry.note = rows_note(rows)
+            return rows
+
     async def _fetch_accounts(self, target_accounts, req=None, only=('dividends', 'trades', 'positions', 'balance')):
         '''``({account_id: {dataset: rows}}, failed)`` -- fetched IN FULL, never incrementally.
         ``failed`` holds ``(account_id, dataset)`` for fetches that raised (``get_positions``
@@ -6021,26 +5911,26 @@ class AccountGrowthTab:
             for name in only:
                 try:
                     if name == 'dividends':
-                        rows = await asyncio.to_thread(inst.get_dividends)
+                        rows = await self._timed_read(aid, name, inst.get_dividends)
                         for entry in rows:
                             entry['account_name'] = acc_def.name
                             entry['account_id'] = aid
                     elif name == 'trades':
-                        rows = await asyncio.to_thread(inst.get_filled_trades)
+                        rows = await self._timed_read(aid, name, inst.get_filled_trades)
                         for t in rows:
                             t['account_id'] = aid
                     elif name == 'positions':
-                        rows = await asyncio.to_thread(inst.get_positions)
+                        rows = await self._timed_read(aid, name, inst.get_positions)
                         if rows is None:
                             raise RuntimeError('get_positions returned None')
                     else:
                         if req is not None:
-                            rows = await asyncio.to_thread(
-                                inst.get_balance_history,
+                            rows = await self._timed_read(
+                                aid, name, inst.get_balance_history,
                                 start_date=datetime.combine(req, datetime.min.time()),
                                 end_date=datetime.now())
                         else:
-                            rows = await asyncio.to_thread(inst.get_balance_history)
+                            rows = await self._timed_read(aid, name, inst.get_balance_history)
                         for entry in rows:
                             entry['account_name'] = acc_def.name
                             entry['account_id'] = aid
@@ -6076,6 +5966,64 @@ class AccountGrowthTab:
                      activity_first=min(dates) if dates else None,
                      balance_first=min(bdates) if bdates else None)
 
+    async def _hydrate_from_snapshot(self, target_accounts):
+        '''Fill the EMPTY page cache from the stored "growth" snapshot of every target account, exactly as a
+        fetch would have (rows, instances, ``balance_floor``, no failures). ``updated_wall`` is the snapshot's
+        fetch time (local wall time) and ``fetched_at`` is placed that far back on the ``_clock()`` scale, so
+        the TTL sees the data's real age. True when filled; False (cache untouched) when any account has no
+        readable snapshot -- the load then waits for the broker as it always did.'''
+        ids = [a.id for a, _ in target_accounts]
+        with timed_step(self._load_timing, 'snapshot') as entry:
+            try:
+                snaps = await asyncio.to_thread(_load_growth_snapshots, ids)
+            except Exception as e:  # noqa: BLE001 -- the loaders never raise; this is the thread hop itself
+                logger.warning(f"Growth snapshot could not be read ({e}); fetching from the broker instead")
+                snaps = {}
+            missing = [aid for aid in ids if aid not in snaps]
+            if missing:
+                entry.note = 'none' if not snaps else f'none for account(s) {missing}'
+                return False
+            oldest = min(s.fetched_at for s in snaps.values())
+            age = max(0.0, (datetime.now(timezone.utc) - oldest).total_seconds())
+            self._store_accounts(
+                {aid: {'dividends': snaps[aid].dividends, 'trades': snaps[aid].trades,
+                       'positions': snaps[aid].positions, 'balance': snaps[aid].balance} for aid in ids},
+                {a.id: inst for a, inst in target_accounts})
+            cache = self._broker_cache
+            # The floor that reaches back LEAST: None (the default ~1y window) when any account was read that
+            # way, else the latest requested start. A longer range than that still fetches (the load's rule).
+            floors = [snaps[aid].balance_floor for aid in ids]
+            cache['balance_floor'] = None if any(f is None for f in floors) else max(floors)
+            cache['failed'] = set()
+            cache['updated_wall'] = oldest.astimezone().replace(tzinfo=None)
+            cache['fetched_at'] = _clock() - age
+            entry.note = f'{len(ids)} account(s), {age:.0f}s old'
+            return True
+
+    async def _save_snapshots(self, target_accounts, bad, fetched_at, accept_empty=frozenset()):
+        '''After a broker refresh: store the "growth" snapshot of every account whose four datasets were all good
+        (an account that kept previous rows for a bad dataset is NOT stored -- its snapshot would claim a fetch
+        that did not happen). ``accept_empty`` (``{(account_id, dataset)}``, the manual refresh's "empty twice in a
+        row") is passed on as the store's ``confirmed_empty``: only those may replace stored rows with nothing.
+        Off the event loop; a failure is a WARNING, never a failed load.'''
+        cache = self._broker_cache
+        attempt = cache.get('balance_attempt')
+        if attempt is None:
+            return
+        good = [a.id for a, _ in target_accounts
+                if a.id in (cache.get('accounts') or {})
+                and not any((a.id, name) in bad for name in GROWTH_DATASETS)]
+        if not good:
+            return
+        rows = {aid: cache['accounts'][aid] for aid in good}
+        confirmed = {aid: {name for a, name in accept_empty if a == aid} for aid in good}
+        with timed_step(self._load_timing, 'snapshot save', f'{len(good)} account(s)'):
+            try:
+                # attempt[0]: the start the balance history was just fetched from (None = default window)
+                await asyncio.to_thread(_save_growth_snapshots, rows, attempt[0], fetched_at, confirmed)
+            except Exception as e:  # noqa: BLE001
+                logger.warning(f"Could not store the growth snapshot ({type(e).__name__}: {e})")
+
     def _cache_expired(self):
         cache = self._broker_cache
         return 'dividends' in cache and _clock() - cache['fetched_at'] > BROKER_DATA_TTL_SECONDS
@@ -6103,6 +6051,7 @@ class AccountGrowthTab:
         prev_fp = (rows_fingerprint(cache['dividends'], cache['trades'], cache['positions'])
                    if prev else None)
         instances = {a.id: inst for a, inst in target_accounts}
+        fetched_wall = datetime.now(timezone.utc)       # the stored snapshot's fetch time
         new, failed = await self._fetch_accounts(
             target_accounts, only=('dividends', 'trades', 'positions'))
         manual = cache.pop('accept_empty', False)
@@ -6121,6 +6070,7 @@ class AccountGrowthTab:
         if not bad or prev is None:
             cache['updated_wall'] = datetime.now()
         self._announce_refresh(bad, prev is not None)
+        await self._save_snapshots(target_accounts, bad, fetched_wall, accept_empty)
         return changed
 
     async def _refresh_balance(self, target_accounts, req=None, accept_empty=frozenset()):
@@ -6188,8 +6138,11 @@ class AccountGrowthTab:
         if label is None or when is None:
             return
         failed = bool(self._broker_cache.get('failed'))
+        # Data drawn from a stored snapshot can be from an earlier day: then the date is shown too, so
+        # yesterday's 14:02 cannot read as today's.
+        stamp = when.strftime('%H:%M:%S') if when.date() == date.today() else when.strftime('%Y-%m-%d %H:%M')
         try:
-            label.set_text(f"Updated {when.strftime('%H:%M:%S')}"
+            label.set_text(f"Updated {stamp}"
                            + (' - refresh failed' if failed else ''))
             label.classes(replace='text-xs ' + ('text-orange-500' if failed else 'text-gray-500'))
         except RuntimeError:
@@ -6226,6 +6179,7 @@ class AccountGrowthTab:
         if (held and covered
                 and _clock() - held['fetched_at'] <= PRICE_TTL_SECONDS
                 and self._PRICE_RANKS.index(held['period']) >= self._PRICE_RANKS.index(need)):
+            self._price_read = 'cached'
             return held['data']
         data = {}
         ok = True
@@ -6236,6 +6190,7 @@ class AccountGrowthTab:
             except Exception as e:
                 logger.warning(f"Could not fetch historical prices: {e}")
                 ok = False
+        self._price_read = 'downloaded' if ok else 'download failed'
         if ok:
             # Only a download that returned something is remembered: a failed one is retried
             # on the next load instead of freezing empty charts until the page is reopened.
@@ -7465,6 +7420,7 @@ def content() -> None:
     tab_config = [
         ('overview', 'Overview'),
         ('account', 'Account Overview'),
+        ('heatmap', 'Heatmap'),
         ('account_growth', 'Account Growth'),
         ('performance', 'Performance'),
         ('llmusage', 'LLM Usage')
@@ -7484,6 +7440,8 @@ def content() -> None:
             tab_containers['overview'] = ui.column().classes('w-full')
         with ui.tab_panel(tab_objects['account']):
             tab_containers['account'] = ui.column().classes('w-full')
+        with ui.tab_panel(tab_objects['heatmap']):
+            tab_containers['heatmap'] = ui.column().classes('w-full')
         with ui.tab_panel(tab_objects['account_growth']):
             tab_containers['account_growth'] = ui.column().classes('w-full')
         with ui.tab_panel(tab_objects['performance']):
@@ -7500,6 +7458,8 @@ def content() -> None:
                         OverviewTab(tabs_ref=tabs)
                     elif tab_name == 'account':
                         AccountOverviewTab()
+                    elif tab_name == 'heatmap':
+                        PositionHeatmapTab()
                     elif tab_name == 'account_growth':
                         AccountGrowthTab()
                     elif tab_name == 'performance':
@@ -7532,6 +7492,7 @@ def content() -> None:
                 const labelToName = {
                     'Overview': 'overview',
                     'Account Overview': 'account',
+                    'Heatmap': 'heatmap',
                     'Account Growth': 'account_growth',
                     'Performance': 'performance',
                     'LLM Usage': 'llmusage'

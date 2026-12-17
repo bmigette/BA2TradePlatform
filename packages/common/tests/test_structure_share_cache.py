@@ -63,6 +63,7 @@ class World:
         monkeypatch.setattr(rm, "sleeve_structures", self._structures)
         monkeypatch.setattr(rm, "transaction_entry_tag", lambda tid: self.tags.get(tid))
         monkeypatch.setattr(rm, "assigned_stock_lots", lambda eid: list(self.lots))
+        monkeypatch.setattr(rm, "member_stock_lots", lambda eid: [])   # a stock-entry member's own lots
         # None = "ledger unreadable": every in-flight charge is KEPT (the conservative reading)
         monkeypatch.setattr(rm, "_live_transactions", lambda eid: None)
 

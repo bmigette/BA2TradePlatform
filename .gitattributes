@@ -2,3 +2,6 @@
 # always LF in the working tree, whatever core.autocrlf says.  The fingerprints also read CRLF as LF (sha256_text_file).
 packages/providers/ba2_providers/ohlcv/alpaca_history/*.json text eol=lf
 packages/providers/ba2_providers/screener/*.json text eol=lf
+
+# Shell scripts run on Linux grid hosts: always LF in the working tree, whatever core.autocrlf says.
+tools/*.sh text eol=lf

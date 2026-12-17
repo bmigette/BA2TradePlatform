@@ -34,7 +34,8 @@ def _read_symbols(paths: List[str]) -> List[str]:
     out: List[str] = []
     for p in paths:
         text = open(os.path.expanduser(p), encoding="utf-8").read()
-        for tok in text.replace(",", "\n").split():
+        lines = [ln for ln in text.splitlines() if not ln.lstrip().startswith("#")]   # universe files carry # comments
+        for tok in "\n".join(lines).replace(",", "\n").split():
             tok = tok.strip().upper()
             if tok and tok not in out:
                 out.append(tok)

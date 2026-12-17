@@ -74,9 +74,10 @@ from ba2_common.core.types import (
 from ba2_common.core.OptionRiskManagement import (
     option_risk_manager_enabled, update_sleeve_breaker,
 )
-from ba2_common.core.benchmark_regime import reset_benchmark_regime, set_benchmark_regime
+from ba2_common.core.benchmark_regime import set_benchmark_regime
+from ba2_common.core.market_state_scope import run_market_state_scope
 from ba2_common.core.TradeConditions import reset_finished_measure_memo
-from ba2_common.core.regime_overlay import reset_stressed, set_stressed
+from ba2_common.core.regime_overlay import set_stressed
 from ba2_common.logger import logger
 
 from app.services.backtest.entry_gate_bt import EntryGateRecord
@@ -230,7 +231,7 @@ class _BacktestProviderBundle(LiveProviderBundle):
 def _screened_symbols_for_bar(
     screener_runtime: Optional[Dict[str, Any]], as_of_dt: datetime,
     cache: Optional[Dict[str, List[str]]],
-    *, intraday: bool, gate: Optional[Any] = None,
+    *, intraday: bool, gate: Optional[Any] = None, wheel: Optional[Any] = None,
 ) -> Optional[List[str]]:
     """The dynamic per-day universe of symbols ALLOWED TO ENTER on this bar.
 
@@ -282,13 +283,20 @@ def _screened_symbols_for_bar(
         return []
     # SAME read-side staleness rule as every other store reader (one helper, no divergence).
     ms.check_scan_freshness(as_of_dt.strftime("%Y-%m-%d"), days[-1], days)
+    settings = screener_runtime["settings"]
+    if wheel is not None:
+        # GATE-ONLY + wheel panel (the option matrix): the store gate selects on everything BUT the wheel keys (its
+        # own selection unchanged), then ``wheel`` (screener_gate.WheelGate) drops the names failing the filters at
+        # the decision. Without a wheel gate the keys stay in and the store gate REFUSES them (never ignores them).
+        from ba2_providers.screener.wheel_filters import WHEEL_KEYS
+        settings = {k: v for k, v in settings.items() if k not in WHEEL_KEYS}
     if cache is not None and day in cache:
-        return cache[day]
-    syms = ms.screen_universe_for_day(df, day, screener_runtime["settings"],
-                                      screener_runtime.get("excluded_symbols"))
-    if cache is not None:
-        cache[day] = syms
-    return syms
+        syms = cache[day]
+    else:
+        syms = ms.screen_universe_for_day(df, day, settings, screener_runtime.get("excluded_symbols"))
+        if cache is not None:
+            cache[day] = syms
+    return wheel.filter(syms, as_of_dt) if wheel is not None else syms
 
 
 def _to_dt(d: Any) -> datetime:
@@ -512,6 +520,16 @@ def _recommendation_to_expert_recommendation(
 # ---------------------------------------------------------------------------
 # The engine
 # ---------------------------------------------------------------------------
+def refused_entries_result(engine: Any) -> Optional[Dict[str, Any]]:
+    """``results["refused_entries"]`` for a finished run: every funded entry the account refused at
+    submit (cancelled, as live), or None when there were none -- so a run without a refusal keeps
+    exactly the results it had."""
+    refused = engine.refused_entries
+    if not refused:
+        return None
+    return {"count": len(refused), "first": refused[:20]}
+
+
 class DailyBacktestEngine:
     """Daily multi-asset simulator driving the real ba2trade order path.
 
@@ -583,6 +601,12 @@ class DailyBacktestEngine:
             from app.services.backtest.screener_gate import PanelGate
             self._screen_gate = PanelGate(self._screener_runtime, price_source, intraday=price_source.is_intraday,
                                           history_source=resolve_job_history_source(config))
+        # GATE-ONLY wheel filters (the option matrix): built once per run when the runtime carries a wheel panel.
+        self._wheel_gate = None
+        if self._screener_runtime and self._screener_runtime.get("wheel_panel"):
+            from app.services.backtest.screener_gate import WheelGate
+            self._wheel_gate = WheelGate(self._screener_runtime, intraday=price_source.is_intraday,
+                                         history_source=resolve_job_history_source(config))
         if self._screener_runtime and self._screener_runtime.get("store"):
             # the legacy weekly gate, the ATR cache and the bypass experts read the metric store: it must come
             # from the job's OHLCV history (also under the panel gate, which still carries a store)
@@ -623,6 +647,9 @@ class DailyBacktestEngine:
         self.intraday_counters: Dict[str, int] = {"undecidable_symbol_days": 0,
                                                   "manage_skipped_no_price_symbol_ticks": 0,
                                                   "entry_skipped_no_price_symbol_ticks": 0}
+        # Every funded entry the account refused at submit, cancelled through the shared live
+        # compensation (``_fail_refused_entry``). Published as results["refused_entries"].
+        self.refused_entries: List[Dict[str, Any]] = []
         # Analysis passes per expert: {"passes": n, "failed": m, "first_error": str|None}. A pass is
         # one ``analyze_as_of`` call (per symbol for a classic expert, per bar for a basket / bypass
         # expert); "failed" = it raised and the loop swallowed it. Published in
@@ -736,7 +763,18 @@ class DailyBacktestEngine:
         Task 4 returns a minimal results payload (equity_history + filled trades) so the
         loop is independently testable; Task 5's ``build_results`` consumes the SAME account
         (``get_balance_history``/``get_filled_trades``) to produce the final metrics blob.
+
+        The per-bar market regime (``set_stressed`` / ``set_benchmark_regime``) is published into
+        THIS run's own scope (``market_state_scope``), never the process-global: the serve master
+        runs backtests as threads of one process, and a shared seam let one run size, validate and
+        gate on another run's bar. Live (no scope) keeps the global. A fresh scope holds nothing
+        published, so no run can inherit a previous or concurrent run's last bar.
         """
+        with run_market_state_scope():
+            return self._run_in_scope()
+
+    def _run_in_scope(self) -> Dict[str, Any]:
+        """The bar loop of :meth:`run`, inside the run's market-state scope."""
         # Determinism: seed BEFORE any decision so a run is byte-reproducible.
         random.seed(self.seed)
         np.random.seed(self.seed & 0xFFFFFFFF)
@@ -762,10 +800,8 @@ class DailyBacktestEngine:
         self._check_regime_calendar()
         self._warn_benchmark_warmup()
         self._validate_schedules_once()
-        # Start from a clean regime even if a PREVIOUS trial in this worker died mid-loop and
-        # never reached its own reset.
-        reset_stressed()
-        reset_benchmark_regime()
+        # The regime starts clean by construction (a fresh run scope, see run()); the measure memo
+        # is cleared in case a PREVIOUS trial in this worker died mid-loop before its own reset.
         reset_finished_measure_memo()
 
         self._assert_daily_reads_are_clamped()
@@ -1073,11 +1109,8 @@ class DailyBacktestEngine:
                 _k = _bisect.bisect_right(analysis_idx, i)
                 i = analysis_idx[_k] if _k < len(analysis_idx) else n_days
 
-        # The published regime is PROCESS-global (one market, one regime) and the GA reuses a
-        # worker across individuals -- clear it so the next trial cannot inherit this run's last
-        # bar before its own first set_stressed.
-        reset_stressed()
-        reset_benchmark_regime()
+        # The published regime lives in this run's scope and ends with it (run()); the measure memo
+        # is process-wide and the GA reuses a worker across individuals -- clear it.
         reset_finished_measure_memo()
         # Task 13: the same ledger check once more at run end (open_at_end rows are priced from
         # the transactions, the final equity from the ledger).
@@ -1155,7 +1188,8 @@ class DailyBacktestEngine:
         if self._screener_runtime:
             allowed = _screened_symbols_for_bar(
                 self._screener_runtime, as_of_dt, self._screened_cache,
-                intraday=self.price.is_intraday, gate=getattr(self, "_screen_gate", None))
+                intraday=self.price.is_intraday, gate=getattr(self, "_screen_gate", None),
+                wheel=getattr(self, "_wheel_gate", None))
             if allowed is not None:
                 if self._su_mode:
                     self._note_screener_selection(allowed, as_of_dt)
@@ -1677,9 +1711,11 @@ class DailyBacktestEngine:
 
             # EQUITY entry: stage a TRANSIENT candidate (NOT persisted) for the temp-list RM
             # pass via the shared trade_cycle builder (same shape live uses).
-            from ba2_common.core.trade_cycle import build_entry_candidate, fired_entry_lot_size
+            from ba2_common.core.trade_cycle import (
+                build_entry_candidate, fired_entry_lot_size, fired_entry_share_cap)
             candidate = build_entry_candidate(recommendation, self.account.id,
-                                              lot_size=fired_entry_lot_size(evaluator))
+                                              lot_size=fired_entry_lot_size(evaluator),
+                                              share_cap=fired_entry_share_cap(evaluator))
             equity_candidates.append((candidate, evaluator, symbol, recommendation))
             return False
         except Exception as e:  # noqa: BLE001
@@ -2401,6 +2437,9 @@ class DailyBacktestEngine:
 
         for order in updated_orders:
             if order.quantity and order.quantity > 0:
+                # The try decides "refused or not, and why"; the compensation runs ONCE, after it
+                # (see _size_and_submit_candidates).
+                refused: Optional[str] = None
                 try:
                     # Effective protective stop: shared TIGHTER-WINS reconciliation of the RULESET
                     # entry-bracket SL (on the transaction) vs the RM SAFEGUARD (order.stop_price,
@@ -2426,9 +2465,17 @@ class DailyBacktestEngine:
                         stamp_safeguard_anchor(
                             order, (txn.stop_loss if txn else None), safeguard, sl_price,
                             lambda: self.account.get_instrument_current_price(order.symbol))
+                    else:
+                        refused = f"the sized order {order.id} submit returned nothing"
                 except Exception as e:  # noqa: BLE001
                     _reraise_option_basis_refusal(e)
                     self._log(f"submit_order failed for order {order.id}: {e}")
+                    refused = f"submit raised for order {order.id}: {e}"
+                if refused is not None:
+                    # The RM pass sized a PERSISTED order: refused, it must not stay PENDING and
+                    # fillable (same ending as the candidate path and as live). Outside the try: a
+                    # compensation that raises stops the run instead of being read as a refusal.
+                    self._fail_refused_entry(order, refused, as_of_dt)
 
     def _size_and_submit_candidates(self, expert_id: int, candidates: List[Any],
                                     as_of: datetime) -> bool:
@@ -2461,6 +2508,13 @@ class DailyBacktestEngine:
             if entry is None or not (cand.quantity and cand.quantity > 0):
                 continue
             _cand, evaluator, symbol, _rec = entry
+            # Per iteration, BEFORE the try: the compensation below acts on `order`, and a name left
+            # bound by the previous symbol would cancel the wrong entry (same rule as the live loop).
+            # The try decides only "refused or not, and why"; the compensation runs ONCE, after it,
+            # so a compensation that itself raises propagates (a run that cannot cancel a refused
+            # order must stop) instead of being caught here and attempted a second time.
+            order = None
+            refused: Optional[str] = None
             try:
                 # Persist the real order + transaction + TP/SL bracket (execute is byte-identical to
                 # the old flow; we just call it ONLY for funded symbols now).
@@ -2487,20 +2541,59 @@ class DailyBacktestEngine:
                     order, (txn.stop_loss if txn else None), safeguard, sl_price,
                     lambda: self.account.get_instrument_current_price(order.symbol))
                 submitted = self.account.submit_order(order, sl_price=sl_price)
-                created_any = True
                 # Additive metadata: the stop the size was keyed off (the RM safeguard), written
                 # once as the transaction's max-loss stop. Same shared helper as the live funded
                 # loop; it never raises.
                 if submitted:
+                    created_any = True
                     record_max_loss_stop(order, safeguard)
                     stamp_safeguard_anchor(          # the transaction may only exist since the submit
                         order, (txn.stop_loss if txn else None), safeguard, sl_price,
                         lambda: self.account.get_instrument_current_price(order.symbol))
+                else:
+                    refused = f"the funded entry submit for {symbol} returned nothing"
             except Exception as e:  # noqa: BLE001
                 _reraise_option_basis_refusal(e)
                 self._log(f"funded submit failed for {symbol} @ {as_of:%Y-%m-%d}: {e}")
-                continue
+                refused = f"submit raised for {symbol}: {e}"
+            # `order` is None when execute() itself failed: nothing persisted, nothing to cancel.
+            if refused is not None and order is not None:
+                self._fail_refused_entry(order, refused, as_of)
         return created_any
+
+    def _fail_refused_entry(self, order: Any, reason: str, as_of: Optional[datetime]) -> None:
+        """End a funded entry the account refused (or that never reached the simulated broker)
+        exactly as live does: ``trade_cycle.fail_unsent_entry``, the body of live
+        ``TradeManager._fail_unsent_entry`` -- the order is CANCELED (never left PENDING, so the fill
+        engine can never fill it), its WAITING_TRIGGER legs cancelled, a WAITING transaction FAILED.
+
+        Before 2026-11-17 the engine only logged the refusal. The order stayed PENDING: in the
+        in-memory trade store it was the stored object, carried its sized quantity and was FILLED on
+        the next bar; on SQLite the stored row was still at quantity 0 and was "filled" as a
+        zero-share trade whose transaction then sat in CLOSING forever. Loud on purpose: the engine
+        log (``_log`` reaches a pool worker, where logging is disabled) and the shared helper's own
+        warning both name the order."""
+        from ba2_common.core.trade_cycle import fail_unsent_entry
+
+        when = f" @ {as_of:%Y-%m-%d %H:%M}" if as_of is not None else ""
+        compensated = fail_unsent_entry(order, reason)
+        line = (f"REFUSED entry {order.symbol} (order {getattr(order, 'id', None)}, qty "
+                f"{order.quantity}){when} "
+                + ("CANCELLED, as live" if compensated
+                   else "could NOT be cancelled (see the preceding error)")
+                + f": {reason}")
+        self._log(line if compensated else f"!! {line}")
+        # Published in results["refused_entries"] (run_daily_backtest; absent when there were
+        # none). A GA pool child drops every stdlib log line (_worker_init), so the FIRST refusal of
+        # a run also goes to the worker's own log file; the rest are counted in the results.
+        if not self.refused_entries:
+            from app.services.backtest.price_source import _worker_log
+            _worker_log(f"[daily_engine] {line} (further refusals of this run are counted in "
+                        f"results['refused_entries'])")
+        self.refused_entries.append({
+            "symbol": order.symbol, "order_id": getattr(order, "id", None),
+            "quantity": order.quantity, "at": as_of.isoformat() if as_of is not None else None,
+            "cancelled": bool(compensated), "reason": reason})
 
     # -- helpers ------------------------------------------------------------
     def _provider_bundle(self) -> Any:

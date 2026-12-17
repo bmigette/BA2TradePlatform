@@ -936,7 +936,7 @@ def test_the_profile_does_not_scale_population_or_generations():
     spec.loader.exec_module(driver)
     argv = ["--profile", "discovery", "--strategies", "O_LC", "--experts", "FMPRating",
             "--launcher", _LAUNCHER, "--start", "2020-01-01", "--end", "2025-12-31",
-            "--screener-gate-store", "store.parquet", "--max-stock-price", "0"]
+            "--screener-gate-store", "store.parquet", "--no-wheel-genes", "--max-stock-price", "0"]
     gated = argv + ["--market-condition-profile", "ohlcv-v1",
                     "--market-condition-manifest", "abc123"]
 

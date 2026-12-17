@@ -212,6 +212,16 @@ def test_uncached_symbols_refuse_with_the_same_list_and_the_remedy_named_per_sur
     assert "--screener-exclude-uncached" in cb and "screener_opt.exclude_uncached" in ab
 
 
+def test_an_excluded_uncached_symbol_does_not_refuse_the_launch(env, monkeypatch):
+    """--exclude-symbols naming the uncached symbol: the cache check skips it (it is never loaded), the job launches, and
+    it records the SAME universe, exclusion and stamps as --screener-exclude-uncached (goal2027 TRIB, 2026-12-06)."""
+    excl_cfg, _ = _cli_row(env, monkeypatch, "--exclude-symbols", UNCACHED, "--screener-panel", env["panel"], name="eq-x1")
+    unc_cfg, _ = _cli_row(env, monkeypatch, "--screener-exclude-uncached", "--screener-panel", env["panel"], name="eq-x2")
+    assert excl_cfg["backtest"]["excluded_instruments"] == [UNCACHED]
+    assert UNCACHED not in excl_cfg["backtest"]["enabled_instruments"]
+    assert _stamps(excl_cfg) == _stamps(unc_cfg)
+
+
 def test_no_panel_is_refused_not_served_by_the_weekly_gate(env, monkeypatch, client, seed_strategy):
     import shutil
     shutil.rmtree(env["panel"])

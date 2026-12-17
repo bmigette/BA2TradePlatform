@@ -15,7 +15,7 @@ spec.loader.exec_module(M)
 
 def discovery_args(*extra):
     return M.resolve_args(M.build_parser(), [
-        "--profile", "discovery", "--screener-gate-store", "test-store",
+        "--profile", "discovery", "--screener-gate-store", "test-store", "--no-wheel-genes",
         "--max-stock-price", "0", *extra])
 
 
@@ -124,7 +124,7 @@ def test_dry_run_has_resolved_commands_without_creating_db_or_launching(monkeypa
     universe = tmp_path / "symbols.txt"
     universe.write_text("f AAPL f\n")
     monkeypatch.setattr(M.subprocess, "run", lambda *a, **kw: pytest.fail("dry-run launched a process"))
-    assert M.main(["--profile", "discovery", "--screener-gate-store", "missing-store",
+    assert M.main(["--profile", "discovery", "--screener-gate-store", "missing-store", "--no-wheel-genes",
                    "--max-stock-price", "0", "--universe-file", str(universe),
                    "--launcher", "launcher.py", "--dry-run"]) == 0
     assert not db.exists()
@@ -136,7 +136,7 @@ def test_dry_run_has_resolved_commands_without_creating_db_or_launching(monkeypa
     # The default window is 2020-01-01 on the ThetaData store (2026-09-14), so the default
     # dry-run is NOT a limited-window experiment; an explicit 2023 start still is.
     assert "LIMITED WINDOW" not in out
-    assert M.main(["--profile", "discovery", "--screener-gate-store", "missing-store",
+    assert M.main(["--profile", "discovery", "--screener-gate-store", "missing-store", "--no-wheel-genes",
                    "--max-stock-price", "0", "--universe-file", str(universe),
                    "--launcher", "launcher.py", "--start", "2023-01-01", "--dry-run"]) == 0
     assert "LIMITED WINDOW" in capsys.readouterr().out

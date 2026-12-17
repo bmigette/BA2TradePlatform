@@ -85,7 +85,22 @@ FMP-key and empty-selection refusals exist once, and the panel is built ON CLICK
 The chart icon on each label's header opens the label GROWTH SIMULATOR
 (``label_growth_dialog.py``): what an amount put into the label YTD / 1 / 3 / 5
 years ago, split by its current effective shares, would be worth today. Read-only,
-fetched on click.
+fetched on click. The rebalance icon beside it, and the "Rebalance tester" button
+under the label list (whole account), open the REBALANCE TESTER
+(``rebalance_tester_dialog.py``): would rebalancing to target every 1 / 3 / 6 / 12
+months have beaten holding. Read-only, same data path; it places no orders.
+The "Rebalance label" button among an expanded label's buttons is NOT read-only: it rebalances THAT LABEL ONLY
+(``ALLOCATION_MODE_REBALANCE_LABEL``, engine ``compute_label_rebalance``) through the
+same dry run and Submit as Review and Submit. The money is what the label's positions
+are worth now, re-split by its symbol shares; its portfolio target, the reserve and
+every other label are untouched. A label sharing a symbol with another managed label
+is refused (``label_rebalance_block``).
+
+Above the label list, the "REBALANCE DUE" reminder (``ui/utils/rebalance_reminder.py``,
+store ``core/allocator_rebalance_reminder.py``): due when the last completed REBALANCE
+run is older than the account's interval (default 3 months), or when there is none.
+Its button is the toolbar's own Review and Submit handler, so it opens the same dry
+run and nothing is ordered before Submit there. It schedules nothing.
 
 This repo uses no ``ui.refreshable`` / ``ui.stepper`` / ``ui.aggrid``: refresh is
 ``container.clear()`` followed by rebuilding inside ``with container:``. Blocking
@@ -107,7 +122,6 @@ from ..utils.responsive import (
     check_card_columns, install_phone_listener, phone_grid_prop, phone_media,
 )
 import asyncio
-import threading
 from datetime import date, datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -118,6 +132,7 @@ from ...config import get_app_setting
 from ...core import allocator_csv
 from ...core import allocator_exclusion as exclusion_store
 from ...core import allocator_freeze as freeze_store
+from ...core import allocator_keep_losers as loss_guard
 from ...core import allocator_protection_service as protect_svc
 from ...core import portfolio_allocation_service as svc
 from ...core.db import get_db
@@ -126,11 +141,12 @@ from ...core.models import ExpertInstance
 from ba2_common.core.symbol_facts import load_symbol_facts, save_symbol_facts
 from ba2_common.core.symbol_stats import load_symbol_stats
 from ...core.portfolio_allocation import (
-    ALLOCATION_MODE_INVEST_LABEL, ALLOCATION_MODE_REBALANCE,
+    ALLOCATION_MODE_INVEST_LABEL, ALLOCATION_MODE_REBALANCE, ALLOCATION_MODE_REBALANCE_LABEL,
     VALUATION_MODE_COST, VALUATION_MODE_MARKET,
     LabelTarget, SymbolTarget, blocking_messages, build_base_snapshot,
     compute_allocation,
     cash_dividends_by_symbol, compute_base_notional, compute_label_investment,
+    compute_label_rebalance, label_rebalance_block,
     current_value, format_unrealised_pnl, is_blocking_message, split_unrealised_pnl,
     unconsumed_income_notice, validate_symbol_weights,
 )
@@ -142,6 +158,7 @@ from ...core.portfolio_allocation_store import (
 )
 from ...logger import logger
 from ...services import portfolio as portfolio_svc
+from ...services.load_timing import LoadBreakdown
 from ..account_filter_context import get_selected_account_id
 # The MODULE, deliberately: the panel is absent from ``ui/components/__init__.py``
 # (same convention as ``symbol_chart_data`` and ``echart_theme``) so importing it
@@ -181,7 +198,7 @@ from ..utils.portfolio_allocation_view import (
     label_total_readout,
     load_current_symbol_shares, load_last_symbol_shares, managed_total_value,
     important_color_style,
-    SUBMIT_FAILED_FMT, format_pnl_caption_parts, missing_quote_symbols,
+    SUBMIT_FAILED_FMT, format_pnl_caption_parts, missing_quote_symbols, managed_symbol_count_text,
     picker_options, pnl_classes,
     pnl_color, pnl_div_classes, pnl_div_color, pnl_div_delta_color,
     submit_summary_line,
@@ -189,7 +206,7 @@ from ..utils.portfolio_allocation_view import (
     resolve_label_icon_color, resolve_symbol_weights,
     sort_label_views, store_color_value,
     symbol_delta,
-    symbol_target_quantity,
+    symbol_target_quantity, label_local_target_values,
     symbol_target_values,
     validate_label_target_edit, validate_reserve_edit, validate_symbol_weight_edit,
     wipe_symbol_shares, working_orders_notice,
@@ -198,7 +215,11 @@ from ..utils import allocator_protection_view as protect_view
 from ..utils.allocator_protection_view import label_badge_segments, label_extras_text
 from ..utils.portfolio_allocation_view import effective_symbol_weights
 from .allocator_protection_dialog import open_protection_dialog
-from .label_growth_dialog import open_label_growth
+from .label_growth_dialog import open_label_growth, outside_split_text
+from .rebalance_tester_dialog import ACCOUNT_SCOPE as REBALANCE_ACCOUNT_SCOPE, open_rebalance_tester
+from ...core.allocator_rebalance_reminder import (
+    MAX_REMINDER_MONTHS, get_reminder_months, last_rebalance_run_at, set_reminder_months)
+from ..utils.rebalance_reminder import RebalanceReminder, rebalance_reminder
 from .portfolio_allocation_wizard import (
     notify_outcomes, open_allocation_wizard, open_invest_scope, render_income_panel,
     phone_card_css as wizard_phone_card_css,
@@ -409,8 +430,16 @@ def labels_for_persist(account_id: int, labels):
 def _solve_plan(account_id: int, *, mode: str, labels, scope_label, amount: float,
                 allow_fractional: bool, valuation_mode: str,
                 unallocated_pct: float = 0.0,
-                force_market_refresh: bool = False, on_progress=None):
+                force_market_refresh: bool = False, on_progress=None,
+                keep_losers: bool = False, dividend_cache: Optional[Dict[str, Any]] = None):
     """Solve one dry run against FRESH positions, prices and margin info. Blocking.
+
+    ``keep_losers`` is the dry run's "Don't sell at a loss" checkbox (``allocator_keep_losers``), per run and
+    never stored. Off, the solve is exactly what it always was. On, a would-be seller whose total result (price
+    P/L plus cash dividends) is negative is kept through the freeze seam, re-solving until no loser is sold;
+    the plan then carries ``keep_losers`` (its record) and says what was kept. Refused for an invest run, which
+    never sells. ``dividend_cache`` (a dict the flow keeps for the dialog's life) holds the dividends read for
+    the first such solve, so a re-solve reuses them instead of reading the broker again.
 
     Re-reads everything rather than reusing the open dialog's snapshot: Refresh
     exists precisely because the numbers move, and a plan solved against a stale
@@ -445,29 +474,63 @@ def _solve_plan(account_id: int, *, mode: str, labels, scope_label, amount: floa
     margin = svc.fetch_margin_info(account, symbols)
     base = build_base_snapshot(account.get_account_snapshot(), current, symbols,
                                valuation_mode=valuation_mode)
-    if mode == ALLOCATION_MODE_INVEST_LABEL:
+    scope = None
+    if mode in (ALLOCATION_MODE_INVEST_LABEL, ALLOCATION_MODE_REBALANCE_LABEL):
         scope = next((lt for lt in labels if lt.label == scope_label), None)
         if scope is None:
             raise ValueError(f"Label {scope_label!r} is no longer managed")
-        plan = compute_label_investment(
-            scope, float(amount), current, margin,
-            available_buying_power=base.available_buying_power,
-            allow_fractional=allow_fractional, default_bp_factor=base.default_bp_factor,
-            valuation_mode=valuation_mode,
-            frozen_symbols=freeze_store.frozen_symbols(account_id))
-    else:
+    if keep_losers and mode == ALLOCATION_MODE_INVEST_LABEL:
+        raise ValueError(loss_guard.KEEP_LOSERS_INVEST_REFUSED)
+    if mode == ALLOCATION_MODE_REBALANCE_LABEL:
+        # ONE label, on the money its own positions are worth now: no account base, no reserve, no
+        # other label. Re-checked on every solve (Refresh, Retry), like the freeze below.
+        block = label_rebalance_block(scope, labels, current)
+        if block is not None:
+            raise ValueError(block)
+
+    def _solve(frozen_symbols):
+        """One engine solve with ``frozen_symbols`` -- the operator's freezes, plus (with "Don't sell at a
+        loss") the kept losers of this run."""
+        if mode == ALLOCATION_MODE_REBALANCE_LABEL:
+            return compute_label_rebalance(
+                scope, current, margin,
+                available_buying_power=base.available_buying_power,
+                allow_fractional=allow_fractional, default_bp_factor=base.default_bp_factor,
+                valuation_mode=valuation_mode,
+                frozen_symbols=frozen_symbols)
+        if mode == ALLOCATION_MODE_INVEST_LABEL:
+            return compute_label_investment(
+                scope, float(amount), current, margin,
+                available_buying_power=base.available_buying_power,
+                allow_fractional=allow_fractional, default_bp_factor=base.default_bp_factor,
+                valuation_mode=valuation_mode,
+                frozen_symbols=frozen_symbols)
         # ``unsellable_symbols`` is deliberately NOT populated from untracked broker
         # holdings: those are sold directly as closing orders (ACTION_SELL_UNTRACKED),
         # so their proceeds are real and must keep funding the plan. The parameter
         # remains for a sale that genuinely has no route.
-        plan = compute_allocation(
+        return compute_allocation(
             base.base_notional, base.available_buying_power, labels, current, margin,
             allow_fractional=allow_fractional,
             default_bp_factor=base.default_bp_factor, valuation_mode=valuation_mode,
             unallocated_pct=unallocated_pct,
-            # THE FREEZE: read from the DB at solve time (like the exclusions), so a freeze set after
-            # the dialog opened still applies to the Refresh re-solve.
-            frozen_symbols=freeze_store.frozen_symbols(account_id))
+            frozen_symbols=frozen_symbols)
+
+    # THE FREEZE: read from the DB at solve time (like the exclusions), so a freeze set after
+    # the dialog opened still applies to the Refresh re-solve.
+    frozen = freeze_store.frozen_symbols(account_id)
+    if keep_losers:
+        dividends = dividend_cache.get('facts') if dividend_cache is not None else None
+        if dividends is None:
+            dividends = portfolio_svc.dividends_for_loss_test(account_id, account)
+            if dividend_cache is not None:
+                dividend_cache['facts'] = dividends
+        plan = loss_guard.solve_keeping_losers(
+            _solve, current, dividends, operator_frozen=frozen, valuation_mode=valuation_mode,
+            # An excluded symbol still in cached labels belongs to the exclusion handling, never to the option.
+            excluded=exclusion_store.excluded_symbols(account_id))
+    else:
+        plan = _solve(frozen)
     # ``margin`` is REQUIRED and is the SAME dict the plan above was solved with:
     # the precheck may re-solve, and a re-solve without it rebuilds a bare
     # MarginInfo per fractional row and rounds on the default 4dp grid, losing
@@ -661,6 +724,34 @@ MARKER_LABEL_ICON = 'pf-label-icon'
 MARKER_LABEL_GROWTH_SIM = 'pf-label-growth-sim'
 LABEL_GROWTH_SIM_TOOLTIP = ('Growth simulator: what an amount (default $10,000) put into this label YTD, 1, 3 or '
                             '5 years ago, split by its current shares, would be worth today')
+#: The rebalance icon beside it, and the whole-account button under the label list: the rebalance tester.
+MARKER_LABEL_REBAL_TEST = 'pf-label-rebal-test'
+MARKER_ACCOUNT_REBAL_TEST = 'pf-account-rebal-test'
+LABEL_REBAL_TEST_TOOLTIP = ('Rebalance tester: would rebalancing this label to its shares every 1, 3, 6 or 12 '
+                            'months have beaten holding? A what-if; places no orders')
+ACCOUNT_REBAL_TEST_LABEL = 'Rebalance tester'
+#: Among an expanded label's controls: which money the symbol table's Target value / Target qty (and the change
+#: under them) are measured against. Display only; kept per label for the page's life (``local_change``).
+MARKER_CHANGE_SCOPE = 'pf-change-scope'
+CHANGE_SCOPE_GLOBAL = 'global'
+CHANGE_SCOPE_LOCAL = 'local'
+CHANGE_SCOPE_OPTIONS = {CHANGE_SCOPE_GLOBAL: 'Global', CHANGE_SCOPE_LOCAL: 'Local'}
+CHANGE_SCOPE_CAPTION = 'Change:'
+CHANGE_SCOPE_TOOLTIP = ('Which money Target value, Target qty and the change under them are measured against. '
+                        'Global: this label’s portfolio target — what Review and Submit would do. '
+                        'Local: the money this label holds now, split by its shares — what Rebalance label '
+                        'would do. Display only')
+#: Among an expanded label's own buttons: rebalance THIS label only -- real orders, through the same dry run as
+#: Review and Submit.
+MARKER_LABEL_RUN = 'pf-label-run'
+LABEL_RUN_BUTTON_LABEL = 'Rebalance label'
+LABEL_RUN_TOOLTIP = ('Rebalance this label only: the money held in it now is re-split by its symbol shares. '
+                     'Its portfolio target and the other labels are not touched. Opens the same order preview as '
+                     'Review and Submit; nothing is ordered until you press Submit there')
+LABEL_RUN_TITLE_FMT = "Rebalance label '{label}' only - dry run"
+LABEL_RUN_GONE_FMT = "Label '{label}' is no longer managed - refresh the page"
+ACCOUNT_REBAL_TEST_TOOLTIP = ('Would rebalancing the whole account (or one label) back to target every 1, 3, 6 or 12 '
+                              'months have beaten holding? A what-if; places no orders')
 #: The orange count beside that icon: symbols in the label whose share is 0% or
 #: unset. Marked because its text is a bare integer that repeats all over the row.
 MARKER_LABEL_ZERO_BADGE = 'pf-label-zero-badge'
@@ -835,7 +926,8 @@ def _new_live_state(*, base_notional: Optional[float] = None,
                     symbol_stats: Optional[Dict[str, Any]] = None,
                     protection: Optional[Dict[str, Any]] = None,
                     exclusions: Optional[Dict[str, Any]] = None,
-                    frozen: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+                    frozen: Optional[Dict[str, Any]] = None,
+                    dividends_as_of: Optional[datetime] = None) -> Dict[str, Any]:
     """One render's mutable view of what is on screen. Not persisted anywhere.
 
     ``views`` is the ORDERED ``LabelView`` list and is the single source for every
@@ -860,6 +952,9 @@ def _new_live_state(*, base_notional: Optional[float] = None,
         'exclusions': {(k or '').strip().upper(): v for k, v in (exclusions or {}).items()},
         # {SYMBOL: AllocatorFrozen}: the operator's freezes (no orders, value fixed outside the maths).
         'frozen': {(k or '').strip().upper(): v for k, v in (frozen or {}).items()},
+        # When the "w/ div" figures come from the STORED dividend copy, its fetch time (the P&L header says so);
+        # None for a live read.
+        'dividends_as_of': dividends_as_of,
         'views': [],            # ordered LabelView list, MUTATED on an accepted edit
         'view_by_label': {},
         'weights': {},          # label -> {symbol: effective weight %}
@@ -876,6 +971,9 @@ def _new_live_state(*, base_notional: Optional[float] = None,
         'reserve_slider': None,
         'total_bar': None,      # the label-total fill bar's mutable elements
         'footer': None,         # the totals line under the list
+        # Labels whose symbol table shows the LOCAL change (``_apply_change_scope``). The page owns the
+        # set and hands the same one to every redraw; a caller that passes none gets a fresh, empty one.
+        'local_change': set(),
     }
 
 
@@ -939,6 +1037,47 @@ def _write_row_deltas(row: Dict[str, Any]) -> None:
     row['target_quantity'] = None if target_qty is None else round(target_qty, 4)
 
 
+def _apply_change_scope(live: Dict[str, Any], label: str) -> None:
+    """Point one label's Target value / Target qty, and the change under them, at GLOBAL or LOCAL money. In place.
+
+    GLOBAL is ``row['target_value_global']``: the label's portfolio-target money times the share, the figure the
+    row was built with and every recalculation refreshes. LOCAL is ``label_local_target_values``: the money the
+    label HOLDS now times the share, i.e. what "Rebalance label" solves. Only ``target_value`` is swapped;
+    ``_write_row_deltas`` then derives the quantity and both changes from it, as it does for every other writer.
+    """
+    table = live['tables'].get(label)
+    if table is None:
+        return
+    local = label in live['local_change']
+    values: Dict[str, Optional[float]] = {}
+    if local:
+        enabled = [row for row in table.rows if not row.get('excluded')]
+        solved = effective_symbol_weights(live['weights'].get(label) or {}, live['exclusions'])
+        values = label_local_target_values(
+            {row['symbol']: solved.get(row['symbol']) for row in enabled if row['symbol'] in solved},
+            {row['symbol']: row.get('current_value') for row in enabled},
+            frozen={row['symbol'] for row in enabled if row.get('frozen')})
+    for row in table.rows:
+        if row.get('excluded'):
+            continue
+        if local:
+            value = values.get(row['symbol'])
+            row['target_value'] = None if value is None else round(value, 2)
+        else:
+            row['target_value'] = row.get('target_value_global')
+        _write_row_deltas(row)
+    table.update()
+
+
+def _set_change_scope(live: Dict[str, Any], label: str, scope: Any) -> None:
+    """The toggle's handler: remember the label's choice (in the page-owned set) and redraw its figures."""
+    if scope == CHANGE_SCOPE_LOCAL:
+        live['local_change'].add(label)
+    else:
+        live['local_change'].discard(label)
+    _apply_change_scope(live, label)
+
+
 def _apply_symbol_figures(live: Dict[str, Any], label: str) -> None:
     """Rewrite one label's Share-of-label % and Target value cells. In place.
 
@@ -972,9 +1111,14 @@ def _apply_symbol_figures(live: Dict[str, Any], label: str) -> None:
         row['eff_weight'] = protect_view.effective_weight_text(weights[symbol], row['eff_weight_pct'])
         value = values.get(symbol)
         row['target_value'] = None if value is None else round(value, 2)
+        # Kept beside it: what the Global / Local toggle switches BACK to.
+        row['target_value_global'] = row['target_value']
         # The live deltas, recomputed from the SAME two numbers the cells above were
         # just written from, so the figure and the change beside it cannot disagree.
         _write_row_deltas(row)
+    if label in live['local_change']:
+        # The label is showing its LOCAL change: the shares just moved, so its local targets did too.
+        _apply_change_scope(live, label)
     table.update()
     # The label's own share-of-100 bar, from the SAME map the cells were written
     # from -- so the picture and the column cannot disagree about the total.
@@ -2406,6 +2550,76 @@ def _open_label_growth(account_id: int, live: Dict[str, Any], label: str) -> Non
                       excluded=excluded, unset=unset)
 
 
+def rebalance_tester_inputs(live: Dict[str, Any]):
+    """``(label_shares, label_targets, outside)`` for the rebalance tester, AS THE PAGE SHOWS IT NOW: every label's
+    effective split (``label_growth_split``, the growth simulator's), the live label targets, and per label the
+    sentence naming the symbols outside its split. Reads ``live`` only."""
+    label_shares, outside = {}, {}
+    for view in live['views']:
+        shares, excluded, unset = label_growth_split(live, view.label)
+        label_shares[view.label] = shares
+        outside[view.label] = outside_split_text(excluded, unset)
+    return label_shares, _label_targets(live), outside
+
+
+def _open_rebalance_tester(account_id: int, live: Dict[str, Any], scope: str) -> None:
+    """The rebalance icon on a label's header (``scope`` = the label) and the account button under the list
+    (``scope`` = ``REBALANCE_ACCOUNT_SCOPE``). Read-only what-if, fetched on click like the growth simulator; the
+    distributions come from FMP, so with no key it says which setting is missing."""
+    api_key = get_app_setting('FMP_API_KEY')
+    if not api_key:
+        ui.notify('FMP API key not configured. Please set FMP_API_KEY in '
+                  'Settings > App Settings.', type='warning')
+        return
+    label_shares, targets, outside = rebalance_tester_inputs(live)
+    open_rebalance_tester(account_id, label_shares, targets, scope=scope, api_key=api_key,
+                          as_of=date.today(), outside=outside)
+
+
+#: The "rebalance due" reminder above the label list (see ``_render_rebalance_reminder``).
+MARKER_REBAL_REMINDER = 'pf-rebal-reminder'
+MARKER_REBAL_REMINDER_REVIEW = 'pf-rebal-reminder-review'
+MARKER_REBAL_REMINDER_INTERVAL = 'pf-rebal-reminder-interval'
+REBAL_REMINDER_REVIEW_TOOLTIP = ('The same Review and Submit as the toolbar: solves the plan on the current '
+                                 'targets and opens the order preview. Nothing is ordered until you press '
+                                 'Submit there.')
+
+
+def _load_rebalance_reminder(account_id: int):
+    """``(last completed rebalance run time or None, interval months)``. DB reads only; blocking."""
+    return last_rebalance_run_at(account_id), get_reminder_months(account_id)
+
+
+def _render_rebalance_reminder(reminder: RebalanceReminder, *, on_review, on_interval) -> None:
+    """The reminder. DUE (or no run on record): a warning banner with the dates and a Review and Submit button that
+    calls ``on_review`` -- the page passes the toolbar's own handler, deferred into the never-cleared dialog host, so
+    the same dry run and the same Submit. Not due: one muted line. Either way the interval box, which writes only the
+    reminder's own setting, and only on blur or Enter: saving per keystroke would store the "1" of a "12" being typed,
+    and the redraw that follows a save would rebuild the box under the cursor."""
+    due = reminder.due
+    with ui.element('div').classes(f"alert-banner {'warning' if due else 'info'} w-full p-2") \
+            .mark(MARKER_REBAL_REMINDER):
+        with ui.row().classes('w-full items-center gap-3 flex-wrap'):
+            ui.label(reminder.text).classes('text-sm' if due else 'text-xs text-secondary-custom')
+            if due:
+                ui.button(REVIEW_BUTTON_LABEL, icon='fact_check', on_click=on_review) \
+                    .props('color=primary dense').mark(MARKER_REBAL_REMINDER_REVIEW) \
+                    .tooltip(REBAL_REMINDER_REVIEW_TOOLTIP)
+            box = ui.number(label='Remind every (months)', value=reminder.interval_months, min=1,
+                            max=MAX_REMINDER_MONTHS, step=1, format='%.0f') \
+                .props('dense outlined hide-bottom-space').classes('w-44') \
+                .mark(MARKER_REBAL_REMINDER_INTERVAL)
+
+            def _commit(_e=None, box=box):
+                # Unchanged (a plain focus-and-leave) writes nothing.
+                if box.value is not None and float(box.value) == float(reminder.interval_months):
+                    return None
+                return on_interval(box.value)
+
+            box.on('blur', _commit)
+            box.on('keydown.enter', _commit)
+
+
 def _display_names_for(symbols) -> Dict[str, str]:
     """``{SYMBOL: company name}`` for the info panel, fetching what is not on file.
 
@@ -2606,10 +2820,10 @@ MARKER_SEGMENT_PREFIX = 'pf-label-seg-'
 #:   * header: the multi-label flag, the SYMBOL, the ⓘ and the broker chips;
 #:   * the Share-of-label % box first (it is the thing this page exists to edit), on
 #:     its own full-width line with a numeric keyboard;
-#:   * always visible, captioned, two to a line: current value, qty, target value,
+#:   * always visible, captioned, two to a line: cost basis, qty, target value,
 #:     target qty, Last %;
 #:   * P&L and the comment on their own lines;
-#:   * folded behind "Details": the two percentages-of-label/total, cost basis, price
+#:   * folded behind "Details": the two percentages-of-label/total, price
 #:     and market value.
 #: ``check_card_columns`` pins that this accounts for exactly the table's columns.
 SYMBOL_CARD = (
@@ -2617,7 +2831,7 @@ SYMBOL_CARD = (
     CardColumn('symbol', 'Symbol', TIER_HEAD),
     CardColumn('info', '', TIER_HEAD),
     CardColumn('weight_pct', 'Share of label %', TIER_WIDE),
-    CardColumn('current_value', 'Current value', TIER_PRIMARY),
+    CardColumn('cost_basis', 'Cost basis', TIER_PRIMARY),
     CardColumn('quantity', 'Qty', TIER_PRIMARY),
     CardColumn('target_value', 'Target value', TIER_PRIMARY),
     CardColumn('target_quantity', 'Target qty', TIER_PRIMARY),
@@ -2626,7 +2840,6 @@ SYMBOL_CARD = (
     CardColumn('pnl', 'P&L', TIER_WIDE),
     CardColumn('comment', 'Comment', TIER_WIDE),
     CardColumn('pct_of_label_target', '% of label tgt', TIER_DETAIL),
-    CardColumn('cost_basis', 'Cost basis', TIER_DETAIL),
     CardColumn('price', 'Price', TIER_DETAIL),
     CardColumn('market_value', 'Market value', TIER_DETAIL),
 )
@@ -2722,10 +2935,10 @@ def card_tile_html(caption: str, value_html: str, *, sub_html: str = '',
             f'<div class="pf-tile-v">{value_html}</div>{sub_html}</div>')
 
 
-def _card_tile(column: CardColumn) -> str:
+def _card_tile(column: CardColumn, *, wide: bool = False) -> str:
     return card_tile_html(column.caption, '{{ props.row.' + column.name + ' }}',
                           sub_html=CARD_SUB_TEMPLATES.get(column.name, ''),
-                          field=column.name)
+                          wide=wide, field=column.name)
 
 
 def symbol_card_template(card_columns=SYMBOL_CARD) -> str:
@@ -2764,15 +2977,18 @@ def symbol_card_template(card_columns=SYMBOL_CARD) -> str:
         if column.tier == TIER_PRIMARY:
             grid.append(_card_tile(column))
         elif column.tier == TIER_DETAIL:
-            details.append(_card_tile(column))
+            details.append(column)
         else:
             flush()
             parts.append(wide[column.name])
     flush()
     if details:
+        # An odd number of folded tiles: the last one spans the row, so the fold has no ragged half-row.
+        tiles = [_card_tile(c, wide=(i == len(details) - 1 and len(details) % 2 == 1))
+                 for i, c in enumerate(details)]
         parts.append('<q-expansion-item dense dense-toggle label="Details" '
                      'class="pf-fold" header-class="pf-sym-more"><div class="pf-tiles">'
-                     + ''.join(details) + '</div></q-expansion-item>')
+                     + ''.join(tiles) + '</div></q-expansion-item>')
     return (
         '<div class="col-12" style="width:100%">'
         '<div class="pf-sym-card" :class="{\'pf-sym-card--sel\': props.selected, '
@@ -2987,9 +3203,20 @@ def _phone_tables() -> PhoneTableRegistry:
     return registry
 
 
-def symbol_table_columns() -> List[Dict[str, Any]]:
+def dividends_as_of_text(as_of: datetime, now: Optional[datetime] = None) -> str:
+    """When a STORED dividend copy was fetched, in local time: ``HH:MM`` today, ``YYYY-MM-DD HH:MM`` on an
+    earlier day (so yesterday's 18:02 cannot read as today's)."""
+    local = as_of.astimezone()
+    today = (now or datetime.now().astimezone()).astimezone().date()
+    return local.strftime('%H:%M') if local.date() == today else local.strftime('%Y-%m-%d %H:%M')
+
+
+def symbol_table_columns(dividends_as_of: Optional[datetime] = None) -> List[Dict[str, Any]]:
     """The symbol table's column definitions. ONE list, read by the table and by
-    the phone card spec check (``SYMBOL_CARD``)."""
+    the phone card spec check (``SYMBOL_CARD``).
+
+    ``dividends_as_of``: when the "w/ div" half of the P&L cells comes from the STORED dividend copy
+    (``services.portfolio``), its fetch time -- the P&L header then says so. None (a live read): plain "P&L"."""
     # The LABELS column is gone. Every row inside a label's own section repeated the
     # same value, and the section header already says which label this is; the one
     # case where the value differs -- a symbol carrying two managed labels -- is
@@ -3003,7 +3230,9 @@ def symbol_table_columns() -> List[Dict[str, Any]]:
         # eleven columns. ``field`` is required by Quasar and is never printed --
         # the slot below draws a button over it.
         {'name': 'info', 'label': '', 'field': 'symbol', 'align': 'center'},
-        {'name': 'current_value', 'label': 'Current value', 'field': 'current_value', 'sortable': True, 'align': 'right'},
+        # No "Current value" column (2026-12-01): it always duplicated another one -- the cost basis in ``cost``
+        # valuation mode, quantity x price (the market value) in ``market`` mode. ``current_value`` stays in the
+        # row DATA: the two percentage columns and "Load current" are measured with it.
         # THE HELD SHARES, beside the held money they are the other half of. This
         # column already existed, out past ``Target value`` and wearing the buy/sell
         # change as its caption -- which reads as a target column, and had the
@@ -3046,7 +3275,9 @@ def symbol_table_columns() -> List[Dict[str, Any]]:
         # STRING and not two numeric columns because half its values are not
         # numbers at all -- "-", "- (no price)", "no cost basis" -- and rendering
         # those as 0.00 is the failure mode this platform has actually paid for.
-        {'name': 'pnl', 'label': 'P&L', 'field': 'pnl', 'align': 'right'},
+        {'name': 'pnl', 'field': 'pnl', 'align': 'right',
+         'label': 'P&L' if dividends_as_of is None
+         else f'P&L (w/ div as of {dividends_as_of_text(dividends_as_of)})'},
         {'name': 'comment', 'label': 'Comment', 'field': 'comment', 'align': 'left'},
     ]
     return columns
@@ -3388,9 +3619,11 @@ def _render_label_body(account_id: int, view, refresh, *, live=None) -> None:
     # The deltas, stamped through the SAME writer the edit path uses, so the first
     # render and every later one agree about what a change looks like.
     for row in rows:
+        # What the Global / Local toggle switches BACK to (see ``_apply_change_scope``).
+        row['target_value_global'] = row['target_value']
         _write_row_deltas(row)
 
-    columns = symbol_table_columns()
+    columns = symbol_table_columns(dividends_as_of=live['dividends_as_of'])
 
     table = ui.table(columns=columns, rows=rows, row_key='symbol',
                      selection='multiple').classes('w-full dark-pagination')
@@ -3402,6 +3635,9 @@ def _render_label_body(account_id: int, view, refresh, *, live=None) -> None:
     table.add_slot('item', symbol_card_template())
     _phone_tables().register(table)
     live['tables'][view.label] = table
+    if view.label in live['local_change']:
+        # Left on Local before this redraw: the table comes back on the label's own money.
+        _apply_change_scope(live, view.label)
     # WHAT AN UNSET SHARE IS SHOWING. The default used to be the fair share, which
     # would have BOUGHT a newly added symbol; it is the symbol's actual share now,
     # so a symbol the account does not hold sits at 0% and will not be. That is
@@ -3632,6 +3868,26 @@ def _render_label_body(account_id: int, view, refresh, *, live=None) -> None:
                   ).props('outline dense') \
             .tooltip('Holdings, dividends and total return for the ticked '
                      'symbols, side by side.')
+        # WHICH MONEY the Target value / Target qty columns and their change are measured against. Display
+        # only: it re-points the table above and stores nothing.
+        with ui.row().classes('items-center gap-1 no-wrap'):
+            ui.label(CHANGE_SCOPE_CAPTION).classes('text-xs text-secondary-custom')
+            ui.toggle(CHANGE_SCOPE_OPTIONS,
+                      value=(CHANGE_SCOPE_LOCAL if view.label in live['local_change']
+                             else CHANGE_SCOPE_GLOBAL),
+                      on_change=lambda e, lbl=view.label: _set_change_scope(live, lbl, e.value)
+                      ).props('dense no-caps unelevated toggle-color=primary size=sm') \
+                .mark(MARKER_CHANGE_SCOPE).tooltip(CHANGE_SCOPE_TOOLTIP)
+        # Rebalance THIS label only: real orders, through the same dry run as Review and Submit. LAST of
+        # the harmless side, after the share buttons it acts on. Drawn only where the page gave a handler --
+        # the handler owns the click latch, the what-if interlock and the never-cleared dialog host that
+        # this body (cleared by every refresh) cannot provide.
+        on_label_run = (live or {}).get('on_label_run')
+        if on_label_run is not None:
+            ui.button(LABEL_RUN_BUTTON_LABEL, icon='fact_check',
+                      on_click=lambda lbl=view.label: on_label_run(lbl)
+                      ).props('outline dense color=primary').mark(MARKER_LABEL_RUN) \
+                .tooltip(LABEL_RUN_TOOLTIP)
         ui.space()
         ui.button('Remove selected from label', icon='delete', on_click=_remove_selected
                   ).props('outline color=negative dense')
@@ -3900,6 +4156,12 @@ def _render_label_bar_row(account_id: int, live: Dict[str, Any], view, refresh) 
                 .on('click.stop',
                     lambda _e=None, lbl=view.label: _open_label_growth(account_id, live, lbl)) \
                 .tooltip(LABEL_GROWTH_SIM_TOOLTIP)
+            # The rebalance tester, beside it. ``pf-b-sim`` too: it takes the simulator icon's phone sizing and slot.
+            ui.icon('autorenew').classes('cursor-pointer text-secondary-custom pf-b-sim') \
+                .mark(MARKER_LABEL_REBAL_TEST) \
+                .on('click.stop',
+                    lambda _e=None, lbl=view.label: _open_rebalance_tester(account_id, live, lbl)) \
+                .tooltip(LABEL_REBAL_TEST_TOOLTIP)
             # The ⓘ that took the long clause off the header line. Its tooltip is
             # created ONCE and re-texted on every redraw: calling ``.tooltip()``
             # again would add a second tooltip element, and by the tenth keystroke
@@ -3973,7 +4235,12 @@ def _render_protection_banner(payload: Dict[str, Any]) -> None:
                 ui.label(line).classes('text-sm')
 
 
-def _render_labels(account_id: int, payload: Dict[str, Any], refresh) -> None:
+def _render_labels(account_id: int, payload: Dict[str, Any], refresh, *, on_label_run=None,
+                   local_change: Optional[set] = None) -> None:
+    """The label section. ``on_label_run(label)`` is the page's "rebalance this label only" handler; without
+    one its button is not drawn in the label's body (a caller with no dry-run flow behind it gets no dead control).
+    ``local_change`` is the page-owned set of labels whose table shows the LOCAL change (the Global / Local
+    toggle); it is mutated in place, so handing the same set to every redraw is what makes the choice survive one."""
     # Biggest holding first. The 39.5% row used to sit between two 1-5% rows,
     # because the order was whatever ``sort_order`` happened to be.
     # BEFORE the empty-label early return: an account with no labels can still be
@@ -3997,7 +4264,11 @@ def _render_labels(account_id: int, payload: Dict[str, Any], refresh) -> None:
                            symbol_stats=payload.get('symbol_stats') or {},
                            protection=payload.get('protection'),
                            exclusions=payload.get('exclusions'),
-                           frozen=payload.get('frozen'))
+                           frozen=payload.get('frozen'),
+                           dividends_as_of=payload['dividends_as_of'])
+    live['on_label_run'] = on_label_run
+    if local_change is not None:
+        live['local_change'] = local_change
     # NOT sum(v.current_value ...): that counts a symbol once per managed label,
     # while every pct_of_total below was divided by the DISTINCT total.
     total = managed_total_value(views)
@@ -4005,7 +4276,7 @@ def _render_labels(account_id: int, payload: Dict[str, Any], refresh) -> None:
     # field, what an unknown reads as, whether the leverage clause can be stated,
     # and -- new -- that there are always exactly three of them. The loop below has
     # no branch that can skip one.
-    figures = summary_figures(managed_value=total, valuation_mode=mode,
+    figures = summary_figures(managed_value=total,
                               account_value=payload['account_value'],
                               available_buying_power=buying_power)
     # TWO cards now, EQUAL HEIGHT, and they WRAP.
@@ -4062,6 +4333,8 @@ def _render_labels(account_id: int, payload: Dict[str, Any], refresh) -> None:
         with ui.column().classes(card_classes) as labels_card:
             ui.label('Managed labels').classes('text-xs text-secondary-custom')
             ui.label(str(len(views))).classes('text-lg font-bold')
+            # How many symbols those labels cover (a symbol in two labels counts once).
+            ui.label(managed_symbol_count_text(views)).classes('text-xs text-secondary-custom')
             # WHAT THE BAR IS. The card is titled "Managed labels" and shows a
             # COUNT, so a bar under it with no name is a rectangle to be guessed
             # at -- the same objection the reserve card's legend answers.
@@ -4145,6 +4418,9 @@ def _render_labels(account_id: int, payload: Dict[str, Any], refresh) -> None:
         live['footer'] = ui.label('').style(TABULAR_NUMS) \
             .mark(MARKER_ALLOCATION_FOOTER)
         ui.label('███ current    ╎ target notch').classes('text-xs text-secondary-custom')
+        ui.button(ACCOUNT_REBAL_TEST_LABEL, icon='autorenew',
+                  on_click=lambda: _open_rebalance_tester(account_id, live, REBALANCE_ACCOUNT_SCOPE)) \
+            .props('outline dense').mark(MARKER_ACCOUNT_REBAL_TEST).tooltip(ACCOUNT_REBAL_TEST_TOOLTIP)
     # The denominators, named ONCE for the whole page. The rows are terse
     # ("tgt 15.0% (real 13.5%)") precisely because this line exists; spelling them
     # out per row is what made the old header a hundred characters long.
@@ -4173,7 +4449,7 @@ def _market_gate_for(hours):
 async def _open_allocation_flow(account_id: int, valuation_mode: str,
                                 refresh, *, mode: str = ALLOCATION_MODE_REBALANCE,
                                 invest_amount: float = 0.0,
-                                on_progress=None) -> None:
+                                on_progress=None, scope_label: Optional[str] = None) -> None:
     """The Review-and-Submit button: the dry run, then Submit. NO target step any more.
 
     A REBALANCE goes STRAIGHT to the dry run. The three-step dialog it used to open
@@ -4185,6 +4461,10 @@ async def _open_allocation_flow(account_id: int, valuation_mode: str,
     An INVEST run still opens ``open_invest_scope`` first, and that is not a target
     editor: it spends a specific amount on a single label, so the run has to be told
     which label and how much, and neither is a stored target of anything.
+
+    A REBALANCE_LABEL run (the "Rebalance label" button of an expanded label, ``scope_label`` = it) is the
+    REBALANCE flow on ONE label: straight to the same dry run, solved on the money the label holds
+    now (``compute_label_rebalance``). It never writes a label's portfolio target or the reserve.
 
     Every blocking call is dispatched through ``asyncio.to_thread``: broker IO on the
     event loop freezes the app for every connected client.
@@ -4204,11 +4484,27 @@ async def _open_allocation_flow(account_id: int, valuation_mode: str,
     if not labels:
         ui.notify('No managed labels yet - use "Manage labels" first', type='warning')
         return
+    if mode == ALLOCATION_MODE_REBALANCE_LABEL:
+        # Refused HERE, with the reason, before a broker round trip is spent on a run that
+        # ``_solve_plan`` would refuse anyway (it checks again on every solve).
+        scope = next((lt for lt in labels if lt.label == scope_label), None)
+        if scope is None:
+            ui.notify(LABEL_RUN_GONE_FMT.format(label=scope_label), type='warning')
+            return
+        block = label_rebalance_block(scope, labels)
+        if block is not None:
+            ui.notify(block[:1].upper() + block[1:], type='warning', multi_line=True,
+                      close_button=True, classes='break-words')
+            return
 
-    state = {'mode': mode, 'scope_label': None, 'amount': float(invest_amount or 0.0),
+    state = {'mode': mode, 'scope_label': scope_label, 'amount': float(invest_amount or 0.0),
              'labels': labels, 'allow_fractional': allow_fractional,
              'unallocated_pct': unallocated_pct,
-             'base': base, 'current': {}}
+             'base': base, 'current': {},
+             # "Don't sell at a loss": OFF on every flow that opens, never stored. The dry run's checkbox
+             # sets it (``_on_refresh``) and a Retry re-solves with what the box SHOWS, since a Retry is the
+             # same rebalance. Its dividends are read once for the flow and reused (``dividend_cache``).
+             'keep_losers': False, 'dividend_cache': {}}
 
     def _persist_choices(mode: str, labels, allow_fractional: bool,
                          unallocated_pct: float) -> None:
@@ -4233,13 +4529,20 @@ async def _open_allocation_flow(account_id: int, valuation_mode: str,
         percentage played no part, and its ``unallocated_pct`` is a hard 0 that
         would ZERO a reserve the user set on the rebalance side. Its symbol weights
         DID split the money, so they are still saved.
+
+        A REBALANCE_LABEL run is on the same side of that line: it splits one label's own
+        money, so no label percentage and no reserve played a part and neither is written.
+        Only ITS label's symbol weights are saved -- the other labels split nothing.
         """
         svc.remember_fractional_choice(account_id, bool(allow_fractional))
-        if mode != ALLOCATION_MODE_INVEST_LABEL:
+        full_rebalance = mode == ALLOCATION_MODE_REBALANCE
+        if full_rebalance:
             set_allocation_config(account_id, unallocated_pct=float(unallocated_pct))
+        if mode == ALLOCATION_MODE_REBALANCE_LABEL:
+            labels = [lt for lt in labels if lt.label == state['scope_label']]
         return save_allocation_targets(
             account_id, labels_for_persist(account_id, labels),
-            save_label_targets=(mode != ALLOCATION_MODE_INVEST_LABEL))
+            save_label_targets=full_rebalance)
 
     async def _save_choices(mode: str, labels, allow_fractional: bool,
                             unallocated_pct: float) -> None:
@@ -4262,7 +4565,15 @@ async def _open_allocation_flow(account_id: int, valuation_mode: str,
                       f"and their targets were not saved — refresh the page",
                       type='warning')
 
-    async def _run_dry_run() -> None:
+    async def _run_dry_run(*, progress=None, before_open=None) -> bool:
+        """Solve and open the dry run. ``True`` when it opened; ``False`` when the solve
+        failed (already reported to the user).
+
+        ``progress`` replaces the flow's own ``on_progress`` sink for this one solve, and
+        ``before_open()`` runs once the plan is solved, right before the dialog is built:
+        the Retry uses both, to report into the dry run that is still open and to close it
+        at the moment its replacement exists.
+        """
         # Persist BEFORE solving. This is the Continue action, and Continue is what
         # "last" means: the numbers the user last chose to allocate with, whether or
         # not they then went through with the orders.
@@ -4270,25 +4581,29 @@ async def _open_allocation_flow(account_id: int, valuation_mode: str,
                             state['unallocated_pct'])
         try:
             new_base, plan, current, hours = await asyncio.to_thread(
-                _solve_plan, account_id, on_progress=on_progress,
+                _solve_plan, account_id, on_progress=progress or on_progress,
                 mode=state['mode'], labels=state['labels'],
                 scope_label=state['scope_label'], amount=state['amount'],
                 allow_fractional=state['allow_fractional'],
                 valuation_mode=valuation_mode,
-                unallocated_pct=state['unallocated_pct'])
+                unallocated_pct=state['unallocated_pct'],
+                keep_losers=state['keep_losers'], dividend_cache=state['dividend_cache'])
         except PositionFetchFailed as e:
             logger.error(f"Portfolio allocation dry run: position fetch failed: {e}")
             ui.notify(f'Broker position fetch FAILED: {e}', type='negative')
-            return
+            return False
         except Exception as e:
             logger.error(f"Allocation dry run failed: {e}", exc_info=True)
             ui.notify(f'Dry run failed: {e}', type='negative')
-            return
+            return False
         state['base'] = new_base
         state['current'] = current
 
-        def _on_refresh(allow_fractional: bool):
+        def _on_refresh(allow_fractional: bool, keep_losers: Optional[bool] = None):
             """Called from the wizard (sync): re-solve, and hand back the CLOCK too.
+
+            ``keep_losers`` is the dry run's "Don't sell at a loss" checkbox; ``None`` (a wizard that does not
+            offer it) keeps the flow's current choice.
 
             The market hours are part of the same solve -- ``_solve_plan`` reads
             them once so the banner and the gate cannot describe different instants
@@ -4300,6 +4615,7 @@ async def _open_allocation_flow(account_id: int, valuation_mode: str,
             """
             state['allow_fractional'] = bool(allow_fractional)
             svc.remember_fractional_choice(account_id, bool(allow_fractional))
+            wanted_keep = state['keep_losers'] if keep_losers is None else bool(keep_losers)
             fresh_base, fresh_plan, fresh_current, fresh_hours = _solve_plan(
                 account_id, mode=state['mode'], labels=state['labels'],
                 scope_label=state['scope_label'], amount=state['amount'],
@@ -4307,7 +4623,11 @@ async def _open_allocation_flow(account_id: int, valuation_mode: str,
                 # The reserve the dialog was CONTINUED with, not a re-read: Refresh
                 # re-prices the book, it does not re-open the question.
                 unallocated_pct=state['unallocated_pct'],
-                force_market_refresh=True)
+                force_market_refresh=True, keep_losers=wanted_keep,
+                dividend_cache=state['dividend_cache'])
+            # Only once the solve SUCCEEDED: a failed refresh leaves the dialog on its old plan, and the
+            # flow's choice must keep describing that plan (a Retry re-solves with it).
+            state['keep_losers'] = wanted_keep
             state['base'] = fresh_base
             state['current'] = fresh_current
             return fresh_plan, _market_gate_for(fresh_hours)
@@ -4330,9 +4650,20 @@ async def _open_allocation_flow(account_id: int, valuation_mode: str,
 
         # HELD, because the dialog no longer closes on Submit: the run reports each
         # row's outcome back into this table while it is still on screen.
+        scoped = {}
+        if state['mode'] == ALLOCATION_MODE_REBALANCE_LABEL:
+            scoped = {'title': LABEL_RUN_TITLE_FMT.format(label=state['scope_label']),
+                      'scope_label': state['scope_label']}
+        if before_open is not None:
+            before_open()
+        # "Don't sell at a loss" is offered on a REBALANCE (whole account or one label) only: an invest run never
+        # sells, so ``None`` there draws no checkbox at all.
+        keep_offer = None if state['mode'] == ALLOCATION_MODE_INVEST_LABEL else bool(state['keep_losers'])
         state['wizard'] = open_allocation_wizard(
             new_base, plan, market=_market_gate_for(hours),
-            on_refresh=_on_refresh, on_submit=_on_submit, on_validate=_on_validate)
+            on_refresh=_on_refresh, on_submit=_on_submit, on_validate=_on_validate,
+            keep_losers=keep_offer, **scoped)
+        return True
 
     async def _do_submit(selected_plan) -> None:
         # THE WORKER RECORDS, THE TIMER PAINTS -- the same split the Review bar uses,
@@ -4397,10 +4728,44 @@ async def _open_allocation_flow(account_id: int, valuation_mode: str,
             target and comes back in. ``symbols`` is carried for the log only: the
             new plan is the whole account's, and the user re-ticks in the dry run
             exactly as they would on any other run.
+
+            THE DRY RUN THAT WAS RETRIED STAYS OPEN until the fresh one is ready. The
+            re-solve previews every buy with the broker (one round trip each) and the
+            dialog used to be closed before it started: 28 seconds of a blank page on prod
+            (2026-11-23), reported as "it closed the popup". The worker thread only
+            RECORDS the preview count; a timer paints it into the open dialog, the same
+            split the Review bar uses.
             """
             logger.info(f"Allocation retry requested for {len(symbols)} failed "
                         f"row(s) on account {account_id}: {', '.join(symbols)}")
-            ui.timer(0.1, _run_dry_run, once=True)
+            sink = {'done': 0, 'total': 0}
+
+            def _record(done, total, symbol) -> None:
+                sink['done'], sink['total'] = done, total
+
+            async def _resolve() -> None:
+                # "Don't sell at a loss": the Retry solves with what the box SHOWS (the last toggle), not with
+                # whichever solve happened to finish last.
+                shown = getattr(wizard, 'keep_losers', None)
+                if shown is not None:
+                    state['keep_losers'] = bool(shown)
+                painter = ui.timer(
+                    0.2, lambda: wizard.retry_progress(sink['done'], sink['total']))
+                try:
+                    opened = await _run_dry_run(progress=_record,
+                                                before_open=wizard.close_for_retry)
+                except Exception as e:
+                    # A stuck "Re-solving..." is the blank page again. Say it, and give
+                    # the Retry button back.
+                    logger.error(f"Allocation retry failed: {e}", exc_info=True)
+                    ui.notify(f'Retry failed: {e}', type='negative')
+                    opened = False
+                finally:
+                    painter.deactivate()
+                if not opened:
+                    wizard.retry_failed()
+
+            ui.timer(0.1, _resolve, once=True)
 
         # NO second dialog: the dry-run table is the result. The summary line, the
         # Retry button (only when something failed) and the per-row icons are all in it.
@@ -4542,6 +4907,8 @@ async def content() -> None:
             return
 
         toolbar = ui.row().classes(f'w-full items-center gap-2 {TOOLBAR_CLASS} {ACTIONS_CLASS}')
+        # The "rebalance due" reminder, redrawn by every refresh (a Submit ends with one).
+        reminder_host = ui.column().classes('w-full gap-1')
         body = ui.column().classes('w-full gap-3')
         # THE INCOME PANEL'S OWN HOME, cleared and refilled by ``_refresh``. It used to
         # be drawn into whatever slot happened to be running ``_refresh``: the Refresh
@@ -4566,6 +4933,9 @@ async def content() -> None:
             # reload would be indistinguishable from the real page the next time it
             # was opened, which is the one way this feature could mislead.
             sim_state: Dict[str, Any] = {'on': False, 'base': None}
+            # Labels left on the LOCAL change view. Session-only like the what-if: a display choice, and
+            # one set for the page's life so a refresh does not flip every label back to Global.
+            local_change: set = set()
         except Exception as e:
             logger.error(f"Portfolio allocation: valuation mode unreadable for account "
                          f"{account_id}: {e}", exc_info=True)
@@ -4574,14 +4944,25 @@ async def content() -> None:
             return
 
         async def _refresh() -> None:
+            # ONE "[PERF:page:load] AllocatorPage(...)" log line per refresh: the wait for the payload thread,
+            # the table build, the reminder, the income panel (services.load_timing). The payload's own reads
+            # are on its "AllocatorPayload" line. Server time only.
+            timing = LoadBreakdown('AllocatorPage', f'account={account_id}')
+            try:
+                await _refresh_timed(timing)
+            finally:
+                timing.log()
+
+        async def _refresh_timed(timing) -> None:
             body.clear()
             income_host.clear()
             with body:
                 ui.spinner(size='lg').classes('self-center')
             try:
-                payload = await asyncio.to_thread(
-                    _load_view_payload, account_id, mode_state['value'],
-                    sim_state['base'] if sim_state['on'] else None)
+                with timing.step('payload'):
+                    payload = await asyncio.to_thread(
+                        _load_view_payload, account_id, mode_state['value'],
+                        sim_state['base'] if sim_state['on'] else None)
             except PositionFetchFailed as e:
                 logger.error(f"Portfolio allocation: position fetch failed: {e}")
                 body.clear()
@@ -4600,18 +4981,32 @@ async def content() -> None:
                         ui.label(f'Could not load allocation: {e}')
                 return
             body.clear()
-            with body:
-                _render_labels(account_id, payload, _refresh)
+            with body, timing.step('render labels'):
+                # THROUGH ``_defer``: the button lives in ``body``, which this very function clears -- including on
+                # the refresh that ends a Submit -- so the dry run is started from the never-cleared dialog host.
+                _render_labels(account_id, payload, _refresh,
+                               on_label_run=lambda label: _defer(lambda: _review_scope(label)),
+                               local_change=local_change)
+            with timing.step('reminder'):
+                await _draw_reminder()
+            # Top up the STORED dividend rows the "w/ div" figures were drawn from (when they are older than 15
+            # minutes; a live read is not topped up), off the render path and never joined here, like the stats
+            # top-up below: the next refresh draws the new rows. A daemon thread running portfolio_svc.refresh_stored_dividends, started
+            # through the service so the tests can join it. The loader never starts it (see the stats note).
+            if payload['dividends_stale']:
+                portfolio_svc.start_dividends_refresh(account_id)
             # Top up the ⓘ tooltip's cached yield / 1Y / 3Y for next time, off the
             # render path and never joined: a slow provider must not hold the page,
             # and a failed top-up costs a tooltip line rather than the table.
             managed = [r.symbol for view in payload['views'] for r in view.rows]
             if managed:
-                threading.Thread(target=svc.refresh_symbol_stats, args=(managed,),
-                                 name='symbol-stats-refresh', daemon=True).start()
+                # Started through the service's tracked starter (like the dividends top-up) so the tests can
+                # join it; ``svc.refresh_symbol_stats`` is looked up here, at the call.
+                portfolio_svc.start_tracked_refresh(svc.refresh_symbol_stats, managed, name='symbol-stats-refresh')
                 try:
-                    events, open_total, working_note = await asyncio.to_thread(
-                        _load_income_panel, account_id)
+                    with timing.step('income panel'):
+                        events, open_total, working_note = await asyncio.to_thread(
+                            _load_income_panel, account_id)
                     load_error = None
                 except Exception as e:
                     logger.error(f"Income panel failed to load: {e}", exc_info=True)
@@ -4657,6 +5052,12 @@ async def content() -> None:
         async def _review() -> None:
             """The Review button: ONE dry run per press, however many times it is
             pressed. See ``ClickLatch``."""
+            await _review_scope(None)
+
+        async def _review_scope(scope_label: Optional[str]) -> None:
+            """``_review`` for the whole account (``None``) or for ONE label (its "Rebalance label" button).
+            ONE latch for both: a label run and a full run are two plans over the same positions, and two dry
+            runs open at once is the double-submit the latch exists to prevent."""
             # THE INTERLOCK, re-checked at press time and not only by disabling the
             # button. The dry run solves against the broker's REAL base -- it has to,
             # it is going to place real orders -- so reviewing while the page shows
@@ -4692,11 +5093,50 @@ async def content() -> None:
 
             painter = ui.timer(0.2, _paint)
             try:
+                scoped = ({} if scope_label is None
+                          else {'mode': ALLOCATION_MODE_REBALANCE_LABEL, 'scope_label': scope_label})
                 await review_latch.run(
                     lambda: _open_allocation_flow(account_id, mode_state['value'],
-                                                  _refresh, on_progress=_record))
+                                                  _refresh, on_progress=_record, **scoped))
             finally:
                 painter.deactivate()
+
+        async def _draw_reminder() -> None:
+            """The "rebalance due" reminder. Its button runs ``_review`` -- the toolbar's Review and Submit, latch,
+            what-if interlock and all -- so it opens the same dry run and nothing goes out before Submit.
+
+            THROUGH ``_defer``, never directly: a click handler builds its elements in the clicked button's slot,
+            and this button lives in ``reminder_host``, which every refresh CLEARS -- including the refresh that ends
+            a Submit. Called directly, the order preview would be a child of the reminder and be deleted under the
+            user. ``_defer`` starts it from a timer in ``dialog_host``, which is never cleared (the same hop the
+            income panel's Invest uses). Dates: UTC on both sides (``rebalance_reminder`` docstring)."""
+            try:
+                last_at, months = await asyncio.to_thread(_load_rebalance_reminder, account_id)
+                reminder = rebalance_reminder(last_at, months, datetime.now(timezone.utc).date())
+            except Exception as e:
+                logger.error(f"Rebalance reminder for account {account_id} could not be loaded: {e}",
+                             exc_info=True)
+                reminder_host.clear()
+                with reminder_host:
+                    ui.label(f'Rebalance reminder could not be loaded: {e}') \
+                        .classes('text-xs text-orange-400').style(class_color_style('text-orange-400'))
+                return
+            reminder_host.clear()          # right before drawing: overlapping refreshes draw one reminder
+            with reminder_host:
+                _render_rebalance_reminder(reminder, on_review=lambda: _defer(_review),
+                                           on_interval=_set_reminder_interval)
+
+        async def _set_reminder_interval(value) -> None:
+            try:
+                await asyncio.to_thread(set_reminder_months, account_id, value)
+            except ValueError as e:
+                ui.notify(str(e), type='warning')
+                return
+            except Exception as e:
+                logger.error(f"Saving the rebalance reminder interval failed: {e}", exc_info=True)
+                ui.notify(f'Could not save the reminder interval: {e}', type='negative')
+                return
+            await _draw_reminder()
 
         async def _apply_simulation() -> None:
             """Re-render on the simulated base, and lock Review while it is on."""

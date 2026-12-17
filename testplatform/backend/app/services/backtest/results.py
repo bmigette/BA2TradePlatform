@@ -235,6 +235,11 @@ def build_results(account: Any, config: Dict[str, Any]) -> Dict[str, Any]:
     # of scoring it on the (already-clamped-at-0) numbers a real-money account could never
     # actually produce.
     metrics["account_wiped_out"] = bool(getattr(account, "_wiped_out", False))
+    # WHY and WHEN: "net_liquidation" (nlv <= 0) or "equity_cap_drawdown" (a capped run's
+    # cumulative real P&L fell the whole cap from its peak). Both None for a live run.
+    _wd = getattr(account, "_wiped_out_date", None)
+    metrics["account_wiped_out_reason"] = getattr(account, "_wiped_out_reason", None)
+    metrics["account_wiped_out_date"] = _iso(_wd) if _wd is not None else None
     # SHORT BORROW COST (plan 2026-09-24 S4): the annual rate the run charged on open short
     # equity positions, and the total it charged (currency), on its own line so it reads
     # separately from spread. Already inside final_equity and the curve (it is debited from

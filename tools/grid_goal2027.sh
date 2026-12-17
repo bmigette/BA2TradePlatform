@@ -40,10 +40,12 @@
 # GENES per kind (design 1.3):
 #   classic (S1-S7, Senate too): sizing gene, ATR searched, SPY-stress regime overlay searched (rgov:
 #            on/off + size/stop/TP scales), market profile gene + exits, SL loosen,
-#            SPY regime entry gates (spy-trend, spy-vol), entry/manage time genes; DS adds the factor
-#            genes; explr where the pair has ranges.
-#   sqm:     sizing, time and factor genes + explr; no market, SPY, ATR or SL-loosen genes (SQM's
-#            stop is its own gene and min_stop_loss_pct is pinned; its market/SPY flags are refused).
+#            SPY regime entry gates (spy-trend, spy-vol), entry/manage time genes; DS PINS its score
+#            weights (dspin; DS_WEIGHTS=search = the searched factor genes, dsfw); explr where the pair
+#            has ranges.
+#   sqm:     sizing and time genes, the DS score pin (or DS_WEIGHTS=search) + explr; no market, SPY, ATR
+#            or SL-loosen genes (SQM's stop is its own gene and min_stop_loss_pct is pinned; its
+#            market/SPY flags are refused).
 #   rank:    FactorRanker is a bypass expert: no RM, market, SPY, sizing or schedule genes.
 set -u
 cd "$(dirname "$0")/.."
@@ -70,11 +72,22 @@ FORBIDDEN_HOMES="${FORBIDDEN_HOMES:-/home/debian/ba2-grid/home}"
 MEMORY_MAX="${MEMORY_MAX:-80G}"     # remote227 transient unit's cgroup cap (box: 251 GB, 24 worker slots)
 UNIT="${UNIT:-ba2-goal2027}"
 DRIVER=tools/run_screener_capband_matrix.py
+# DRAWDOWN PASS RULE (owner 2026-11-12, changed mid-grid): a fold winner passes when its test-year
+# |max DD| is within 2.5 x its training |max DD| AND within 35%. The grid started on 1.5 x alone, which
+# failed a +39% test year on a -15.9% drawdown because training had been -9.5%. The cells keep the
+# names they had under 1.5 (--wf-name-pass-max-dd-mult): completed jobs resume, stored folds are re-judged.
+PASS_DD_MULT="${PASS_DD_MULT:-2.5}"
+PASS_MAX_OOS_DD="${PASS_MAX_OOS_DD:-35}"
 WF_REPORT_DIR="${WF_REPORT_DIR:-${REPO_ROOT}/reports/goal2027_wf}"
 TRAIN_START="${TRAIN_START:-2020-01-01}"
 FITNESS="${FITNESS:-consistent_annual_return}"
 INTERVAL="${INTERVAL:-5min}"
 STORE="${STORE:-}"     # default: <ba2_common CACHE_FOLDER>/screener/metric_store (resolve_store)
+# The daily screener-criteria panel (a directory under <cache>/screener/daily_panel, or its fingerprint).
+# Unset in phase A: a launch stamps the newest panel of its machine on the job. REQUIRED in phase B for
+# every daily-panel step (require_phase_b_panel): the deferred 2026 test of a job trained in phase A is
+# re-pointed only at a panel this command names, and phase A's panel does not reach the 2026 window.
+SCREENER_PANEL="${SCREENER_PANEL:-}"
 PLAN_FILE="${PLAN_FILE:-${REPO_ROOT}/docs/strategy_research/atr_grid/strategy_plan.json}"
 EXCLUDE_FILE="${EXCLUDE_FILE:-${REPO_ROOT}/docs/strategy_research/atr_grid/excluded_symbols.txt}"
 SENATE_UNIVERSE_FILE="${SENATE_UNIVERSE_FILE:-${REPO_ROOT}/docs/strategy_research/atr_grid/senate_universe_2020_2025.txt}"
@@ -87,9 +100,34 @@ POPULATION="${POPULATION:-300}"
 WF_FIRST_GENERATIONS="${WF_FIRST_GENERATIONS:-30}"
 WF_NEXT_GENERATIONS="${WF_NEXT_GENERATIONS:-20}"
 WF_TOP_N="${WF_TOP_N:-3}"
+# Walk-forward plan and verdict. Unset = the grid as launched (2024-2026, 2 fold winners, 2026 required,
+# rank-1 verdict, chain seeding, one search per fold). PASS_REQUIRE_FOLD: comma list, or "none".
+WF_TEST_YEARS="${WF_TEST_YEARS:-2024,2025,2026}"
+PASS_MIN_FOLDS="${PASS_MIN_FOLDS:-2}"
+PASS_REQUIRE_FOLD="${PASS_REQUIRE_FOLD:-2026}"
+# Redesign 2026-11-17 (each adds a driver flag, and a cell-name token, only when not the default):
+#   WF_RESTARTS=K (searches per fold, best training fitness tested; K > 1 needs WF_CHAIN_SEED=0),
+#   WF_CHAIN_SEED=0 (every fold cold on WF_FIRST_GENERATIONS), WF_VERDICT=set-score + PASS_MIN_OOS_SCORE
+#   (every tested genome scored like the CAR fitness), WF_MIN_TRAIN_YEARS=Y (drop folds training < Y years).
+#   WF_VERDICT=set-score ALSO requires PASS_MIN_OOS_TRADES_PER_YEAR=N (no default; owner audit 2026-11-26): a test
+#   fold whose median OOS trades are under N x its window fails the cell. State the floor the jobs' fitness used:
+#   12, strategy_fitness._CAR_MIN_TRADES_EACH_YEAR (no goal2027 expert or flag overrides car_min_trades_each_year).
+#   It adds a driver flag but NO cell-name token: a running grid keeps its cells and jobs, and its finished cells
+#   are re-judged from their stored fold reports on the next start (nothing re-runs).
+WF_RESTARTS="${WF_RESTARTS:-1}"
+WF_CHAIN_SEED="${WF_CHAIN_SEED:-1}"
+WF_VERDICT="${WF_VERDICT:-winner}"
+PASS_MIN_OOS_SCORE="${PASS_MIN_OOS_SCORE:-}"
+PASS_MIN_OOS_TRADES_PER_YEAR="${PASS_MIN_OOS_TRADES_PER_YEAR:-}"
+WF_MIN_TRAIN_YEARS="${WF_MIN_TRAIN_YEARS:-}"
+# Out-of-sample tests run at once per fold (--wf-test-parallel). 1 = one at a time, as launched; ~30
+# tests per fold at 1 take ~1.5 h. A positive integer.
+WF_TEST_PARALLEL="${WF_TEST_PARALLEL:-1}"
 EARLY_STOP="${EARLY_STOP:-5}"
 EARLY_STOP_MIN_REL="${EARLY_STOP_MIN_REL:-0.01}"
 SUFFIX_BASE="${SUFFIX_BASE:--goal2027}"
+# DS score weights: pin (default; name token dspin) or search (the original dsfw cells). See ds_weight_args.
+DS_WEIGHTS="${DS_WEIGHTS:-pin}"
 # LATE STEPS (owner: S8/S9 run after EVERY other cell so they can still be vetoed; S9 before S8, S8 last of all). sN-<expert>-<band>
 # runs ONLY strategy SN (the matrix's --late-strategy: the plan's late_strategies section) for FMPRating (fr) and
 # DeterministicScorer (ds). Their split scope and rsi+spy exits are implied by the key, so their names carry no
@@ -216,6 +254,38 @@ print(f"venv imports this checkout: {root}")
 EOF
 }
 
+# Phase B (January): every step whose screen reads the daily panel needs the REBUILT panel stated.
+# rank-* (FactorRanker: weekly store) and senate (no screen) read none.
+require_phase_b_panel() {
+  [ "${PHASE:-}" = "B" ] || return 0
+  [ -z "${SCREENER_PANEL:-}" ] || return 0
+  local s
+  for s in $STEPS; do
+    case "$s" in
+      rank-*|senate) ;;
+      *) echo "FATAL: PHASE=B needs SCREENER_PANEL for step $s: the daily screener-criteria panel rebuilt on" >&2
+         echo "       January's data (a directory under <cache>/screener/daily_panel, or its fingerprint)." >&2
+         echo "       Phase A's jobs name phase A's panel, which does not reach the 2026 test window, and a" >&2
+         echo "       stored job is re-pointed only at a panel the command names." >&2
+         return 1 ;;
+    esac
+  done
+  return 0
+}
+
+# The settings `start` hands to its transient unit on Linux (local_env = systemd-run --setenv arguments).
+# WORKERS and PARALLEL always travel, empty included: WORKERS="" means "local only", and dropped as empty
+# the unit fell back to the default worker list. Every other setting travels when it is set.
+unit_env_args() {
+  local v
+  local_env=()
+  for v in PHASE ESTIMATES_SOURCE MC_OHLCV MC_TA MC_SEN_OHLCV MC_SEN_TA WORKERS PARALLEL BA2_MAX_REMOTE_SLOTS STEPS BA2_HOME VENV PY STORE PLAN_FILE EXCLUDE_FILE SENATE_UNIVERSE_FILE WF_REPORT_DIR GRID_LOG POPULATION WF_FIRST_GENERATIONS WF_NEXT_GENERATIONS WF_TOP_N EARLY_STOP EARLY_STOP_MIN_REL SUFFIX_BASE TRAIN_START FITNESS INTERVAL FORBIDDEN_CHECKOUTS FORBIDDEN_HOMES DS_WEIGHTS BA2_RESUME_ACROSS_CODE_CHANGE WF_TEST_YEARS PASS_MIN_FOLDS PASS_REQUIRE_FOLD WF_RESTARTS WF_CHAIN_SEED WF_VERDICT PASS_MIN_OOS_SCORE PASS_MIN_OOS_TRADES_PER_YEAR WF_MIN_TRAIN_YEARS WF_TEST_PARALLEL G27_MARKET_EXIT G27_REGIME_SPLIT G27_BAND_LATTICE_MIN PASS_DD_MULT PASS_MAX_OOS_DD SCREENER_PANEL; do
+    case "$v" in WORKERS|PARALLEL) local_env+=("--setenv=$v=${!v}"); continue ;; esac
+    [ -n "${!v:-}" ] && local_env+=("--setenv=$v=${!v}")
+  done
+  return 0
+}
+
 # ------------------------------------------------------------------------------------------- preflight
 preflight() {
   local end="$1"
@@ -224,6 +294,8 @@ preflight() {
   # (needs the AV estimates namespace prewarmed); fmp = no historical estimates (estimate readers refuse in BT).
   case "${ESTIMATES_SOURCE:-}" in fmp|alphavantage) ;; *) echo "FATAL: ESTIMATES_SOURCE must be fmp or alphavantage" >&2; exit 2 ;; esac
   for s in $STEPS; do case " $ALL_STEPS " in *" $s "*) ;; *) echo "FATAL: unknown step $s (known: $ALL_STEPS)" >&2; exit 2 ;; esac; done
+  ds_weight_args >/dev/null || exit 2
+  wf_plan_args || exit 2
   check_checkout || exit 1
   check_home || exit 1
   check_venv || exit 1
@@ -231,6 +303,7 @@ preflight() {
   [ -n "${MC_OHLCV:-}" ] && [ -n "${MC_TA:-}" ] || {
     echo "FATAL: MC_OHLCV and MC_TA (market-condition manifest digests covering the cap bands to the data end)" >&2
     echo "       are required; there is no default, since each phase has its own data." >&2; exit 1; }
+  require_phase_b_panel || exit 1
   for f in "$PLAN_FILE" "$EXCLUDE_FILE"; do [ -f "$f" ] || { echo "FATAL: missing $f" >&2; exit 1; }; done
   case " $STEPS " in *" senate "*)
     [ -f "$SENATE_UNIVERSE_FILE" ] || { echo "FATAL: missing Senate universe $SENATE_UNIVERSE_FILE" >&2; exit 1; } ;;
@@ -266,8 +339,60 @@ EOF
   fi
 }
 
+# DeterministicScorer score weights (owner 2026-11-14; design 2.8 "Pinned score weights"): every DS step (ds-*,
+# s9-ds-*, s8-ds-*, sqm-xl) PINS them by default -- momentum, 200-day trend and Piotroski in equal thirds plus a small
+# grades-dominant analyst section -- because the GA-searched weights (dsfw) did not hold out of sample. Prints
+# "<driver flag> <name token>". DS_WEIGHTS=search restores the searched cells (dsfw) and their names exactly.
+ds_weight_args() {
+  case "$DS_WEIGHTS" in
+    pin)    echo "--pin-ds-score-weights -dspin" ;;
+    search) echo "--search-ds-factor-weights -dsfw" ;;
+    *) echo "FATAL: DS_WEIGHTS must be pin (default) or search, got '$DS_WEIGHTS'" >&2; return 2 ;;
+  esac
+}
+
+# The walk-forward settings as driver flags: --pass-require-fold ones into WF_REQ, the redesign ones
+# into WF_ARGS (empty when unset). Validates every variable (returns 2 with the reason): a typo must
+# refuse the grid, never run it on a default.
+wf_plan_args() {
+  WF_REQ=(); WF_ARGS=()
+  local y
+  case "$WF_TEST_YEARS" in ''|*[!0-9,]*) echo "FATAL: WF_TEST_YEARS must be a comma list of years, got '$WF_TEST_YEARS'" >&2; return 2 ;; esac
+  case "$PASS_MIN_FOLDS" in ''|*[!0-9]*|0) echo "FATAL: PASS_MIN_FOLDS must be an integer >= 1, got '$PASS_MIN_FOLDS'" >&2; return 2 ;; esac
+  case "$PASS_REQUIRE_FOLD" in
+    none) ;;
+    *) for y in ${PASS_REQUIRE_FOLD//,/ }; do
+         case "$y" in [12][0-9][0-9][0-9]) WF_REQ+=(--pass-require-fold "$y") ;;
+           *) echo "FATAL: PASS_REQUIRE_FOLD must be a comma list of years or 'none', got '$PASS_REQUIRE_FOLD'" >&2; return 2 ;; esac
+       done ;;
+  esac
+  case "$WF_RESTARTS" in ''|*[!0-9]*|0) echo "FATAL: WF_RESTARTS must be an integer >= 1, got '$WF_RESTARTS'" >&2; return 2 ;; esac
+  case "$WF_CHAIN_SEED" in
+    1) [ "$WF_RESTARTS" = 1 ] || { echo "FATAL: WF_RESTARTS=$WF_RESTARTS needs WF_CHAIN_SEED=0" >&2; return 2; } ;;
+    0) WF_ARGS+=(--wf-no-chain-seed) ;;
+    *) echo "FATAL: WF_CHAIN_SEED must be 1 (seed fold k+1 from fold k) or 0, got '$WF_CHAIN_SEED'" >&2; return 2 ;;
+  esac
+  [ "$WF_RESTARTS" = 1 ] || WF_ARGS+=(--wf-restarts "$WF_RESTARTS")
+  case "$WF_VERDICT" in
+    winner) [ -z "$PASS_MIN_OOS_SCORE" ] || { echo "FATAL: PASS_MIN_OOS_SCORE needs WF_VERDICT=set-score" >&2; return 2; }
+            [ -z "$PASS_MIN_OOS_TRADES_PER_YEAR" ] || { echo "FATAL: PASS_MIN_OOS_TRADES_PER_YEAR needs WF_VERDICT=set-score" >&2; return 2; } ;;
+    set-score) [ -n "$PASS_MIN_OOS_SCORE" ] || { echo "FATAL: WF_VERDICT=set-score requires PASS_MIN_OOS_SCORE (no default)" >&2; return 2; }
+               # the per-fold trade floor: a number > 0, no default (the per-calendar-year floor the fitness used, 12)
+               case "$PASS_MIN_OOS_TRADES_PER_YEAR" in
+                 ''|*[!0-9.]*|*.*.*|.*|*.) echo "FATAL: WF_VERDICT=set-score requires PASS_MIN_OOS_TRADES_PER_YEAR, a number > 0 (no default: the per-calendar-year trade floor the jobs' fitness used, 12), got '$PASS_MIN_OOS_TRADES_PER_YEAR'" >&2; return 2 ;;
+               esac
+               [ -n "${PASS_MIN_OOS_TRADES_PER_YEAR//[0.]/}" ] || { echo "FATAL: PASS_MIN_OOS_TRADES_PER_YEAR must be > 0, got '$PASS_MIN_OOS_TRADES_PER_YEAR'" >&2; return 2; }
+               WF_ARGS+=(--wf-verdict set-score --pass-min-oos-score "$PASS_MIN_OOS_SCORE"
+                         --pass-min-oos-trades-per-year "$PASS_MIN_OOS_TRADES_PER_YEAR") ;;
+    *) echo "FATAL: WF_VERDICT must be winner or set-score, got '$WF_VERDICT'" >&2; return 2 ;;
+  esac
+  [ -z "$WF_MIN_TRAIN_YEARS" ] || WF_ARGS+=(--wf-min-train-years "$WF_MIN_TRAIN_YEARS")
+  case "$WF_TEST_PARALLEL" in ''|*[!0-9]*|0*) echo "FATAL: WF_TEST_PARALLEL must be an integer >= 1, got '$WF_TEST_PARALLEL'" >&2; return 2 ;; esac
+  return 0
+}
+
 # ------------------------------------------------------------------------------------------- one step
-run_step() {                       # $1 = step id; $2 = "dry" for --dry-run
+run_step() {                      # $1 = step id; $2 = "dry" for --dry-run
   local step="$1" dry="${2:-}" kind="${1%%-*}" band="${1#*-}" late=""
   [ "$step" = "senate" ] && { kind=senate; band=senate; }
   case "$step" in s8-*|s9-*)
@@ -276,21 +401,34 @@ run_step() {                       # $1 = step id; $2 = "dry" for --dry-run
   esac
   local expert; expert="$(expert_of "$kind")"
   local end; end="$(data_end)"
+  local dsw
   local sp st; sp="$(spread_for "$band")"; st="$(stress_for "$band")"
+  wf_plan_args || return 2
   local args=(--bands "$band" --skip-experts "$(skip_all_but "$expert")"
       --start "$TRAIN_START" --fitness "$FITNESS" --interval "$INTERVAL" --store "$STORE"
       --spread-bps "$sp" --stress-spread-bps "$st"
       --population "$POPULATION" --no-budget-overrides
       --early-stop "$EARLY_STOP" --early-stop-min-rel "$EARLY_STOP_MIN_REL"
       --robust-fitness --parallel "$PARALLEL"
-      --walk-forward --wf-defer-last-test --wf-train-start "$TRAIN_START" --wf-test-years 2024,2025,2026
+      --walk-forward --wf-defer-last-test --wf-train-start "$TRAIN_START" --wf-test-years "$WF_TEST_YEARS"
       --wf-first-generations "$WF_FIRST_GENERATIONS" --wf-next-generations "$WF_NEXT_GENERATIONS"
-      --wf-top-n "$WF_TOP_N" --wf-report-dir "$WF_REPORT_DIR" --wf-test-parallel 1
-      --pass-min-oos-return 0 --pass-min-oos-return-exclusive --pass-max-dd-mult 1.5
-      --pass-min-folds 2 --pass-require-fold 2026)
+      --wf-top-n "$WF_TOP_N" --wf-report-dir "$WF_REPORT_DIR" --wf-test-parallel "$WF_TEST_PARALLEL"
+      --pass-min-oos-return 0 --pass-min-oos-return-exclusive
+      --pass-max-dd-mult "$PASS_DD_MULT" --pass-max-oos-dd "$PASS_MAX_OOS_DD"
+      --wf-name-pass-max-dd-mult 1.5
+      --pass-min-folds "$PASS_MIN_FOLDS" ${WF_REQ[@]+"${WF_REQ[@]}"} ${WF_ARGS[@]+"${WF_ARGS[@]}"})
   [ -n "$end" ] && args+=(--wf-data-end "$end")
   [ -n "$WORKERS" ] && args+=(--workers "$WORKERS")
+  [ -n "$SCREENER_PANEL" ] && args+=(--screener-panel "$SCREENER_PANEL")
   args+=(--estimates-source "$ESTIMATES_SOURCE")
+  # G27_BAND_LATTICE_MIN=1: the small band's market-cap gene (5e7..2e9 step 1e8) starts off the zero lattice and
+  # decoded the 5e7 floor to 0.0, refused at generation 1 (2026-12-07); the driver then adds --lattice-anchor min and
+  # a new name to SMALL jobs only (mid, large, xl and senate unchanged). Unset = today's argv and names.
+  case "${G27_BAND_LATTICE_MIN:-}" in
+    "") ;;
+    1) args+=(--band-lattice-min) ;;
+    *) echo "G27_BAND_LATTICE_MIN must be 1 or unset, got '${G27_BAND_LATTICE_MIN}'" >&2; return 2 ;;
+  esac
   local suffix="$SUFFIX_BASE"
   local mc_o="$MC_OHLCV" mc_t="$MC_TA"
   if [ "$kind" = "senate" ]; then
@@ -321,12 +459,15 @@ run_step() {                       # $1 = step id; $2 = "dry" for --dry-run
       # PullbackReversion (long only) runs S2 on the cap bands; its entry is a daily dip, so the screener
       # cadence is daily and the entry scan runs every weekday (no weekday genes: _daily_entry in the launcher). The matrix runs it only when asked.
       if [ "$kind" = "pb" ]; then args+=(--pullback-strategies S2 --cadence-days 1); fi
-      if [ "$kind" = "ds" ]; then args+=(--search-ds-factor-weights); suffix="${suffix}-dsfw"; fi
+      if [ "$kind" = "ds" ]; then
+        dsw="$(ds_weight_args)" || return 2; args+=("${dsw% *}"); suffix="${suffix}${dsw#* }"
+      fi
       if [ "$kind" != "senate" ] && [ "$kind" != "pb" ]; then args+=(--search-exploration-ranges); suffix="${suffix}-explr"; fi ;;
     sqm)
-      args+=(--strategies SQM --decision-times split --search-sizing-mode --search-ds-factor-weights
+      dsw="$(ds_weight_args)" || return 2
+      args+=(--strategies SQM --decision-times split --search-sizing-mode "${dsw% *}"
              --search-exploration-ranges --exclude-symbols "@$EXCLUDE_FILE")
-      suffix="${suffix}-sizegene-dsfw-explr" ;;
+      suffix="${suffix}-sizegene${dsw#* }-explr" ;;
     rank)
       : ;;   # bypass expert: no RM/market/sizing/schedule genes, full universe (atr27 rule)
   esac
@@ -348,6 +489,7 @@ cmd_run() {                        # $1 = "dry" for a dry run
   echo "=== checkout $REPO_ROOT ($(git rev-parse --short HEAD 2>/dev/null))  python $PY  BA2_HOME ${BA2_HOME:-(default)}"
   echo "=== workers: ${WORKERS:-local-only}  local parallel: $PARALLEL  remote slots: $BA2_MAX_REMOTE_SLOTS"
   echo "=== steps: $STEPS"
+  echo "=== walk-forward: test years $WF_TEST_YEARS, top-n $WF_TOP_N, generations $WF_FIRST_GENERATIONS/$WF_NEXT_GENERATIONS, restarts $WF_RESTARTS, chain seed $WF_CHAIN_SEED, verdict $WF_VERDICT${PASS_MIN_OOS_SCORE:+ > $PASS_MIN_OOS_SCORE}${PASS_MIN_OOS_TRADES_PER_YEAR:+, trade floor $PASS_MIN_OOS_TRADES_PER_YEAR/yr}${WF_MIN_TRAIN_YEARS:+, min train years $WF_MIN_TRAIN_YEARS}, test parallel $WF_TEST_PARALLEL"
   echo "=== reports: $WF_REPORT_DIR"
   echo "=================================================================="
   local s failed=""
@@ -422,9 +564,20 @@ cmd_stop() {
   fi
   ps_tiers 1
   echo
-  echo "Stopped mid-job: that job resumes from its last completed generation on the next start (same"
-  echo "name, same gene space). A wf3 interrupted in phase A must COMPLETE before January's data"
-  echo "replaces phase A's, or be deleted and retrained (two-phase plan, boundary rule)."
+  echo "Stopped mid-job. On the next start (same PHASE/settings, same checkout):"
+  echo " - a fold's TRAINING job resumes from its last checkpoint (end of a generation, or every 10"
+  echo "   trials within one) under the same name, keeping every trial it had finished; its dead row"
+  echo "   is kept as <name>~interrupted-<id>. REFUSED (cell ERROR, reason in the log) if its runner"
+  echo "   is not provably dead (still running, unknown, another host), or if anything that defines"
+  echo "   the job changed: config, gene space, data digests/exclusions, strategy rules, or the code"
+  echo "   (TEST version, package minimums; BA2_RESUME_ACROSS_CODE_CHANGE=1 overrides that one)."
+  echo " - a TOP-N persist cut off after training re-runs only the missing TOP ranks;"
+  echo " - an out-of-sample test re-runs the genomes whose result was not saved; fold reports are"
+  echo "   only ever written whole."
+  echo "Never DELETE a row by hand: to give a job up, bash: \$PY testplatform/ba2test_launcher.py"
+  echo "abandon-interrupted --id <id> --reason '...' (costs its finished trials; it retrains from 0)."
+  echo "A wf3 interrupted in phase A must COMPLETE before January's data replaces phase A's (the"
+  echo "resume refuses the changed data digests), or be abandoned and retrained (two-phase plan)."
 }
 
 cmd_status() {
@@ -459,10 +612,7 @@ case "$CMD" in
       # `journalctl -u`. The settings travel as --setenv; the FMP key does NOT (args and unit
       # properties are readable): `run` reads it from the master's own DB.
       sudo systemctl reset-failed "$UNIT" >/dev/null 2>&1
-      local_env=()
-      for v in PHASE ESTIMATES_SOURCE MC_OHLCV MC_TA MC_SEN_OHLCV MC_SEN_TA WORKERS PARALLEL BA2_MAX_REMOTE_SLOTS STEPS BA2_HOME                VENV PY STORE PLAN_FILE EXCLUDE_FILE SENATE_UNIVERSE_FILE WF_REPORT_DIR GRID_LOG POPULATION                WF_FIRST_GENERATIONS WF_NEXT_GENERATIONS WF_TOP_N EARLY_STOP EARLY_STOP_MIN_REL SUFFIX_BASE                TRAIN_START FITNESS INTERVAL FORBIDDEN_CHECKOUTS FORBIDDEN_HOMES; do
-        [ -n "${!v:-}" ] && local_env+=("--setenv=$v=${!v}")
-      done
+      unit_env_args
       sudo systemd-run --unit="$UNIT" -p MemoryMax="$MEMORY_MAX" -p User="$(id -un)"           --working-directory="$REPO_ROOT" --setenv=GRID_SKIP_PREFLIGHT=1 --setenv=HOME="$HOME"           "${local_env[@]}" /bin/bash tools/grid_goal2027.sh run || exit 1
       echo "started unit $UNIT (MemoryMax $MEMORY_MAX); journalctl -u $UNIT; log: $REPO_ROOT/$GRID_LOG"
       exit 0

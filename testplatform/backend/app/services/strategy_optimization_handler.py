@@ -552,6 +552,8 @@ def _worker_release_memory() -> Dict[str, Any]:
                         f"incomplete, NOT a measurement of an empty cache")
     _ps.clear_worker_bar_cache()
     _ps.clear_ohlcv_memo()
+    # DeterministicScorer's own process-wide copy of the daily frames (+ views, indicator memo).
+    _ps.clear_expert_frame_caches()
     # The NAMES are load-bearing and were wrong until 2026-09-14: neither `clear_worker_option_
     # caches` nor `clear_worker_5m_cache` has ever existed, so the lookup below fell through and
     # the option reader's caches (the biggest single holding a worker has at the 2020 option
@@ -1803,15 +1805,40 @@ def handle_strategy_optimization(task_id: str, payload: Dict[str, Any]) -> Dict[
         return {"status": "failed", "error": "optimization_id is required"}
 
     db = SessionLocal()
+    run_token = None
+    paused = False
+    from app.services import optimization_resume as _resume
     try:
         opt = db.query(StrategyOptimization).filter(
             StrategyOptimization.id == opt_id
         ).first()
         if not opt:
             return {"status": "failed", "error": f"StrategyOptimization {opt_id} not found"}
+        # WHO runs this row (host, pid, process start, code versions), BEFORE the row is touched:
+        # the evidence a later start needs to prove this runner dead before it resumes the job.
+        # The launcher registered this same process when it created the row (the token is kept);
+        # a row owned by ANOTHER process is refused here and left exactly as it is.
+        # ``resume_of``: the interrupted row this one continues (optimize --resume-interrupted).
+        resume_of = payload.get("resume_of")
+        resume_of = int(resume_of) if resume_of is not None else None
+        try:
+            run_token = _resume.register_runner(db, opt_id, resumed_from_id=resume_of)
+        except _resume.ResumeRefused as e:
+            db.rollback()
+            logger.error(f"strategy_optimization {opt_id} NOT started: {e}")
+            return {"status": "failed", "error": str(e)}
         opt.status = "running"
         opt.started_at = datetime.now()
         db.commit()
+        if resume_of is not None:
+            # Both code versions, durably on THIS row (a resume across a code change is allowed
+            # only by BA2_RESUME_ACROSS_CODE_CHANGE=1; this is where it stays visible).
+            _was = _resume.runner_of(db, resume_of)
+            opt.optimization_config = {**(opt.optimization_config or {}), "resumedFrom": {
+                "optimization_id": resume_of,
+                "code_versions_before": _was.code_versions if _was is not None else None,
+                "code_versions_now": _resume.runner_of(db, opt_id).code_versions}}
+            db.commit()
 
         strategy = db.query(StrategyModel).filter(
             StrategyModel.id == opt.strategy_id
@@ -1898,6 +1925,11 @@ def handle_strategy_optimization(task_id: str, payload: Dict[str, Any]) -> Dict[
             return _fail(opt_id, db, str(e))
         opt.parameter_ranges = param_space
         db.commit()
+        # The job's identity (config incl. window and data digests, metric, gene space, rules):
+        # written into every checkpoint, and a checkpoint is only resumed under the same one.
+        job_identity = _resume.job_identity_hash(
+            ga, opt.fitness_metric, opt.optimization_type or "genetic", param_space,
+            strategy.entry_rules, strategy.exit_rules)
 
         # Detach the Strategy into a session-free snapshot BEFORE the (possibly parallel) trial
         # loop. The fitness threads call decode_params(strategy, ...) concurrently, but the
@@ -2079,6 +2111,9 @@ def handle_strategy_optimization(task_id: str, payload: Dict[str, Any]) -> Dict[
         def checkpoint_cb(generation: int, population: list, partial: bool = False):
             data = optimizer.get_checkpoint_data(generation, population)
             data["fingerprint"] = ckpt_fingerprint   # refuse to resume into a changed gene space
+            data["job_identity"] = job_identity      # ... or a changed window / data / config
+            data["optimization_id"] = opt_id         # the row whose run this is (resume lineage)
+            data["run_token"] = run_token            # ... and which run of it (ids are reused)
             data["partial"] = partial               # resume INTO this generation, not after it
             # The objective's robustness setting, so a resume cannot mix two incomparable
             # scales in one population (the fingerprint covers the GENE SPACE, not the metric).
@@ -2384,22 +2419,74 @@ def handle_strategy_optimization(task_id: str, payload: Dict[str, Any]) -> Dict[
 
         start_gen, init_pop, init_fits = 0, None, None
         n_protected_seeds = 0
-        # A brute-force grid has no population to resume or warm-start: never read (or, below,
-        # clear) a GA checkpoint for one.
-        ckpt = None if is_brute_force else _load_checkpoint(ckpt_task_id, ckpt_fingerprint)
-        # EXHAUSTED CHECKPOINT: one written at (or past) the final generation leaves nothing to
-        # run, and resuming into it produces a 0-trial run that reports "every backtest failed" --
-        # a confusing failure for what is really "this search already finished". Only reachable
-        # when a run reached the last generation and then died before _clear_checkpoint (or when a
-        # NEW job reuses a dead job's name), so discarding and searching from scratch is both the
-        # safe reading and the one that produces a result. A PARTIAL checkpoint on the final
-        # generation is the exception -- see _checkpoint_exhausted.
-        if _checkpoint_exhausted(ckpt, ga["generations"]):
+        # WHICH CHECKPOINT, AND WHOSE TRIALS (app.services.optimization_resume;
+        # the full matrix is _checkpoint_verdict's docstring, tested in test_checkpoint_matrix.py).
+        #
+        # A checkpoint is USED only when it belongs to this job's own run: the interrupted row or a
+        # row it continues (resume), the previous dead run of this name or this very row on a
+        # retry (plain launch). Used under --resume-interrupted it must also carry this search's
+        # fingerprint and job identity (window, data digests, config, rules), else the job FAILS.
+        # A checkpoint that belongs to a run that is still LIVE (or cannot be judged) is never
+        # touched: the job fails. Any other checkpoint (orphaned, another job identity, exhausted,
+        # another search) is RETIRED -- moved to a task row of its own with its payload, never
+        # deleted -- and noted on this row (``discardedCheckpoints``); the run starts clean.
+        #
+        # Every trial the continued run finished is re-seeded into all_results and the trial memo
+        # from its record (written after each trial), so nothing runs again and all_results holds
+        # the trials of an uninterrupted run (a checkpoint carries only 20 elites). With no usable
+        # checkpoint the search replays from generation 0 against that memo.
+        seeded_keys = None
+        source_row = None
+        if is_brute_force:
+            ckpt = None           # a grid has no population to resume or warm-start
+        else:
+            ckpt = _load_checkpoint(ckpt_task_id)
+            _lineage = _resume.resume_lineage(db, resume_of) if resume_of is not None else None
+            if resume_of is not None:
+                source_row = _resume.newest_record_row(db, resume_of)
+            if ckpt is not None:
+                _verdict, _detail = _checkpoint_verdict(db, ckpt, opt, _lineage)
+                if _verdict == "refuse":
+                    return _fail(opt_id, db, f"checkpoint {ckpt_task_id} (generation "
+                                             f"{ckpt.get('generation')}) {_detail}: not touched, "
+                                             f"not started.")
+                _why = None if _verdict == "use" else _detail
+                if _why is None:
+                    _stored_fp = ckpt.get("fingerprint")
+                    _problem = (
+                        "carries no fingerprint" if not _stored_fp and resume_of is not None else
+                        f"was written for another search (fingerprint {_stored_fp} != "
+                        f"{ckpt_fingerprint}: gene space, GA budget or a search setting changed)"
+                        if _stored_fp and _stored_fp != ckpt_fingerprint else
+                        f"carries job identity {ckpt.get('job_identity')!r} != {job_identity!r} "
+                        f"(window, data digests, config or rules changed)"
+                        if ckpt.get("job_identity") not in (None, job_identity) or (
+                            resume_of is not None and ckpt.get("job_identity") != job_identity)
+                        else None)
+                    if _problem and resume_of is not None:
+                        return _fail(opt_id, db, f"resume of interrupted optimization {resume_of}: "
+                                                 f"checkpoint {ckpt_task_id} {_problem}. Not resumed.")
+                    if _problem:
+                        _why = _problem
+                    elif _checkpoint_exhausted(ckpt, ga["generations"]):
+                        _why = (f"it is EXHAUSTED (generation {ckpt.get('generation')} of "
+                                f"{ga['generations']}: its run died after the last generation); the "
+                                f"search replays from generation 0 against the memo")
+                    elif resume_of is None:
+                        source_row = _detail
+                if _why is not None:
+                    _note_discarded_checkpoint(db, opt, ckpt_task_id, ckpt, _why)
+                    if _verdict == "use" and resume_of is None and "EXHAUSTED" in _why:
+                        source_row = _detail          # replay the dead run's trials from the memo
+                    ckpt = None
+        if source_row is not None:
+            try:
+                seeded_keys = _seed_from_interrupted_row(db, source_row, all_results, memo, best)
+            except ValueError as e:
+                return _fail(opt_id, db, f"resume of interrupted optimization {source_row}: {e}")
             logger.warning(
-                f"strategy_optimization {opt_id}: checkpoint {ckpt_task_id} is at generation "
-                f"{ckpt.get('generation')} of {ga['generations']} — exhausted, starting fresh")
-            _clear_checkpoint(ckpt_task_id)
-            ckpt = None
+                f"strategy_optimization {opt_id}: continuing optimization {source_row}: "
+                f"{len(all_results)} trial record(s) carried over, {len(seeded_keys)} memoized")
         if ckpt:
             # REFUSE a checkpoint scored under a different objective, BEFORE anything is resumed.
             _assert_checkpoint_robustness_matches(ckpt, robust_on, opt.name, ckpt_task_id)
@@ -2424,8 +2511,25 @@ def handle_strategy_optimization(task_id: str, payload: Dict[str, Any]) -> Dict[
             # saved S5 row understated the cell.
             #
             # Re-seeding from the checkpoint's bounded elite slice fixes that. Cheap, contrary to
-            # the note this replaces -- see _elite_slice.
-            _seed_all_results_from_checkpoint(ckpt, all_results)
+            # the note this replaces -- see _elite_slice. A run that continues a row has its
+            # full record already (seeded_keys above) and does not add the slice.
+            if seeded_keys is None:
+                _seed_all_results_from_checkpoint(ckpt, all_results)
+            elif resume_of is not None and ckpt.get("partial") and init_fits:
+                # A trial lands in the checkpoint (on_result) a moment BEFORE its all_results row
+                # is written; a kill in between leaves a fitness without its record. Re-run those
+                # (deterministic: same fitness) so all_results is complete. (Resume only: a plain
+                # relaunch keeps the checkpoint's fitnesses, as it always did.)
+                n_rerun = 0
+                for _i, _fit in enumerate(init_fits):
+                    if _fit is not None and _trial_key_for(
+                            optimizer.decode_individual(init_pop[_i])) not in seeded_keys:
+                        init_fits[_i] = None
+                        n_rerun += 1
+                if n_rerun:
+                    logger.warning(
+                        f"strategy_optimization {opt_id}: {n_rerun} checkpointed trial(s) had no "
+                        f"record on optimization {source_row}; re-running them")
             if ga.get(CHAIN_SEED_KEY):
                 # This relaunch inserted a NEW row, so the lineage of the first launch is not on
                 # it: record what is known (the source), flagged as a checkpoint resume.
@@ -2794,6 +2898,10 @@ def handle_strategy_optimization(task_id: str, payload: Dict[str, Any]) -> Dict[
         )
         if last_gen_full_results:
             _last_gen_full_results_by_opt[opt_id] = last_gen_full_results
+        if not payload.get("topn_by_launcher"):
+            # No launcher will persist a TOP-N for this run (a --submit / UI job): nothing is
+            # pending, so it must not read as a cut-off TOP-N persist later.
+            _resume.mark_topn_done(db, opt_id)
         return {
             "status": "completed",
             "optimization_id": opt_id,
@@ -2818,13 +2926,24 @@ def handle_strategy_optimization(task_id: str, payload: Dict[str, Any]) -> Dict[
                 logger.warning(f"strategy_optimization {opt_id}: could not mark the row cancelled: {e}")
             logger.warning(f"strategy_optimization {opt_id}: CANCELLED")
             return {"status": "cancelled", "optimization_id": opt_id}
+        paused = True
         return {"status": "paused"}
     except InterruptedError:
+        paused = True
         return {"status": "paused"}
     except Exception as e:  # noqa: BLE001 — any crash must fail the row, not the worker
         logger.error(f"strategy_optimization {opt_id} crashed: {e}", exc_info=True)
         return _fail(opt_id, db, str(e))
     finally:
+        # This run's handler is returning (any outcome, an exception included; a kill never gets
+        # here): it is no longer a live run even if this process lives on (serve, a paused task).
+        if run_token is not None:
+            try:
+                db.rollback()
+                _resume.mark_runner_ended(db, opt_id, run_token, paused=paused)
+            except Exception as e:  # noqa: BLE001 -- the outcome above must not be masked
+                logger.error(f"strategy_optimization {opt_id}: could not record the end of run "
+                             f"{run_token}: {e}; a later resume will judge its process instead")
         db.close()
 
 
@@ -2937,6 +3056,21 @@ def _build_hoisted_state(backtest_cfg: Dict[str, Any]) -> Dict[str, Any]:
         # restriction so the static run universe is kept byte-identical.
         hoisted["screener_gate_only"] = bool(screener_opt.get("gate_only"))
         hoisted["screener_declared_ranges"] = screener_opt.get("declared_ranges")
+        # GATE-ONLY wheel filters (the option matrix, ``--screener-gate-wheel-panel``): the daily panel the trend /
+        # quality genes read, refused here (before any trial) when it cannot serve the window. The keys are distinct
+        # from the panel GATE's (``panel`` / ``criteria_version``): the run stays a weekly-gate, static-universe run.
+        if screener_opt.get("wheel_panel"):
+            if not screener_opt.get("gate_only"):
+                raise ValueError("screener_opt.wheel_panel belongs to a gate-only block (--screener-gate-store)")
+            from ba2_providers.screener import live_sim as _lsw
+            _wpath = _lsw.resolve_panel_path(screener_opt["wheel_panel"])
+            _lsw.require_panel(_wpath, str(backtest_cfg["start_date"])[:10], str(backtest_cfg["end_date"])[:10],
+                               expect_fp=screener_opt["wheel_panel_fingerprint"])
+            from app.services.backtest.screener_gate import get_panel as _get_panel_w
+            _get_panel_w(_wpath, screener_opt["wheel_panel_fingerprint"],
+                         history_source=_job_history_source(backtest_cfg))   # warms the per-worker memo
+            hoisted["screener_wheel_panel"] = _wpath
+            hoisted["screener_wheel_panel_fp"] = screener_opt["wheel_panel_fingerprint"]
         # OPTION jobs: the screen is restricted to a fixed candidate list BEFORE the max_stocks cut (the panel gate's
         # valid mask); the symbols are on the run config, so every trial, re-run and worker applies the same list.
         _restr = screener_opt.get("universe_restriction")
@@ -3288,6 +3422,9 @@ def _build_daily_trial_config(
             "excluded_symbols": excluded_instruments,
             **({"universe_restriction": hoisted["screener_universe_restriction"]}
                if hoisted.get("screener_universe_restriction") else {}),
+            **({"wheel_panel": hoisted["screener_wheel_panel"],
+                "wheel_panel_fingerprint": hoisted["screener_wheel_panel_fp"]}
+               if hoisted.get("screener_wheel_panel") else {}),
         }
         # CANDIDATE BOUND (non-bypass): restrict the loaded universe to the symbols THIS trial's
         # screen can EVER select over the run's VISIBLE scans (``screened_symbol_union_visible`` with
@@ -3986,6 +4123,148 @@ def _seed_all_results_from_checkpoint(
     all_results.extend(r for r in carried if isinstance(r, dict))
 
 
+def _checkpoint_verdict(db: Any, ckpt: Dict[str, Any], opt: Any,
+                        lineage: Optional[List[int]]) -> Tuple[str, Any]:
+    """What a starting run does with the checkpoint stored under its job name:
+    ``("use", writer_row_id)``, ``("retire", why)`` or ``("refuse", why)``.
+
+    ``lineage`` = the resume lineage under ``--resume-interrupted`` (None for a plain launch).
+
+    | checkpoint written by                         | plain launch           | --resume-interrupted |
+    |-----------------------------------------------|------------------------|----------------------|
+    | this row, same run token (a retry)            | use                    | use                  |
+    | the interrupted row / a row it continues      | -                      | use (strict checks)  |
+    | a dead earlier run of this name, row terminal | use                    | retire               |
+    | ... row still running / pending (not claimed) | refuse (claim it)      | retire               |
+    | a row that is gone, or whose id was reused    | retire (orphan)        | retire               |
+    | a row whose run is LIVE or cannot be judged   | refuse                 | refuse               |
+    | legacy (no writer recorded)                   | use if exactly one other row of the name, else retire | retire |
+
+    "Dead earlier run" under --resume-interrupted means another row of the name is not the one
+    being resumed: impossible after assess() unless that row was retired, so its checkpoint is
+    not this job's state. The caller then applies the fingerprint / identity / exhausted checks."""
+    from app.services import optimization_resume as _resume
+    wid = ckpt.get("optimization_id")
+    if wid is None:
+        if lineage is not None:
+            return "retire", "names no writer (written before checkpoints did), so it cannot be " \
+                             "proven to be the interrupted row's"
+        w = _checkpoint_writer(db, ckpt, opt)
+        if w is None:
+            return "retire", "is orphaned: a legacy checkpoint with no other row of this name"
+        w_status = db.query(StrategyOptimization.status).filter(StrategyOptimization.id == w).scalar()
+        if w_status in _resume.INTERRUPTIBLE_STATUSES:
+            return "refuse", (f"is a legacy checkpoint of optimization {w}, which is still "
+                              f"{w_status!r}: continue that row with `ba2-test optimize` (it claims "
+                              f"it) or give it up with {_resume.ABANDON_CMD} --id {w}")
+        return "use", w
+    wid = int(wid)
+    if _resume.checkpoint_owned_by(db, ckpt, [wid]) is None:
+        return "retire", (f"is orphaned: its writer optimization {wid} no longer exists, or that id "
+                          f"now belongs to another run (run token mismatch)")
+    if wid == opt.id or (lineage is not None and wid in lineage):
+        return "use", wid
+    state, why = _resume.judge_runner(_resume.runner_of(db, wid))
+    if state != _resume.DEAD:
+        return "refuse", f"belongs to optimization {wid}, whose run is {state.upper()} ({why})"
+    name, status = db.query(StrategyOptimization.name, StrategyOptimization.status).filter(
+        StrategyOptimization.id == wid).first()
+    if lineage is None and name == opt.name:
+        if status in _resume.INTERRUPTIBLE_STATUSES:
+            # Continuing it here would leave that row non-terminal beside this one: it must be
+            # CLAIMED first (the launcher does that for a dead row; --resume-interrupted too).
+            return "refuse", (f"belongs to optimization {wid}, which is still {status!r} (its run "
+                              f"is dead): continue it with `ba2-test optimize` (it claims the row) "
+                              f"or give it up with {_resume.ABANDON_CMD} --id {wid}")
+        return "use", wid
+    return "retire", (f"was written by optimization {wid} ({name!r}), a dead run that is not this "
+                      f"job's " + ("interrupted run" if lineage is not None else
+                                   "previous run (it was retired)"))
+
+
+def _note_discarded_checkpoint(db: Any, opt: Any, task_id: str, ckpt: Dict[str, Any],
+                               why: str) -> None:
+    """RETIRE a checkpoint this run will not use: its payload moves to a task row of its own
+    (kept, never deleted), and this row records what, whose and why (``discardedCheckpoints``)."""
+    retired = _retire_checkpoint(task_id, why)
+    note = {"task_id": task_id, "retired_as": retired, "generation": ckpt.get("generation"),
+            "partial": ckpt.get("partial"), "written_by": ckpt.get("optimization_id"),
+            "run_token": ckpt.get("run_token"), "why": why, "at": datetime.now().isoformat()}
+    opt.optimization_config = {**(opt.optimization_config or {}), "discardedCheckpoints": [
+        *((opt.optimization_config or {}).get("discardedCheckpoints") or []), note]}
+    db.commit()
+    logger.warning(f"strategy_optimization {opt.id}: DISCARDING checkpoint {task_id} (generation "
+                   f"{note['generation']}, written by optimization {note['written_by']!r}): it "
+                   f"{why}. Retired (payload kept) as task {retired}; starting clean.")
+
+
+def _retire_checkpoint(task_id: str, why: str) -> str:
+    """Move the checkpoint stored under ``task_id`` to a new COMPLETED task row
+    ``<task_id>-r<8 hex>`` (payload kept) and empty the original. Returns the new task id. Raises
+    on failure: a checkpoint is never lost quietly."""
+    import uuid
+    db = SessionLocal()
+    try:
+        t = db.query(TaskQueue).filter(TaskQueue.task_id == task_id).first()
+        if t is None or not t.checkpoint_data:
+            raise ValueError(f"no checkpoint stored under {task_id}")
+        rid = f"{task_id}-r{uuid.uuid4().hex[:8]}"
+        db.add(TaskQueue(task_id=rid, task_type="strategy_optimization", name=rid,
+                         description=f"RETIRED GA checkpoint of {task_id}: {why}",
+                         status=TaskStatus.COMPLETED.value, checkpoint_data=t.checkpoint_data))
+        t.checkpoint_data = None
+        t.status = TaskStatus.COMPLETED.value
+        db.commit()
+        return rid
+    finally:
+        db.close()
+
+
+def _checkpoint_writer(db: Any, ckpt: Dict[str, Any], opt: Any) -> Optional[int]:
+    """The EXISTING row of this job's name whose run wrote ``ckpt`` (never ``opt`` itself), or None
+    (orphaned: deleted, or retired by a resume that already continues it). A checkpoint written
+    before checkpoints named their writer is attributed to the one other row of the job's name,
+    when there is exactly one."""
+    from app.services import optimization_resume as _resume
+    wid = ckpt.get("optimization_id")
+    if wid is not None:
+        found = db.query(StrategyOptimization.name).filter(
+            StrategyOptimization.id == int(wid)).scalar()
+        if found != opt.name or int(wid) == opt.id:
+            return None
+        # a deleted row's id reused by a new row of this name: the run token tells them apart
+        return _resume.checkpoint_owned_by(db, ckpt, [int(wid)])
+    ids = [i for (i,) in db.query(StrategyOptimization.id).filter(
+        StrategyOptimization.name == opt.name, StrategyOptimization.id != opt.id).all()]
+    return ids[0] if len(ids) == 1 else None
+
+
+def _seed_from_interrupted_row(db: Any, stale_id: int, all_results: List[Dict[str, Any]],
+                               memo: Any, best: Dict[str, Any]) -> set:
+    """Carry an interrupted row's trials into a resumed run, in place: every record onto
+    ``all_results`` (in their original order), every MEASURED one into the trial memo (exactly
+    what the killed runner had memoized: a stalled record is kept but not memoized, as in the
+    live loop) and into the live ``best``. Returns the memoized keys. Raises ``ValueError`` when
+    the row is missing or its record is unusable."""
+    from app.services.strategy_fitness import is_measured_result
+    row = db.query(StrategyOptimization).filter(StrategyOptimization.id == stale_id).first()
+    if row is None:
+        raise ValueError("the interrupted row does not exist")
+    records = row.all_results or []
+    if not isinstance(records, list) or not all(isinstance(r, dict) for r in records):
+        raise ValueError("its all_results is not a list of trial records")
+    keys = set()
+    for r in records:
+        all_results.append(r)
+        if is_measured_result(r) and r.get("key"):
+            fit = float(r["fitness"])
+            memo.put(r["key"], fit)
+            keys.add(r["key"])
+            if best["fitness"] is None or fit > best["fitness"]:
+                best["fitness"], best["params"] = fit, r.get("params")
+    return keys
+
+
 def _assert_checkpoint_metric_matches(ckpt: Dict[str, Any], metric: str,
                                       job_name: Optional[str], task_id: str) -> None:
     """Never mix the new soft-count objective with an old population's scores.
@@ -4216,6 +4495,14 @@ def _build_warm_start_population(
     if not results:
         return None
     tail = results[-target_size:] if len(results) > target_size else list(results)
+    # Source genes this job does not search are DROPPED: the chromosome has no slot for them, so they can never act
+    # as a trial override (a job's fixed settings, e.g. the --pin-ds-score-weights DS weights, apply instead). Said
+    # loudly, never silently: a warm start from a differently-shaped job is an approximation the log must show.
+    dropped = sorted({k for e in tail for k in (e.get("params") or {}) if k not in optimizer.param_ranges})
+    if dropped:
+        logger.warning(f"warm start from optimization {source_opt.id} ({source_opt.name!r}): {len(dropped)} source "
+                       f"gene(s) are not in this job's gene space and are DROPPED (this job's own settings apply "
+                       f"instead): {dropped}")
     has_stratified = any(c.get("stratify") for c in optimizer.param_ranges.values())
     if has_stratified:
         # A seed from a job without the decision-time gene must not silently become "the first

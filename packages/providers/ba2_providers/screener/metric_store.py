@@ -1645,7 +1645,29 @@ METRIC_STORE_KEYS = (
     "volume_min", "volume_max", "dollar_volume_min", "float_min", "float_max",
     "relative_volume_min", "price_drop_pct", "price_drop_days",
     "weinstein_stage2_only", "max_stocks", "sort_metric",
+    # The wheel/CSP screen (2026-12, ``wheel_filters``). Carried through every normaliser (the trial config, the
+    # bypass expert's settings, the re-run) so the daily-panel gate receives them; the weekly store gate below has no
+    # daily bars or statements and REFUSES them when on (``MetricStoreUnsupportedSetting``), never ignores them.
+    "avg_volume_min", "avg_volume_days", "trend_filter", "quality_filter",
 )
+
+
+class MetricStoreUnsupportedSetting(ValueError):
+    """A screener setting the weekly metric-store gate cannot apply (the wheel filters / the volatility ordering need
+    daily bars and point-in-time statements: the daily-panel gate). Raised instead of silently ignoring it."""
+
+
+def refuse_unsupported_store_settings(settings: Dict[str, Any]) -> None:
+    from ba2_providers.screener import wheel_filters as _wf
+    try:
+        bad = _wf.store_unsupported(settings)
+    except ValueError as e:
+        raise MetricStoreUnsupportedSetting(str(e)) from None
+    if bad:
+        raise MetricStoreUnsupportedSetting(
+            f"the weekly metric-store screener gate cannot apply {bad}: they need daily bars / point-in-time "
+            f"statements, which only the daily-panel gate (criteria {'live-daily-v2'}) and the live screener read. "
+            f"Run this job on the panel gate (a classic expert), or turn them off.")
 
 # Public name is the one to import: callers that build their own screener_* -> unprefixed
 # mapping by hand drift out of sync as keys are added here (FactorRanker silently dropped
@@ -1863,6 +1885,7 @@ def screen_universe_for_day(store_df: "pd.DataFrame", day: str,
     list (see ``_drop_excluded``) applied on top of the module-level ``EXCLUDED_SYMBOLS`` — absent
     is a no-op. Returns the selected symbols (<= max_stocks), sorted by sort_metric desc. Pure
     in-memory filter over the precomputed row values — microseconds."""
+    refuse_unsupported_store_settings(settings)
     d = _drop_excluded(store_df[store_df["date"] == day], excluded_symbols)
     if d.empty:
         return []
@@ -1984,6 +2007,7 @@ def screened_symbol_union(store_df: "pd.DataFrame", start_day: str, end_day: str
     ``excluded_symbols``: see ``screen_universe_for_day``.
     Returns sorted symbols (empty if the store has none).
     """
+    refuse_unsupported_store_settings(settings)
     dates = sorted({str(d) for d in store_df["date"].unique()})
     if not dates:
         return []

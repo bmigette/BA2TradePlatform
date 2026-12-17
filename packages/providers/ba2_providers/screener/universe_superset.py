@@ -33,6 +33,11 @@ RULE_ID = "superset-v1"
 #: The orderings the GA may search (``screener_sort_metric``), index 0 = today's fixed behaviour.  EVERY one is simulated
 #: by the backtest gate exactly as ``StockScreener`` ranks (``live_sim.SIMULATED_SORT_METRICS`` is pinned equal by a test).
 SORT_METRIC_CHOICES = ("market_cap", "relative_volume", "price_drop_pct")
+#: Orderings a job may ADD to the sort gene only by opting in (``WHEEL_GENE_PROFILE``): appended AFTER the default
+#: choices, so an index the GA stored for a default choice keeps its meaning. ``SORT_METRIC_CHOICES +
+#: OPT_IN_SORT_METRIC_CHOICES`` = ``live_sim.SIMULATED_SORT_METRICS`` (pinned by a test).
+OPT_IN_SORT_METRIC_CHOICES = ("volatility_1m",)
+ALLOWED_SORT_METRIC_CHOICES = SORT_METRIC_CHOICES + OPT_IN_SORT_METRIC_CHOICES
 
 #: The screener gene ranges, canonical here so the launcher AND the drivers (which cannot import the
 #: launcher) read ONE definition. The launcher keeps its private names as aliases of these objects.
@@ -50,6 +55,36 @@ SCREENER_OPT = {
     # names pass, so the static universe ignores it (``_ORDERING``).  Seeds that do not carry it start at market_cap.
     "screener_sort_metric": {"type": "choice", "choices": list(SORT_METRIC_CHOICES), "optimize": True},
 }
+
+#: OPT-IN gene profile for the wheel / cash-secured-put option grids (2026-12, ``wheel_filters``): the trend and
+#: quality filters as {0, 1} genes and ``volatility_1m`` as an extra (LAST) choice of the sort gene. ``SCREENER_OPT``
+#: above is NOT changed, so every existing grid config and running job sees the search space it always saw; a new
+#: grid enables this with ``ba2-test optimize --screener-wheel-genes`` (or by naming the genes in an API request's
+#: ``param_ranges``). ``screener_avg_volume_min`` / ``screener_avg_volume_days`` are FIXED values of the job
+#: (``--screener-base-json``: ``{"avg_volume_min": 2000000, "avg_volume_days": 30}``), not genes.
+WHEEL_GENE_PROFILE = "wheel"
+WHEEL_SCREENER_GENES = {
+    "screener_trend_filter": {"min": 0, "max": 1, "step": 1, "type": "int", "optimize": True},
+    "screener_quality_filter": {"min": 0, "max": 1, "step": 1, "type": "int", "optimize": True},
+}
+
+
+def screener_opt_with_wheel_genes(scr_opt: Dict[str, Dict[str, Any]]) -> Dict[str, Dict[str, Any]]:
+    """A NEW gene dict: ``scr_opt`` plus the wheel profile (trend / quality flags, and ``volatility_1m`` appended to the
+    sort gene's choices -- the sort gene is added with every allowed choice when ``scr_opt`` does not search it).
+    ``scr_opt`` itself is never modified (it is usually the shared ``SCREENER_OPT``)."""
+    out = {k: dict(v) for k, v in scr_opt.items()}
+    for k, v in WHEEL_SCREENER_GENES.items():
+        out[k] = dict(v)
+    sort = out.get("screener_sort_metric")
+    if sort is None:
+        out["screener_sort_metric"] = {"type": "choice", "choices": list(ALLOWED_SORT_METRIC_CHOICES), "optimize": True}
+    else:
+        choices = list(sort.get("choices") or [])
+        out["screener_sort_metric"] = {**sort, "choices": choices + [c for c in OPT_IN_SORT_METRIC_CHOICES
+                                                                    if c not in choices]}
+    return out
+
 
 #: Per-cap-band jobs: the market-cap gene RANGE and a fixed ``market_cap_max`` change per band.
 SCREENER_CAP_BANDS = {
@@ -117,6 +152,7 @@ _LOWER = {
     "screener_price_drop_pct": "price_drop_pct", "screener_price_min": "price_min",
     "screener_volume_min": "volume_min", "screener_float_min": "float_min",
     "screener_dollar_volume_min": "dollar_volume_min",
+    "screener_avg_volume_min": "avg_volume_min",
 }
 #: UPPER-bound filters: row passes when value <= setting. Loosest = the largest value, or off (a range
 #: reaching 0 includes "not enforced").
@@ -125,7 +161,8 @@ _UPPER = {
     "screener_volume_max": "volume_max", "screener_float_max": "float_max",
 }
 #: On/off filters: loosest = off when the range includes 0, else on.
-_FLAG = {"screener_weinstein_stage2_only": "weinstein_stage2_only"}
+_FLAG = {"screener_weinstein_stage2_only": "weinstein_stage2_only",
+         "screener_trend_filter": "trend_filter", "screener_quality_filter": "quality_filter"}
 #: Selects WHICH precomputed column a threshold reads (price_drop_pct_<Y>); not a filter by itself.
 _SELECTOR = {"screener_price_drop_days": "price_drop_days"}
 #: ORDERING / CUT genes: they decide WHICH of the passing names a decision keeps, never which pass.
@@ -139,10 +176,10 @@ def _check_sort_choices(spec: Dict[str, Any]) -> None:
     choices = spec.get("choices") if isinstance(spec, dict) else None
     if not isinstance(choices, (list, tuple)) or not choices:
         raise ScreenerUniverseError(f"screener gene 'screener_sort_metric' must be a choice gene with 'choices', got {spec!r}")
-    bad = [c for c in choices if c not in SORT_METRIC_CHOICES]
+    bad = [c for c in choices if c not in ALLOWED_SORT_METRIC_CHOICES]
     if bad:
         raise ScreenerUniverseError(f"screener_sort_metric choices {bad} are not simulated by the backtest gate "
-                                    f"(supported: {list(SORT_METRIC_CHOICES)})")
+                                    f"(supported: {list(ALLOWED_SORT_METRIC_CHOICES)})")
 
 
 def _num(gene: str, spec: Dict[str, Any], field: str) -> float:

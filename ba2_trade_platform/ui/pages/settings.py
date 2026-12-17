@@ -877,6 +877,10 @@ class AppSettingsTab:
         'account_refresh_interval': 'account_refresh_interval_input',
         'scheduled_session_guard_enabled': 'session_guard_input',
         'data_provider_estimates': 'estimates_provider_input',
+        'iv_live_chain_source': 'iv_chain_source_input',
+        'tastytrade_market_client_secret': 'tt_market_secret_input',
+        'tastytrade_market_refresh_token': 'tt_market_refresh_input',
+        'replay_capture_enabled': 'replay_capture_input',
     }
 
     def _shown_value(self, key: str):
@@ -1015,6 +1019,7 @@ class AppSettingsTab:
             with ui.row().classes('w-full items-center gap-2 mt-2'):
                 self.fmp_input = _secret_input(label='Financial Modeling Prep (FMP) API Key', value=self._shown_value('FMP_API_KEY')).classes('flex-1')
                 ui.link('Get FMP Key', 'https://site.financialmodelingprep.com/developer/docs', new_tab=True).classes('text-sm text-blue-600 underline')
+            self._render_iv_chain_source()
         
         # =================================================================
         # Broker API Keys Section
@@ -1027,6 +1032,10 @@ class AppSettingsTab:
                 self.alpaca_key_input = _secret_input(label='Alpaca API Key', value=self._shown_value('alpaca_api_key')).classes('flex-1')
                 ui.link('Get Alpaca Keys', 'https://alpaca.markets/docs/trading/getting-started/', new_tab=True).classes('text-sm text-blue-600 underline')
             self.alpaca_secret_input = _secret_input(label='Alpaca API Secret', value=self._shown_value('alpaca_api_secret')).classes('w-full')
+            self.tt_market_secret_input = _secret_input(label='TastyTrade market-data OAuth client secret', value=self._shown_value('tastytrade_market_client_secret')).classes('w-full')
+            self.tt_market_refresh_input = _secret_input(label='TastyTrade market-data OAuth refresh token', value=self._shown_value('tastytrade_market_refresh_token')).classes('w-full')
+            ui.label('Market data only (iv-v1 live IV chain source "tastytrade"): option chains and quotes, never orders. '
+                     'A read-only token is enough; may stay empty.').classes('text-xs text-gray-500')
         
         from .api_token_card import render_api_token_card
         render_api_token_card()
@@ -1059,6 +1068,12 @@ class AppSettingsTab:
                      'weekend, after an early close or outside 09:30-16:00 New York is skipped '
                      'and logged. Turn OFF only if the guard misbehaves; takes effect on the next '
                      'fire.').classes('text-xs text-gray-500')
+            self.replay_capture_input = ui.switch(
+                'Record live trading inputs for backtest replay',
+                value=self._shown_value('replay_capture_enabled'))
+            ui.label('OFF (default). ON records what every expert reads at each live analysis, so the '
+                     'backtest engine can replay live trades. Read once at startup: restart the app '
+                     'after changing it.').classes('text-xs text-gray-500')
         
         # A NO-EDIT SAVE IS A NO-OP: what every control shows is recorded, and a control
         # that still shows it is not written (stored value or declared default alike).
@@ -1067,6 +1082,19 @@ class AppSettingsTab:
             self._app_shown_values.record(key, getattr(self, attr).value)
 
         ui.button('Save All Settings', on_click=self.save_settings, icon='save').classes('mt-4').props('color=primary')
+
+    def _render_iv_chain_source(self):
+        labels = {'': 'Not set (active iv gates refuse)', 'alphavantage': 'Alpha Vantage (HISTORICAL_OPTIONS)',
+                  'tastytrade': 'TastyTrade market data (credentials under Broker API Keys)'}
+        current = self._shown_value('iv_live_chain_source') or ''
+        if current not in labels:
+            labels[current] = f'{current} (not a valid source)'
+        self.iv_chain_source_input = ui.select(labels, label='Live IV chain source (iv-v1 gates)',
+                                               value=current).classes('w-full mt-2')
+        ui.label('Where live reads the PRIOR session\'s option chain for iv-v1 market-condition gates. '
+                 'TastyTrade: captured between the close and the next open with the market-data credentials '
+                 '(market data only, never orders). Unset: experts without an iv gate are unaffected, an '
+                 'active iv gate refuses every entry. Takes effect after a reload.').classes('text-xs text-gray-500')
 
     def _save_app_setting(self, session, key: str, value: str):
         """Helper method to save an app setting."""
@@ -1757,9 +1785,6 @@ class ExpertSettingsTab:
             
             self.experts_table.add_slot('body-cell-actions', """
                 <q-td :props="props">
-                    <q-btn v-if="props.row.expert === 'DeterministicScorer'" :href="'/style/' + props.row.id" target="_blank" icon="view_list" flat dense color='purple'>
-                        <q-tooltip>Style view (read-only option members)</q-tooltip>
-                    </q-btn>
                     <q-btn @click="$parent.$emit('edit', props)" icon="edit" flat dense color='blue'>
                         <q-tooltip>Edit Expert</q-tooltip>
                     </q-btn>
@@ -5852,6 +5877,7 @@ class TradeSettingsTab:
 
                     self.rulesets_table.add_slot('body-cell-actions', """
                         <q-td :props="props">
+                            <q-btn v-if="props.row.is_style" :href="'/style/ruleset/' + props.row.id" target="_blank" icon="view_list" flat dense color='purple' title="Structure view (option structures of this entry ruleset, read-only)"/>
                             <q-btn @click="$parent.$emit('test', props)" icon="science" flat dense color='green' title="Test Ruleset"/>
                             <q-btn @click="$parent.$emit('edit', props)" icon="edit" flat dense color='blue' title="Edit Ruleset"/>
                             <q-btn @click="$parent.$emit('duplicate', props)" icon="content_copy" flat dense color='orange' title="Duplicate Ruleset"/>
@@ -5917,6 +5943,7 @@ class TradeSettingsTab:
             from sqlmodel import select
             from sqlalchemy.orm import selectinload
             
+            from ...core.style_view import actions_have_style_member
             # Use selectinload to eagerly load the event_actions relationship
             statement = select(Ruleset).options(selectinload(Ruleset.event_actions))
             rulesets = list(session.scalars(statement))
@@ -5930,6 +5957,10 @@ class TradeSettingsTab:
                     'description': ruleset.description[:47] + '...' if ruleset.description and len(ruleset.description) > 50 else ruleset.description,
                     'subtype': ruleset.subtype.value if ruleset.subtype else 'Not set',
                     'rules_count': len(ruleset.event_actions) if ruleset.event_actions else 0,
+                    # Structure view button: only on an entry ruleset that opens option structures
+                    # under member tags (a composed option expert's ruleset).
+                    'is_style': any(actions_have_style_member(ea.actions)
+                                    for ea in (ruleset.event_actions or [])),
                     'actions': 'actions'
                 }
                 rows.append(row)

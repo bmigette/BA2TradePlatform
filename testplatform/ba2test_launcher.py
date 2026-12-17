@@ -2447,6 +2447,22 @@ _SCREEN_PRESETS = {
     "xl": {"market_cap_min": 1e10, "market_cap_max": 0, "price_min": 10, "volume_min": 500000,
            "dollar_volume_min": 0, "float_min": 10000000, "relative_volume_min": 0, "price_drop_pct": 0,
            "price_drop_days": 5, "weinstein_stage2_only": False, "max_stocks": 50},
+    # ``ndx30`` (small-account job 6, style wheel50k_ndx, owner 2026-11-12): the xl floors with a 30-name cut ranked by
+    # market cap, so with --screener-universe-file tools/options_universe_nasdaq.txt each scan keeps the 30 largest of
+    # those NASDAQ-listed names (point in time, through the metric store). No price cap (an unaffordable put is
+    # refused by sizing). sort_metric is stated although market_cap is also the off value: the ranking IS the screen.
+    "ndx30": {"market_cap_min": 1e10, "market_cap_max": 0, "price_min": 10, "volume_min": 500000,
+              "dollar_volume_min": 0, "float_min": 10000000, "relative_volume_min": 0, "price_drop_pct": 0,
+              "price_drop_days": 5, "weinstein_stage2_only": False, "max_stocks": 30, "sort_metric": "market_cap"},
+    # ``cheap50`` (small-account job 7, style cheap10k, owner 2026-11-13): the xl floors with a share-price CEILING of
+    # $50, so a $10k account can secure one put (strike x 100 <= $5,000). The ceiling is a screen key, evaluated at
+    # every scan on the price knowable at the decision (the panel's "now" x its as-traded split factor ``fac``,
+    # ``live_sim.select_from_columns``): a name enters and leaves as its price crosses $50, never a list of today's
+    # cheap names. With --screener-universe-file tools/options_universe_stage2.txt each scan keeps the 50 largest by
+    # market cap of the listed names that pass (the restriction and the price test act BEFORE the cut).
+    "cheap50": {"market_cap_min": 1e10, "market_cap_max": 0, "price_min": 10, "price_max": 50, "volume_min": 500000,
+                "dollar_volume_min": 0, "float_min": 10000000, "relative_volume_min": 0, "price_drop_pct": 0,
+                "price_drop_days": 5, "weinstein_stage2_only": False, "max_stocks": 50, "sort_metric": "market_cap"},
 }
 
 
@@ -2477,9 +2493,18 @@ def _screener_launch_inputs(args):
     keys, NO genes, no cap band. Refuses (exit) the preset together with a searched cap band or a base JSON (they would
     state the same keys twice), without ``--screener``, and a preset the live simulation could not serve."""
     preset = getattr(args, "screen_preset", None)
+    wheel = bool(getattr(args, "screener_wheel_genes", False))
+    if wheel and not getattr(args, "screener", False):
+        sys.exit("optimize: --screener-wheel-genes needs --screener")
     if not preset:
+        # --screener-wheel-genes: the OPT-IN wheel profile on top of the canonical gene set (a NEW dict; without the
+        # flag the canonical _SCREENER_OPT object itself, i.e. the search space every existing job has).
         return (json.load(open(args.screener_base_json)) if args.screener_base_json else {},
-                _SCREENER_OPT, getattr(args, "screener_cap_band", None))
+                _us.screener_opt_with_wheel_genes(_SCREENER_OPT) if wheel else _SCREENER_OPT,
+                getattr(args, "screener_cap_band", None))
+    if wheel:
+        sys.exit(f"optimize: --screen-preset {preset} has no screener genes; --screener-wheel-genes cannot add any "
+                 f"(put the wheel filters in a base JSON of a searched job, or drop the preset)")
     if preset not in _SCREEN_PRESETS:
         sys.exit(f"optimize: unknown --screen-preset {preset!r}; have {sorted(_SCREEN_PRESETS)}")
     if not getattr(args, "screener", False):
@@ -5233,7 +5258,11 @@ def _screener_gate_opt_block(args, strategy_key: str) -> "dict | None":
     screener_gate_base > --screener-base-json > the --max-stock-price default block.
     """
     store = getattr(args, "screener_gate_store", None)
+    wheel_panel = getattr(args, "screener_gate_wheel_panel", None)
     if not store:
+        if wheel_panel:
+            sys.exit("optimize: --screener-gate-wheel-panel needs --screener-gate-store (the wheel trend / quality "
+                     "genes ride on the gate-only screener)")
         return None
     if getattr(args, "screener", False):
         sys.exit("optimize: --screener-gate-store cannot be combined with --screener "
@@ -5252,6 +5281,14 @@ def _screener_gate_opt_block(args, strategy_key: str) -> "dict | None":
         with open(args.screener_base_json) as _f:
             base.update(json.load(_f))
     base.update(_screener_gate_base_for_strategy(strategy_key))
+    from ba2_providers.screener import metric_store as _msg
+    try:
+        # the weekly store gate cannot apply the wheel filters (2026-12): refuse at launch, not in every trial
+        _msg.refuse_unsupported_store_settings(_msg.normalize_screener_settings(base))
+    except _msg.MetricStoreUnsupportedSetting as _e:
+        sys.exit(f"optimize: --screener-gate-store: {_e}. On a gate-only run the trend / quality filters are searched "
+                 f"GENES read from a daily panel: pass --screener-gate-wheel-panel <panel> (tools/run_options_matrix.py "
+                 f"does by default) instead of fixed values in --screener-base-json")
     if (strategy_key == _STYLE_KEY and "price_max" in base
             and _style_active(strategy_key).get("price_cap_policy") == "none"):
         # ``none`` promises NO price gate (Q3); the blanket --max-stock-price (or a base json)
@@ -5260,13 +5297,75 @@ def _screener_gate_opt_block(args, strategy_key: str) -> "dict | None":
                  f"price gate), but the gate would still cap price at {base['price_max']} from "
                  f"--max-stock-price / --screener-base-json; pass --max-stock-price 0 (and no "
                  f"price_max in the base json), or set price_cap_policy 'group_min'.")
-    return {
+    block = {
         "store": store,
         "base_settings": base,
         "cadence_days": int(args.screener_cadence_days),
         "apply_to_expert_settings": False,
         "gate_only": True,
     }
+    if wheel_panel:
+        try:
+            block.update(_gate_wheel_panel_stamp(wheel_panel))
+        except ValueError as e:
+            sys.exit(f"optimize: {e}")
+    return block
+
+
+#: The genes a gate-only run searches with ``--screener-gate-wheel-panel`` (the option matrix, owner 2026-12-04):
+#: the trend and quality filters only. No ordering (the gate has no cut), no other screener gene (the universe stays
+#: the static list, the price cap the structure's own).
+_GATE_WHEEL_GENES = ("screener_trend_filter", "screener_quality_filter")
+
+
+def _gate_wheel_panel_stamp(panel: str) -> dict:
+    """The block keys of a gate-only run's wheel panel: the path relative to the cache root, its fingerprint (a job
+    never switches panel), the declared {0,1} ranges of the two genes and the provenance tag. Keys distinct from the
+    panel GATE's (``panel`` / ``criteria_version``), so the run stays a weekly-gate, static-universe run."""
+    from ba2_common.config import CACHE_FOLDER
+    from ba2_providers.screener import live_sim as _ls
+    path = os.path.abspath(panel) if os.path.isabs(panel) or os.path.isdir(panel) \
+        else _ls.resolve_panel_path(panel, CACHE_FOLDER)
+    man = _ls.read_manifest(path)
+    if man is None:
+        raise ValueError(f"--screener-gate-wheel-panel {panel!r}: no daily panel manifest at {path}")
+    if man.get("criteria_version") != _ls.CRITERIA_VERSION:
+        raise ValueError(f"--screener-gate-wheel-panel {panel!r} was built with criteria "
+                         f"{man.get('criteria_version')!r}, not {_ls.CRITERIA_VERSION!r}")
+    return {"wheel_panel": _ls.panel_rel(CACHE_FOLDER, path), "wheel_panel_fingerprint": man["panel_fingerprint"],
+            "declared_ranges": {g[len("screener_"):]: {"min": 0, "max": 1} for g in _GATE_WHEEL_GENES},
+            "gene_profile": "wheel-gate"}
+
+
+def _gate_wheel_genes(block: "dict | None") -> dict:
+    """``{screener:<gene>: range}`` the GA searches for a gate-only block with a wheel panel ({} otherwise)."""
+    if not (block and block.get("wheel_panel")):
+        return {}
+    from ba2_providers.screener import universe_superset as _usg
+    return {f"screener:{g}": dict(_usg.WHEEL_SCREENER_GENES[g]) for g in _GATE_WHEEL_GENES}
+
+
+def _gate_wheel_uncovered(block: "dict | None", universe, history_source: str) -> list:
+    """The static-universe names the block's wheel panel cannot judge: not in it, or on its reviewed exclusion list
+    (``excluded_unusable``; ``screener_gate.WheelGate`` refuses both alike). [] without a wheel panel."""
+    if not (block and block.get("wheel_panel")):
+        return []
+    from app.services.backtest import screener_gate as _sgw
+    from ba2_providers.screener import live_sim as _ls
+    pan = _sgw.get_panel(_ls.resolve_panel_path(block["wheel_panel"]), block["wheel_panel_fingerprint"],
+                         history_source=history_source)
+    have = {str(s).upper() for s in pan.symbols} - _sgw.panel_excluded(pan)
+    return [s for s in universe if str(s).upper() not in have]
+
+
+def _check_gate_wheel_coverage(block: "dict | None", universe, history_source: str) -> None:
+    """REFUSE a launch whose static universe holds names the wheel panel cannot judge: with a filter on, every trial
+    would refuse them mid-run (screener_gate.WheelGate)."""
+    missing = _gate_wheel_uncovered(block, universe, history_source)
+    if missing:
+        sys.exit(f"optimize: --screener-gate-wheel-panel: {len(missing)} universe symbols cannot be judged by the "
+                 f"wheel panel (not in it, or on its reviewed exclusion list): {', '.join(missing[:30])}. Rebuild the "
+                 f"panel for them, or --exclude-symbols them.")
 
 
 # DEBIT structures (long premium): OS1/OS4 and their members. The TP band differs by payoff
@@ -6212,6 +6311,30 @@ _MARKET_CONDITION_PROFILES: "tuple[str, ...]" = ()
 #: not for these commands.
 _MARKET_CONDITION_MANIFESTS: dict = {}
 
+#: iv-v1 chain-quality thresholds of this run (``--iv-quality-*``; see
+#: ``ba2_common.core.market_condition_iv_quality``). ``None`` = the module defaults.
+_IV_QUALITY: dict = {"max_run": None, "max_rate": None, "accept": ()}
+
+
+def _iv_quality_from(accept, max_run, max_rate) -> dict:
+    """The ``_IV_QUALITY`` shape from the three ``--iv-quality-*`` values (``accept``: the raw comma list)."""
+    return {"max_run": max_run, "max_rate": max_rate,
+            "accept": tuple(sorted({t.strip().upper() for t in str(accept or "").split(",") if t.strip()}))}
+
+
+def _resolve_iv_quality(args) -> dict:
+    """Read ``--iv-quality-max-run/-max-rate/-accept`` into the module global; returns it."""
+    global _IV_QUALITY
+    _IV_QUALITY = _iv_quality_from(getattr(args, "iv_quality_accept", None),
+                                   getattr(args, "iv_quality_max_run", None),
+                                   getattr(args, "iv_quality_max_rate", None))
+    return _IV_QUALITY
+
+
+#: The ``options_store`` an option job must read for a chain manifest built from each recorded
+#: ``option_source`` (``ba2_providers.market_conditions.option_chain_source``).
+_OPTIONS_STORE_FOR_OPTION_SOURCE = {"thetadata": "thetadata", "alphavantage": "alphavantage"}
+
 
 def _market_condition_setting_value() -> str:
     """The ``market_condition_profile`` EXPERT SETTING this run writes onto every option job.
@@ -6819,6 +6942,12 @@ def _market_condition_manifest_facts(digest: str, profile: str) -> dict:
         "window_start": reader.manifest.get("window_start"),
         "window_end": reader.manifest.get("window_end"),
     }
+    # A CHAIN profile (iv-v1) also names the option chain store its rows were built from. Only
+    # recorded when the manifest carries it, so an OHLCV run's recorded block is byte-identical.
+    if reader.manifest.get("option_source"):
+        from ba2_common.core.market_condition_store import manifest_option_source
+
+        facts["option_source"] = manifest_option_source(reader.manifest)     # an old spelling, aliased
     _MARKET_CONDITION_FACTS[key] = facts
     return facts
 
@@ -6874,6 +7003,30 @@ _SEARCH_MARKET_PROFILE: bool = False
 #: ``strategy_param_space.neutralise_ds_factor_genes``.
 _SEARCH_DS_FACTOR_WEIGHTS: bool = False
 _DS_FACTOR_EXPERT = "DeterministicScorer"
+
+#: ``--pin-ds-score-weights`` (name token ``dspin``; owner decision 2026-11-14): the DeterministicScorer SCORE
+#: COEFFICIENTS are fixed settings, not genes -- the alternative to ``--search-ds-factor-weights``, mutually exclusive
+#: with it. A 470k-observation signal study (2020-2025, large caps) found the GA-chosen weights carry no
+#: out-of-sample signal in 2024-2025; only momentum, the 200-day trend and Piotroski held up, and the analyst
+#: price-target leg is sparse in history but rich live, so no weight may be fitted to it. Values (design doc 2.8,
+#: "Pinned score weights"): DS renormalises positive weights inside a section and across sections, so these are
+#: ratios. technical : fundamental : analyst = 0.6 : 0.3 : 0.1 with tw_mom = tw_d200 and fw_piotroski alone gives
+#: momentum, trend and Piotroski 0.30 each and the analyst section 0.10 (grades 0.075, targets 0.025); when the analyst
+#: section is missing (``skip_on_missing_section`` "skip") the three are exactly one third each. 0 is a legal weight
+#: everywhere (a 0 sub-weight drops the component; ``w_earnings`` 0 skips the section and its data fetch). The macro
+#: weights are the DS settings defaults, written explicitly so the job (and its deploy) never depends on a default
+#: that later moves; ``w_macro`` only acts under ``macro_mode`` "input", which is not a gene choice. ``macro_mode``
+#: itself (how the regime gates/scales the score), the thresholds, ``k_stop``/``k_target`` and the target-model genes
+#: stay searched. Literal values on purpose: a test pins them to the intent and the macro ones to the DS defaults.
+_PIN_DS_SCORE_WEIGHTS: bool = False
+_DS_PINNED_SCORE_WEIGHTS = {
+    "w_technical": 0.6, "w_fundamental": 0.3, "w_analyst": 0.1, "w_earnings": 0.0,
+    "tw_mom": 0.5, "tw_d200": 0.5, "tw_rsi": 0.0, "tw_don": 0.0,
+    "fw_piotroski": 1.0, "fw_quality": 0.0, "fw_value": 0.0, "fw_growth": 0.0,
+    "aw_grades": 0.75, "aw_targets": 0.25,
+    "w_macro": 0.2, "mw_trend_index": 0.43, "mw_vix": 0.21, "mw_credit": 0.14, "mw_yield_curve": 0.14,
+    "mw_sahm": 0.08,
+}
 
 #: ``--search-exploration-ranges`` (goal2027 item 2.9, name token ``explr``): closes the gaps the audit of the
 #: exploration phase-1 families found between what they varied by hand and what the goal2027 cells search (design
@@ -7168,12 +7321,20 @@ def _apply_market_conditions(command: str, backtest_block: dict, strat, kind: st
             # and different windows. Both halves run here, ONCE per (digest, universe, window) --
             # the session check memoises on exactly that key, so a batch of jobs sharing a pin
             # pays for it once and no trial repeats it.
+            # ``execution_interval``: the window check reads the run's clock (an intraday run reads the
+            # prior session's row), exactly as the per-run seam check on the real config does.
             check_config = {"enabled_instruments": universe, "start_date": str(start),
-                            "end_date": str(end), "_ga_trial": True}
+                            "end_date": str(end), "_ga_trial": True,
+                            "execution_interval": backtest_block.get("execution_interval") or "1d"}
             check_market_condition_coverage(check_config, SimpleNamespace(mapped_reader=reader))
             check_market_condition_window(check_config, SimpleNamespace(mapped_reader=reader))
+            if facts.get("option_source"):
+                _check_chain_manifest(command, profile, digest, facts, reader, backtest_block, kind,
+                                      universe, start, end)
         except ValueError as e:
             sys.exit(f"{command}: {e}")
+        if facts.get("option_source") and _IV_QUALITY["accept"]:
+            facts["iv_quality_accepted"] = list(_IV_QUALITY["accept"])
         manifests[profile] = digest
         facts_by_profile[profile] = facts
         warmed[profile] = len(reader.symbols())
@@ -7192,6 +7353,13 @@ def _apply_market_conditions(command: str, backtest_block: dict, strat, kind: st
                  f"both read, so a job without it would be gated in the config and ungated the "
                  f"moment its genome is deployed.")
     setting_value = _market_condition_setting_value()
+    # The option store a CHAIN profile's snapshot was built from (iv-v1 only; absent otherwise, so
+    # every other job's expert settings are byte-identical): live serves the gate only for a source it
+    # can read, and the deploy importer checks it. One chain profile exists, so one source.
+    from ba2_common.core.market_condition_rules import OPTION_SOURCE_SETTING
+    chain_sources = sorted({f["option_source"] for f in facts_by_profile.values() if f.get("option_source")})
+    if len(chain_sources) > 1:
+        sys.exit(f"{command}: chain-profile snapshots built from different option sources {chain_sources}")
     for spec in specs:
         # ``"settings": None`` is a real shape -- it is exactly what the READER at
         # seam_wiring.market_condition_profile_setting guards with its isinstance check -- and
@@ -7200,6 +7368,8 @@ def _apply_market_conditions(command: str, backtest_block: dict, strat, kind: st
         if not isinstance(spec.get("settings"), dict):
             spec["settings"] = {}
         spec["settings"][PROFILE_SETTING] = setting_value
+        if chain_sources:
+            spec["settings"][OPTION_SOURCE_SETTING] = chain_sources[0]
     # The RESOLVED list is recorded too. It is redundant with the setting BY CONSTRUCTION -- the
     # seam refuses a config where the two disagree -- and it is what every stored-config consumer
     # (re-runs, robustness variants, top-N persist, tools/backtest_parity.py) already reads.
@@ -7223,6 +7393,115 @@ def _apply_market_conditions(command: str, backtest_block: dict, strat, kind: st
     return recorded
 
 
+def _check_chain_manifest(command: str, profile: str, digest: str, facts: dict, reader, backtest_block: dict,
+                          kind: str, universe: list, start, end, iv_quality: Optional[dict] = None) -> None:
+    """Refusals (``ValueError``) for a CHAIN-profile snapshot (iv-v1), review 2026-11-15; the launch turns
+    them into its exit, a deferred walk-forward test (``_check_rebased_market_conditions``) raises them.
+
+    * THE OPTION SOURCE. An OPTION job must read the same chain store the snapshot was built from: a
+      ThetaData-built iv snapshot gating an AlphaVantage-store job would gate on one vendor's chain
+      and trade another's. (An equity job trades no chain, so only the record applies to it.)
+    * THE CHAIN QUALITY over exactly this run's sessions: a symbol whose IV is unknown for a long
+      run, or for too large a share, while the stock trades is refused by name unless accepted with
+      ``--iv-quality-accept`` (thresholds ``--iv-quality-max-run/-max-rate``). This is what keeps a
+      broken chain from hiding behind ``insufficient_history`` / a leading ``missing_session``.
+
+    ``iv_quality``: those thresholds (the ``_IV_QUALITY`` shape); None = this command's (``_IV_QUALITY``).
+    """
+    from ba2_common.core.market_condition_iv_quality import (
+        MAX_RATE, MAX_RUN, quality_for_window, quality_problems,
+    )
+
+    iv_quality = _IV_QUALITY if iv_quality is None else iv_quality
+    source = facts["option_source"]
+    store = backtest_block.get("options_store")
+    if kind and kind in _OPTION_STRATEGY_KEYS:
+        want = _OPTIONS_STORE_FOR_OPTION_SOURCE.get(source)
+        if want is None or store != want:
+            raise ValueError(
+                f"market-condition manifest {digest} ({profile}) was built from option source "
+                f"{source!r}, which is the {want!r} store, but this option job reads options_store "
+                f"{store!r}. A gate on one vendor's chain must not filter trades priced on another's: "
+                f"run the job on {want!r} or build the snapshot from the job's store.")
+    from app.services.backtest.price_source import _is_intraday
+    quality = quality_for_window(reader, universe, start, end,
+                                 intraday=_is_intraday(backtest_block.get("execution_interval") or "1d"))
+    max_run = MAX_RUN if iv_quality["max_run"] is None else int(iv_quality["max_run"])
+    max_rate = MAX_RATE if iv_quality["max_rate"] is None else float(iv_quality["max_rate"])
+    refused, accepted = quality_problems(quality, max_run=max_run, max_rate=max_rate,
+                                         accept=iv_quality["accept"])
+    for line in accepted:
+        print(f"{command}: ACCEPTED chain-quality breach (--iv-quality-accept): {line}")
+    if refused:
+        shown = " | ".join(refused[:20]) + (f" | ... and {len(refused) - 20} more" if len(refused) > 20 else "")
+        raise ValueError(
+            f"market-condition manifest {digest} ({profile}): {len(refused)} symbol(s) have "
+            f"an unknown implied volatility for a run longer than {max_run} sessions or on more than "
+            f"{max_rate:.0%} of this run's sessions while the stock trades -- a broken or late option "
+            f"chain, which every iv gate would silently refuse: {shown}. Drop them from the universe, "
+            f"repair the chain and re-warm, or accept them by name with --iv-quality-accept.")
+
+
+_OPTIMIZE_PARSER = None
+
+
+def _optimize_parser():
+    """The REAL ``optimize`` sub-parser ``main`` builds, captured without running anything (``main`` is
+    entered with ``parse_args`` intercepted; the working directory and ``_CALLER_CWD`` are restored).
+    Cached per process. The one source of truth for how an optimize token list is READ."""
+    global _OPTIMIZE_PARSER, _CALLER_CWD
+    if _OPTIMIZE_PARSER is None:
+        class _Captured(Exception):
+            pass
+
+        def _capture(self, args=None, namespace=None):
+            raise _Captured(self)
+
+        real, cwd, caller = argparse.ArgumentParser.parse_args, os.getcwd(), _CALLER_CWD
+        argparse.ArgumentParser.parse_args = _capture
+        try:
+            main(["optimize"])
+            raise RuntimeError("ba2test_launcher.main returned before parsing")
+        except _Captured as e:
+            top = e.args[0]
+        finally:
+            argparse.ArgumentParser.parse_args = real
+            os.chdir(cwd)
+            _CALLER_CWD = caller
+        sub = next(a for a in top._actions if isinstance(a, argparse._SubParsersAction))
+        _OPTIMIZE_PARSER = sub.choices["optimize"]
+    return _OPTIMIZE_PARSER
+
+
+def _canonical_optimize_tokens(tokens) -> list:
+    """``tokens`` (optimize args) as argparse READS them, spelled out: every ``--option`` resolved to its
+    full flag (an exact match first, else the ONE flag it abbreviates -- the optimize parser allows
+    abbreviations) and ``--flag=value`` split into ``--flag value``. An option argparse would refuse
+    (unknown, ambiguous, a value given to a switch) raises ``ValueError`` naming it. Values and the
+    order of the tokens are kept, so a repeated flag still means "the last one wins"."""
+    actions = _optimize_parser()._option_string_actions
+    longs = [s for s in actions if s.startswith("--")]
+    out = []
+    for t in tokens:
+        if not isinstance(t, str) or not t.startswith("--") or t == "--":
+            out.append(t)
+            continue
+        opt, eq, val = t.partition("=")
+        if opt in actions:
+            full = opt
+        else:
+            hits = [s for s in longs if s.startswith(opt)]
+            if len(hits) != 1:
+                raise ValueError(f"optimize option {opt!r} is "
+                                 + (f"ambiguous ({', '.join(sorted(hits))})" if hits else "unknown")
+                                 + ": spell the flag out")
+            full = hits[0]
+        if eq and actions[full].nargs == 0:
+            raise ValueError(f"optimize switch {full} takes no value, got {t!r}")
+        out += [full, val] if eq else [full]
+    return out
+
+
 def _data_rebase_from_optimize_args(tokens) -> dict:
     """The DATA choices an ``optimize`` command line states, for ``_rebase_run_data``.
 
@@ -7232,11 +7511,16 @@ def _data_rebase_from_optimize_args(tokens) -> dict:
     (``--screener-store`` of a screener job, else None), ``manifests`` (``{profile: digest}`` from
     ``--market-condition-manifest``, both spellings, else None) and ``exclude_symbols`` (the current
     ``--exclude-symbols``; ``[]`` when the command excludes nothing). Pure: no launcher global is set.
+
+    The tokens are read the way the TRAIN job's argparse read them (``_canonical_optimize_tokens``:
+    abbreviations and ``--flag=value`` resolved) and a repeated flag's LAST value wins, as in argparse
+    -- an operator override after the recipe must reach the test exactly as it reached the training.
     """
-    tokens = list(tokens)
+    tokens = _canonical_optimize_tokens(list(tokens))
 
     def value(flag):
-        return tokens[tokens.index(flag) + 1] if flag in tokens and tokens.index(flag) + 1 < len(tokens) else None
+        at = [i for i, t in enumerate(tokens[:-1]) if t == flag]
+        return tokens[at[-1] + 1] if at else None
 
     screener = "--screener" in tokens
     universe = value("--universe")
@@ -7253,11 +7537,26 @@ def _data_rebase_from_optimize_args(tokens) -> dict:
             raise ValueError(f"{len(raw)} --market-condition-manifest digest(s) for profile(s) {profiles!r}")
         else:
             manifests = dict(zip(profiles, raw))
-    return {"static_universe": (None if screener or not universe
+    spec = {"static_universe": (None if screener or not universe
                                 else [s.strip().upper() for s in universe.split(",") if s.strip()]),
             "screener_store": value("--screener-store") if screener else None,
             "manifests": manifests,
             "exclude_symbols": _resolve_exclude_symbols_arg(value("--exclude-symbols"))}
+    # ``screener_panel``: the daily panel a live-simulation screen reads (``--screener-panel``, the option
+    # STYLE jobs). Present only when a screener command states one, so every other command's spec (the stock
+    # grid's) is unchanged.
+    if screener and value("--screener-panel"):
+        spec["screener_panel"] = value("--screener-panel")
+    # ``gate_wheel_panel``: the daily panel of a GATE-ONLY run's wheel genes (``--screener-gate-wheel-panel``, the option
+    # matrix). Present only when stated, so every other command's spec is unchanged.
+    if not screener and value("--screener-gate-store") and value("--screener-gate-wheel-panel"):
+        spec["gate_wheel_panel"] = value("--screener-gate-wheel-panel")
+    # ``iv_quality``: the chain-quality thresholds the test's iv-v1 snapshot is held to
+    # (``_check_rebased_market_conditions``). Present only when the command states an ``--iv-quality-*`` flag.
+    iv_flags = ("--iv-quality-accept", "--iv-quality-max-run", "--iv-quality-max-rate")
+    if any(f in tokens for f in iv_flags):
+        spec["iv_quality"] = _iv_quality_from(*(value(f) for f in iv_flags))
+    return spec
 
 
 def _rebase_run_data(backtest_block: dict, spec: dict, command: str = "walk-forward test") -> dict:
@@ -7268,17 +7567,29 @@ def _rebase_run_data(backtest_block: dict, spec: dict, command: str = "walk-forw
 
     * universe: a static run takes the current ``--universe``; a screener run reads the current
       ``--screener-store`` (its superset is then recomputed for the test window by
-      ``_test_window_static_universe``, with these exclusions);
+      ``_test_window_static_universe``, with these exclusions). A GATE-ONLY block
+      (``screener_opt.gate_only``, ``--screener-gate-store``: the option grids' per-bar price cap)
+      is a STATIC run: its universe is the static ``--universe``, so it takes the current one, and
+      its gate store is kept as stored (the option walk-forward cell name carries the gate-store
+      path, so a cell is only ever tested with the store it was trained with). A daily-panel
+      screen (``--screener-panel``, the option style jobs) reads the current command's panel
+      (``rerun_handler.with_screener_panel``: same criteria version, recorded as
+      ``_screener_panel_override``); without one the stored panel is kept;
     * exclusions: the stored list PLUS the current one, removed from the universe (an exclusion is
       never lifted by a rebase);
-    * market-condition manifests: the current digest per profile, validated for coverage and window
-      like a launch. The profile SET must be the train job's (it is part of the gene space).
+    * market-condition manifests: the current digest per profile. The profile SET must be the train
+      job's (it is part of the gene space). They are validated like a launch by
+      ``_check_rebased_market_conditions``, which ``_persist_top_backtests`` runs on the FINAL block (after
+      the test-window universe recompute), not here: the universe this function leaves is not yet the
+      one a screener run tests on.
 
     Every mismatch is a ``ValueError``: a test on data the command did not state is not a test of it.
     """
     import copy as _copy
     block = _copy.deepcopy(backtest_block)
-    screener = bool(block.get("screener_opt"))
+    # A gate-only screener_opt does not make a screener run (_screener_gate_opt_block: the universe
+    # stays the static --universe and no screener gene is searched).
+    screener = bool(block.get("screener_opt")) and not block["screener_opt"].get("gate_only")
     if screener and spec.get("static_universe") is not None:
         raise ValueError(f"{command}: the run is a screener run; a static --universe cannot replace its universe")
     if not screener and spec.get("screener_store"):
@@ -7286,11 +7597,42 @@ def _rebase_run_data(backtest_block: dict, spec: dict, command: str = "walk-forw
     if screener:
         if spec.get("screener_store"):
             block["screener_opt"]["store"] = spec["screener_store"]
+        if spec.get("screener_panel"):
+            # The current command's daily panel (its criteria version must be the train job's; a
+            # store-only screen block is refused): the rerun tool's own re-pointing, so the panel
+            # path, fingerprint and checks are the ones every panel re-run uses.
+            from app.services.backtest.rerun_handler import with_screener_panel
+            block = with_screener_panel(block, spec["screener_panel"], row_id=command)
         universe = list(block.get("enabled_instruments") or [])
     else:
         if not spec.get("static_universe"):
             raise ValueError(f"{command}: a static-universe run needs the current --universe to be tested on")
         universe = list(spec["static_universe"])
+        # A gate-only block's WHEEL panel (the option matrix's trend / quality genes): the current command's panel, as a
+        # daily-panel screen takes its --screener-panel (phase B tests 2026 on the panel that covers it). The gate store
+        # itself is kept as stored (see above). Without one in the command the stored panel is kept.
+        so = block.get("screener_opt")
+        stored_wheel = isinstance(so, dict) and bool(so.get("wheel_panel"))
+        if spec.get("gate_wheel_panel"):
+            if not stored_wheel:
+                raise ValueError(f"{command}: --screener-gate-wheel-panel given for a run trained without the wheel "
+                                 f"genes")
+            stamp = _gate_wheel_panel_stamp(spec["gate_wheel_panel"])
+            block["screener_opt"] = {**so, "wheel_panel": stamp["wheel_panel"],
+                                     "wheel_panel_fingerprint": stamp["wheel_panel_fingerprint"]}
+        elif stored_wheel:
+            # never a silent keep: the test window (2026 in phase B) may lie outside the stored panel, and the command
+            # is the place that states which data the test reads
+            raise ValueError(f"{command}: the run was trained with the wheel genes on the daily panel "
+                             f"{so['wheel_panel']}; the test command states no --screener-gate-wheel-panel (pass the "
+                             f"panel that covers the test window)")
+        if stored_wheel:
+            from ba2_common.core.ohlcv_history import resolve_job_history_source as _rjhs
+            uncovered = _gate_wheel_uncovered(block["screener_opt"], universe, _rjhs(block))
+            if uncovered:
+                raise ValueError(f"{command}: {len(uncovered)} universe symbols cannot be judged by the wheel panel "
+                                 f"{block['screener_opt']['wheel_panel']} (not in it, or on its reviewed exclusion "
+                                 f"list): {', '.join(uncovered[:30])}")
     # UNION with the stored list, never a replacement: the per-bar screener gate and FactorRanker read
     # ``excluded_instruments`` directly, so dropping a stored exclusion could readmit a symbol.
     excluded = list(block.get("excluded_instruments") or [])
@@ -7312,23 +7654,70 @@ def _rebase_run_data(backtest_block: dict, spec: dict, command: str = "walk-forw
                              f"command states none (pass --market-condition-manifest for the new data)")
         if set(current) != set(stored):
             raise ValueError(f"{command}: profile(s) {sorted(current)} differ from the train job's {sorted(stored)}")
-        from types import SimpleNamespace
-
-        from app.services.backtest import seam_wiring as _sw
-        facts_by_profile = {}
-        for profile, digest in current.items():
-            facts = dict(_market_condition_manifest_facts(digest, profile))
-            reader = facts.pop("reader")
-            check = {"enabled_instruments": kept, "start_date": str(block["start_date"]),
-                     "end_date": str(block["end_date"]), "_ga_trial": True}
-            _sw.check_market_condition_coverage(check, SimpleNamespace(mapped_reader=reader))
-            _sw.check_market_condition_window(check, SimpleNamespace(mapped_reader=reader))
-            facts_by_profile[profile] = facts
         block["market_condition_manifests"] = current
         if isinstance(block.get("market_condition"), dict):
             block["market_condition"]["manifests"] = dict(current)
-            block["market_condition"]["facts"] = facts_by_profile
     return block
+
+
+def _check_rebased_market_conditions(block: dict, spec: dict, command: str = "walk-forward test") -> dict:
+    """Validate a rebased block's market-condition snapshots like a fresh launch of the same configuration,
+    on the block AS IT WILL RUN: after ``_rebase_run_data`` and the test-window universe recompute
+    (``_test_window_static_universe``), so coverage is judged on the TEST universe, over the TEST window,
+    on the run's own clock (``execution_interval``). A chain profile (iv-v1) is also held to:
+
+    * its option source: the train job wrote it as the ``market_condition_option_source`` expert setting,
+      which the stored ``options_store`` was checked against at launch, so the new snapshot must name the
+      same source (the per-run seam check, ``seam_wiring._check_option_source_setting``, run here first);
+    * its chain quality over this universe and window, with the CURRENT command's ``--iv-quality-*``
+      thresholds (``spec["iv_quality"]``, else the defaults); an acceptance is recorded as at launch.
+
+    Returns a COPY with the facts of each new snapshot recorded. A block without manifests is returned
+    unchanged. Every refusal is a ``ValueError``."""
+    import copy as _copy
+    from types import SimpleNamespace
+
+    manifests = dict(block.get("market_condition_manifests") or {})
+    if not manifests:
+        return block
+    from app.services.backtest import seam_wiring as _sw
+    iv_quality = spec.get("iv_quality") or _iv_quality_from(None, None, None)
+    out = _copy.deepcopy(block)
+    universe = list(out.get("enabled_instruments") or [])
+    start, end = out["start_date"], out["end_date"]
+    facts_by_profile = {}
+    for profile, digest in manifests.items():
+        facts = dict(_market_condition_manifest_facts(digest, profile))
+        reader = facts.pop("reader")
+        check = {"enabled_instruments": universe, "start_date": str(start), "end_date": str(end),
+                 "_ga_trial": True, "execution_interval": out.get("execution_interval") or "1d",
+                 "experts": out.get("experts")}
+        _sw.check_market_condition_coverage(check, SimpleNamespace(mapped_reader=reader))
+        _sw.check_market_condition_window(check, SimpleNamespace(mapped_reader=reader))
+        if facts.get("option_source"):
+            _sw._check_option_source_setting(check, profile, SimpleNamespace(mapped_reader=reader))
+            # A train job from before that expert setting existed has nothing for the seam check to compare;
+            # its launch still recorded the source of the snapshot it trained on (block facts, not yet
+            # replaced: they are rewritten below).
+            trained_on = (((block.get("market_condition") or {}).get("facts") or {}).get(profile) or {}
+                          ).get("option_source")
+            if trained_on and trained_on != facts["option_source"]:
+                raise ValueError(
+                    f"{command}: market-condition manifest {digest} ({profile}) was built from option source "
+                    f"{facts['option_source']!r}, but the train job's snapshot was built from {trained_on!r}. "
+                    f"A gate trained on one vendor's chain must not be tested on another's: build the test "
+                    f"snapshot from {trained_on!r}.")
+            try:
+                _check_chain_manifest(command, profile, digest, facts, reader, out, "", universe, start, end,
+                                      iv_quality=iv_quality)
+            except ValueError as e:
+                raise ValueError(f"{command}: {e}") from e
+            if iv_quality["accept"]:
+                facts["iv_quality_accepted"] = list(iv_quality["accept"])
+        facts_by_profile[profile] = facts
+    if isinstance(out.get("market_condition"), dict):
+        out["market_condition"]["facts"] = facts_by_profile
+    return out
 
 
 def _apply_benchmark_regime(command: str, backtest_block: dict, strat, kind: str = "") -> dict:
@@ -7561,6 +7950,62 @@ def _resolve_search_ds_factor_weights(raw, command: str, expert: "str | None" = 
                  f"reads the tw_*/fw_*/mom_lookback_days settings, so the genes would be searched but dead")
     _SEARCH_DS_FACTOR_WEIGHTS = True
     return True
+
+
+def _resolve_pin_ds_score_weights(raw, command: str, expert: "str | None" = None) -> bool:
+    """Parse ``--pin-ds-score-weights``; sets and returns the module global. Call it AFTER
+    ``_resolve_search_ds_factor_weights``: the two are mutually exclusive (one pins what the other searches) and that
+    is refused here. Refuses (exit) for any expert but DeterministicScorer: the settings would be written but never
+    read. Always ASSIGNS the global (False included), like the other opt-in gene resolvers."""
+    global _PIN_DS_SCORE_WEIGHTS
+    _PIN_DS_SCORE_WEIGHTS = False
+    if not raw:
+        return False
+    if _SEARCH_DS_FACTOR_WEIGHTS:
+        sys.exit(f"{command}: --pin-ds-score-weights and --search-ds-factor-weights are mutually exclusive (one "
+                 f"pins the DS score weights, the other searches them)")
+    if expert is not None and expert != _DS_FACTOR_EXPERT:
+        sys.exit(f"{command}: --pin-ds-score-weights is for {_DS_FACTOR_EXPERT} jobs only; {expert!r} never reads "
+                 f"the w_*/tw_*/fw_*/aw_*/mw_* settings, so the pin would be written but dead")
+    _PIN_DS_SCORE_WEIGHTS = True
+    return True
+
+
+def _apply_ds_score_pin(spec: dict, expert: str, command: str) -> dict:
+    """The expert spec for this job under ``--pin-ds-score-weights``: ``_DS_PINNED_SCORE_WEIGHTS`` added to the spec's
+    ``fixed_settings`` (the path every fixed setting takes: ``_expert_run_settings`` -> the run block's expert
+    settings -> every trial, the TOP-N / walk-forward re-runs and ``expertFixedSettings`` -> the export), and every
+    pinned key removed from ``expert_params`` (no gene; the remaining genes keep their order). Flag off returns
+    ``spec`` itself. A spec that already fixes a pinned key to another value is refused, never overridden."""
+    if not _PIN_DS_SCORE_WEIGHTS:
+        return spec
+    if expert != _DS_FACTOR_EXPERT:
+        sys.exit(f"{command}: --pin-ds-score-weights is for {_DS_FACTOR_EXPERT} jobs only, not {expert!r}")
+    import copy
+    out = copy.deepcopy(spec)
+    fixed = out.setdefault("fixed_settings", {})
+    clash = {k: fixed[k] for k, v in _DS_PINNED_SCORE_WEIGHTS.items() if k in fixed and fixed[k] != v}
+    if clash:
+        sys.exit(f"{command}: --pin-ds-score-weights: the {expert} spec already fixes {clash}, which disagrees with "
+                 f"the pin; refusing to choose one silently")
+    fixed.update(_DS_PINNED_SCORE_WEIGHTS)
+    out["expert_params"] = {k: v for k, v in out["expert_params"].items() if k not in _DS_PINNED_SCORE_WEIGHTS}
+    return out
+
+
+def _check_ds_score_pin_applied(command: str, expert: str, expert_params: dict, run_settings: dict) -> None:
+    """Refuse (exit) a ``--pin-ds-score-weights`` job whose built gene space still carries a pinned key or whose run
+    settings do not state every pinned value: the pin must demonstrably reach the expert, never be skipped. No-op
+    when the flag is off or for another expert."""
+    if not _PIN_DS_SCORE_WEIGHTS or expert != _DS_FACTOR_EXPERT:
+        return
+    genes = sorted(k for k in expert_params if k in _DS_PINNED_SCORE_WEIGHTS)
+    if genes:
+        sys.exit(f"{command}: --pin-ds-score-weights: the pinned settings {genes} are still GA genes in this job")
+    wrong = {k: run_settings.get(k, "<missing>") for k, v in _DS_PINNED_SCORE_WEIGHTS.items()
+             if k not in run_settings or run_settings[k] != v}
+    if wrong:
+        sys.exit(f"{command}: --pin-ds-score-weights: the run settings do not carry the pin: {wrong}")
 
 
 def _resolve_search_exploration_ranges(raw, command: str, expert: "str | None" = None) -> bool:
@@ -8174,7 +8619,14 @@ _STYLE_ASSIGNS_STOCK = {"O_CSP", "O_JL", "O_RS", "O_WHEEL", "O_CBS", "O_PBS", "O
 #: in their exits. Admissible (revision E1), but the option-entry ``action_overrides`` have
 #: nothing to act on for them.
 _STYLE_EQUITY_ENTRY = {"O_CC", "O_PP"}
-_STYLE_MEMBER_FIELDS = {"key", "action_overrides", "exit_overrides", "note", "neutral_entry_mode"}
+#: ``mandatory_exits`` (owner decision 2026-11-11): a list of the member's OWN exit rule ids (as its single
+#: builder authors them, e.g. ``opt_sl``) that are ALWAYS on inside the style: no ``exit:<rule>:enabled`` gene,
+#: the rule is present in every decoded genome; its threshold genes stay searched.
+#: ``mandatory_entry`` (true): the member's entry rule(s) are always on (no ``entry:<rule>:enabled`` gene); the
+#: gates stay searched. ``structure_share``: the member's OWN share band, overriding the style-level one.
+#: All three absent = exactly what every existing style builds.
+_STYLE_MEMBER_FIELDS = {"key", "action_overrides", "exit_overrides", "note", "neutral_entry_mode",
+                        "mandatory_exits", "mandatory_entry", "structure_share"}
 #: Values of a member's ``neutral_entry_mode`` (the ``--neutral-entry-mode`` choices).
 _STYLE_NEUTRAL_MODES = ("legacy", "hold", "low_confidence", "joint")
 _STYLE_FIELDS = {"status", "note", "members", "price_cap_policy", "convex_fitness_waiver", "risk",
@@ -8514,15 +8966,11 @@ def _validate_style_risk(where: str, risk) -> None:
 _STYLE_STRUCTURE_SHARE_FIELDS = {"min", "max", "step"}
 
 
-def _validate_style_structure_share(where: str, style: dict) -> None:
-    """The ``structure_share`` band: exactly min/max/step, plain numbers, 0 < min <= max <= 100,
-    step > 0; needs the option risk manager (the condition reads the sleeve rails' equity and the
-    pending charges only that mode records) and at least one option-entry member (otherwise the
-    field would be inert)."""
+def _validate_share_band(where: str, band) -> None:
+    """One ``structure_share`` band (style-level or a member's own): exactly min/max/step, plain numbers,
+    0 < min <= max <= 100, step > 0."""
     import math
 
-    where = f"{where} structure_share"
-    band = style["structure_share"]
     if not isinstance(band, dict):
         raise ValueError(f"{where}: must be an object, got {band!r}")
     if set(band) != _STYLE_STRUCTURE_SHARE_FIELDS:
@@ -8539,11 +8987,33 @@ def _validate_style_structure_share(where: str, style: dict) -> None:
     if band["max"] > band["min"] and band["step"] > band["max"] - band["min"]:
         raise ValueError(f"{where}: step {band['step']} exceeds max - min "
                          f"({band['max'] - band['min']}); the gene would have a single value")
+
+
+def _validate_style_structure_share(where: str, style: dict) -> None:
+    """The style-level ``structure_share`` band (``_validate_share_band``); needs the option risk manager (the
+    condition reads the sleeve rails' equity and the pending charges only that mode records) and at least one
+    option-entry member (otherwise the field would be inert)."""
+    where = f"{where} structure_share"
+    _validate_share_band(where, style["structure_share"])
     if "risk" not in style:
         raise ValueError(f"{where}: needs a risk block (risk_manager_mode classic_options); "
                          f"without the option risk manager the share is never kept")
     if not any(mem["key"] not in _STYLE_EQUITY_ENTRY for mem in style["members"]):
         raise ValueError(f"{where}: the style has no option entry member to apply it to")
+
+
+def _validate_style_member_structure_share(mwhere: str, key: str, band, style: dict) -> None:
+    """A member's OWN ``structure_share`` band: it replaces the style-level band for this member (and opts the
+    member in when the style has none). Same band rules; the style needs the option risk manager. An
+    equity-entry member (O_CC / O_PP, which open by buying shares) may carry one too, and ONLY its own: the
+    cap is then kept where the stock is SIZED (``TradeRiskManagement._calculate_order_quantities``, which
+    counts what the same sizing pass already granted the member), the rule-time leaf being the cheap
+    pre-check on holdings from earlier cycles."""
+    where = f"{mwhere} structure_share"
+    _validate_share_band(where, band)
+    if "risk" not in style:
+        raise ValueError(f"{where}: the style needs a risk block (risk_manager_mode classic_options); "
+                         f"without the option risk manager the share is never kept")
 
 
 def _style_risk(kind: "str | None") -> "dict | None":
@@ -8562,6 +9032,24 @@ def _style_member_neutral_mode(mem: dict) -> str:
 
 def _style_has_non_legacy_neutral(style: dict) -> bool:
     return any(_style_member_neutral_mode(m) != "legacy" for m in style["members"])
+
+
+def _validate_style_mandatory_exits(where: str, ids) -> None:
+    """The SHAPE of a member's ``mandatory_exits``: a non-empty list of distinct non-empty strings. Whether each
+    id names a toggleable exit rule of the member needs the member's builder, so ``_style_scope_exits`` checks
+    that at build time (still before any DB work: the optimize command builds the style first)."""
+    if not isinstance(ids, list):
+        raise ValueError(f"{where}: mandatory_exits must be a list of exit rule ids, got {ids!r}")
+    if not ids:
+        raise ValueError(f"{where}: mandatory_exits must be non-empty (drop the field instead)")
+    seen: set = set()
+    for rid in ids:
+        if not isinstance(rid, str) or not rid:
+            raise ValueError(f"{where}: mandatory_exits entries must be non-empty strings (exit rule ids), "
+                             f"got {rid!r}")
+        if rid in seen:
+            raise ValueError(f"{where}: mandatory_exits names {rid!r} twice")
+        seen.add(rid)
 
 
 def _validate_style(name: str, style: dict) -> None:
@@ -8623,6 +9111,13 @@ def _validate_style(name: str, style: dict) -> None:
             _validate_style_action_overrides(mwhere, key, mem["action_overrides"])
         if "exit_overrides" in mem:
             _validate_style_exit_overrides(mwhere, mem["exit_overrides"])
+        if "mandatory_exits" in mem:
+            _validate_style_mandatory_exits(mwhere, mem["mandatory_exits"])
+        if "mandatory_entry" in mem and mem["mandatory_entry"] is not True:
+            raise ValueError(f"{mwhere}: mandatory_entry must be true when present (drop the field "
+                             f"for an entry rule the GA may switch off), got {mem['mandatory_entry']!r}")
+        if "structure_share" in mem:
+            _validate_style_member_structure_share(mwhere, key, mem["structure_share"], style)
     if _style_has_non_legacy_neutral(style):
         legacy_neutral = [m["key"] for m in members if m["key"] in _NEUTRAL_ENTRY_MEMBERS
                           and _style_member_neutral_mode(m) == "legacy"]
@@ -8781,7 +9276,7 @@ def _style_append_structure_share(key: str, rule: dict, band: dict) -> None:
 
 
 def _style_entry_rules(key: str, tag: int, src_rules, action_overrides,
-                       structure_share=None) -> "tuple[list, dict]":
+                       structure_share=None, mandatory_entry: bool = False) -> "tuple[list, dict]":
     """ONE member's entry rules inside a style: a deep copy of its OWN builder's rules,
     namespaced, each made toggleable, and every opening action tagged with the member's
     ``entry_tag`` -- ``option_entry_tag`` on an option entry, ``entry_tag`` on the equity
@@ -8800,8 +9295,16 @@ def _style_entry_rules(key: str, tag: int, src_rules, action_overrides,
     _style_reid_rules(key, rules, "entry", rule_map, cond_map)
     option_entries = set(get_option_entry_action_values())
     for rule in rules:
-        rule["toggle_optimize"] = True
-        rule["toggleOptimize"] = True        # canonical rules carry the camelCase mirror
+        if mandatory_entry:
+            # ALWAYS ON: no toggle, so no ``entry:<rule>:enabled`` gene; the gates stay searched.
+            if rule.get("enabled") is False:
+                raise ValueError(f"mandatory_entry: {key} entry rule {rule['id']!r} is authored OFF; a "
+                                 f"mandatory rule must be on")
+            rule.pop("toggle_optimize", None)
+            rule.pop("toggleOptimize", None)
+        else:
+            rule["toggle_optimize"] = True
+            rule["toggleOptimize"] = True    # canonical rules carry the camelCase mirror
         actions = list(rule.get("actions") or [])
         types = [str(a.get("action_type") or a.get("action") or "") for a in actions]
         if not actions:
@@ -8830,7 +9333,8 @@ def _style_entry_rules(key: str, tag: int, src_rules, action_overrides,
         if not tagged:
             raise ValueError(f"{key} entry rule {rule['id']!r}: none of its actions {types} "
                              f"opens a position that carries the member tag")
-        if structure_share is not None and any(at in option_entries for at in types):
+        if structure_share is not None and any(
+                at in option_entries or at == ExpertActionType.BUY.value for at in types):
             _style_append_structure_share(key, rule, structure_share)
     return rules, {"entry_rules": rule_map, "entry_conds": cond_map}
 
@@ -8898,7 +9402,33 @@ def _style_tag_leaf(leaf_id: str, tag: int) -> dict:
                            "comparison": "==", "value": float(tag)})
 
 
-def _style_scope_exits(key: str, tag: int, src_rules, exit_overrides) -> "tuple[list, dict]":
+def _style_make_exits_mandatory(key: str, rules: list, mandatory) -> None:
+    """Make the member's ``mandatory`` exit rules (by the ORIGINAL rule id, in place, before namespacing) ALWAYS
+    ON: the rule's ``toggle_optimize`` is removed, so ``collect_param_space`` emits no ``exit:<rule>:enabled``
+    gene and ``_decode_rule_list`` (which drops a rule only on a gene of 0 or an authored ``enabled: False``)
+    keeps it in every genome. Its threshold genes are untouched. Refused by name: an id that is not one of the
+    member's exit rules, a rule with no on/off gene to remove (nothing to make mandatory: it is already always
+    on) and a rule authored OFF (a mandatory rule must be on)."""
+    if not mandatory:
+        return
+    own = [r.get("id") for r in rules]
+    for rid in mandatory:
+        if rid not in own:
+            raise ValueError(f"mandatory_exits names {rid!r}, which is not an exit rule of {key} "
+                             f"(its exit rules: {own})")
+        rule = rules[own.index(rid)]
+        if rule.get("enabled") is False:
+            raise ValueError(f"mandatory_exits: exit rule {rid!r} of {key} is authored OFF; a mandatory rule "
+                             f"must be on")
+        if not (rule.get("toggle_optimize") or rule.get("toggleOptimize")):
+            raise ValueError(f"mandatory_exits: exit rule {rid!r} of {key} has no on/off gene, so there is "
+                             f"nothing to make mandatory (it is already always on)")
+        rule.pop("toggle_optimize", None)
+        rule.pop("toggleOptimize", None)
+
+
+def _style_scope_exits(key: str, tag: int, src_rules, exit_overrides,
+                       mandatory=None) -> "tuple[list, dict]":
     """ONE member's exit rules inside a style: a deep copy of its OWN builder's exits (its own
     debit/credit bands, authored-off rules, roll rules, overlay chain, in its own order), with
     ``exit_overrides`` applied by original condition id, every rule and condition id namespaced,
@@ -8916,6 +9446,7 @@ def _style_scope_exits(key: str, tag: int, src_rules, exit_overrides) -> "tuple[
 
     rules = deepcopy(list(src_rules or []))
     _style_apply_exit_overrides(key, rules, exit_overrides)
+    _style_make_exits_mandatory(key, rules, mandatory)
     originals = [r.get("id") for r in rules]
     rule_map: dict = {}
     cond_map: dict = {}
@@ -9082,6 +9613,8 @@ def _build_strategy_style(kind: str):
     id_maps: dict = {}
     owners: dict = {}
     shared: dict = {}
+    mandatory_entries: dict = {}
+    mandatory_exits: dict = {}
     style_non_legacy = _style_has_non_legacy_neutral(style)
     for mem in style["members"]:
         key = mem["key"]
@@ -9097,11 +9630,20 @@ def _build_strategy_style(kind: str):
                 # evaluate_entry_rules_on_hold lets HOLD reach entry rules; this fixed
                 # leaf (no gene) keeps a directional member's admission what it was.
                 _append_directional_leaf(src, key)
+            # the member's own share band beats the style-level one; neither = no share leaf
+            # (a stock-entry member -- O_CC / O_PP -- is capped by its OWN band only: the style-level band
+            # keeps meaning "every OPTION member", so a style holding them is unchanged by it)
+            share = (mem["structure_share"] if "structure_share" in mem
+                     else None if key in _STYLE_EQUITY_ENTRY
+                     else style["structure_share"] if "structure_share" in style else None)
+            if mem.get("mandatory_entry"):
+                mandatory_entries[key] = [r.get("id") for r in src.entry_rules]
             e_rules, e_map = _style_entry_rules(
-                key, tag, src.entry_rules, mem.get("action_overrides"),
-                style["structure_share"] if "structure_share" in style else None)
+                key, tag, src.entry_rules, mem.get("action_overrides"), share,
+                bool(mem.get("mandatory_entry")))
             x_rules, x_map = _style_scope_exits(key, tag, src.exit_rules,
-                                                mem.get("exit_overrides"))
+                                                mem.get("exit_overrides"),
+                                                mem.get("mandatory_exits"))
             _style_claim_ids(key, "entry", e_rules, owners, shared)
             _style_claim_ids(key, "exit", x_rules, owners, shared)
         except ValueError as e:
@@ -9115,6 +9657,8 @@ def _build_strategy_style(kind: str):
         entry += e_rules
         exits += x_rules
         id_maps[key] = {**e_map, **x_map}
+        if mem.get("mandatory_exits"):
+            mandatory_exits[key] = list(mem["mandatory_exits"])
     s = Strategy(name=f"{kind}-{style['name']}", entry_rules=entry, exit_rules=exits)
     option_entries = set(get_option_entry_action_values())
     first_option = next((a for r in entry for a in r["actions"]
@@ -9123,6 +9667,9 @@ def _build_strategy_style(kind: str):
     if first_option is not None:
         s.entry_action = deepcopy(first_option)  # type: ignore[attr-defined]
     s.style_id_maps = id_maps                     # type: ignore[attr-defined]
+    # {member: [original rule ids]} whose on/off gene the style removed (seed translation retires them)
+    s.style_mandatory_exits = mandatory_exits     # type: ignore[attr-defined]
+    s.style_mandatory_entries = mandatory_entries  # type: ignore[attr-defined]
     return s
 
 
@@ -9614,8 +10161,11 @@ _DS_FACTOR_CONFIDENCE_CEILING = 93.0
 
 
 def _confidence_ceiling_for(expert: str):
-    """The confidence ceiling of ``expert`` for the job being built (flag-off: ``_EXPERT_CONFIDENCE_CEILING``)."""
-    if _SEARCH_DS_FACTOR_WEIGHTS and expert == _DS_FACTOR_EXPERT:
+    """The confidence ceiling of ``expert`` for the job being built (flag-off: ``_EXPERT_CONFIDENCE_CEILING``).
+
+    ``--pin-ds-score-weights`` takes the theoretical bound too: the 50.0 was measured under the DEFAULT weights, and
+    the pin (three correlated legs, no value/growth/RSI dilution) is a weighting that measurement never saw."""
+    if (_SEARCH_DS_FACTOR_WEIGHTS or _PIN_DS_SCORE_WEIGHTS) and expert == _DS_FACTOR_EXPERT:
         return _DS_FACTOR_CONFIDENCE_CEILING
     return _EXPERT_CONFIDENCE_CEILING.get(expert)
 
@@ -9806,7 +10356,10 @@ def _resolve_chain_seed_source(db, name: str, warm_start_from) -> int:
         sys.exit(f"optimize: --chain-seed-from {name!r}: no optimization has that name")
     if len(rows) > 1:
         sys.exit(f"optimize: --chain-seed-from {name!r}: {len(rows)} optimizations share that name "
-                 f"({', '.join(f'id={i} {st}' for i, st in rows)}); delete the unwanted rows")
+                 f"({', '.join(f'id={i} {st}' for i, st in rows)}). Seed from the completed one "
+                 f"by giving up the others with `ba2-test abandon-interrupted --id <id> --reason "
+                 f"'...'` (each COSTS that row's finished trials; its checkpoint is retired, payload "
+                 f"kept), or retrain the source under a new name")
     if rows[0][1] != "completed":
         sys.exit(f"optimize: --chain-seed-from {name!r}: optimization {rows[0][0]} is "
                  f"{rows[0][1]!r}, not completed")
@@ -9910,6 +10463,37 @@ def _screener_seed_fill(space: dict, bundle_fill: "dict | None" = None) -> "tupl
         else:
             raise SystemExit(ref.format(why="no role in universe_superset"))
     return {**bundle_fill, **seed}, notes
+
+
+def _iv_seed_fill(space: dict, fill: dict) -> dict:
+    """``fill`` + ``{<iv gate gene>: gate OFF / authored threshold}`` for every iv-v1 gate gene of the space that no
+    ``fill`` pattern covers (``from_fill`` takes the first match, so the bundle's own patterns win).
+
+    Needed because no stage-1 seed carries an iv-v1 gene (the profile came later and the sources ran on ThetaData), and
+    ``assemble_individual`` refuses a SEEDED member's gene that neither its contribution nor a fill pattern answers: an
+    ``iv-v1`` style job (``option_style_job.sh``, Alpha Vantage store) would refuse every bundle whose policy has no
+    ``cond:*-market-*`` fill (jobPstop, jobAshare, jobNdx, jobCheap). OFF is exactly the gate the source genome was
+    selected without; the GA moves from there. A space without iv-v1 genes gets ``fill`` back unchanged."""
+    from fnmatch import fnmatch
+
+    from app.services.style_seeding import FILL_AUTHORED
+    from ba2_common.core.market_conditions import PROFILES
+
+    shorts = [f.short for f in PROFILES["iv-v1"].fields if f.searched]
+    added: dict = {}
+    for key, cfg in space.items():
+        if not key.startswith("cond:") or not any(f"-market-{s}:" in key for s in shorts):
+            continue
+        if any(fnmatch(key, pat) for pat in fill):
+            continue
+        if key.endswith(":mode"):
+            if not isinstance(cfg, dict) or "off" not in (cfg.get("choices") or ()):
+                raise SystemExit(f"optimize: seed bundle refused: iv-v1 gene {key!r} has no 'off' choice to seed; "
+                                 f"state it in the bundle's fill")
+            added[key] = "off"
+        else:
+            added[key] = FILL_AUTHORED
+    return {**fill, **added}
 
 
 
@@ -10031,6 +10615,11 @@ def _assemble_seed_population(bundle: dict, strat, space: dict, anchor: str, pop
     opt = GeneticOptimizer(param_ranges=space, population_size=population, n_generations=1,
                            lattice_anchor=anchor)
     seed_fill, fill_notes = _screener_seed_fill(space, bundle.get("fill"))
+    n_fill = len(seed_fill)
+    seed_fill = _iv_seed_fill(space, seed_fill)
+    if len(seed_fill) > n_fill:
+        print(f"optimize: seed iv-v1 fill: {len(seed_fill) - n_fill} iv gate gene(s) the seeds do not carry start OFF "
+              f"(mode) at their authored threshold (value)", flush=True)
     if any(k.startswith("screener:") for k in space):
         print("optimize: seed screener fill (loosest screen of the declared ranges, for genes the seeds do not carry): "
               + json.dumps({k: v for k, v in seed_fill.items() if k.startswith("screener:") and k not in (bundle.get("fill") or {})},
@@ -10039,6 +10628,7 @@ def _assemble_seed_population(bundle: dict, strat, space: dict, anchor: str, pop
             print(f"optimize: seed screener fill NOTE: {note}", flush=True)
     seeds, provenance = [], []
     dropped_dead: dict = {}
+    dropped_mandatory: dict = {}
     for i, ind in enumerate(inds):
         contributions = []
         for c in ind["contributions"]:
@@ -10051,9 +10641,24 @@ def _assemble_seed_population(bundle: dict, strat, space: dict, anchor: str, pop
             dead = sorted(g for g in c["genes"] if g not in space and g in _style_dead_gene_keys())
             if dead:
                 dropped_dead.setdefault(i, []).extend(f"{member}:{g}" for g in dead)
+            # A MANDATORY rule of the member has no on/off gene in the style: the source's toggle for it is
+            # retired HERE, by name. ON (1) is exactly what the style does, so it is dropped and reported; OFF
+            # (0) would seed a threshold for a rule the style never lets switch off, so it is refused (fold it
+            # in the bundle's policy: a ``mandatory`` entry on the contribution).
+            retired = {}
+            for ns, table in (("exit", strat.style_mandatory_exits), ("entry", strat.style_mandatory_entries)):
+                for rid in (table[member] if member in table else ()):
+                    retired[f"{ns}:{rid}:enabled"] = rid
+            for g in sorted(g for g in c["genes"] if g in retired):
+                if c["genes"][g] != 1:
+                    sys.exit(f"optimize: seed bundle refused: seed #{i}: {member}: gene {g!r}="
+                             f"{c['genes'][g]!r} switches the member's {retired[g]!r} rule OFF, but this style "
+                             f"makes it mandatory (always on); build the bundle with a policy 'mandatory' entry "
+                             f"for {g!r} so the other genes describe a rule that is on")
+                dropped_mandatory.setdefault(i, []).append(f"{member}:{g}")
             try:
                 genes = {_style_translate_key(g, strat.style_id_maps[member], member, space): v
-                         for g, v in c["genes"].items() if g not in dead}
+                         for g, v in c["genes"].items() if g not in dead and g not in retired}
             except ValueError as e:
                 sys.exit(f"optimize: seed bundle refused: seed #{i}: {e}")
             r = c["resolved"]
@@ -10081,7 +10686,8 @@ def _assemble_seed_population(bundle: dict, strat, space: dict, anchor: str, pop
                               for c, cc in zip(contributions, ind["contributions"])],
             "origin_counts": counts, "clamped": prov["clamped"], "conflicts": prov["conflicts"],
             "fills": sorted(k for k, o in prov["origin"].items() if o == "fill"),
-            "dropped_dead": sorted(set(dropped_dead.get(i, [])))})
+            "dropped_dead": sorted(set(dropped_dead.get(i, []))),
+            "dropped_mandatory": sorted(set(dropped_mandatory.get(i, [])))})
     return seeds, provenance
 
 
@@ -10103,6 +10709,9 @@ def _print_seed_report(provenance: list, space: dict, anchor: str, fill: dict) -
     dead = sorted({k.split(":", 1)[1] for p in provenance for k in p["dropped_dead"]})
     if dead:
         print(f"  stage-1 genes dropped (pinned dead for a style job, not in its space): {dead}")
+    retired = sorted({k.split(":", 1)[1] for p in provenance for k in p["dropped_mandatory"]})
+    if retired:
+        print(f"  stage-1 toggles retired (the style makes the rule mandatory, always on; seeded ON): {retired}")
     filled = sorted({k for p in provenance for k in p["fills"]})
     if filled:
         print(f"  filled genes ({len(filled)}), policy fill patterns {json.dumps(fill, sort_keys=True)}:")
@@ -10128,6 +10737,7 @@ def _cmd_optimize(args) -> int:
     _resolve_pullback_gates(getattr(args, "pullback_gates", False), "optimize")
     _resolve_regime_split_entry(getattr(args, "regime_split_entry", None), "optimize")
     _resolve_market_condition_manifests(getattr(args, "market_condition_manifest", None), "optimize")
+    _resolve_iv_quality(args)
     _resolve_market_condition_mode(getattr(args, "market_condition_mode", None), "optimize")
     _resolve_market_exit_kinds(getattr(args, "market_exit", None), "optimize")
     _resolve_search_sl_loosen(getattr(args, "search_sl_loosen", False), "optimize")
@@ -10135,6 +10745,7 @@ def _cmd_optimize(args) -> int:
                                 getattr(args, "sizing_mode", None), "optimize")
     _resolve_search_market_profile(getattr(args, "search_market_profile", False), "optimize")
     _resolve_search_ds_factor_weights(getattr(args, "search_ds_factor_weights", False), "optimize", args.expert)
+    _resolve_pin_ds_score_weights(getattr(args, "pin_ds_score_weights", False), "optimize", args.expert)  # AFTER search
     _resolve_search_exploration_ranges(getattr(args, "search_exploration_ranges", False), "optimize", args.expert)
     if getattr(args, "screen_preset", None):
         _screener_launch_inputs(args)       # refuse a bad preset combination up front (before any DB work)
@@ -10154,6 +10765,7 @@ def _cmd_optimize(args) -> int:
         sys.exit(f"ba2-test: optimize not configured for expert {expert!r}; have {sorted(_EXPERT_OPT)}")
     spec = _apply_ml_model_keys(spec, getattr(args, "ml_model_keys", None), expert, "optimize")
     spec = _apply_ml_rank_top_n(spec, getattr(args, "ml_rank_top_n", None), expert, args.strategy, "optimize")
+    spec = _apply_ds_score_pin(spec, expert, "optimize")      # flag off: the same spec object
     ml_hold_range = _ml_hold_from_horizon_range(getattr(args, "ml_hold_from_horizon", False),
                                                 getattr(args, "ml_model_keys", None), expert, args.strategy, "optimize")
     # BEFORE the fitness checks and the build: both read the style's members.
@@ -10266,6 +10878,31 @@ def _cmd_optimize(args) -> int:
                                  split=_decision_times_is_split(getattr(args, "decision_times", None)))
     _refuse_reused_history_source_name(_opt_name, history_source, "optimize")
     _refuse_reused_estimates_source_name(_opt_name, estimates_source, "optimize")
+    # --resume-interrupted: what to do with the row a KILLED runner left under this name
+    # (app.services.optimization_resume). "resume" continues below (identity check + retire
+    # before the new row is created), "topn" finishes a cut-off TOP-N persist, "done" is the
+    # SKIP below, "none" an ordinary run; anything else is refused before any work.
+    _resume_stale = None
+    if getattr(args, "resume_interrupted", False):
+        if getattr(args, "rerun", False) or getattr(args, "submit", False) or seed_check_only:
+            print("optimize: --resume-interrupted cannot be combined with --rerun, --submit or "
+                  "--seed-check-only", flush=True)
+            return 2
+        from app.services import optimization_resume as _R
+        _db = SessionLocal()
+        try:
+            _assessed = _R.assess(_db, _opt_name)
+        except _R.ResumeRefused as e:
+            print(f"optimize: --resume-interrupted REFUSED: {e}", flush=True)
+            return 2
+        finally:
+            _db.close()
+        if _assessed.kind == "topn":
+            return _complete_interrupted_topn(_assessed.opt_id, expert, args)
+        if _assessed.kind == "resume":
+            _resume_stale = _assessed.opt_id
+            print(f"optimize: RESUMING interrupted {_opt_name} (optimization #{_resume_stale}: "
+                  f"{_assessed.detail})", flush=True)
     if not getattr(args, "rerun", False) and not seed_check_only:
         _db = SessionLocal()
         try:
@@ -10281,6 +10918,34 @@ def _cmd_optimize(args) -> int:
                   f"#{_prior[0]} (best fitness {_prior[1]}). Pass --rerun to run it "
                   f"again.", flush=True)
             return 0
+    # A launch WITHOUT --resume-interrupted (other grids, a hand launch) never runs beside a
+    # non-terminal row of its name: a dead one is CLAIMED and resumed exactly as with the flag
+    # (identity check included), a live / paused / unprovable one is refused.
+    _supersede = None
+    if _resume_stale is None and not seed_check_only and not getattr(args, "resume_interrupted", False):
+        from app.services import optimization_resume as _R
+        _db = SessionLocal()
+        try:
+            _gate, _stale = _R.plain_launch_gate(_db, _opt_name)
+        except _R.ResumeRefused as e:
+            print(f"optimize: REFUSED: {e}", flush=True)
+            return 2
+        finally:
+            _db.close()
+        if _gate == "supersede":
+            _supersede, _stale = _stale, None
+            print(f"optimize: optimization #{_supersede} of {_opt_name} never ran (its launcher "
+                  f"died first): the new row supersedes it", flush=True)
+        if _stale is not None:
+            if getattr(args, "submit", False):
+                print(f"optimize: REFUSED: {_opt_name} has an interrupted row (optimization "
+                      f"#{_stale}); resume it with `ba2-test optimize` (not --submit: the claim "
+                      f"needs the process that runs it) or give it up with {_R.ABANDON_CMD} --id "
+                      f"{_stale} --reason '...'.", flush=True)
+                return 2
+            _resume_stale = _stale
+            print(f"optimize: RESUMING interrupted {_opt_name} (optimization #{_stale}; its "
+                  f"runner is dead)", flush=True)
 
     db = SessionLocal()
     try:
@@ -10443,7 +11108,9 @@ def _cmd_optimize(args) -> int:
                 panel=(os.path.abspath(args.screener_panel) if getattr(args, "screener_panel", None) else None),
                 exclude_uncached=bool(getattr(args, "screener_exclude_uncached", False)),
                 universe_restriction=_screener_universe_restriction(args),
-                universe_allow_uncovered=bool(getattr(args, "screener_universe_allow_uncovered", False)))
+                universe_allow_uncovered=bool(getattr(args, "screener_universe_allow_uncovered", False)),
+                # applied right after the launch (_apply_exclude_symbols): the cache check skips them
+                excluded_symbols=_resolve_exclude_symbols_arg(getattr(args, "exclude_symbols", None)))
             try:
                 _prep = _sl.prepare_screener_launch(_sreq)
                 if getattr(args, "print_universe", False):
@@ -10473,6 +11140,8 @@ def _cmd_optimize(args) -> int:
             backtest_block["screener_opt"] = _launch.screener_opt
             if getattr(args, "screen_preset", None):
                 backtest_block["screener_opt"]["screen_preset"] = args.screen_preset     # provenance on the run
+            if getattr(args, "screener_wheel_genes", False):
+                backtest_block["screener_opt"]["gene_profile"] = _us.WHEEL_GENE_PROFILE   # provenance on the run
             backtest_block["enabled_instruments"] = _launch.enabled_instruments
             backtest_block["screener_universe_rule"] = _launch.universe_rule
             _uncached_exclusions = list(_launch.uncached_exclusions)
@@ -10502,6 +11171,14 @@ def _cmd_optimize(args) -> int:
                       f"{len(_static) - len(_uncovered)}/{len(_static)} universe symbols; the "
                       f"uncovered {len(_uncovered)} can NEVER enter — rebuild/extend the store "
                       f"(ba2-test build-screener-metrics) for this universe.")
+            # --screener-gate-wheel-panel: the trend / quality genes (the option matrix's default, 2026-12-04)
+            _check_gate_wheel_coverage(_gate_opt, _static, history_source)
+            _wheel_g = _gate_wheel_genes(_gate_opt)
+            if _wheel_g:
+                screener_genes.update(_wheel_g)
+                print(f"optimize: gate-only wheel genes ON: {sorted(_wheel_g)} searched {{0,1}}, read from the daily "
+                      f"panel {_gate_opt['wheel_panel']} ({_gate_opt['wheel_panel_fingerprint']}); the weekly gate's "
+                      f"price cap and the static universe are unchanged")
 
         # Target-anchored variant (S4): the TP-on-target anchoring lives on the Strategy row itself
         # (strat.entry_actions, seeded by _build_strategy_S4 with reference_value=
@@ -10573,6 +11250,10 @@ def _cmd_optimize(args) -> int:
                                     **_sizing_mode_gene_space(), **_ds_factor_gene_space()})),
             "backtest": backtest_block,
         }
+        # --pin-ds-score-weights: refuse a job whose gene space still carries a pinned key or whose run settings lost
+        # one (no-op without the flag).
+        _check_ds_score_pin_applied("optimize", expert, cfg["expert_params"],
+                                    backtest_block["experts"][0]["settings"])
         _apply_lattice_anchor(cfg, args.strategy, getattr(args, "lattice_anchor", None))
         _apply_early_stop_min_rel(cfg, getattr(args, "early_stop_min_rel", None))
         if getattr(args, "warm_start_from", None) is not None:
@@ -10611,12 +11292,40 @@ def _cmd_optimize(args) -> int:
                 return 0
             db.add(strat); db.commit(); db.refresh(strat)
         _worker_ids = _worker_ids_from_args(args)
-        opt = StrategyOptimization(
-            strategy_id=strat.id, name=args.name or f"opt-{expert}",
-            fitness_metric=fitness, optimization_type="genetic",
-            optimization_config=cfg, worker_ids=(_worker_ids or None), status="pending",
-        )
-        db.add(opt); db.commit(); db.refresh(opt)
+        if _resume_stale is not None:
+            from app.services import optimization_resume as _R
+            try:
+                opt = _create_resumed_row(db, _resume_stale, _opt_name, cfg, strat, fitness,
+                                          _worker_ids)
+            except _R.ResumeRefused as e:
+                print(f"optimize: --resume-interrupted REFUSED: {e}", flush=True)
+                db.rollback()
+                db.delete(strat); db.commit()
+                return 2
+        else:
+            opt = StrategyOptimization(
+                strategy_id=strat.id, name=args.name or f"opt-{expert}",
+                fitness_metric=fitness, optimization_type="genetic",
+                optimization_config=cfg, worker_ids=(_worker_ids or None), status="pending",
+            )
+            db.add(opt)
+            if not getattr(args, "submit", False):
+                # This process runs the handler: record it with the row, so a kill before the
+                # handler starts leaves a resumable row, not an ownerless one. (Never for --submit:
+                # the serve process runs that row, and this one exits at once.)
+                from app.services import optimization_resume as _R
+                db.flush()
+                try:
+                    _R.register_runner(db, opt.id, commit=False)
+                    if _supersede is not None:      # same transaction, guarded like a claim
+                        _R.claim_and_retire(db, _supersede, _opt_name,
+                                            f"never ran; superseded by optimization #{opt.id}")
+                except _R.ResumeRefused as e:
+                    print(f"optimize: REFUSED: {e}", flush=True)
+                    db.rollback()
+                    db.delete(strat); db.commit()
+                    return 2
+            db.commit(); db.refresh(opt)
         opt_id = opt.id
         if _worker_ids:
             print(f"optimize: distributing across worker ids {_worker_ids} + local")
@@ -10648,7 +11357,12 @@ def _cmd_optimize(args) -> int:
               f"Watch it in the UI: Backtesting -> History -> Running jobs.")
         return 0
 
-    res = handle_strategy_optimization("cli-optimize", {"optimization_id": opt_id})
+    try:
+        res = handle_strategy_optimization(
+            "cli-optimize", {"optimization_id": opt_id, "topn_by_launcher": True,
+                             **({"resume_of": _resume_stale} if _resume_stale is not None else {})})
+    finally:
+        _end_launcher_run(opt_id)
     if res.get("failure_kind") == "no_measurements" or res.get("status") == "no_measurements":
         # Stall-only search (2026-09-21 review, G2): nothing was measured, so there is no winner to
         # export (and _persist_top_backtests would find no candidate anyway). The row is `failed`
@@ -10669,10 +11383,254 @@ def _cmd_optimize(args) -> int:
     finally:
         db.close()
     from app.services.strategy_optimization_handler import _last_gen_full_results_by_opt
+    _ids: list = []
+    _owed: list = []
     nsaved = _persist_top_backtests(opt_id, expert, n=int(args.save_top), parallel=int(args.parallel),
-                                     last_gen_full_results=_last_gen_full_results_by_opt.pop(opt_id, None))
+                                     last_gen_full_results=_last_gen_full_results_by_opt.pop(opt_id, None),
+                                     persisted_ids=_ids, expected_ranks=_owed)
+    _finish_topn_persist(opt_id, _opt_name, _owed, _ids)
     print(f"optimize: top {nsaved} persisted as tagged, saved Backtests (optimization_id={opt_id}); "
           f"run `ba2-test runs list --group {opt_id}` or `ba2-test report`.")
+    return 0
+
+
+def _create_resumed_row(db, stale_id: int, name: str, cfg: dict, strat, fitness: str,
+                        worker_ids) -> "StrategyOptimization":
+    """``optimize --resume-interrupted``: create the row that continues interrupted optimization
+    ``stale_id`` under ``name``, or raise ``ResumeRefused``.
+
+    SAME JOB? Everything that decides the search must equal the interrupted row's: the whole config
+    (GA settings, gene declarations, pins, the run block with its window, data digests, universe,
+    exclusions), the chain-seed source it used, the decoded gene space, the strategy rules and the
+    code versions (BA2_RESUME_ACROSS_CODE_CHANGE=1 lifts only the last).
+
+    CLAIM, atomically: the INSERT of the new row and ONE guarded UPDATE that renames the dead row
+    only while it still carries ``name`` and an interruptible status run in ONE transaction. Two
+    starters that both passed the checks serialise on SQLite's write lock; the second one's UPDATE
+    matches no row and the whole transaction (its INSERT included) is rolled back and refused."""
+    from app.models.strategy_optimization import StrategyOptimization
+    from app.services import optimization_resume as _R
+    from app.services.strategy_optimization_handler import _is_bypass_expert, job_param_space
+    diffs = _R.identity_differences(
+        db, stale_id, new_cfg=cfg, fitness_metric=fitness, optimization_type="genetic",
+        param_space=job_param_space(strat, cfg.get("expert_params"), _is_bypass_expert(cfg["backtest"])),
+        entry_rules=strat.entry_rules, exit_rules=strat.exit_rules, versions=_R.code_versions(),
+        allow_code_change=os.environ.get(_R.ACROSS_CODE_CHANGE_ENV) == "1")
+    if diffs:
+        raise _R.ResumeRefused(
+            f"{name} (optimization #{stale_id}) is NOT the job this command describes:\n  - "
+            + "\n  - ".join(diffs)
+            + "\n  Run the command the job was started with (it resumes, nothing is lost), or use a "
+              "new name, or give the old job up: " + _R.abandon_hint(name, stale_id))
+    db.commit()            # end any read: the claim's transaction starts with its first write
+    opt = StrategyOptimization(
+        strategy_id=strat.id, name=name, fitness_metric=fitness, optimization_type="genetic",
+        optimization_config=cfg, worker_ids=(worker_ids or None), status="pending")
+    try:
+        db.add(opt)
+        db.flush()
+        # The new row's runner (this process, which runs its handler) and the link to the row it
+        # continues are written IN the claim transaction: a kill at any point after the claim
+        # leaves a row that is itself resumable (dead runner, resumed_from_id recorded).
+        _R.register_runner(db, opt.id, resumed_from_id=stale_id, commit=False)
+        _R.claim_and_retire(db, stale_id, name, f"resumed as optimization #{opt.id}")
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
+    db.refresh(opt)
+    return opt
+
+
+def _cmd_abandon_interrupted(args) -> int:
+    """Give up an interrupted / failed optimization (or a half-written re-run Backtest) cleanly,
+    instead of deleting it by hand: see optimization_resume.abandon_optimization."""
+    import app.models  # noqa: F401
+    from app.models.database import SessionLocal, init_db
+    from app.models.strategy_optimization import StrategyOptimization
+    from app.services import optimization_resume as _R
+    init_db()
+    db = SessionLocal()
+    try:
+        try:
+            if args.backtest_id is not None:
+                new = _R.abandon_backtest(db, args.backtest_id, args.reason, args.confirm_not_running)
+                print(f"abandon-interrupted: backtest {args.backtest_id} retired as {new!r} (kept); "
+                      f"its genome is re-run on the next start.")
+                return 0
+            opt_id = args.id
+            if opt_id is None:
+                rows = db.query(StrategyOptimization.id).filter(
+                    StrategyOptimization.name == args.name,
+                    StrategyOptimization.status != "completed").all()
+                if len(rows) != 1:
+                    print(f"abandon-interrupted: {len(rows)} non-completed optimizations are named "
+                          f"{args.name!r}; pass --id", flush=True)
+                    return 2
+                opt_id = rows[0][0]
+            out = _R.abandon_optimization(db, opt_id, args.reason, args.confirm_not_running)
+        except _R.ResumeRefused as e:
+            print(f"abandon-interrupted: REFUSED: {e}", flush=True)
+            return 2
+    finally:
+        db.close()
+    if out.get("already"):
+        print(f"abandon-interrupted: optimization #{out['optimization_id']} is already abandoned "
+              f"({out['renamed']!r}); nothing changed.")
+        return 0
+    print(f"abandon-interrupted: optimization #{out['optimization_id']} ({out['name']!r}) is now "
+          f"{out['renamed']!r}; {out['trials_lost']} finished trial(s) will NOT be reused; "
+          + (f"checkpoint {out['checkpoint']} retired as {out['retired_as']} (payload kept)"
+             if out["retired_as"] else "it had no checkpoint of its own")
+          + f". The next start of {out['name']!r} trains from generation 0.")
+    return 0
+
+
+def _end_launcher_run(opt_id: int) -> None:
+    """The handler call this launcher made for ``opt_id`` returned (or raised): end this process's
+    run record if the handler did not (it does on every real path; a stubbed one does not), so the
+    row is never judged LIVE after it. A paused end is kept."""
+    from app.models.database import SessionLocal
+    from app.services import optimization_resume as _R
+    db = SessionLocal()
+    try:
+        run = _R.runner_of(db, opt_id)
+        if run is not None and run.ended_at is None and run.pid == os.getpid()                 and run.host == _R.this_host():
+            _R.mark_runner_ended(db, opt_id, run.run_token)
+    finally:
+        db.close()
+
+
+def _mark_topn_done(opt_id: int) -> None:
+    """The end-of-job TOP-N persist saved every rank it owed: a later --resume-interrupted leaves it alone."""
+    from app.models.database import SessionLocal
+    from app.services import optimization_resume as _R
+    db = SessionLocal()
+    try:
+        _R.mark_topn_done(db, opt_id)
+    finally:
+        db.close()
+
+
+def _record_topn_outcome(opt_id: int, record: Dict[str, Any]) -> None:
+    """Merge ``record`` into the optimization's ``optimization_config[TOPN_RECORD_KEY]`` (an exempt key, not the
+    job's identity): the persistent note of an incomplete TOP-N persist and of its one retry."""
+    from datetime import datetime as _dt
+    from app.models.database import SessionLocal
+    from app.models.strategy_optimization import StrategyOptimization
+    from app.services import optimization_resume as _R
+    db = SessionLocal()
+    try:
+        opt = db.get(StrategyOptimization, opt_id)
+        cfg = dict(opt.optimization_config or {})
+        cfg[_R.TOPN_RECORD_KEY] = {**dict(cfg.get(_R.TOPN_RECORD_KEY) or {}), **record,
+                                   "recorded_at": _dt.now().isoformat(timespec="seconds")}
+        opt.optimization_config = cfg
+        db.commit()
+    finally:
+        db.close()
+
+
+def _finish_topn_persist(opt_id: int, name: str, expected: List[int], persisted_ids: List[tuple], *,
+                         retry: bool = False, error: Optional[str] = None) -> List[int]:
+    """Close a TOP-N persist that owed ``expected`` ranks and saved ``persisted_ids`` (``(rank, backtest_id)``);
+    returns the ranks still missing.
+
+    THE END-OF-JOB PERSIST (``retry=False``): complete -> stamped done. A rank whose re-run failed, raised or
+    timed out (``_persist_top_backtests`` prints each) leaves the job UNSTAMPED, with the ranks recorded on the
+    optimization (``optimization_config[TOPN_RECORD_KEY].missing_after_persist``) and logged at ERROR, so the next
+    ``optimize --resume-interrupted`` (the walk-forward driver's next start) retries exactly those ranks.
+
+    THE RETRY (``retry=True``, ``_complete_interrupted_topn``) happens ONCE: whatever it leaves missing, or if it
+    RAISED (``error``), the job is stamped done anyway, with ``retried`` / ``incomplete_after_retry`` /
+    ``retry_error`` recorded and an ERROR naming the ranks. No later start retries it, and the chain uses the job
+    (its selection reads all_results, not the TOP rows): one TOP row must not block a grid on every restart nor
+    cost a multi-hour export each time.
+
+    The EXIT CODE STAYS 0: the GA completed and its result (all_results, best params) is stored, and the
+    callers treat a non-zero optimize exit as a failed JOB -- tools/run_options_matrix.py stops the whole
+    campaign, the walk-forward runner ERRORs the cell and stops its chain (whose selection reads all_results,
+    not these rows) -- so a missing TOP row would cost far more than it is worth. Nothing owed (no measured
+    candidate) is a complete persist."""
+    import logging as _logging
+    saved = {int(rank) for rank, _bid in persisted_ids}
+    missing = sorted({int(r) for r in expected} - saved)
+    if retry:
+        _record_topn_outcome(opt_id, {"retried": sorted(int(r) for r in expected),
+                                      "incomplete_after_retry": missing,
+                                      **({"retry_error": error} if error else {})})
+        _mark_topn_done(opt_id)
+        if missing:
+            msg = (f"TOP-N persist of optimization #{opt_id} ({name}) incomplete after retry: ranks {missing}"
+                   + (f" (the retry raised {error})" if error else "") + ". The job is stamped done with this "
+                   f"record (optimization_config.topnPersist) and is NOT retried again; its GA result is complete "
+                   f"and stored, the missing TOP rows are not.")
+            print(f"optimize: ERROR: {msg}", flush=True)
+            _logging.getLogger("ba2test_launcher").error(msg)
+        return missing
+    if not missing:
+        _mark_topn_done(opt_id)
+        return []
+    _record_topn_outcome(opt_id, {"missing_after_persist": missing})
+    msg = (f"TOP-N persist of optimization #{opt_id} ({name}) is INCOMPLETE: rank(s) {missing} of "
+           f"{sorted(int(r) for r in expected)} were NOT saved (re-run failed, raised or timed out: see the lines "
+           f"above). The job is left UNSTAMPED: `ba2-test optimize <the same command> --resume-interrupted` "
+           f"re-runs exactly these ranks ONCE (the walk-forward driver does so on its next start); after that "
+           f"retry it is stamped done whatever the outcome. Exit code stays 0 (the GA result is complete and "
+           f"stored).")
+    print(f"optimize: ERROR: {msg}", flush=True)
+    _logging.getLogger("ba2test_launcher").error(msg)
+    return missing
+
+
+def _complete_interrupted_topn(opt_id: int, expert: str, args) -> int:
+    """Finish the end-of-job TOP-N persist of a COMPLETED job whose launcher was killed during it.
+
+    The same ranking as the uninterrupted persist (``_rank_measured_candidates`` over the stored
+    all_results, ``--save-top``), the same names (``TOP<rank>-<job>``); a rank whose completed row
+    exists is kept, a half-written (non-completed) one is retired (renamed, never deleted) and
+    re-run with the rest. The final generation's buffered results died with the process, so every
+    missing rank is RE-RUN (its fidelity gate compares it with the GA score)."""
+    from app.models.database import SessionLocal
+    from app.models.backtest import Backtest
+    from app.models.strategy_optimization import StrategyOptimization
+    from app.services import optimization_resume as _R
+    db = SessionLocal()
+    try:
+        opt = db.get(StrategyOptimization, opt_id)
+        ranked, _skipped = _rank_measured_candidates(opt.all_results, int(args.save_top),
+                                                     opt.best_params, opt.best_fitness)
+        job = opt.name or expert
+        names = {r: f"TOP{r}-{job}" for r in range(1, len(ranked) + 1)}
+        rows = (db.query(Backtest.id, Backtest.name, Backtest.status)
+                .filter(Backtest.optimization_id == opt_id, Backtest.name.in_(list(names.values())))
+                .order_by(Backtest.id).all())
+        done = {n for _bid, n, st in rows if st == "completed"}
+        for bid, n, st in rows:
+            if st != "completed" and n not in done:
+                # only once its recorded writer is proven dead (it may still be saving it)
+                try:
+                    _R.retire_dead_backtest(db, bid, n, "the end-of-job TOP-N persist")
+                except _R.ResumeRefused as e:
+                    print(f"optimize: --resume-interrupted REFUSED: {e}", flush=True)
+                    return 2
+                print(f"optimize: retired half-written {n} (backtest {bid}, {st})", flush=True)
+        missing = [r for r in names if names[r] not in done]
+    finally:
+        db.close()
+    print(f"optimize: completing the cut-off TOP-N persist of optimization #{opt_id}: "
+          f"{len(names) - len(missing)} of {len(names)} rank(s) already persisted, re-running "
+          f"{missing or 'none'}", flush=True)
+    ids: list = []
+    error = None
+    if missing:
+        try:
+            _persist_top_backtests(opt_id, expert, n=len(missing), parallel=int(args.parallel),
+                                   candidates=[ranked[r - 1] for r in missing], ranks=missing, persisted_ids=ids)
+        except Exception as e:  # noqa: BLE001 -- the ONE retry: recorded and stamped below, never a failed job
+            error = f"{type(e).__name__}: {e}"
+            print(f"optimize: the TOP-N retry of optimization #{opt_id} raised {error}", flush=True)
+    _finish_topn_persist(opt_id, job, missing, ids, retry=True, error=error)
     return 0
 
 
@@ -10711,12 +11669,14 @@ def _cmd_optimize_batch(args) -> int:
     _resolve_regime_split_entry(getattr(args, "regime_split_entry", None), "optimize-batch")
     _resolve_market_condition_manifests(getattr(args, "market_condition_manifest", None),
                                         "optimize-batch")
+    _resolve_iv_quality(args)
     _resolve_market_condition_mode(getattr(args, "market_condition_mode", None), "optimize-batch")
     _resolve_market_exit_kinds(getattr(args, "market_exit", None), "optimize-batch")
     _resolve_search_sl_loosen(getattr(args, "search_sl_loosen", False), "optimize-batch")
     _resolve_search_sizing_mode(False, None, "optimize-batch")   # the gene is optimize-only; reset the global
     _resolve_search_market_profile(False, "optimize-batch")      # likewise
     _resolve_search_ds_factor_weights(False, "optimize-batch")   # likewise
+    _resolve_pin_ds_score_weights(False, "optimize-batch")       # likewise
     _resolve_search_exploration_ranges(False, "optimize-batch")  # likewise
     experts = [e.strip() for e in args.experts.split(",") if e.strip()]
     strategies = [s.strip() for s in args.strategies.split(",") if s.strip()]
@@ -11239,6 +12199,10 @@ def _test_window_static_universe(bt_block: dict, parameter_ranges, opt_id, name_
     and exclusions). A symbol without cached bars is excluded from the screen and NAMED here and on the
     row (``screener_universe_recompute_note``) -- one uncached name does not void the test.
 
+    A FIXED screen (``--screen-preset``: no screener genes, ``screener_opt.declared_ranges == {}``) is recomputed
+    the same way from its stored preset criteria with no gene ranges (``rerun_handler.is_fixed_screen``); it
+    used to refuse ("stores no screener gene ranges"), which ERRORed the cell after fold 1 had trained.
+
     Untouched: a non-screener block, and a block from before the superset rule (its legacy list is kept,
     as every re-run of such a row does)."""
     from ba2_providers.screener import universe_superset as _us
@@ -11266,7 +12230,8 @@ def _persist_top_backtests(opt_id: int, expert: str, n: int = 5, parallel: int =
                             use_remote_workers: bool = True,
                             persisted_ids: Optional[List[tuple]] = None,
                             window: Optional[tuple] = None,
-                            data_rebase: Optional[dict] = None) -> int:
+                            data_rebase: Optional[dict] = None,
+                            expected_ranks: Optional[List[int]] = None) -> int:
     """Re-run the optimization's TOP-N distinct param sets and persist each as a tagged,
     saved Backtest (best params + their metrics) so the top performers are kept for
     comparison and to warm-start future optimizations. Returns how many were persisted.
@@ -11282,6 +12247,9 @@ def _persist_top_backtests(opt_id: int, expert: str, n: int = 5, parallel: int =
       * ``use_remote_workers=False`` -- re-run on the local pool only, even when the
         optimization used remote workers;
       * ``persisted_ids`` -- a list this appends ``(rank, backtest_id)`` to per persisted row;
+      * ``expected_ranks`` -- a list this extends with EVERY rank it owes (the measured candidates' ranks):
+        with ``persisted_ids`` the caller sees which ranks a failed / raised / timed-out re-run left unsaved
+        (``_finish_topn_persist``);
       * ``window`` -- ``(start, end)`` ISO dates that REPLACE the optimization's own run window
         for every re-run (walk-forward out-of-sample tests, tools/run_walk_forward.py). Nothing
         else about the trial changes (same ``decode_params`` + ``_build_daily_trial_config``,
@@ -11293,7 +12261,9 @@ def _persist_top_backtests(opt_id: int, expert: str, n: int = 5, parallel: int =
         measurement, not a search).
       * ``data_rebase`` -- the current command's data choices (``_data_rebase_from_optimize_args``),
         applied by ``_rebase_run_data`` after ``window``: a phase-A train job tested in phase B on the
-        new data (goal2027 two-phase walk-forward). None keeps the stored data.
+        new data (goal2027 two-phase walk-forward); its market-condition snapshots are then validated
+        by ``_check_rebased_market_conditions`` on the final (test-window universe) block. None keeps
+        the stored data.
 
     The re-runs are the slow post-GA phase (~minutes each at 5min/multi-year). They are
     INDEPENDENT, so with ``parallel`` > 1 they fan out across a bounded local process pool
@@ -11331,6 +12301,9 @@ def _persist_top_backtests(opt_id: int, expert: str, n: int = 5, parallel: int =
             bt_block = _rebase_run_data(bt_block, data_rebase)
         if window is not None:
             bt_block = _test_window_static_universe(bt_block, opt.parameter_ranges, opt_id, name_prefix)
+        if data_rebase is not None:
+            # The new snapshots, checked on the block as it will run (test universe, window and clock).
+            bt_block = _check_rebased_market_conditions(bt_block, data_rebase)
         # Apply the SAME screener hoisted state the GA scored each individual with, so the persisted
         # top-N are the actual optimized SCREENER runs (universe_source=screener + the per-individual
         # screener genes) — not static-universe runs. Without this the persisted top-N silently
@@ -11362,6 +12335,8 @@ def _persist_top_backtests(opt_id: int, expert: str, n: int = 5, parallel: int =
                 opt.all_results, n, opt.best_params, opt.best_fitness)
         if ranks is not None and len(ranks) != len(ranked):
             raise ValueError(f"ranks ({len(ranks)}) must match the candidates ({len(ranked)})")
+        if expected_ranks is not None:
+            expected_ranks.extend(list(ranks) if ranks is not None else range(1, len(ranked) + 1))
         _labels = list(bt_block.get("labels") or [])
         for _lab in extra_labels or []:
             if _lab not in _labels:
@@ -11444,7 +12419,12 @@ def _persist_top_backtests(opt_id: int, expert: str, n: int = 5, parallel: int =
                 initial_capital=float(bt_block["initial_capital"]),
                 status="running", started_at=_dt.now(),
             )
-            db.add(bt); db.commit(); db.refresh(bt)
+            # The row and WHO writes it, in one commit: a resume retires a half-written row only
+            # once this writer is proven dead (optimization_resume.retire_dead_backtest).
+            from app.services import optimization_resume as _R
+            db.add(bt); db.flush()
+            _R.register_backtest_writer(db, bt.id)
+            db.commit(); db.refresh(bt)
             # Record BOTH fitness views onto the results blob before it is mapped to the row.
             # compute_fitness writes fitness_raw / fitness_robust / robustness INTO the dict it is
             # given, and _persist_results copies everything that is not a curve/trade list into
@@ -11969,6 +12949,15 @@ def _add_market_condition_args(p) -> None:
                         "each worker would compute the indicators from whatever cache it "
                         "happened to hold. Refused at launch when it does not cover the run's "
                         "universe.")
+    p.add_argument("--iv-quality-max-run", type=int, default=None, metavar="SESSIONS",
+                   help="iv-v1 only: refuse a symbol whose IV30/IV60 is unknown for more than this many "
+                        "consecutive sessions of the run while the stock trades (default "
+                        "market_condition_iv_quality.MAX_RUN = 20).")
+    p.add_argument("--iv-quality-max-rate", type=float, default=None, metavar="SHARE",
+                   help="iv-v1 only: ... or on more than this share of them (default MAX_RATE = 0.40).")
+    p.add_argument("--iv-quality-accept", default=None, metavar="SYM[,SYM...]",
+                   help="iv-v1 only: symbols whose chain-quality breach is ACCEPTED explicitly (reported "
+                        "and recorded on the run, not refused).")
     p.add_argument("--benchmark-regime-gates", action="store_true", default=False,
                    help="OPT-IN, option structures (O_*, groups, O_WHEEL) and the equity S1-S7 "
                         "(goal2027; refused for any other key). Append two SPY-regime entry gates "
@@ -12053,6 +13042,18 @@ def main(argv: "list | None" = None) -> int:
     p = argparse.ArgumentParser(prog="ba2-test", description="BA2 Test Platform CLI.")
     sub = p.add_subparsers(dest="cmd", required=True)
 
+    ab = sub.add_parser("abandon-interrupted",
+                        help="Give up an interrupted / failed optimization (or a half-written re-run "
+                             "Backtest) cleanly: renamed and kept, checkpoint retired (payload kept), "
+                             "run marked ended. COSTS the finished trials: the next start trains from "
+                             "generation 0. Refused while its run is live or paused.")
+    _abt = ab.add_mutually_exclusive_group(required=True)
+    _abt.add_argument("--name", help="the job name (its single non-completed optimization)")
+    _abt.add_argument("--id", type=int, help="the optimization id")
+    _abt.add_argument("--backtest-id", type=int, help="a non-completed re-run Backtest row")
+    ab.add_argument("--reason", required=True, help="recorded on the row")
+    ab.add_argument("--confirm-not-running", action="store_true",
+                    help="you checked that no process runs it (needed when its run cannot be judged)")
     s = sub.add_parser("serve", help="Launch the API and/or the React frontend.")
     s.add_argument("--mode", default="both", choices=["both", "back", "front"],
                    help="What to start: both (default), back (API only), front (Vite UI only).")
@@ -12587,6 +13588,15 @@ def main(argv: "list | None" = None) -> int:
                     help="MLForecast with strategy MLH or MLF only (needs --ml-model-keys): the days_opened gene "
                          "becomes {d-1, d, d+1} clipped at 0 with d = round(H x 7/5) - 1, H = the (single, shared) "
                          "horizon of the --ml-model-keys stores, instead of the 0..6 range.")
+    op.add_argument("--resume-interrupted", action="store_true",
+                    help="Continue a job of this --name whose runner was KILLED (row left "
+                         "'running'/'pending'): the runner must be provably dead (same host, pid "
+                         "gone), and the job identical (config, gene space, data digests, strategy "
+                         "rules, code versions; BA2_RESUME_ACROSS_CODE_CHANGE=1 lifts the last). The "
+                         "dead row is renamed <name>~interrupted-<id> and kept; the new row resumes "
+                         "from the checkpoint with all of the dead row's trials. A COMPLETED job "
+                         "whose end-of-job TOP-N persist was killed gets its missing TOP rows. Any "
+                         "other case is refused (exit 2). Rendered by tools/run_walk_forward.py.")
     op.add_argument("--rerun", action="store_true",
                     help="Run even if an optimization with this --name has already "
                          "COMPLETED. Without it the run is skipped (exit 0) and the "
@@ -12634,6 +13644,15 @@ def main(argv: "list | None" = None) -> int:
                          "to 0.8. DS normalises weights, so only ratios matter; a section whose sub-weights are all "
                          "zero is switched OFF (section weight 0), never scored as a silent 0. Refused for any "
                          "other expert. Name the job distinctly ('dsfw'): its gene space differs.")
+    op.add_argument("--pin-ds-score-weights", action="store_true", default=False,
+                    help="DeterministicScorer jobs only (owner 2026-11-14): FIX the DS score coefficients instead of "
+                         "searching them -- momentum, 200-day trend and Piotroski one third each of the "
+                         "technical+fundamental score, plus a grades-dominant analyst section at 10%% "
+                         "(w_technical 0.6, w_fundamental 0.3, w_analyst 0.1, w_earnings 0, tw_mom = tw_d200 = 0.5, "
+                         "fw_piotroski 1, aw_grades 0.75, aw_targets 0.25, macro weights at their defaults). The "
+                         "section-weight genes leave the search space; thresholds, exits, sizing and every other gene "
+                         "stay. Mutually exclusive with --search-ds-factor-weights; refused for any other expert. "
+                         "Name the job distinctly ('dspin').")
     op.add_argument("--search-exploration-ranges", action="store_true", default=False,
                     help="goal2027 item 2.9: close the gaps between the exploration phase-1 families and the "
                          "searched genes (design doc 2.9 holds the audit). The time-exit threshold of "
@@ -12702,12 +13721,28 @@ def main(argv: "list | None" = None) -> int:
     op.add_argument("--screener-universe-allow-uncovered", action="store_true",
                     help="--screener-universe-file: accept (and record) restriction symbols the panel cannot select instead "
                          "of refusing the launch.")
+    op.add_argument("--screener-wheel-genes", action="store_true",
+                    help="--screener: OPT IN to the wheel / cash-secured-put screener genes (2026-12): "
+                         "screener_trend_filter {0,1} (close > SMA50 > SMA200, 126-session return > 0), "
+                         "screener_quality_filter {0,1} (point-in-time annual FCF > 0, revenue growth > 5%%, net margin "
+                         "> 5%%, debt/equity < 1, ROE > 10%%) and 'volatility_1m' as an extra (last) choice of the "
+                         "screener_sort_metric gene. Without it the screener search space is unchanged. A fixed "
+                         "N-session average-volume floor goes in --screener-base-json "
+                         "({\"avg_volume_min\": 2000000, \"avg_volume_days\": 30}). Not with --screen-preset (no genes) "
+                         "nor a bypass expert (its weekly store gate cannot apply them).")
     op.add_argument("--screener-gate-store", default=None,
                     help="GATE-ONLY screener mode: path to the parquet metric store used PURELY "
                          "as a per-bar entry gate — the run universe stays the static "
                          "--universe and no screener:* genes enter the search. Pairs with "
                          "--max-stock-price so the options grid skips underlyings a $20k "
                          "account cannot structure. Cannot be combined with --screener.")
+    op.add_argument("--screener-gate-wheel-panel", default=None,
+                    help="With --screener-gate-store: ALSO search the wheel screener genes screener_trend_filter and "
+                         "screener_quality_filter {0,1} (2026-12; the option matrix's default), read from this DAILY "
+                         "panel (a directory, absolute or under <cache>/screener/daily_panel). The gate's own "
+                         "selection (static universe, each structure's price cap at the weekly scan) is unchanged; "
+                         "the filters drop, at the decision, the names that fail them (live's functions). Stamped on "
+                         "the run (screener_opt.wheel_panel + fingerprint).")
     op.add_argument("--max-stock-price", type=float, default=_MAX_STOCK_PRICE_DEFAULT,
                     help="Max UNDERLYING price admitted by the gate-only screener entry gate "
                          "(default 100 — the $20k-account cap for the options grid). "
@@ -12985,6 +14020,7 @@ def main(argv: "list | None" = None) -> int:
         "replay": lambda: _cmd_replay(args),
         "report": lambda: _cmd_report(args),
         "optimize": lambda: _cmd_optimize(args),
+        "abandon-interrupted": lambda: _cmd_abandon_interrupted(args),
         "optimize-batch": lambda: _cmd_optimize_batch(args),
         "worker": lambda: _cmd_worker(args),
         "ml-search": lambda: _cmd_ml_search(args),

@@ -204,7 +204,8 @@ class Pipeline:
 
     def ds_prewarm(self) -> Optional[str]:
         r = self._call("ds-prewarm", "ds-prewarm", [self.py, LAUNCHER, "prewarm", "--experts",
-                                                    "DeterministicScorer", "--symbols", "@" + self.u])
+                                                    "DeterministicScorer", "--symbols", "@" + self.u,
+                                                    "--estimates-source", "fmp"])
         if r["rc"] not in (None, 0):
             return f"ds-prewarm exited {r['rc']}: see {r['stderr']}"
         return None

@@ -44,9 +44,9 @@ def test_a_decoded_leaf_survives_the_live_export_as_a_trigger():
 
 
 def test_an_unresolved_template_leaf_is_refused_on_either_side():
-    with pytest.raises(ValueError, match="unresolved market-condition gene"):
+    with pytest.raises(ValueError, match="unresolved condition gene"):
         assert_market_conditions_resolved([_rule("e", _tree(TEMPLATE), "buy")], "enter_market ruleset")
-    with pytest.raises(ValueError, match="unresolved market-condition gene"):
+    with pytest.raises(ValueError, match="unresolved condition gene"):
         trade_rules_to_live_export(entry_rules=[_rule("e", _tree(TEMPLATE), "buy")])
 
 

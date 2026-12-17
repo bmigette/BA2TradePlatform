@@ -206,6 +206,51 @@ def test_an_unchanged_price_on_a_resized_position_is_not_skipped(monkeypatch):
     assert (15.0, 78.16, OrderStatus.WAITING_TRIGGER, live_sl.id, OrderStatus.CANCELED) in _stops(txn.id)
 
 
+def _held_oco(definition, *, leg_status=OrderStatus.HELD, leg_stop=97.97):
+    """Prod MSM transaction 338: 2 held, OCO container (TP 122.3508 / SL 97.9662) with the
+    broker's stop leg as a child row, the stop rounded to the cent by the broker."""
+    txn = create_transaction(side=OrderDirection.BUY, quantity=2.0, stop_loss=97.9662,
+                             take_profit=122.3508, open_price=106.485,
+                             status=TransactionStatus.OPENED)
+    entry = _order(definition, txn, 0, side=OrderDirection.BUY, quantity=2.0,
+                   order_type=OrderType.MARKET, status=OrderStatus.FILLED, filled_qty=2.0,
+                   open_price=106.485, broker_order_id="b-entry")
+    oco = _order(definition, txn, 1, side=OrderDirection.SELL, quantity=2.0,
+                 order_type=OrderType.OCO, status=OrderStatus.NEW, limit_price=122.3508,
+                 stop_price=97.9662, broker_order_id="b-oco",
+                 comment=f"20261203143729-TPSL-[ACC:{definition.id}/TR:{txn.id}/PORD:{entry.id}]")
+    leg = _order(definition, txn, 2, side=OrderDirection.SELL, quantity=2.0,
+                 order_type=OrderType.SELL_STOP, status=leg_status, stop_price=leg_stop,
+                 parent_order_id=oco.id, broker_order_id="b-leg",
+                 comment=f"1796308954-OCO-SL-[PARENT:{oco.id}/BROKER:b-oco]")
+    return txn, oco, leg
+
+
+def test_an_unchanged_oco_with_its_stop_leg_is_left_alone(monkeypatch):
+    """Prod 2026-12-03: every ruleset pass with UNCHANGED values cancelled and re-placed each
+    OCO position's bracket ("Adjusted SL $97.97 -> $97.97 for MSM"), because the early skip
+    compared the OCO's stop LEG (a SELL_STOP child row) with the target type OCO."""
+    definition = create_account_definition()
+    txn, oco, leg = _held_oco(definition)
+    acct, cancels, submits = _account(monkeypatch, definition)
+
+    assert acct.adjust_sl(get_instance(Transaction, txn.id), 97.9662, source="ruleset") is True
+
+    assert cancels == [] and submits == []
+    assert get_instance(TradingOrder, oco.id).status == OrderStatus.NEW
+
+
+def test_an_oco_whose_stop_leg_sits_at_another_price_is_replaced(monkeypatch):
+    """The leg is still checked: a leg at the wrong stop is not "already protected"."""
+    definition = create_account_definition()
+    txn, oco, leg = _held_oco(definition, leg_stop=92.94)
+    acct, cancels, _ = _account(monkeypatch, definition)
+
+    assert acct.adjust_sl(get_instance(Transaction, txn.id), 97.9662, source="ruleset") is True
+
+    assert oco.id in cancels
+
+
 def test_a_failed_protection_cancel_is_a_failure_not_a_success(monkeypatch):
     definition = create_account_definition()
     txn, live_sl, add = _add_rows(definition)

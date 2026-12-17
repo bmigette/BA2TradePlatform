@@ -128,8 +128,20 @@ def test_user_args_with_window_or_name_are_refused(args):
         WF.check_user_optimize_args(args)
 
 
+@pytest.mark.parametrize("args", [["--seed-population", "bundle.json"], ["--seed-population=b.json"],
+                                  ["--seed-genomes", "live.json"], ["--seed-check-only"]])
+def test_external_seed_files_are_refused_with_the_look_ahead_reason(args):
+    """A seed file chosen outside the chain (stage-1 winners, live settings) has seen the folds'
+    test years; the launcher also refuses it beside --chain-seed-from, so fold 2 would fail only
+    after fold 1 trained. Refused before anything runs."""
+    with pytest.raises(WF.WalkForwardError, match="must not contain") as e:
+        WF.check_user_optimize_args(["--strategy", "O_STYLE", *args])
+    assert ("look-ahead" in str(e.value)) or ("never complete" in str(e.value))
+
+
 def test_user_args_without_them_are_accepted():
     WF.check_user_optimize_args(["--expert", "FMPRating", "--startup-x", "1"])
+    WF.check_user_optimize_args(["--seed", "42"])          # the RNG seed is not a seed file
 
 
 def test_thresholds_must_fit_the_fold_count():
@@ -392,6 +404,64 @@ def test_dry_run_runs_nothing():
     assert r.trained == [] and r.tested == []
 
 
+def _rwf(*extra, years="2024,2025"):
+    return ["--prefix", "wfr", "--train-start", "2020-01-01", "--test-years", years, "--top-n", "2",
+            "--pass-min-oos-return", "0", "--pass-max-dd-mult", "1.5", "--pass-min-folds", "1",
+            "--launcher", "ba2-test", *extra, "--", "--expert", "FMPRating", "--strategy", "S2"]
+
+
+class _FitRunner(FakeRunner):
+    def train_best_fitness(self, name):
+        return 2.0 if name.endswith("-r2") else 1.0
+
+
+def test_run_walk_forward_takes_the_redesign_flags_and_records_them(tmp_path):
+    tool = _tool()
+    names = [f"wfr-wf{k}{r}" for k in (1, 2) for r in ("", "-r2")]
+    r = _FitRunner(is_picks={n: [_pick(1), _pick(2)] for n in names},
+                   oos={(k, rk): _oos(5.0, -10.0, trades=4) for k in (1, 2) for rk in (1, 2)})
+    rc = tool.main(_rwf("--wf-no-chain-seed", "--wf-restarts", "2", "--wf-verdict", "set-score",
+                        "--pass-min-oos-score", "0", "--pass-min-oos-trades-per-year", "6",
+                        "--out-dir", str(tmp_path)), runner=r)
+    assert rc == 3                                              # FAIL: 4 OOS trades a year < 6
+    assert [n for n, _ in r.trained] == names
+    assert all("--chain-seed-from" not in c for _, c in r.trained)
+    assert [t[0] for t in r.tested] == ["wfr-wf1-r2", "wfr-wf2-r2"]
+    data = json.loads((tmp_path / "report.json").read_text(encoding="utf-8"))
+    assert data["verdict_mode"] == "set-score" and data["min_oos_trades_per_year"] == 6.0
+    assert data["settings"] == {"restarts": 2}
+    assert data["set_score"]["fail_reasons"][0].startswith("oos_trades_below_floor")
+
+
+def test_run_walk_forward_drops_folds_with_too_little_training(capsys, tmp_path):
+    tool = _tool()
+    rc = tool.main(_rwf("--wf-min-train-years", "5", "--dry-run", years="2024,2025,2026"), runner=FakeRunner())
+    out = capsys.readouterr().out
+    assert rc == 0 and "2024" in out and "dropped" in out
+    assert "--end 2024-12-31 --name wfr-wf1" in out and "--end 2025-12-31 --name wfr-wf2" in out
+    assert "wfr-wf3" not in out
+
+
+@pytest.mark.parametrize("flags,match", [
+    (["--chain-seed", "--wf-no-chain-seed"], "--wf-no-chain-seed"),
+    (["--chain-seed", "--wf-restarts", "2"], "--wf-no-chain-seed"),
+    (["--wf-verdict", "set-score", "--pass-min-oos-score", "0"], "--pass-min-oos-trades-per-year"),
+    (["--pass-min-oos-trades-per-year", "6"], "--wf-verdict set-score"),
+])
+def test_run_walk_forward_refuses_an_inconsistent_redesign_setting(capsys, flags, match):
+    with pytest.raises(SystemExit):
+        _tool().main(_rwf(*flags, "--dry-run"), runner=FakeRunner())
+    assert match in capsys.readouterr().err
+
+
+def test_run_walk_forward_refuses_min_train_years_with_explicit_folds(capsys):
+    argv = ["--prefix", "wfr", "--fold", "2020-01-01:2023-12-31:2024-01-01:2024-12-31", "--top-n", "1",
+            "--pass-min-oos-return", "0", "--pass-max-dd-mult", "1", "--pass-min-folds", "1",
+            "--wf-min-train-years", "2", "--dry-run", "--", "--expert", "X"]
+    assert _tool().main(argv, runner=FakeRunner()) == 2
+    assert "--wf-min-train-years" in capsys.readouterr().err
+
+
 def test_seed_hook_is_none_without_a_chain_and_never_renders_a_seed_flag():
     """Seeding is implemented (tests/test_wf_chain_engine.py); a plan that does not chain must
     still render no seed flag, and fold 1 has no predecessor to seed from."""
@@ -495,3 +565,42 @@ def test_rerun_on_2026_goes_through_persist_with_window_and_never_calls_the_rail
         assert "ga_fitness_divergence" not in (bt.results or {})   # other window: gate skipped
     finally:
         db.close()
+
+
+# ------------------------------------------------------------------ absolute drawdown cap (2026-11-12)
+
+
+def test_drawdown_rule_is_the_tighter_of_the_multiple_and_the_cap():
+    th = WF.Thresholds(0.0, 2.5, 1, 35.0)
+    ok = lambda o_dd, is_dd: WF.fail_reasons(10, 5.0, o_dd, is_dd, th)          # noqa: E731
+    assert ok(-15.86, -9.46) == []                         # the DeterministicScorer fold the 1.5x rule failed
+    assert ok(-24.0, -9.46) == ["OOS |maxDD| 24.00% > 2.5 x IS |maxDD| 9.46%"]
+    assert ok(-36.0, -20.0) == ["OOS |maxDD| 36.00% > the 35% cap"]
+    assert ok(-35.0, -20.0) == []                          # at the cap passes
+    assert len(ok(-60.0, -20.0)) == 2                      # both limits broken: both said
+    assert WF.fail_reasons(10, 5.0, -36.0, -20.0, WF.Thresholds(0.0, 2.5, 1)) == []    # no cap given: none applied
+
+
+def test_rejudge_keeps_every_metric_and_recomputes_only_the_verdict():
+    g = WF.evaluate_genome(_plan().folds[0], _pick(1, dd=-10.0), _oos(39.0, -16.0), WF.Thresholds(0.0, 1.5, 1))
+    assert not g.passed
+    again = WF.rejudge(g, WF.Thresholds(0.0, 2.5, 1, 35.0))
+    assert again.passed and again.fail_reasons == []
+    assert {k: v for k, v in vars(again).items() if k not in ("passed", "fail_reasons")} == \
+           {k: v for k, v in vars(g).items() if k not in ("passed", "fail_reasons")}
+
+
+@pytest.mark.parametrize("bad", [0.0, -5.0, 100.5])
+def test_cap_outside_a_percent_is_refused(bad):
+    with pytest.raises(WF.WalkForwardError, match="--pass-max-oos-dd"):
+        WF.Thresholds(0.0, 2.5, 1, bad).validate(3)
+
+
+def test_report_and_dry_run_state_the_cap_only_when_set(tmp_path):
+    capped = _result([_oos(5.0, -25.0), _oos(3.0, -30.0)], planned=2, th=WF.Thresholds(0.0, 2.5, 2, 35.0))
+    jp, mp = WF.write_report(capped, str(tmp_path / "c"))
+    assert "`--pass-max-oos-dd` 35%" in Path(mp).read_text(encoding="utf-8")
+    assert json.loads(Path(jp).read_text(encoding="utf-8"))["thresholds"]["max_oos_dd"] == 35.0
+    plain = _result([_oos(5.0, -25.0), _oos(3.0, -30.0)], planned=2)
+    _jp, mp2 = WF.write_report(plain, str(tmp_path / "p"))
+    assert "--pass-max-oos-dd" not in Path(mp2).read_text(encoding="utf-8")

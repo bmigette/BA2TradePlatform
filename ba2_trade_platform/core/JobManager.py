@@ -61,6 +61,9 @@ FRED_PREOPEN_RETRY_DELAYS_MIN = (10, 10)
 # 429 window and every iv_rank gate stayed closed). 08:30 America/New_York, Mon-Fri; the job stops by
 # 09:20 ET and never runs inside the 09:25-09:45 collision window.
 IV_WARM_JOB_ID = "iv_history_preopen_warm_job"
+#: iv-v1 live gates: the pre-decision prefetch of the prior session's Alpha Vantage chains. Scheduled
+#: ONLY while an enabled expert has an active iv gate (see _schedule_iv_chain_prefetch_job).
+IV_CHAIN_PREFETCH_JOB_ID = "iv_chain_prefetch_job"
 IV_WARM_HOUR, IV_WARM_MINUTE = 8, 30
 
 # Scheduler id of the daily corporate-actions refresh of the Alpaca history cache (plan
@@ -287,6 +290,7 @@ class JobManager:
             self._running = True
             
         logger.info("Starting JobManager...")
+        _iv_prefetch_stop(False)            # a restart re-arms a prefetch a previous stop() halted
         
         # Start control thread for asynchronous operations
         self._start_control_thread()
@@ -311,6 +315,7 @@ class JobManager:
         _th.Thread(target=self._ensure_dgs3mo, args=(True,), name="dgs3mo-startup", daemon=True).start()
         self._report_iv_rank_readiness()
         self._iv_warm_catchup_if_due()
+        self._iv_chain_prefetch_catchup_if_due()
 
         logger.info("JobManager started successfully")
         
@@ -321,6 +326,10 @@ class JobManager:
             return
 
         logger.info("Stopping JobManager...")
+
+        # A running iv-v1 chain prefetch stops at its next check (per symbol, budget wait, request), so
+        # it cannot hold the scheduler's shutdown -- and a restart at 07:00 -- until its 09:45 deadline.
+        _iv_prefetch_stop(True)
 
         # Stop the watchdog first so it cannot re-arm jobs during shutdown.
         self._stop_account_refresh_watchdog()
@@ -410,6 +419,9 @@ class JobManager:
                 logger.debug(f"Re-scheduling jobs for expert {expert_instance_id}")
                 self._schedule_expert_analysis(expert_instance_id)
                 logger.debug(f"_scheduled_jobs after re-scheduling: {list(self._scheduled_jobs.keys())}")
+                # This expert may have gained or lost the last active iv-v1 gate (added, enabled,
+                # disabled, ruleset/profile changed): (un)schedule the chain prefetch accordingly.
+                self._schedule_iv_chain_prefetch_job()
             else:
                 # Stop all live experts before full refresh
                 self._stop_all_live_experts()
@@ -701,6 +713,7 @@ class JobManager:
         self._schedule_iv_snapshot_job()
         self._schedule_fred_preopen_job()
         self._schedule_iv_warm_job()
+        self._schedule_iv_chain_prefetch_job()
         self._schedule_history_corporate_actions_job()
         self._schedule_warm_jobs()
 
@@ -917,6 +930,60 @@ class JobManager:
                         f"{IV_WARM_MINUTE:02d} America/New_York, Mon-Fri (deadline 09:20)")
         except Exception as e:
             logger.error(f"Error scheduling the pre-open ATM-IV warm job: {e}", exc_info=True)
+
+    def _schedule_iv_chain_prefetch_job(self):
+        """Schedule the ONE iv-v1 chain job, parameterised by the live IV chain source (app setting
+        ``iv_live_chain_source``; ``iv_chain_prefetch.schedule_spec``): the Alpha Vantage prefetch (Mon-Fri
+        06:30 ET) or the broker capture (every 30 min, effective only between the prior close and the next
+        open). ONLY while an enabled expert has an ACTIVE iv-v1 gate trained on alphavantage AND a source
+        is set. Without a gate nothing is scheduled and nothing is logged -- every existing installation.
+        Re-evaluated at startup, on a full refresh AND on a single expert's schedule refresh; when the last
+        gate goes, the job is unscheduled here, and the job itself re-checks before doing anything. Started
+        inside the source's window, it also runs once right away (``_iv_chain_prefetch_catchup_if_due``)."""
+        try:
+            from ..modules.dataproviders.options import iv_chain_prefetch as ivp
+            spec = ivp.schedule_spec()
+        except Exception as e:  # noqa: BLE001 -- the check must never block the scheduler
+            logger.warning(f"iv-v1 chain job: could not determine whether an iv gate is active ({e}); "
+                           f"not scheduled")
+            return
+        if spec is None:
+            if IV_CHAIN_PREFETCH_JOB_ID in self._scheduled_jobs:
+                try:
+                    self._scheduler.remove_job(IV_CHAIN_PREFETCH_JOB_ID)
+                except Exception:  # noqa: BLE001 -- already gone
+                    pass
+                self._scheduled_jobs.pop(IV_CHAIN_PREFETCH_JOB_ID, None)
+            return
+        try:
+            trigger = CronTrigger(timezone=_MARKET_TZ, **spec["cron"])
+            job = self._scheduler.add_job(func=self._execute_iv_chain_prefetch, trigger=trigger,
+                                          id=IV_CHAIN_PREFETCH_JOB_ID, name="iv-v1 Chain Job",
+                                          replace_existing=True, max_instances=1, coalesce=True)
+            self._scheduled_jobs[IV_CHAIN_PREFETCH_JOB_ID] = job
+            logger.info(f"iv-v1 chain job scheduled: {spec['describe']}")
+        except Exception as e:
+            logger.error(f"Error scheduling the iv-v1 chain prefetch job: {e}", exc_info=True)
+
+    def _iv_chain_prefetch_catchup_if_due(self):
+        """An app (re)started between 06:30 and the 09:45 deadline on a weekday missed the cron: run the
+        prefetch once now, on its own thread (stoppable: ``av_live_chain.request_stop``)."""
+        try:
+            from ..modules.dataproviders.options import iv_chain_prefetch as ivp
+            if IV_CHAIN_PREFETCH_JOB_ID in self._scheduled_jobs and ivp.in_window():
+                import threading as _th
+                logger.info("iv-v1 chain job: app started inside the fetch window; running it now")
+                _th.Thread(target=self._execute_iv_chain_prefetch, name="iv-chain-prefetch-catchup",
+                           daemon=True).start()
+        except Exception as e:  # noqa: BLE001 -- a catch-up must never block the start
+            logger.error(f"Error starting the iv-v1 chain prefetch catch-up: {e}", exc_info=True)
+
+    def _execute_iv_chain_prefetch(self):
+        try:
+            from ..modules.dataproviders.options import iv_chain_prefetch as ivp
+            ivp.run_once()
+        except Exception as e:
+            logger.error(f"Error executing the iv-v1 chain prefetch: {e}", exc_info=True)
 
     def _iv_warm_catchup_if_due(self):
         """An app (re)started between 08:31 and 09:15 ET on a weekday missed the 08:30 cron: run the
@@ -2389,6 +2456,16 @@ def initialize_job_manager():
     job_manager = get_job_manager()
     if not job_manager._running:
         job_manager.start()
+
+
+def _iv_prefetch_stop(stop: bool) -> None:
+    """Set (or clear) the iv-v1 chain prefetch's stop flag; silent and free when the module was never
+    imported (no installation without an iv gate imports it for this)."""
+    import sys as _sys
+
+    mod = _sys.modules.get("ba2_providers.market_conditions.av_live_chain")
+    if mod is not None:
+        (mod.request_stop if stop else mod.clear_stop)()
 
 
 def shutdown_job_manager():

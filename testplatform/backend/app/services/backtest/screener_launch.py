@@ -87,6 +87,10 @@ class ScreenerLaunchRequest:
     #: a restriction symbol the panel cannot select (not in the panel, or on its reviewed exclusion list) REFUSES the
     #: launch; with this it is accepted and RECORDED (``screener_opt.universe_restriction.uncovered``).
     universe_allow_uncovered: bool = False
+    #: the caller's own exclusion list (CLI ``--exclude-symbols``), removed from the universe right after this launch.
+    #: The hermetic cache check skips them: an excluded symbol is never loaded, so its missing bars must not refuse the
+    #: launch (TRIB, goal2027 2026-12-06).  The static universe and every stamp are unchanged.
+    excluded_symbols: Sequence[str] = ()
 
 
 @dataclass
@@ -154,6 +158,20 @@ def prepare_screener_launch(req: ScreenerLaunchRequest, *, emit: Emit = _print) 
     # Cap-band job: the market-cap gene RANGE for the band and a pinned market_cap_max (disjoint universes).
     scr_opt, base = _us.apply_cap_band(req.scr_opt, base, req.cap_band)
     use_sim = not req.bypass
+    if req.bypass:
+        # The bypass expert's weekly STORE gate has no daily bars / statements: the wheel filters would be refused by
+        # every trial (``metric_store.MetricStoreUnsupportedSetting``). Refuse the launch instead.
+        from ba2_providers.screener import wheel_filters as _wf
+        wheel_genes = sorted(k for k, v in scr_opt.items()
+                             if v and v.get("optimize") and k[len("screener_"):] in _wf.WHEEL_KEYS)
+        try:
+            msb.refuse_unsupported_store_settings(base)
+        except msb.MetricStoreUnsupportedSetting as e:
+            raise ScreenerLaunchRefused(str(e), surface=req.surface) from None
+        if wheel_genes:
+            raise ScreenerLaunchRefused(
+                f"the wheel screener genes {wheel_genes} need the daily-panel gate; the bypass expert's weekly store "
+                f"gate cannot apply them", surface=req.surface)
     if req.bypass and "screener_sort_metric" in scr_opt:
         # The bypass expert's weekly STORE gate ranks on stored columns (an absent one silently falls back to market_cap) and
         # is not the live screener: it cannot honour a searched ordering, so the gene is not searched there (said, not silent).
@@ -287,7 +305,12 @@ def prepare_screener_launch(req: ScreenerLaunchRequest, *, emit: Emit = _print) 
                 return False
         return True
 
-    uncached = [s for s in enabled if not has_bars(s)]
+    excluded = {str(s).upper() for s in req.excluded_symbols}
+    uncached = [s for s in enabled if s.upper() not in excluded and not has_bars(s)]
+    skipped = [s for s in enabled if s.upper() in excluded and not has_bars(s)]
+    if skipped:
+        emit(f"optimize: cache check: {len(skipped)} uncached static-universe symbols are on the job's exclusion list "
+             f"and are not checked: {', '.join(skipped)}")
     return PreparedScreenerLaunch(request=req, use_sim=use_sim, base=base, scr_opt=scr_opt, panel_dir=panel_dir,
                                   enabled=enabled, uncached=uncached, intervals=ivs, cache_dir=cache_dir,
                                   screener_opt=screener_opt,

@@ -1,0 +1,786 @@
+"""Inputs for the Overview "Heatmap" tab: open transactions as lots, the account's prices and broker quantities, daily
+history, market caps, the split calendar and instrument labels. Everything that DECIDES anything is in
+``ui.utils.position_heatmap`` (pure); this module only reads, and runs in a worker thread.
+
+WHERE EACH NUMBER COMES FROM (the same sources the other Overview views use):
+  * open positions -- the OPENED / CLOSING ``Transaction`` rows in the header's account scope: a transaction belongs
+    to the account of its orders (``services.account_scope``); one with NO order row belongs to its expert's account
+    (``ExpertInstance.account_id``), and is unresolved (listed, not priced) when it has neither;
+  * current price and broker quantity -- the ACCOUNT, through the management API's read path
+    (``services.open_pnl._for_account``): ONE ``_positions_cache.read_positions`` per account inside
+    ``share_positions()`` (a second load within 15 s reuses it) wrapped in ``broker_read``; the broker's position
+    price for what it holds, the account price feed for the rest (``position_prices.held_position_prices``). A failed
+    or raised positions read is NOT retried: every symbol goes to the price feed;
+  * reference closes -- the STORED closes (``services.reference_close_store``: a finished session's close, kept on
+    disk with no TTL) of each account's own history source (``_history_source``); what is not stored yet is fetched by
+    the process-wide background loader (``services.heatmap_loader``), never by the load;
+  * fills -- the transaction's own ``TradingOrder`` rows, counted by ``Transaction.get_current_open_qty``'s rule,
+    priced at the order's ``open_price``, timed by when the order was PLACED (``created_at``; no fill time is stored
+    anywhere) plus, for the entry, ``Transaction.open_date`` (set when the platform first saw the entry filled);
+  * market cap -- FMP ``/quote`` (``marketCap``), cached per symbol for a day in the shared ``fmp_common`` live cache;
+    the load reads that cache only, the background loader fetches what is missing (one request per 100 symbols, which
+    also brings the newest reference close of an FMP-sourced account);
+  * splits -- the STORED split calendars (``services.split_calendar_store``: FMP's per-symbol calendar, kept on disk
+    and re-read in the background at most once a day per symbol). The load only reads the store: a symbol never
+    checked is drawn assuming no split; the tab redraws when a background check changes the picture;
+  * labels -- ``Instrument.labels`` (``core.utils.get_labels_by_symbol``), the portfolio allocator's labels.
+
+BOUNDS. Each account's broker work runs in its own thread under ``BROKER_DEADLINE_S`` (a hung IBKR Gateway or
+TastyTrade session marks that account "timed out"). The reference closes, market caps and split calendars are STORE
+reads with no network call: no step of the load waits for FMP. What they lack is queued for the background (closes and
+market caps: ``heatmap_loader``; split calendars: ``split_calendar_store``) and marked LOADING
+(``MarketInputs.closes_loading`` / ``market_caps_loading``), not missing; ``refresh_market`` redraws the held data from
+the stores as results arrive (the tab polls ``background_marker``). The broker's transaction history (TastyTrade) and
+the platform's filled orders it is cross-checked with run in their own thread from the end of the positions reads,
+WHILE the tile inputs are read, and are joined last with what is left of ``broker_share_history.WAIT_S`` (never
+extending the load); anything failing there makes only that account's "My P/L" n/a. The tab adds an overall bound on
+top.
+
+TIMING. One ``[PERF:page:load] Heatmap(...)`` line per load: every step with its own wall time and counts -- stored /
+cached / queued for the background -- so one line explains a slow load. ``progress(text)`` reports the running step to
+the tab's status line. Concurrent loads of the same scope (two browser tabs) share ONE in-flight load.
+
+No value is defaulted: a symbol whose price, close or market cap could not be had is absent from that map and either
+LOADING (the background loader is still on it) or its reason is in the matching ``*_missing`` map (the loader gave up
+after its retries, or the source answered without it). A symbol with no stored split calendar is absent from
+``splits``; it is in ``splits_missing`` only when its background checks have failed (until then "no split" is assumed,
+and the tab says the check is running)."""
+import hashlib
+import math
+import threading
+import time
+from collections import defaultdict
+from concurrent.futures import Future
+from dataclasses import dataclass, field, replace
+from datetime import date, datetime, timedelta, timezone
+from typing import Any, Callable, Dict, FrozenSet, Iterable, List, Optional, Sequence, Set, Tuple
+
+from sqlmodel import and_, or_, select
+
+from ..core.db import get_db
+from ..core.models import ExpertInstance, TradingOrder, Transaction
+from ..core.types import AssetClass, OrderDirection, OrderStatus, OrderType
+from ..core.utils import get_account_instance_from_id, get_labels_by_symbol
+from ..logger import logger
+from ..ui.utils.position_heatmap import (NO_EXPERT, ORDER_LOOKBACK_S, TIMEFRAMES, BrokerHistory, Fill, Lot,
+                                        MarketInputs, PlatformOrder, reference_session,
+                                        regular_session_close_utc, warm_calendar)
+from . import broker_share_history as bsh
+from . import heatmap_loader
+from . import price_history
+from . import reference_close_store
+from . import split_calendar_store
+from ._positions_cache import read_positions, share_positions
+from .account_scope import account_transaction_ids
+from .account_fanout import BROKER_DEADLINE_S, FAILED as FANOUT_FAILED, OK as FANOUT_OK, accounts_in_scope, fan_out
+from .accounts import broker_read
+from .open_pnl import PRICED_STATUSES, _account_of
+from .position_prices import broker_position_prices_from, held_position_prices
+
+# BROKER_DEADLINE_S (account_fanout): one account's positions read + price-feed call.
+#: A symbol neither stored, nor loading, nor failed: the store and the loader moved between two reads (defensive).
+NOT_LOADED = "not loaded yet, use Refresh"
+
+
+@dataclass
+class HeatmapData:
+    lots: List[Lot]
+    market: MarketInputs
+    #: what the load cost: positions reads, feed price calls, closes / market caps found in the stores or queued for the
+    #: background loader, broker history syncs
+    calls: Dict[str, int] = field(default_factory=dict)
+    #: every tile symbol: whose split calendars, reference closes and market caps were read (and, when due, queued)
+    split_symbols: Tuple[str, ...] = ()
+    #: the last successful split-calendar read of each symbol that has a stored calendar
+    splits_checked_at: Dict[str, datetime] = field(default_factory=dict)
+    #: the symbols with a split check queued or running in the background
+    splits_pending: FrozenSet[str] = frozenset()
+    #: symbol -> (account id, history source key) its reference closes come from
+    history_keys: Dict[str, Tuple[int, str]] = field(default_factory=dict)
+    #: symbol -> why no account's history source could be resolved for it
+    history_unresolved: Dict[str, str] = field(default_factory=dict)
+    #: the reference sessions every timeframe needs at the load's moment
+    needed: Tuple[date, ...] = ()
+
+
+def _canonical(raw) -> str:
+    """ONE spelling per instrument, for every map this load builds: the repo's canonicaliser
+    (``ba2_providers.screener.symbol_universe.canonical_symbol``, ``BRK.B`` -> ``BRK-B``) -- the spelling of FMP and of
+    the Alpaca history store. Alpaca and IBKR (``ibkr_mapping.from_ib_symbol``) report a share class with a dot,
+    TastyTrade passes its own symbol through (a slash, ``BRK/B``): the slash is read as the dot first."""
+    return bsh.canonical_symbol(raw)
+
+
+def _positive(value) -> Optional[float]:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    value = float(value)
+    return value if math.isfinite(value) and value > 0 else None
+
+
+# --------------------------------------------------------------------------------------------------------------
+# rows -> lots
+# --------------------------------------------------------------------------------------------------------------
+
+def expert_display_name(expert: ExpertInstance) -> str:
+    """``<alias | user_description | class>-<id>``: the name the Overview's expert dropdowns use
+    (``core.utils.get_expert_options_for_ui``)."""
+    return f"{expert.alias or expert.user_description or expert.expert}-{expert.id}"
+
+
+def _aware(moment: Optional[datetime]) -> Optional[datetime]:
+    if moment is None:
+        return None
+    return moment if moment.tzinfo is not None else moment.replace(tzinfo=timezone.utc)   # the platform stores UTC
+
+
+def _counted_fill_qty(order: TradingOrder) -> Optional[float]:
+    """The filled quantity ``Transaction.get_current_open_qty`` counts for ``order``; ``None`` = not a fill. A
+    filled order with NO filled quantity is returned as NaN, so the lot's reconciliation fails loudly."""
+    if order.status in OrderStatus.get_executed_statuses():
+        return order.filled_qty if order.filled_qty is not None else float("nan")
+    if order.status in OrderStatus.get_terminal_statuses() and order.filled_qty and order.filled_qty > 0:
+        return order.filled_qty
+    return None
+
+
+def lots_from_rows(transactions: Sequence[Transaction], orders_of: Dict[int, List[TradingOrder]],
+                   expert_names: Dict[int, str], account_of: Dict[int, int]) -> List[Lot]:
+    """One :class:`Lot` per open transaction. Each fill carries when its order was PLACED and whether it was a market
+    order; the entry fill also carries ``seen_by`` = the transaction's ``open_date`` (the platform sets it once, when
+    it first sees the entry filled, so the fill happened no later)."""
+    lots: List[Lot] = []
+    for tx in transactions:
+        direction = "long" if tx.side == OrderDirection.BUY else "short"
+        opening_side = OrderDirection.BUY if direction == "long" else OrderDirection.SELL
+        fills: List[Fill] = []
+        entry_seen = False
+        for o in sorted(orders_of.get(tx.id, []), key=lambda o: (_aware(o.created_at) or datetime.min.replace(
+                tzinfo=timezone.utc), o.id or 0)):
+            if tx.asset_class != AssetClass.OPTION and o.asset_class == AssetClass.OPTION:
+                continue                      # an option leg on a share transaction is not a share fill
+            qty = _counted_fill_qty(o)
+            if qty is None or o.created_at is None:
+                continue
+            seen_by = None
+            if not entry_seen and o.side == opening_side:
+                entry_seen = True
+                seen_by = _aware(tx.open_date)
+            fills.append(Fill(side="BUY" if o.side == OrderDirection.BUY else "SELL", qty=float(qty),
+                              price=_positive(o.open_price), placed=_aware(o.created_at),
+                              is_market=o.order_type == OrderType.MARKET, seen_by=seen_by))
+        if tx.expert_id is None:
+            expert = NO_EXPERT
+        else:                                 # an id with no ExpertInstance row is named, not folded into NO_EXPERT
+            expert = expert_names[tx.expert_id] if tx.expert_id in expert_names else f"expert {tx.expert_id} (no instance row)"
+        lots.append(Lot(transaction_id=tx.id, symbol=_canonical(tx.symbol) or tx.symbol, expert=expert,
+                        direction=direction, quantity=tx.quantity, fills=tuple(fills),
+                        is_option=tx.asset_class == AssetClass.OPTION, account_id=account_of.get(tx.id)))
+    return lots
+
+
+def _read_rows(account_id: Optional[int]):
+    """``(transactions, orders_of, expert_names, account_of)`` -- plain copies, the session closed. In a one-account
+    scope a transaction with no order row is included when its expert belongs to the account."""
+    with get_db() as session:
+        query = select(Transaction).where(Transaction.status.in_(PRICED_STATUSES))
+        if account_id is not None:
+            with_orders = select(TradingOrder.transaction_id).where(TradingOrder.transaction_id.isnot(None))
+            experts_of_account = select(ExpertInstance.id).where(ExpertInstance.account_id == account_id)
+            query = query.where(or_(Transaction.id.in_(account_transaction_ids(account_id)),
+                                    and_(Transaction.id.notin_(with_orders),
+                                         Transaction.expert_id.in_(experts_of_account))))
+        txs = list(session.exec(query).all())
+        ids = [t.id for t in txs]
+        orders_of: Dict[int, List[TradingOrder]] = defaultdict(list)
+        account_of: Dict[int, int] = {}
+        expert_names: Dict[int, str] = {}
+        if ids:
+            for o in session.exec(select(TradingOrder).where(TradingOrder.transaction_id.in_(ids))).all():
+                orders_of[o.transaction_id].append(o)
+            account_of = _account_of(session, ids)
+            expert_ids = sorted({t.expert_id for t in txs if t.expert_id is not None})
+            expert_account: Dict[int, int] = {}
+            if expert_ids:
+                for e in session.exec(select(ExpertInstance).where(ExpertInstance.id.in_(expert_ids))).all():
+                    expert_names[e.id] = expert_display_name(e)
+                    expert_account[e.id] = e.account_id
+            for t in txs:                      # no order row: the expert's account
+                if t.id not in account_of and t.expert_id in expert_account:
+                    account_of[t.id] = expert_account[t.expert_id]
+        session.expunge_all()
+    return txs, orders_of, expert_names, account_of
+
+
+# --------------------------------------------------------------------------------------------------------------
+# reference closes, market caps and split calendars: the stores (no network call)
+# --------------------------------------------------------------------------------------------------------------
+
+def clear_caches() -> None:
+    with _INFLIGHT_LOCK:
+        _INFLIGHT.clear()
+    bsh.clear()
+
+
+def _history_source(account_id: int) -> str:
+    """A cache key for the account's history provider: its registry name and settings, hashed (the settings may hold
+    market-data keys; nothing here is logged)."""
+    from ..core.account_history import history_spec_for_account
+    name, kwargs = history_spec_for_account(account_id)
+    plain = sorted((k, v) for k, v in kwargs.items() if isinstance(v, (str, int, float)))
+    return f"{name}:{hashlib.sha256(repr(plain).encode()).hexdigest()[:16]}"
+
+
+def _history_keys(symbols_by_account: Dict[int, List[str]]) -> Tuple[Dict[str, Tuple[int, str]], Dict[str, str]]:
+    """``({symbol: (account, source key)}, {symbol: why unresolved})``: each symbol is read from the lowest-numbered
+    account holding it whose history source resolves (a bad source setting marks only that account's symbols)."""
+    keys: Dict[str, Tuple[int, str]] = {}
+    unresolved: Dict[str, str] = {}
+    for account_id in sorted(symbols_by_account):
+        todo = [s for s in symbols_by_account[account_id] if s not in keys]
+        if not todo:
+            continue
+        try:
+            source = _history_source(account_id)
+        except Exception as e:  # noqa: BLE001 -- deliberate: a bad source setting marks this account's symbols only
+            reason = price_history.redact_message(f"account {account_id}'s history source: {type(e).__name__}: {e}")
+            for s in todo:
+                unresolved.setdefault(s, reason)
+            continue
+        for s in todo:
+            keys[s] = (account_id, source)
+            unresolved.pop(s, None)
+    return keys, unresolved
+
+
+@dataclass
+class _Known:
+    """What the stores hold for a set of symbols, and what the background is still loading."""
+    closes: Dict[str, Dict[str, float]]
+    closes_missing: Dict[str, str]
+    closes_loading: FrozenSet[str]
+    caps: Dict[str, float]
+    caps_missing: Dict[str, str]
+    caps_loading: FrozenSet[str]
+    splits: Any                                   # split_calendar_store.SplitInputs
+    splits_pending: FrozenSet[str]
+    names: Dict[str, str] = field(default_factory=dict)     # company names from the quote rounds (tooltip)
+    closes_complete: int = 0
+    closes_queued: int = 0
+    caps_cached: int = 0
+    caps_queued: int = 0
+
+
+def _known(symbols: Sequence[str], keys: Dict[str, Tuple[int, str]], unresolved: Dict[str, str],
+           needed: Sequence[date], now: datetime, *, reload: bool) -> _Known:
+    """Read the stores for ``symbols`` (``reload``: merge the files first -- a worker thread; otherwise memory only,
+    safe on the event loop) and queue what they lack for the background (already pending / cooling down = not
+    queued again). Never asks a vendor."""
+    splits = split_calendar_store.split_inputs(symbols, reload=reload)
+    by_source: Dict[str, List[str]] = defaultdict(list)
+    for s in symbols:
+        if s in keys:
+            by_source[keys[s][1]].append(s)
+    closes: Dict[str, Dict[str, float]] = {}
+    lacking: Dict[Tuple[str, str], List[date]] = {}
+    for source, syms in by_source.items():
+        stored = reference_close_store.read(source, syms, splits.splits, now, reload=reload)
+        for s in syms:
+            have = stored.get(s, {})
+            if have:
+                closes[s] = have
+            days = [d for d in needed if d.isoformat() not in have]
+            if days:
+                lacking[(source, s)] = days
+    caps = heatmap_loader.cached_market_caps(symbols)
+    closes_queued, caps_queued = heatmap_loader.request(
+        closes=[(keys[s][0], source, s, days) for (source, s), days in lacking.items()],
+        market_caps=[s for s in symbols if s not in caps])
+    pending = heatmap_loader.pending_closes(lacking)
+    failed = heatmap_loader.close_failures(lacking)
+    closes_missing = {s: why for s, why in unresolved.items() if s in set(symbols)}
+    loading: Set[str] = set()
+    for (source, s), days in lacking.items():
+        if (source, s) in pending:
+            loading.add(s)
+            continue
+        again = reference_close_store.read(source, [s], splits.splits, now, reload=False).get(s, {})
+        if again:                             # stored between the two reads
+            closes[s] = again
+        if any(d.isoformat() not in again for d in days):
+            closes_missing[s] = failed.get((source, s), NOT_LOADED)
+    caps_lacking = [s for s in symbols if s not in caps]
+    caps_pending = heatmap_loader.pending_market_caps(caps_lacking)
+    caps_failed = heatmap_loader.market_cap_failures(caps_lacking)
+    caps_missing: Dict[str, str] = {}
+    late = heatmap_loader.cached_market_caps([s for s in caps_lacking if s not in caps_pending])
+    caps.update(late)
+    for s in caps_lacking:
+        if s not in caps_pending and s not in late:
+            caps_missing[s] = caps_failed.get(s, NOT_LOADED)
+    return _Known(closes=closes, closes_missing=closes_missing, closes_loading=frozenset(loading), caps=caps,
+                  caps_missing=caps_missing, caps_loading=frozenset(caps_pending), splits=splits,
+                  splits_pending=frozenset(split_calendar_store.pending(symbols)),
+                  names=heatmap_loader.cached_names(symbols),
+                  closes_complete=len([s for s in symbols if s in keys and (keys[s][1], s) not in lacking]),
+                  closes_queued=closes_queued, caps_cached=len(caps) - len(late), caps_queued=caps_queued)
+
+
+def _with_known(data: "HeatmapData", known: _Known) -> "HeatmapData":
+    """A NEW ``HeatmapData`` with the store-backed inputs swapped in (a load's data can be shared with another browser
+    tab: it is never changed in place)."""
+    market = replace(data.market, closes=known.closes, closes_missing=known.closes_missing,
+                     closes_loading=known.closes_loading, market_caps=known.caps,
+                     market_caps_missing=known.caps_missing, market_caps_loading=known.caps_loading,
+                     splits=known.splits.splits, splits_missing=known.splits.missing,
+                     names={**data.market.names, **known.names})       # the quote's name over the Instrument's
+    return replace(data, market=market, splits_checked_at=known.splits.checked_at,
+                   splits_pending=known.splits_pending)
+
+
+def refresh_market(data: "HeatmapData", now: datetime) -> "HeatmapData":
+    """``data`` redrawn from the stores' MEMORY (no file read, no vendor call: safe on the event loop), with what is
+    still due queued again for the background. The reference sessions are those needed at ``now`` (a tab left open
+    across a session close asks for the new "Today" reference); the broker's numbers are kept as loaded."""
+    needed = tuple(sorted({reference_session(tf, now) for tf in TIMEFRAMES}))
+    return replace(_with_known(data, _known(data.split_symbols, data.history_keys, data.history_unresolved, needed,
+                                            now, reload=False)), needed=needed)
+
+
+def background_marker(data: "HeatmapData") -> Tuple:
+    """Memory only: changes when a background result arrived or a pending set changed for ``data``'s symbols."""
+    keys = [(source, s) for s, (_aid, source) in data.history_keys.items()]
+    return (split_calendar_store.generation(), heatmap_loader.generation(),
+            frozenset(split_calendar_store.pending(data.split_symbols)),
+            frozenset(heatmap_loader.pending_closes(keys)),
+            frozenset(heatmap_loader.pending_market_caps(data.split_symbols)))
+
+
+# --------------------------------------------------------------------------------------------------------------
+# the broker
+# --------------------------------------------------------------------------------------------------------------
+
+class _CountingAccount:
+    """Passes ``get_instrument_current_price`` through and counts it (for the load's cost line)."""
+
+    def __init__(self, account, calls: Dict[str, int], lock: threading.Lock):
+        self._account = account
+        self._calls = calls
+        self._lock = lock
+
+    def get_instrument_current_price(self, *args, **kwargs):
+        with self._lock:
+            self._calls["feed_price_calls"] += 1
+        return self._account.get_instrument_current_price(*args, **kwargs)
+
+
+def _broker_book(positions) -> Tuple[Dict[str, float], int, Dict[str, str]]:
+    """``({canonical symbol: signed qty} of the EQUITY rows, number of OPTION rows, {canonical: the broker's own
+    spelling})`` of a positions read (the platform's Position convention: a short is negative). Alpaca lists option
+    positions here (``asset_class`` ``us_option``); IBKR and TastyTrade return the equity book only. Unusable
+    quantities are skipped."""
+    out: Dict[str, float] = {}
+    spelled: Dict[str, str] = {}
+    options = 0
+    for pos in positions:
+        row = pos if isinstance(pos, dict) else dict(pos)
+        raw = row.get("symbol")
+        symbol = _canonical(raw)
+        if not symbol:
+            continue
+        if "option" in str(row.get("asset_class") or "").lower():
+            options += 1
+            continue
+        qty = row.get("qty")
+        if isinstance(qty, bool) or not isinstance(qty, (int, float)) or not math.isfinite(float(qty)):
+            continue
+        out[symbol] = out.get(symbol, 0.0) + float(qty)
+        spelled.setdefault(symbol, str(raw).strip())
+    return out, options, spelled
+
+
+def _account_work(account_id: int, raw_symbols: List[str], calls: Dict[str, int], lock: threading.Lock) -> Dict:
+    """One account: ``{prices, missing, book (None = not read), option_rows, failure}``, all keyed by CANONICAL symbol.
+    ONE positions read and, for the platform symbols the broker does not hold, the account's price feed -- nothing
+    else at the broker. A failed or raised positions read falls back to the feed for every symbol (no second read)
+    and is reported as ``failure``. The broker and the feed are asked in THEIR spelling (the platform's stored one for
+    a symbol the broker does not hold); only the answers are canonicalised."""
+    account = get_account_instance_from_id(account_id)
+    if account is None:
+        why = f"account {account_id} cannot be instantiated"
+        return {"prices": {}, "missing": {_canonical(s): why for s in raw_symbols}, "book": None, "option_rows": 0,
+                "failure": why, "account": None, "positions_at": None, "positions_seq": None}
+    with lock:
+        calls["positions"] += 1
+    failure = None
+    with share_positions():
+        try:
+            positions = broker_read(account_id, "the positions fetch", read_positions, account, account_id)
+        except Exception as e:  # noqa: BLE001 -- deliberate: a failed read is priced from the feed, not refused
+            logger.warning(f"Heatmap: account {account_id} positions read failed ({type(e).__name__}); "
+                           f"pricing from the account price feed")
+            positions, failure = None, f"the positions read failed ({type(e).__name__})"
+    positions_at = datetime.now(timezone.utc)
+    positions_seq = bsh.next_seq()          # AFTER the read: a history sync started later is newer than these positions
+    if positions is None:
+        failure = failure or "the positions read returned nothing"
+        logger.warning(f"Heatmap: account {account_id}: {failure}; pricing from the account price feed")
+    held = list(positions) if positions is not None else []
+    book, option_rows, spelled = _broker_book(held)
+    held_canonical = set(book)
+    wanted = sorted({s for s in raw_symbols if _canonical(s) not in held_canonical} | set(spelled.values()))
+    missing: Dict[str, str] = {}
+    try:
+        got = held_position_prices(_CountingAccount(account, calls, lock), account_id, wanted, held)
+    except Exception as e:  # noqa: BLE001 -- deliberate: the feed failing leaves the broker-held prices standing
+        logger.warning(f"Heatmap: account {account_id} price feed failed: {type(e).__name__}: {e}")
+        got = {s: p for s, p in broker_position_prices_from(held).items() if s in wanted}
+        missing.update({_canonical(s): f"account {account_id}'s price feed failed ({type(e).__name__})"
+                        for s in wanted if s not in got})
+    prices: Dict[str, float] = {}
+    for raw in wanted:
+        price = _positive(got.get(raw))
+        if price is not None:
+            prices.setdefault(_canonical(raw), price)
+    for raw in wanted:
+        c = _canonical(raw)
+        if c not in prices and c not in missing:
+            missing[c] = f"account {account_id} returned no usable price"
+    return {"prices": prices, "missing": missing, "book": book if positions is not None else None,
+            "option_rows": option_rows, "failure": failure, "account": account, "positions_at": positions_at,
+            "positions_seq": positions_seq}
+
+
+# --------------------------------------------------------------------------------------------------------------
+# the broker's transaction history (TastyTrade: ``get_share_movements``)
+# --------------------------------------------------------------------------------------------------------------
+
+def _has_share_history(account) -> bool:
+    """Whether the account type offers the share-movement read (TastyTrade). Asked of the CLASS: a broker object is
+    asked for nothing but its positions and that read."""
+    return callable(getattr(type(account), "read_share_movements", None))
+
+
+def _platform_orders(accounts: Sequence[int], since: datetime) -> Dict[int, List[PlatformOrder]]:
+    """The platform's FILLED equity orders of ``accounts`` created since ``since`` (any transaction, or none: the
+    allocator's sells of pre-existing shares have no transaction) -- the broker history must show them."""
+    if not accounts:
+        return {}
+    executed, terminal = OrderStatus.get_executed_statuses(), OrderStatus.get_terminal_statuses()
+    out: Dict[int, List[PlatformOrder]] = defaultdict(list)
+    with get_db() as session:
+        rows = session.exec(select(TradingOrder).where(TradingOrder.account_id.in_(list(accounts)))
+                            .where(TradingOrder.created_at >= since.replace(tzinfo=None))).all()
+        for o in rows:
+            if o.asset_class == AssetClass.OPTION or not o.filled_qty or not o.filled_qty > 0:
+                continue
+            if o.status not in executed and o.status not in terminal:
+                continue
+            created = _aware(o.created_at)
+            symbol = _canonical(o.symbol)
+            if created is None or not symbol:
+                continue
+            out[o.account_id].append(PlatformOrder(symbol=symbol, side="BUY" if o.side == OrderDirection.BUY else
+                                                   "SELL", quantity=float(o.filled_qty), created_at=created))
+    return dict(out)
+
+
+def _histories_in_background(read: "_BrokerRead", first_day: date, since: datetime, calls: Dict[str, int]):
+    """Start the history path in its own thread: the platform's filled orders, then for every account with the
+    share-movement read whose positions were read a stored-copy sync that STARTED after those positions
+    (``broker_share_history.request_sync``), each waited for until ``broker_share_history.WAIT_S`` after the positions
+    read. It runs WHILE the tile inputs are read and can never fail them: every exception in it becomes that account's
+    ``BrokerHistory(failure=...)`` ("My P/L" n/a), the quantities and prices stand regardless.
+
+    Returns ``finish()``: ``(histories, platform orders, wall seconds, note)``, waiting only for what is left of the
+    WAIT_S window (nothing, when the tile inputs took longer)."""
+    accounts = sorted(read.share_accounts)
+    began = time.monotonic()
+    deadline = began + bsh.WAIT_S
+    lock = threading.Lock()
+    box: Dict[str, Any] = {"histories": {}, "orders": {}, "seconds": None}
+
+    def put(aid, history):
+        with lock:
+            box["histories"].setdefault(aid, history)
+
+    def fail_all(why):
+        for aid in accounts:
+            put(aid, BrokerHistory(positions_at=read.share_accounts[aid][1], failure=why))
+
+    def run():
+        try:
+            orders = _platform_orders(accounts, since)
+        except Exception as e:  # noqa: BLE001 -- the cross-check cannot run: "My P/L" n/a, the tiles stand
+            why = bsh.redacted(f"the platform's orders could not be read ({type(e).__name__}: {e})")
+            logger.warning(f"Heatmap: {why}")
+            fail_all(why)
+            box["seconds"] = time.monotonic() - began
+            return
+        with lock:
+            box["orders"] = orders
+        futures = {}
+        for aid in accounts:
+            account, positions_at, positions_seq = read.share_accounts[aid]
+            try:
+                futures[aid] = bsh.request_sync(aid, account, first_day, positions_seq)
+                with lock:
+                    calls["history_syncs"] += 1
+            except Exception as e:  # noqa: BLE001 -- this account's "My P/L" n/a
+                why = bsh.redacted(f"the broker history sync could not start ({type(e).__name__}: {e})", account)
+                logger.warning(f"Heatmap: account {aid}: {why}")
+                put(aid, BrokerHistory(positions_at=positions_at, failure=why))
+        for aid, future in futures.items():
+            account, positions_at, _seq = read.share_accounts[aid]
+            try:
+                store, why = bsh.wait_for_store(future, deadline - time.monotonic())
+                put(aid, BrokerHistory(positions_at=positions_at, failure=why) if store is None
+                    else bsh.history_from_store(store, positions_at))
+            except Exception as e:  # noqa: BLE001 -- a stored row the code cannot read: this account's n/a
+                why = bsh.redacted(f"the stored broker history could not be used ({type(e).__name__}: {e})", account)
+                logger.warning(f"Heatmap: account {aid}: {why}")
+                put(aid, BrokerHistory(positions_at=positions_at, failure=why))
+        box["seconds"] = time.monotonic() - began
+
+    t = threading.Thread(target=run, daemon=True, name="heatmap-share-history")
+    t.start()
+
+    def finish():
+        t.join(max(0.0, deadline - time.monotonic()))
+        with lock:
+            histories, orders = dict(box["histories"]), dict(box["orders"])
+        for aid in accounts:                       # not answered within the window: still loading
+            histories.setdefault(aid, BrokerHistory(positions_at=read.share_accounts[aid][1],
+                                                    failure=bsh.STILL_LOADING))
+        ready = sum(1 for h in histories.values() if h.failure is None)
+        seconds = box["seconds"] if box["seconds"] is not None else time.monotonic() - began
+        return histories, orders, seconds, f"{len(accounts)} accounts: {ready} ready, {len(accounts) - ready} not ready"
+
+    return finish
+
+
+@dataclass
+class _BrokerRead:
+    prices: Dict[str, float] = field(default_factory=dict)
+    missing: Dict[str, str] = field(default_factory=dict)
+    symbols_by_account: Dict[int, List[str]] = field(default_factory=dict)
+    broker_qty: Dict[int, Dict[str, float]] = field(default_factory=dict)
+    broker_failed: Dict[int, str] = field(default_factory=dict)
+    option_rows: Dict[int, int] = field(default_factory=dict)
+    #: accounts with the share-movement read whose positions were read: (the account, when its positions were read,
+    #: the ``broker_share_history.next_seq`` taken right after that read)
+    share_accounts: Dict[int, Tuple[Any, datetime, int]] = field(default_factory=dict)
+
+
+def _brokers(lots: List[Lot], accounts: Sequence[int], raw_by_account: Dict[int, set], calls: Dict[str, int],
+             timing) -> _BrokerRead:
+    """Every account in scope -- also one with no platform rows -- in parallel, each under ``BROKER_DEADLINE_S``: ONE
+    positions read (+ the feed for symbols the broker does not hold). The share-movement history is NOT read here:
+    it is the stored copy's own sync (``_histories_in_background``), after these positions."""
+    by_account: Dict[int, set] = defaultdict(set)
+    orphan: set = set()
+    for a in accounts:
+        by_account[a]
+    for l in lots:
+        if l.account_id is not None:
+            by_account[l.account_id].add(l.symbol)
+        else:
+            orphan.add(l.symbol)
+    lock = threading.Lock()
+
+    def run(aid):
+        res = _account_work(aid, sorted(raw_by_account.get(aid) or ()), calls, lock)
+        res["share_history"] = res["book"] is not None and _has_share_history(res["account"])
+        return res
+
+    out = _BrokerRead()
+    with _step(timing, "broker") as entry:
+        outcomes, still_running = fan_out(list(by_account), run, BROKER_DEADLINE_S, "heatmap-acct")
+        results: Dict[int, Dict] = {aid: o.value for aid, o in outcomes.items() if o.status == FANOUT_OK}
+        failures: Dict[int, BaseException] = {aid: o.error for aid, o in outcomes.items() if o.status == FANOUT_FAILED}
+        with lock:
+            entry.note = (f"{len(by_account)} accounts: {calls['positions']} positions read, "
+                          f"{calls['feed_price_calls']} feed calls, {len(still_running)} timed out")
+    for aid in sorted(by_account):
+        symbols = sorted(by_account[aid])
+        out.symbols_by_account[aid] = symbols
+        if aid not in results and aid not in failures:
+            why = f"account {aid} timed out (no answer within {BROKER_DEADLINE_S:.0f}s)"
+            out.broker_failed[aid] = why
+            out.missing.update({s: why for s in symbols if s not in out.prices})
+            continue
+        if aid not in results:
+            e = failures[aid]
+            logger.warning(f"Heatmap: account {aid} could not be priced: {type(e).__name__}: {e}")
+            why = f"account {aid} could not be read ({type(e).__name__})"
+            out.broker_failed[aid] = why
+            out.missing.update({s: why for s in symbols if s not in out.prices})
+            continue
+        res = results[aid]
+        if res["share_history"]:
+            out.share_accounts[aid] = (res["account"], res["positions_at"], res["positions_seq"])
+        if res["book"] is None:
+            out.broker_failed[aid] = res["failure"]
+        else:
+            out.broker_qty[aid] = res["book"]
+            out.option_rows[aid] = res["option_rows"]
+            out.symbols_by_account[aid] = sorted(set(symbols) | set(res["book"]))
+        for s in out.symbols_by_account[aid]:
+            if s in res["prices"] and s not in out.prices:
+                out.prices[s] = res["prices"][s]
+                out.missing.pop(s, None)
+            elif s not in out.prices and s in res["missing"]:
+                out.missing[s] = res["missing"][s]
+    for s in sorted(orphan - set(out.prices)):
+        out.missing.setdefault(s, "the transaction has no order and no expert, so its account is unknown")
+    return out
+
+
+#: The header's account, or every account (``account_fanout.accounts_in_scope``: shared with the Live View).
+_accounts_in_scope = accounts_in_scope
+
+
+def _step(timing, name, note=None):
+    from .load_timing import step
+    return step(timing, name, note)
+
+
+# --------------------------------------------------------------------------------------------------------------
+# the load
+# --------------------------------------------------------------------------------------------------------------
+
+def _load(account_id: Optional[int], now: datetime, timing,
+          progress: Optional[Callable[[str], None]] = None) -> HeatmapData:
+    say = progress or (lambda text: None)
+    calls: Dict[str, int] = {"positions": 0, "feed_price_calls": 0, "history_syncs": 0, "closes_stored": 0,
+                             "closes_queued": 0, "market_caps_cached": 0, "market_caps_queued": 0}
+    say("Reading open positions...")
+    with _step(timing, "calendar"):
+        warm_calendar(now)                     # the session tables are built here, never on the event loop
+    with _step(timing, "db") as entry:
+        txs, orders_of, expert_names, account_of = _read_rows(account_id)
+        lots = lots_from_rows(txs, orders_of, expert_names, account_of)
+        entry.note = f"{len(lots)} open transactions"
+    equity = [l for l in lots if not l.is_option]
+    accounts = _accounts_in_scope(account_id)
+    say(f"Reading the broker positions ({len(accounts)} account{'s' if len(accounts) != 1 else ''})...")
+    raw_by_account: Dict[int, set] = defaultdict(set)      # the spellings the platform stored, per account
+    for tx in txs:
+        if tx.asset_class != AssetClass.OPTION and tx.id in account_of and isinstance(tx.symbol, str):
+            raw_by_account[account_of[tx.id]].add(tx.symbol.strip().upper())
+    first_day = min(reference_session(tf, now) for tf in TIMEFRAMES)     # the earliest reference session
+    read = _brokers(equity, accounts, raw_by_account, calls, timing)
+    since = regular_session_close_utc(first_day) - timedelta(seconds=ORDER_LOOKBACK_S)
+    finish_histories = _histories_in_background(read, first_day, since, calls) if read.share_accounts else None
+    # every symbol a broker holds, and every one the platform has open (a failed broker read keeps the platform's)
+    symbols = sorted({l.symbol for l in equity} | {s for book in read.broker_qty.values() for s in book})
+    needed = tuple(sorted({reference_session(tf, now) for tf in TIMEFRAMES}))
+
+    # The stores, no network call: what they lack is queued for the background and drawn as loading.
+    say("Reading the stored closes, market caps and split calendars...")
+    with _step(timing, "sources") as entry:
+        keys, unresolved = _history_keys(read.symbols_by_account)
+        entry.note = f"{len({k[1] for k in keys.values()})} history sources, {len(unresolved)} symbols unresolved"
+    with _step(timing, "splits") as entry:
+        stored_splits = split_calendar_store.split_inputs(symbols)
+        split_calendar_store.queue_due(symbols)
+        waiting = split_calendar_store.pending(symbols)
+        entry.note = (f"{len(symbols)} symbols: {len(stored_splits.splits)} stored, "
+                      f"{len(stored_splits.never_checked)} never checked, {len(waiting)} queued for the background "
+                      f"check")
+    with _step(timing, "closes and market caps") as entry:
+        known = _known(symbols, keys, unresolved, needed, now, reload=True)
+        calls["closes_stored"] = known.closes_complete
+        calls["closes_queued"] = known.closes_queued
+        calls["market_caps_cached"] = known.caps_cached
+        calls["market_caps_queued"] = known.caps_queued
+        entry.note = (f"{len(symbols)} symbols; closes: {known.closes_complete} stored, {known.closes_queued} queued "
+                      f"for the background, {len(known.closes_loading)} loading, {len(known.closes_missing)} missing; "
+                      f"market caps: {known.caps_cached} cached, {known.caps_queued} queued, "
+                      f"{len(known.caps_loading)} loading, {len(known.caps_missing)} missing")
+    with _step(timing, "labels"):
+        spellings = {s for stored in raw_by_account.values() for s in stored}
+        labels = _labels(symbols, spellings)
+        instrument_names = _instrument_names(symbols, spellings)
+    if finish_histories is not None:
+        say("Reading the broker's transaction history...")
+        histories, orders, seconds, note = finish_histories()
+        _add(timing, "share history (parallel)", seconds, note)
+    else:
+        histories, orders = {}, {}
+    say("Drawing...")
+    market = MarketInputs(prices=read.prices, price_missing=read.missing, closes={}, closes_missing={},
+                          market_caps={}, market_caps_missing={}, labels=labels, broker_qty=read.broker_qty,
+                          broker_failed=read.broker_failed, broker_option_rows=read.option_rows,
+                          broker_history=histories, platform_orders=orders, names=instrument_names)
+    data = HeatmapData(lots=lots, market=market, calls=calls, split_symbols=tuple(symbols), history_keys=keys,
+                       history_unresolved=unresolved, needed=needed)
+    return _with_known(data, known)
+
+
+def _labels(symbols: List[str], spellings: Iterable[str]) -> Dict[str, List[str]]:
+    """Instrument labels by CANONICAL symbol: the Instrument rows are looked up in every spelling (a label saved under
+    ``BRK.B`` belongs to ``BRK-B``)."""
+    if not symbols:
+        return {}
+    found = get_labels_by_symbol(sorted(set(symbols) | set(spellings)))
+    out: Dict[str, List[str]] = {}
+    for spelled, names in found.items():
+        c = _canonical(spelled)
+        out[c] = sorted(set(out.get(c, [])) | set(names))
+    return out
+
+
+def _instrument_names(symbols: List[str], spellings: Iterable[str]) -> Dict[str, str]:
+    """``Instrument.company_name`` by CANONICAL symbol (every spelling looked up, like :func:`_labels`): the tooltip's
+    name until the FMP quote's arrives. Rows without a name are left out."""
+    if not symbols:
+        return {}
+    from ..core.models import Instrument
+    wanted = sorted({s.strip().upper() for s in set(symbols) | set(spellings) if isinstance(s, str) and s.strip()})
+    out: Dict[str, str] = {}
+    with get_db() as session:
+        for name, company in session.exec(select(Instrument.name, Instrument.company_name)
+                                          .where(Instrument.name.in_(wanted))).all():
+            if isinstance(company, str) and company.strip():
+                out.setdefault(_canonical(name), company.strip())
+    return out
+
+
+def _add(timing, name, seconds, note=None):
+    from .load_timing import add
+    add(timing, name, seconds, note)
+
+
+_INFLIGHT_LOCK = threading.Lock()
+_INFLIGHT: Dict[Optional[int], Future] = {}
+
+
+def load_heatmap_data(account_id: Optional[int], now: datetime, *, timing=None,
+                      progress: Optional[Callable[[str], None]] = None) -> HeatmapData:
+    """Everything one heatmap load needs, for the header's account (``None`` = all accounts), at ``now`` (tz-aware).
+    Worker thread only. A load of a scope that is already loading (another browser tab) waits for that one.
+    ``progress(text)`` is called from worker threads with what the load is doing ("Reading the broker positions (1
+    account)..."); it must only store the text. Returns without waiting for any vendor: what the stores lack is LOADING
+    (see ``refresh_market``)."""
+    with _INFLIGHT_LOCK:
+        running = _INFLIGHT.get(account_id)
+        owner = running is None
+        if owner:
+            running = _INFLIGHT[account_id] = Future()
+    if not owner:
+        if progress is not None:
+            progress("Waiting for the load another browser tab started...")
+        with _step(timing, "shared in-flight load"):
+            return running.result()
+    try:
+        data = _load(account_id, now, timing, progress)
+        running.set_result(data)
+        return data
+    except BaseException as e:
+        running.set_exception(e)
+        raise
+    finally:
+        with _INFLIGHT_LOCK:
+            if _INFLIGHT.get(account_id) is running:
+                del _INFLIGHT[account_id]
