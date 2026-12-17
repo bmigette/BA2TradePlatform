@@ -35,6 +35,7 @@ class BrokerBalancesWidget:
     """Full-width section: title, Refresh, and a responsive grid of per-account cards."""
 
     def __init__(self):
+        self._tasks: set = set()     # strong refs: the loop keeps only weak ones to a bare create_task
         install_css()
         with ui.column().classes('w-full gap-2'):
             with ui.row().classes('w-full items-center justify-between'):
@@ -45,6 +46,9 @@ class BrokerBalancesWidget:
         self.refresh()
 
     def refresh(self) -> None:
+        if any(not t.done() for t in self._tasks):
+            ui.notify('Broker balances are still loading', type='info')
+            return
         self.cards.clear()
         selected_account_id = get_selected_account_id()
         accounts = sorted(get_all_instances(AccountDefinition), key=lambda a: a.id)
@@ -62,8 +66,10 @@ class BrokerBalancesWidget:
                     loading_label = ui.label(f'🔄 Reading balances from {account.provider}...') \
                         .classes('text-sm text-gray-500')
                     body = ui.element('div').classes('w-full')
-                asyncio.create_task(self._load_card(account.id, account.name, account.provider,
-                                                    loading_label, body))
+                task = asyncio.create_task(self._load_card(account.id, account.name, account.provider,
+                                                           loading_label, body))
+                self._tasks.add(task)
+                task.add_done_callback(self._tasks.discard)
 
     async def _load_card(self, account_id, name, provider, loading_label, body) -> None:
         try:
@@ -72,15 +78,15 @@ class BrokerBalancesWidget:
             text = redact_text(f'{type(e).__name__}: {e}')
             logger.error(f'[Account {account_id}] broker balances task failed: {text}')
             result = BrokerBalancesResult(account_id, name, provider, error=text)
-        try:
-            loading_label.delete()
-        except RuntimeError:  # the page was left or refreshed meanwhile
+        if loading_label.is_deleted or body.is_deleted:  # the page was left meanwhile
             return
         try:
+            loading_label.delete()
             with body:
                 self._render_body(result)
-        except RuntimeError:
-            pass
+        except Exception as e:  # the client went away mid-render, or a bad row: never an unretrieved task error
+            logger.error(f'[Account {account_id}] broker balances card could not render: '
+                         f'{redact_text(f"{type(e).__name__}: {e}")}')
 
     @staticmethod
     def _render_body(result: BrokerBalancesResult) -> None:

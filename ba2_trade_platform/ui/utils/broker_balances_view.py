@@ -74,7 +74,8 @@ def amount_cell(amount: Optional[float]) -> Tuple[str, bool]:
 def row_views(rows) -> List[BalanceRowView]:
     views = []
     for row in rows:
-        assert isinstance(row, BrokerBalanceRow), type(row)
+        if not isinstance(row, BrokerBalanceRow):
+            raise TypeError(f'broker balance row expected, got {type(row).__name__}')
         text, negative = amount_cell(row.amount)
         views.append(BalanceRowView(row.label, row.raw_field, text, negative, row.meaning, row.problem))
     return views
