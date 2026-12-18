@@ -16,6 +16,9 @@ LOG_FOLDER = os.getenv("LOG_FOLDER", os.path.join(_TRADE_DIR, 'logs'))
 DB_FILE = os.getenv("DB_FILE", os.path.join(_TRADE_DIR, "db.sqlite"))
 # Shared raw provider cache lives in common/ (shared with the test platform).
 CACHE_FOLDER = os.getenv("CACHE_FOLDER", _COMMON_CACHE)
+# The Alpaca history build (account history source "alpaca"): one store per machine, shared by every instance.
+# Independent of CACHE_FOLDER on purpose -- prod/options pass their own --cache-folder.
+ALPACA_HISTORY_FOLDER = os.getenv("ALPACA_HISTORY_FOLDER", os.path.join(_COMMON_CACHE, "AlpacaHistoryOHLCVProvider"))
 
 # Default HTTP port for the web interface
 HTTP_PORT = 8080

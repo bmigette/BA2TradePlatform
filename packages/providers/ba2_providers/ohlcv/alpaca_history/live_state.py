@@ -53,7 +53,8 @@ class LockTimeout(HistoryUnavailable):
 
 
 def cache_dir() -> str:
-    return os.path.join(native_cache.CACHE_FOLDER, PROVIDER)
+    # native_cache.PROVIDER_FOLDERS can map the store outside CACHE_FOLDER (live: one machine-wide build)
+    return native_cache.provider_dir(PROVIDER)
 
 
 def _meta() -> str:

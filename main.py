@@ -27,6 +27,13 @@ def parse_arguments():
     )
     
     parser.add_argument(
+        '--alpaca-history-folder',
+        type=str,
+        default=config.ALPACA_HISTORY_FOLDER,
+        help='The Alpaca history store (one per machine, shared by every instance whatever its --cache-folder)'
+    )
+
+    parser.add_argument(
         '--log-folder',
         type=str,
         default=config.LOG_FOLDER,
@@ -144,6 +151,7 @@ def initialize_system():
     
     logger.info(f"Using database file: {config.DB_FILE}")
     logger.info(f"Using cache folder: {config.CACHE_FOLDER}")
+    logger.info(f"Using Alpaca history store: {config.ALPACA_HISTORY_FOLDER}")
     logger.info(f"Using log folder: {config.LOG_FOLDER}")
     logger.info(f"Web interface will start on port: {config.HTTP_PORT}")
     
@@ -263,6 +271,11 @@ if __name__ in {"__main__", "__mp_main__"}:
     import ba2_common.config as _cc
     _cc.DB_FILE = args.db_file
     _cc.CACHE_FOLDER = args.cache_folder
+    # The Alpaca history build is ONE machine-wide store, not per instance: prod/options run with their own
+    # --cache-folder, and their accounts' history reads and top-ups must reach the same build as dev's.
+    config.ALPACA_HISTORY_FOLDER = args.alpaca_history_folder
+    from ba2_common.core import native_cache as _native_cache
+    _native_cache.PROVIDER_FOLDERS["AlpacaHistoryOHLCVProvider"] = args.alpaca_history_folder
     
     # Suppress NiceGUI RuntimeWarning for unawaited coroutines in input.py
     # This is expected behavior in NiceGUI when synchronously updating input values

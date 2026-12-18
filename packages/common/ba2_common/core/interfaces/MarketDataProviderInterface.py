@@ -150,8 +150,11 @@ class MarketDataProviderInterface(DataProviderInterface):
         - CACHE_FOLDER from config module
         - Provider class name for organizing cache files
         """
-        # Use CACHE_FOLDER from config + class name for provider-specific subfolder
-        self.cache_folder = os.path.join(config.CACHE_FOLDER, self.__class__.__name__)
+        # Use CACHE_FOLDER from config + class name for provider-specific subfolder, unless the provider's store
+        # is mapped elsewhere (native_cache.PROVIDER_FOLDERS: the live app's machine-wide Alpaca history store)
+        from ba2_common.core import native_cache
+        override = native_cache.PROVIDER_FOLDERS.get(self.__class__.__name__)
+        self.cache_folder = override if override else os.path.join(config.CACHE_FOLDER, self.__class__.__name__)
         os.makedirs(self.cache_folder, exist_ok=True)
         logger.debug(f"{self.__class__.__name__} initialized with cache folder: {self.cache_folder}")
     
