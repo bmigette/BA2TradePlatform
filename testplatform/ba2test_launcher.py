@@ -9383,20 +9383,20 @@ def _style_check_dte_shape(where: str, action: dict, lo: int, hi: int, rlo: int,
     ``(min + max) // 2``, so anything else would not round-trip), and no searched centre may open a
     window that lies wholly under the floor (the decode would collapse it onto the floor, a window
     the GA did not ask for)."""
-    from app.services.strategy_param_space import _apply_option_dte
+    import app.services.strategy_param_space as _sps
 
     hw, floor = action.get("option_dte_half_width"), action.get("option_dte_floor")
     if hw is not None and hw < 1:
         raise ValueError(f"{where}: option_dte_half_width must be >= 1, got {hw}")
     probe = dict(action)
-    _apply_option_dte(probe, (lo + hi) // 2)
+    _sps._apply_option_dte(probe, (lo + hi) // 2)
     if (probe["option_dte_min"], probe["option_dte_max"]) != (lo, hi):
         raise ValueError(
             f"{where}: the authored window {lo}..{hi} does not reproduce under the decode "
             f"(centre {(lo + hi) // 2}, half-width {hw}, floor {floor} -> "
             f"{probe['option_dte_min']}..{probe['option_dte_max']})")
     if floor is not None:
-        low_hw = hw if hw is not None else max((hi - lo) // 2 if hi > lo else 0, 7)
+        low_hw = _sps.option_dte_half_width(action)   # the decode's own rule
         if rlo + low_hw < floor:
             raise ValueError(
                 f"{where}: the searched centre {rlo} opens the window {rlo - low_hw}..{rlo + low_hw}, "

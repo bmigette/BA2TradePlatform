@@ -203,3 +203,56 @@ def test_the_keys_on_an_action_that_does_not_search_its_dte_are_refused(tmp_path
     monkeypatch.setitem(L._OPTION_STRATS, "O_CSP", row)
     with pytest.raises((ValueError, SystemExit), match="inert"):
         build(_write(tmp_path, _spec({"option_dte_half_width": 2, "option_dte_floor": 2})), "t")
+
+
+# ------------------------------------------------------------ the inverse (authored_genome) and the shared rule
+def _author_dte(action):
+    from app.services.strategy_param_space import _author_action
+    got = {}
+    _author_action("entry", "r", 0, {"action_type": "sell_cash_secured_put", "option_dte_optimize": True,
+                                     **action}, lambda k, v, loc: got.__setitem__(k, v))
+    return got["entry:r:a0:option_dte"]
+
+
+def test_the_inverse_reads_a_template_window_back_as_its_centre():
+    assert _author_dte(_SHORT) == 4
+    assert _decode(_SHORT, 4)["option_dte_min"] == 2 and _decode(_SHORT, 4)["option_dte_max"] == 6
+
+
+def test_the_inverse_refuses_a_floor_clipped_decoded_window():
+    """Centre 2 decodes to 2..4, whose midpoint 3 decodes to 2..5: a floor-clipped window does not invert to
+    its centre. The inverse is for AUTHORED templates only; fed an already-decoded window it refuses."""
+    decoded = _decode(_SHORT, 2)
+    assert (decoded["option_dte_min"], decoded["option_dte_max"]) == (2, 4)
+    with pytest.raises(ValueError, match="does not invert"):
+        _author_dte(decoded)
+
+
+def test_a_decoded_window_that_reproduces_still_inverts():
+    # centre 3 is clipped too (2..5) but its midpoint is 3 again, so it reads back exactly
+    for centre in (3, 4, 5):
+        assert _author_dte(_decode(_SHORT, centre)) == centre
+
+
+def test_without_the_keys_the_inverse_is_unchanged():
+    old = {"option_dte_min": 30, "option_dte_max": 34, "option_dte_min_range": 20, "option_dte_max_range": 60,
+           "option_dte_step": 5}
+    assert _author_dte(old) == 32          # a narrow legacy window is widened by the decoder; never refused
+
+
+def test_the_launcher_shape_check_uses_the_decode_half_width_rule(monkeypatch):
+    """``_style_check_dte_shape`` takes the half-width from the decoder's own helper, not a copy of it."""
+    import app.services.strategy_param_space as SPS
+    seen = []
+    real = SPS.option_dte_half_width
+
+    def spy(action):
+        seen.append(dict(action))
+        return real(action)
+
+    monkeypatch.setattr(SPS, "option_dte_half_width", spy)
+    floor_only = {"option_dte_min": 15, "option_dte_max": 29, "option_dte_min_range": 12,
+                  "option_dte_max_range": 22, "option_dte_step": 1, "option_dte_floor": 10}
+    L._style_check_dte_shape("w", floor_only, 15, 29, 12, 22)
+    # once inside the decode of the authored centre, once for the floor check (no private copy of the rule)
+    assert len(seen) == 2 and all("option_dte_floor" in a for a in seen)

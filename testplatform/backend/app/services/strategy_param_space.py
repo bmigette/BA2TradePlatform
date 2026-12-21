@@ -1296,6 +1296,23 @@ def _apply_mode(node: Dict[str, Any], cid: str, token: str) -> None:
         node.pop(key, None)
 
 
+def option_dte_half_width(action: Dict[str, Any]) -> int:
+    """The half-width ``_apply_option_dte`` opens around a centre, read off the action BEFORE decoding:
+    ``option_dte_half_width`` when the action carries it, else max(authored half-width, 7). The one copy of
+    the rule; the style validator (``ba2test_launcher._style_check_dte_shape``) calls it too."""
+    if action.get("option_dte_half_width") is not None:
+        return int(action["option_dte_half_width"])
+    base_hw = 0
+    try:
+        bmin = action.get("option_dte_min")
+        bmax = action.get("option_dte_max")
+        if bmin is not None and bmax is not None and bmax > bmin:
+            base_hw = int((bmax - bmin) // 2)
+    except Exception:  # noqa: BLE001 - defensive: malformed base window -> default hw
+        base_hw = 0
+    return max(base_hw, 7)  # at least +/-7 days so a weekly expiry falls in-window
+
+
 def _apply_option_dte(action: Dict[str, Any], center_val: Any) -> None:
     """option_dte gene tunes the DTE WINDOW CENTER; keep a half-width so the [min, max] span
     covers real (weekly) expiries instead of a single impossible day.
@@ -1311,18 +1328,7 @@ def _apply_option_dte(action: Dict[str, Any], center_val: Any) -> None:
       start (a centre whose whole window is under the floor collapses onto the floor). The style
       validator (``ba2test_launcher._style_check_dte_band``) refuses a band where that can happen."""
     center = int(round(center_val))
-    if action.get("option_dte_half_width") is not None:
-        hw = int(action["option_dte_half_width"])
-    else:
-        base_hw = 0
-        try:
-            bmin = action.get("option_dte_min")
-            bmax = action.get("option_dte_max")
-            if bmin is not None and bmax is not None and bmax > bmin:
-                base_hw = int((bmax - bmin) // 2)
-        except Exception:  # noqa: BLE001 - defensive: malformed base window -> default hw
-            base_hw = 0
-        hw = max(base_hw, 7)  # at least +/-7 days so a weekly expiry falls in-window
+    hw = option_dte_half_width(action)
     if action.get("option_dte_floor") is None:
         action["option_dte_min"] = max(0, center - hw)
         action["option_dte_max"] = center + hw
@@ -1788,7 +1794,12 @@ def authored_genome(strategy, space: Dict[str, Any], *, lattice_anchor: str = "z
         and ``...:a<i>:enabled`` are 1 (a present node is on);
       * ``option_dte`` is the window centre ``(option_dte_min + option_dte_max) // 2``, the inverse of
         ``_apply_option_dte`` (exact for a symmetric window at least 14 days wide; a narrower window is
-        widened by the decoder, and no gene can undo that);
+        widened by the decoder, and no gene can undo that). Apply it to AUTHORED templates only, never
+        to an already-decoded strategy: a window the decoder clipped at ``option_dte_floor`` does not
+        invert to its centre (floor 2, half-width 2: centre 2 -> 2..4, whose midpoint 3 -> 2..5). An
+        action carrying ``option_dte_half_width`` / ``option_dte_floor`` is therefore checked: when
+        the decode of the midpoint does not reproduce the window, this raises (a decoded, clipped
+        window); the launcher refuses such a template up front (``_style_check_dte_shape``).
       * ``option_strike_param`` is the action's percent-OTM param (refused when the method is delta, or the
         param is a per-leg list); ``option_strike_delta`` / ``_long`` the action's own delta keys;
       * a ``value_offset_from`` leaf's gene is its WIDTH: authored value minus its base's effective value
@@ -1921,7 +1932,16 @@ def _author_action(ns, rid, idx, action, put) -> None:
         elif field == "option_structure":
             value = need("action_type")
         elif field == "option_dte":
-            value = (int(need("option_dte_min")) + int(need("option_dte_max"))) // 2
+            lo, hi = int(need("option_dte_min")), int(need("option_dte_max"))
+            value = (lo + hi) // 2
+            if action.get("option_dte_half_width") is not None or action.get("option_dte_floor") is not None:
+                probe = dict(action)
+                _apply_option_dte(probe, value)
+                if (probe["option_dte_min"], probe["option_dte_max"]) != (lo, hi):
+                    raise ValueError(
+                        f"authored genome: {key!r}: the window {lo}..{hi} does not invert to a centre (its "
+                        f"midpoint {value} decodes to {probe['option_dte_min']}..{probe['option_dte_max']}); "
+                        f"a floor-clipped DECODED window was passed where an authored template belongs ({loc})")
         elif field == "option_wing_width":
             value = need("option_wing_width_pct")
         elif field in ("option_sizing", "option_min_arc", "option_entry_cross",
