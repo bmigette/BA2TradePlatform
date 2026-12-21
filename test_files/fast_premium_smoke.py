@@ -10,12 +10,15 @@ out and nothing is run by it); the trial config is built from it by ``_build_dai
 exactly as a GA trial. The universe is STATIC (no screener state), like tools/run_genome_once.py.
 
 ISOLATION (never touches a shared store): the cache it reads is a PRIVATE COPY of the few files the run
-needs (``CACHE_FOLDER``), made beforehand from the shared cache with a plain read-and-copy; BA2_HOME,
-the host DB and every trading DB live in a temp folder; FMP_API_KEY is a dummy, so a cache miss fails
-instead of fetching.
+needs (``CACHE_FOLDER``); ``--copy-from <shared cache>`` makes it first with plain file copies (reads
+only: OHLCV parquets, the symbols' fmp_history files, FRED, the Alpaca build's top-level _meta files and
+the Alpha Vantage expiries inside the window). BA2_HOME, the host DB and every trading DB live in a temp
+folder; FMP_API_KEY is a dummy, so a cache miss fails instead of fetching.
 
-    python test_files/fast_premium_smoke.py <private cache dir> [--symbols MU,NVDA,...]
-        [--start 2024-09-03] [--end 2024-10-31] [--set gene=value ...]
+    python test_files/fast_premium_smoke.py <private cache dir> --copy-from ~/Documents/ba2/common/cache \
+        --symbols MU,NVDA,AMD,INTC,DELL,PLTR,SOFI,HOOD,UBER,RIVN,F,SNAP,MARA,SMCI,AAL,CCL --loose \
+        --set entry:o_csp-entry:a0:option_sizing=60 --set exit:o_csp-csp_roll_out:enabled=1 \
+        --set exit:o_csp-csp_roll_up:enabled=1 [--spread pess] [--start 2024-09-03] [--end 2024-10-31]
 """
 from __future__ import annotations
 
@@ -40,10 +43,59 @@ def _parse_cli():
                          "delta 0.20: exercises the lane's entries/exits; not a candidate genome")
     ap.add_argument("--spread", default="pow-2026-09-22",
                     help="option spread model; 'pess' = legacy-pct 20 %% / $0.05 tick (the plan's pessimistic job)")
+    ap.add_argument("--copy-from", default=None,
+                    help="the SHARED cache to copy the run's files from (read only) into <cache> first")
     return ap.parse_args()
 
 
+def _copy_private_cache(src, dst, symbols, start, end):
+    """Plain read-and-copy of what the run reads; never writes under ``src``."""
+    import shutil
+    from datetime import date, timedelta
+    lo = date.fromisoformat(start) - timedelta(days=10)
+    hi = date.fromisoformat(end) + timedelta(days=15)
+
+    def cp(a, b):
+        os.makedirs(os.path.dirname(b), exist_ok=True)
+        if not os.path.exists(b):
+            shutil.copy2(a, b)
+
+    for prov in ("FMPOHLCVProvider", "AlpacaHistoryOHLCVProvider"):
+        for sym in symbols + ["SPY", "QQQ"]:
+            f = os.path.join(src, prov, f"{sym}_1d.parquet")
+            if os.path.exists(f):
+                cp(f, os.path.join(dst, prov, os.path.basename(f)))
+    meta = os.path.join(src, "AlpacaHistoryOHLCVProvider", "_meta")
+    for fn in os.listdir(meta):
+        if os.path.isfile(os.path.join(meta, fn)) and not fn.endswith(".bak"):
+            cp(os.path.join(meta, fn), os.path.join(dst, "AlpacaHistoryOHLCVProvider", "_meta", fn))
+    wanted = set(symbols) | {"SPY"}
+    for fn in os.listdir(os.path.join(src, "fmp_history")):
+        base = fn.split(".json")[0]
+        if "__" not in base or base.split("__")[-1] in wanted:
+            cp(os.path.join(src, "fmp_history", fn), os.path.join(dst, "fmp_history", fn))
+    for fn in os.listdir(os.path.join(src, "fred")):
+        cp(os.path.join(src, "fred", fn), os.path.join(dst, "fred", fn))
+    cp(os.path.join(src, "symbol_facts", "fractionable.json"), os.path.join(dst, "symbol_facts", "fractionable.json"))
+    for sym in symbols:
+        root = os.path.join(src, "AlphaVantageOptionsProvider", sym)
+        if not os.path.isdir(root):
+            print(f"no Alpha Vantage chains for {sym}")
+            continue
+        for d in os.listdir(root):
+            a, b = os.path.join(root, d), os.path.join(dst, "AlphaVantageOptionsProvider", sym, d)
+            if d.startswith("exp=") and not lo <= date.fromisoformat(d[4:]) <= hi:
+                continue
+            if os.path.isdir(a):
+                shutil.copytree(a, b, dirs_exist_ok=True)
+            else:
+                cp(a, b)
+
+
 CLI = _parse_cli()
+if CLI.copy_from:
+    _copy_private_cache(os.path.abspath(os.path.expanduser(CLI.copy_from)), os.path.abspath(CLI.cache),
+                        CLI.symbols.split(","), CLI.start, CLI.end)
 _TMP = tempfile.mkdtemp(prefix="fpsmoke-")
 os.environ["CACHE_FOLDER"] = os.path.abspath(CLI.cache)
 os.environ["BA2_HOME"] = os.path.join(_TMP, "home")
