@@ -15,6 +15,7 @@ from ...modules.accounts import providers
 from ...logger import logger
 from ..components import LiveTradesTable, LiveTradesTableConfig
 from ..utils.position_prices import held_position_prices
+from ..utils.close_dialog import render_close_summary
 from ..components.secret_display import masked_json_view
 from ..components.LiveTradesTable import bracket_level_cell, related_order_rows, transaction_status_color
 from ..components.MarketAnalysisDetailDialog import MarketAnalysisDetailDialog
@@ -1436,7 +1437,7 @@ class LiveTradesTab:
             ui.label(f'Close Position').classes('text-h6 mb-4')
 
             ui.label(f'Are you sure you want to close this position?').classes('mb-2')
-            ui.label(f'{txn.symbol}: {txn.quantity:+.2f} @ ${txn.open_price:.2f}').classes('text-sm font-bold mb-4')
+            render_close_summary(txn)
 
             with ui.row().classes(f'w-full justify-end gap-2 {DIALOG_ACTIONS_CLASS}'):
                 ui.button('Cancel', on_click=dialog.close).props('flat')

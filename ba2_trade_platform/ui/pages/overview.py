@@ -15,6 +15,7 @@ from ...core.ModelBillingUsage import ModelBillingUsage
 from ...modules.accounts import providers
 from ...logger import logger
 from ..utils.position_prices import held_position_prices
+from ..utils.close_dialog import render_close_summary
 from types import SimpleNamespace
 from datetime import date
 
@@ -4140,7 +4141,7 @@ class TransactionsTab:
             ui.label(f'Close Position').classes('text-h6 mb-4')
             
             ui.label(f'Are you sure you want to close this position?').classes('mb-2')
-            ui.label(f'{txn.symbol}: {txn.quantity:+.2f} @ ${txn.open_price:.2f}').classes('text-sm font-bold mb-4')
+            render_close_summary(txn)
             
             with ui.row().classes('w-full justify-end gap-2'):
                 ui.button('Cancel', on_click=dialog.close).props('flat')
