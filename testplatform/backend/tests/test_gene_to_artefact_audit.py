@@ -281,6 +281,29 @@ def _low(gene, domain):
     return int(domain["min"]) if domain["type"] == "int" else float(domain["min"])
 
 
+def _clear_of(space, gene):
+    """The FOURTH base, built for ONE gene (fast_premium, 2026-12-21): toggles ON, and every other
+    gene at the bottom of its domain unless that bottom lies INSIDE this gene's band, then at its
+    top if the top lies outside. A style whose narrow bands overlap (three members' 2..5 DTE
+    centres beside a 2..4 roll floor, a 3..7 time stop, a 4..16 strike and a 5..100 sizing band)
+    leaves no level of such a band free on the three shared bases; here the siblings sit together
+    at the band's bottom and the sentinel (walked down from the top) is free. The check is
+    unchanged: the sentinel must still be held by no other gene and arrive at THIS gene's own
+    destination."""
+    d0 = space[gene]
+    if d0["type"] == "choice":
+        return {g: _low(g, d) for g, d in space.items()}
+    lo, hi = float(d0["min"]), float(d0["max"])
+    out = {}
+    for g, d in space.items():
+        v = _low(g, d)
+        if (g != gene and not g.endswith(":enabled") and d["type"] != "choice"
+                and lo <= float(v) <= hi and not lo <= float(d["max"]) <= hi):
+            v = _non_default(d)
+        out[g] = v
+    return out
+
+
 def _numeric(v):
     return isinstance(v, (int, float)) and not isinstance(v, bool)
 
@@ -725,10 +748,17 @@ def _check_gene(m, key, expert, strat, base, gene, domain, screener):
         if field == _DERIVED_DTE:
             # DERIVED, the ONE gene whose value is not written verbatim: it decodes as the
             # window CENTRE and ``_apply_option_dte`` writes dte_min = centre - hw,
-            # dte_max = centre + hw with hw = max((authored max - authored min)//2, 7).
+            # dte_max = centre + hw with hw = max((authored max - authored min)//2, 7) -- or,
+            # when the action carries them (fast_premium), hw = ``option_dte_half_width`` and
+            # dte_min raised to ``option_dte_floor`` (never past dte_max).
             authored = _authored_action(m, key, expert, rid, aidx)
-            hw = max(int((authored["option_dte_max"] - authored["option_dte_min"]) // 2), 7)
+            hw = authored.get("option_dte_half_width")
+            if hw is None:
+                hw = max(int((authored["option_dte_max"] - authored["option_dte_min"]) // 2), 7)
             want = (int(probe) - hw, int(probe) + hw)
+            if authored.get("option_dte_floor") is not None:
+                lo = max(int(authored["option_dte_floor"]), want[0])
+                want = (lo, max(lo, want[1]))
             got = (action.get("dte_min"), action.get("dte_max"))
             if got != want:
                 return (f"{gene}={probe!r} (window centre, hw={hw}) should emit "
@@ -840,6 +870,9 @@ def _run_destination_audit(m, key, expert, screener):
             complaint = _check_gene(m, key, expert, strat, bases[1], gene, domain, screener)
         if complaint is not None:
             complaint = _check_gene(m, key, expert, strat, bases[2], gene, domain, screener)
+        if complaint is not None:
+            complaint = _check_gene(m, key, expert, strat, _clear_of(space, gene), gene, domain,
+                                    screener)
         if complaint is not None:
             bad[gene] = complaint
 
