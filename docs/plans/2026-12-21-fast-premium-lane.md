@@ -1,5 +1,8 @@
 # fast_premium: a short-expiry premium-selling option lane (draft, 2026-12-21)
 
+**OWNER DECISION 2026-12-21: 4..7 days only** (section 9). Section 3 shows the current bands; the smoke numbers of
+section 5 were run on the earlier 2..7 bands and have not been repeated.
+
 Owner request 2026-12-21. Branch `feat/fast-premium`, built on `feat/csp-roll` (bd559236, the credit-only CSP
 rolls). Nothing is launched by this branch: the job is queued below, for remote227 after goal2027, inside the
 option grid re-run (walk-forward, DeterministicScorer only, Alpha Vantage store, $20k, sized by risk;
@@ -43,12 +46,12 @@ at a time.
 
 | Gene / setting | Band (authored) | Why |
 |---|---|---|
-| DTE centre `entry:<m>-entry:a0:option_dte` | 2..5 step 1 (4) | Half-width 2, floor 2: the windows are 2..4, 2..5, 2..6 and 3..7, never below 2 |
+| DTE centre `entry:<m>-entry:a0:option_dte` | 4..5 step 1 (5) | Half-width 2, floor 4: the windows are 4..6 and 4..7 |
 | take-profit `cond:<m>-tp:value`, MANDATORY | 70..95 step 5 (80) | % of the credit kept; 95-99 % in practice means holding to settlement (section 4) |
 | premium loss stop `cond:<m>-sl:value`, MANDATORY | -400..-100 step 50 (-200) | A loss of 1x-4x the credit. Wide, because the style rolls instead of stopping |
 | DTE exit `cond:<m>-dte:value`, toggle | -1..0 step 1 (0) | 0 = close on the bar before the expiry day; -1 = never (only the expiry bar, where nothing fills). The CSP out roll reads the same gene |
 | time exit `cond:<m>-td:value`, toggle | 3..7 step 1 (5) | Above a fresh entry's age at its first check (at most 3 over a weekend) |
-| CSP up-roll life floor `cond:o_csp-roll_up_dte:value` | 2..4 step 1 (3) | The up roll keeps the expiry inside the entry's box, whose floor is 2 |
+| CSP up-roll life floor `cond:o_csp-roll_up_dte:value` | 4..6 step 1 (4) | The up roll keeps the expiry inside the entry's box, whose floor is 4 |
 | other CSP roll genes | as in the CSP design | roll delta 0.40..1.10, captured 30..80, count 0..2, minimum credit 5..50 % |
 | strike method | percent_otm / delta 0.05..0.50 | Covers the trader's ~0.05..0.30 delta. Style overrides cannot move strike bands |
 | CSP sizing | 5..100 step 5 (20) | A $100 strike needs 50 % of a $20k book |
@@ -56,8 +59,8 @@ at a time.
 | risk | premium_stop's block | `undefined_risk_max_pct` fixed 100 (a CSP counts as undefined risk); `max_concurrent_structures` fixed 20; `max_deployment_pct` searched 30..100 |
 | universe | large-cap screener with the wheel screener genes (`volatility_1m` sort) | No price cap; $20k initial capital plus a $20k equity cap |
 
-No exit band can close a fresh DTE-2 entry on its first check. That entry's first managed bar reads DTE 1 and
-age 1 to 3 days, which every band clears (`test_no_exit_band_can_close_a_fresh_2_dte_entry_on_its_first_check`).
+No exit band can close a fresh entry on its first check. A DTE-4 entry's first managed bar reads DTE 3 and
+age 1 to 3 days, which every band clears (`test_no_exit_band_can_close_a_fresh_entry_on_its_first_check`).
 
 ## 4. What the backtest can represent (measured, not assumed)
 
@@ -80,7 +83,7 @@ What each tenor can do:
 | 2 or more | The first tenor where the take-profit and the loss stop can act: decided on the bar before the expiry day, filled at the expiry day's print |
 | assignment | An ITM short-tenor put is assigned correctly |
 
-**The floor is therefore 2.** The DTE floor is not broken, but the lane is biased by what the daily clock can
+**The clock's own floor is therefore 2** (the style's is 4 since the owner decision). The DTE floor is not broken, but the lane is biased by what the daily clock can
 represent:
 
 - **Expiry calendar.** Every name had only Friday expiries in 2024. A Thursday fill finds none: 1 is under the
@@ -120,7 +123,7 @@ represent:
 ### Universe and live
 
 - **Universe.** The universe file `tools/options_universe_stage2.txt` has MU, NVDA, AMD, PLTR, DELL, SNDK, INTC
-  and AMZN. It lacks AAPL, and no ETF is covered: SPY and QQQ have no Alpha Vantage chains either.
+  and AMZN. It lacks AAPL, and no ETF is covered: the SPY and QQQ chains are not downloaded.
 - **Live.** Only the Alpaca adapter (level 3) can trade this lane. The TastyTrade adapter has no option
   trading, and naked calls are not available live.
 
@@ -219,7 +222,8 @@ large-cap screener with the wheel genes, and iv-v1 gates on the AV store. The ce
 3. **CSP precedence.** An unaffordable CSP blocks O_BULLPS on that bar. Keep the order, or put O_BULLPS first?
 4. **Strike bands.** The percent bands (CSP 5..20, verticals 4..16) are wide for 2..7 days. Narrowing them needs
    a launcher change, because style overrides cannot move strike bands.
-5. **Universe.** AAPL is not in the stage-2 universe file, and SPY/QQQ have no AV chains.
+5. **Universe.** AAPL is not in the stage-2 universe file. SPY/QQQ chains are not downloaded, but Alpha Vantage serves both
+   (probed 2026-12-21: SPY 2020-03-16, 2024-04-12, 2026-11-30; QQQ 2020-03-16, 2026-11-30), no ThetaData plan needed.
 6. **`opt_dte` -1.** It means "no DTE exit" (it fires only on the expiry bar, where nothing fills). Keep that,
    or replace it with the toggle alone?
 7. **Status.** The style is `draft` (informational: the launcher accepts candidate, draft and approved alike). Promote it to `approved` when signed off.

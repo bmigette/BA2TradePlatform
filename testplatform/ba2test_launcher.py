@@ -9368,6 +9368,8 @@ def _style_check_dte_band(key: str, rid: str, action: dict, overrides: dict) -> 
         raise ValueError(f"{where} leave an undecodable DTE centre range "
                          f"[{rlo}, {rhi}] step {step}")
     centre = (lo + hi) / 2
+    if _STYLE_DTE_SHAPE_KEYS & set(action):
+        centre = (lo + hi) // 2         # the whole-day centre the decode and authored_genome use (4..7 -> 5)
     if not rlo <= centre <= rhi:
         raise ValueError(
             f"{where} leave the authored window's centre {centre:g} ({lo}..{hi}) outside the "

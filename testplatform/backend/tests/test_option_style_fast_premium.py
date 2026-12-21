@@ -4,8 +4,8 @@ captured) and the premium loss stop ALWAYS ON, the CSP rolls searchable, the pre
 
 Pure configuration on the existing style machinery plus the optional DTE decode keys
 (``option_dte_half_width`` / ``option_dte_floor``): these tests pin the gene space the job will search, that
-no decoded genome opens a 0- or 1-DTE window or loses a mandatory exit, that no exit band can close a fresh
-2-DTE entry on its first managed bar, and that the walk-forward launcher and the seed check accept the style."""
+no decoded genome opens a window under 4 or over 7 DTE or loses a mandatory exit, that no exit band can close a fresh
+entry on its first managed bar, and that the walk-forward launcher and the seed check accept the style."""
 from __future__ import annotations
 
 import itertools
@@ -27,7 +27,7 @@ _ROOT = Path(__file__).resolve().parents[3]
 _STAGE2 = str(_ROOT / "tools/option_styles.stage2.json")
 MEMBERS = ["O_CSP", "O_BULLPS", "O_BEARCS"]
 MANDATORY = ["opt_tp", "opt_sl"]
-DTE_FLOOR = 2
+DTE_FLOOR = 4      # owner 2026-12-21: 4..7 days only (entry study: 2-3 DTE loses on volatile names)
 #: gene suffix -> (min, max, step) of each searched exit level, on every member
 EXIT_BANDS = {"tp": (70, 95, 5), "sl": (-400, -100, 50), "dte": (-1, 0, 1), "td": (3, 7, 1)}
 
@@ -58,8 +58,8 @@ def test_members_precedence_and_risk_block():
     for m in s["members"]:
         assert m["mandatory_exits"] == MANDATORY, m["key"]
         ao = m["action_overrides"]
-        assert (ao["option_dte_min"], ao["option_dte_max"]) == (2, 6), m["key"]
-        assert (ao["option_dte_min_range"], ao["option_dte_max_range"], ao["option_dte_step"]) == (2, 5, 1)
+        assert (ao["option_dte_min"], ao["option_dte_max"]) == (4, 7), m["key"]
+        assert (ao["option_dte_min_range"], ao["option_dte_max_range"], ao["option_dte_step"]) == (4, 5, 1)
         assert (ao["option_dte_half_width"], ao["option_dte_floor"]) == (2, DTE_FLOOR)
     csp = s["members"][0]["action_overrides"]
     assert (csp["option_sizing_min"], csp["option_sizing_max"], csp["option_sizing_step"]) == (5, 100, 5)
@@ -79,7 +79,7 @@ def test_the_call_side_is_the_defined_risk_bear_call_vertical():
 
 def test_the_note_states_the_floor_and_the_known_limits():
     note = _style()["note"]
-    for must in ("DTE floor 2", "decision label", "take-profit", "return-on-collateral",
+    for must in ("DTE floor 4", "4..7", "decision label", "take-profit", "return-on-collateral",
                  "next_bar_open", "volatility_1m", "max_spread_pct", "legacy-pct", "TastyTrade",
                  "KNOWN BT/LIVE ASYMMETRY"):
         assert must in note, must
@@ -97,7 +97,7 @@ def test_gene_space():
             g = space[f"cond:{m}-{leaf}:value"]
             assert (g["min"], g["max"], g["step"]) == (lo, hi, step), (m, leaf)
         dte = space[f"entry:{m}-entry:a0:option_dte"]
-        assert (dte["min"], dte["max"], dte["step"]) == (2, 5, 1)
+        assert (dte["min"], dte["max"], dte["step"]) == (4, 5, 1)
         assert space[f"entry:{m}-entry:a0:option_strike_method"]["choices"] == ["percent_otm", "delta"]
         assert f"entry:{m}-entry:enabled" in space               # the GA may still drop a member
     # the CSP rolls are searched on the CSP member, the up roll's life floor moved into the short window
@@ -105,7 +105,7 @@ def test_gene_space():
               "cond:o_csp-roll_delta:value", "cond:o_csp-roll_count:value"):
         assert g in space, g
     up = space["cond:o_csp-roll_up_dte:value"]
-    assert (up["min"], up["max"], up["step"]) == (2, 4, 1)
+    assert (up["min"], up["max"], up["step"]) == (4, 6, 1)
     assert not [g for g in space if "csp_roll" in g and ("o_bullps" in g or "o_bearcs" in g)]
     assert "model:max_concurrent_structures" not in space        # fixed rail (20)
     size = space["entry:o_csp-entry:a0:option_sizing"]
@@ -123,7 +123,7 @@ def _decoded_windows(strat, space, genome):
     return out
 
 
-def test_every_searched_centre_decodes_inside_2_to_7_days_and_never_0_or_1_dte():
+def test_every_searched_centre_decodes_inside_4_to_7_days():
     strat, space = build(_STAGE2, "fast_premium")
     base = {**_genome(space, "min"), **{f"entry:{m.lower()}-entry:enabled": 1 for m in MEMBERS}}
     seen = set()
@@ -132,7 +132,7 @@ def test_every_searched_centre_decodes_inside_2_to_7_days_and_never_0_or_1_dte()
         for rid, (lo, hi) in _decoded_windows(strat, space, genome).items():
             assert DTE_FLOOR <= lo <= hi <= 7, (c, rid, lo, hi)
             seen.add((lo, hi))
-    assert seen == {(2, 4), (2, 5), (2, 6), (3, 7)}
+    assert seen == {(4, 6), (4, 7)}
     # and on random genomes, every member independently
     rng = random.Random(11)
     for _ in range(40):
@@ -143,13 +143,13 @@ def test_every_searched_centre_decodes_inside_2_to_7_days_and_never_0_or_1_dte()
             assert DTE_FLOOR <= lo <= hi <= 7, (rid, lo, hi)
 
 
-def test_the_authored_template_is_the_2_to_6_window_itself():
+def test_the_authored_template_is_the_4_to_7_window_itself():
     strat, _ = build(_STAGE2, "fast_premium")
     n = 0
     for rule in strat.entry_rules:
         for a in rule["actions"]:
             if "option_dte_min" in a:
-                assert (a["option_dte_min"], a["option_dte_max"]) == (2, 6), rule["id"]
+                assert (a["option_dte_min"], a["option_dte_max"]) == (4, 7), rule["id"]
                 n += 1
     assert n == len(MEMBERS)
 
@@ -164,9 +164,9 @@ def test_every_decoded_genome_keeps_both_mandatory_exits_of_every_member():
             assert f"{m.lower()}-{rule}" in ids, (pick, m, rule)
 
 
-def test_no_exit_band_can_close_a_fresh_2_dte_entry_on_its_first_check():
+def test_no_exit_band_can_close_a_fresh_entry_on_its_first_check():
     """The first managed bar of an entry decided on bar D is its fill session F = N(D); there
-    ``days_to_expiry`` (counted from F's own label N(F)) is at least 1 for a DTE-2 entry on a weekday, and
+    ``days_to_expiry`` (counted from F's own label N(F)) is at least 3 for a DTE-4 entry (the floor), and
     ``days_opened`` (from D) is at most 3 (a weekend) or 4 (a Monday holiday). So ``opt_dte`` may reach
     no further than 0 (fires on the bar before the expiry day, filled at the expiry day's print), and the
     time stop must start above 3. The take-profit's mark on F IS the fill premium on the Alpha Vantage
@@ -185,10 +185,10 @@ def test_authored_genome_encodes_strictly():
     strat, space = build(_STAGE2, "fast_premium")
     genome = authored_genome(strat, space)
     for m in (x.lower() for x in MEMBERS):
-        assert genome[f"entry:{m}-entry:a0:option_dte"] == 4
+        assert genome[f"entry:{m}-entry:a0:option_dte"] == 5
         assert genome[f"cond:{m}-tp:value"] == 80 and genome[f"cond:{m}-sl:value"] == -200
     windows = _decoded_windows(strat, space, genome)
-    assert set(windows.values()) == {(2, 6)}
+    assert set(windows.values()) == {(4, 7)}
     decode_params(strat, genome)
 
 
@@ -299,7 +299,7 @@ def test_the_pessimistic_spread_variant_overrides_the_model_last(tmp_path, monke
 def test_seed_check_only_accepts_a_bundle_built_for_the_style(tmp_path, monkeypatch, capsys):
     """``optimize --style fast_premium --seed-population B --seed-check-only`` (the real command, GA stubbed):
     a bundle whose contributions are each member's own authored stage-1 genome assembles against the style's
-    space -- the mandatory exits' stage-1 toggles drop out, the stage-1 DTE centres clamp into 2..5 -- and
+    space -- the mandatory exits' stage-1 toggles drop out, the stage-1 DTE centres clamp into 4..5 -- and
     nothing is written. (Walk-forward folds are unseeded; this is the plain-job path.)"""
     from app.services.strategy_param_space import authored_genome, collect_param_space
     from tests.test_launcher_seed_population import _counts, _go
