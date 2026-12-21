@@ -268,9 +268,13 @@ def test_the_job_script_builds_the_walk_forward_cell_for_the_style(tmp_path):
     assert recipe_[recipe_.index("--equity-cap") + 1] == "20000"
 
 
-def test_the_pessimistic_spread_variant_overrides_the_model_last(tmp_path):
+def test_the_pessimistic_spread_variant_overrides_the_model_last(tmp_path, monkeypatch):
     """The plan's second job: the legacy percent-of-premium model at 20 % with a $0.05 tick. The overrides go
     after the recipe's own ``--option-spread-model pow-2026-09-22`` (argparse keeps the last value)."""
+    # The driver resolves the recipe's repo-relative paths (testplatform/ba2test_launcher.py) against the
+    # cwd, as on the grid host where the job script cd's to the repo; anchor it on this file, not on where
+    # pytest was started.
+    monkeypatch.chdir(_ROOT)
     runs = _run_job_script(tmp_path, ["fast_premium", "fp1pess", "none", "--estimates-source", "fmp",
                                       "--option-spread-model", "legacy-pct", "--option-spread-pct", "20",
                                       "--option-spread-min-tick", "0.05", "--walk-forward",
