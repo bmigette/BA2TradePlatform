@@ -105,3 +105,25 @@ def test_stale_status_at_scheduling_time_arms_a_catchup_run(jm, monkeypatch):
     monkeypatch.setattr(account_history, "history_job_is_fresh", lambda now=None: False)
     jm._schedule_history_corporate_actions_job()
     assert jm._scheduler.get_job(f"{JOB_ID}_catchup") is not None
+
+
+def test_giving_up_names_the_symbols_and_does_not_claim_every_read_is_refused(jm, monkeypatch):
+    """A run that finished with per-symbol errors moves run_date: only THOSE symbols are refused."""
+    errors = []
+    monkeypatch.setattr(JM.logger, "error", lambda m, *a, **k: errors.append(m))
+    monkeypatch.setattr(account_history, "run_corporate_actions_refresh",
+                        lambda now=None: {"errors": [{"symbol": "AAA", "error": "HTTP 500"}], "applied": []})
+    jm._execute_history_corporate_actions_refresh(3)
+    last = [m for m in errors if "giving up" in m][0]
+    assert "AAA" in last and "history reads are refused until a run succeeds" not in last
+
+
+def test_giving_up_after_a_crash_says_every_read_is_refused(jm, monkeypatch):
+    errors = []
+    monkeypatch.setattr(JM.logger, "error", lambda m, *a, **k: errors.append(m))
+
+    def boom(now=None):
+        raise RuntimeError("alpaca down")
+    monkeypatch.setattr(account_history, "run_corporate_actions_refresh", boom)
+    jm._execute_history_corporate_actions_refresh(3)
+    assert any("giving up" in m and "history reads are refused until a run succeeds" in m for m in errors)

@@ -880,7 +880,9 @@ class JobManager:
 
     def _execute_history_corporate_actions_refresh(self, attempt: int = 0):
         """Run the refresh; any error entry or exception is an ERROR and is retried (15 min, up to 3 times); after
-        that the ERROR stands and the staleness gate refuses the live Alpaca history reads."""
+        that the ERROR stands: a run that never finished leaves the staleness gate refusing every live Alpaca history
+        read, one that finished with per-symbol errors leaves only those symbols refused."""
+        report = None
         try:
             from . import account_history
             report = account_history.run_corporate_actions_refresh()
@@ -898,8 +900,12 @@ class JobManager:
         if not failed:
             return
         if attempt >= HISTORY_CA_MAX_RETRIES:
-            logger.error(f"History corporate-actions refresh: giving up after {attempt + 1} attempts; live Alpaca "
-                         f"history reads are refused until a run succeeds")
+            if report is not None:       # the run finished: only the symbols it could not check stay refused
+                scope = (f"live Alpaca history top-ups of {sorted({e['symbol'] for e in report['errors']})} are "
+                         f"refused until they are checked (the other symbols are up to date)")
+            else:
+                scope = "live Alpaca history reads are refused until a run succeeds"
+            logger.error(f"History corporate-actions refresh: giving up after {attempt + 1} attempts; {scope}")
             return
         run_at = datetime.now(timezone.utc) + timedelta(minutes=HISTORY_CA_RETRY_DELAY_MIN)
         self._scheduler.add_job(
