@@ -15,6 +15,17 @@ body {
     touch-action: manipulation;
 }
 
+/* Phones: no zoom when a text box gets focus. iOS Safari zooms the page onto any focused input
+   whose text is under 16px (a dropdown's search box, the table filter) and leaves it zoomed.
+   16px on touch screens stops that and keeps pinch-zoom; desktop sizes are unchanged. */
+@media (pointer: coarse) {
+    input,
+    textarea,
+    select {
+        font-size: 16px !important;
+    }
+}
+
 /* Global default text color */
 *, *::before, *::after {
     color: inherit;
