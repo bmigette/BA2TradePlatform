@@ -223,3 +223,21 @@ large-cap screener with the wheel genes, and iv-v1 gates on the AV store. The ce
 6. **`opt_dte` -1.** It means "no DTE exit" (it fires only on the expiry bar, where nothing fills). Keep that,
    or replace it with the toggle alone?
 7. **Status.** The style is `draft` (informational: the launcher accepts candidate, draft and approved alike). Promote it to `approved` when signed off.
+
+## 9. Entry-rule study (2026-12-21, answers owner decision 1)
+
+`test_files/fast_premium_entry_study.py <SYM,SYM,..> es_<n>.parquet`, then `fast_premium_entry_study_report.py` in the same
+folder. 49 names, 2020-2025, Alpha Vantage quotes, short put nearest delta -0.20, decided on session D, sold at the bid,
+held to settlement. No stop, no roll, no take-profit, no commission, survivors only (names chosen today).
+
+| Volatile names (25), 2..7 DTE | fills | mean $ per contract | win | worst (% of strike) |
+|---|---|---|---|---|
+| current rule: limit at D's bid, next session | 33 % | +3.9 | 74 % | -28 |
+| always sell at the next session's bid | 99 % | +1.3 | 84 % | -39 |
+| limit adjusted for one day of theta | 54 % | -1.5 | 78 % | -38 |
+| sell at D's close | 100 % | +5.4 | 83 % | -41 |
+
+- The current rule's fills do follow a fall in the stock (-3.7 % that day), but they are NOT worse trades: the higher premium
+  pays for it. No alternative that a backtest can apply next session beats it. Keep the rule.
+- Tenor matters more than the fill rule. Current rule on the volatile names: 2-3 DTE -$16.7 per contract, 4-7 DTE +$25.4.
+- The edge is thin: 1 to 4 % of the premium sold is kept after the losses, 2022 is negative under every rule tabulated by year.
