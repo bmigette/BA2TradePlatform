@@ -203,3 +203,22 @@ def test_the_phone_switch_reorders_the_columns_in_place(nicegui_client, storage)
         tab._set_phone(True)
     assert [c['name'] for c in table.columns][:4] == ["symbol", "pl_day", "pl_open_pct", "pl_open"]
     assert tab._table is table
+
+
+def test_deleting_the_client_cancels_the_pending_probe_and_refresh(nicegui_client, storage):
+    """A dropped browser tab used to leave _probe_phone pending on a run_javascript answer that never comes:
+    asyncio then logged "Task was destroyed but it is pending!" when the tab was garbage-collected (prod 2026-12-21)."""
+    tab = _make(nicegui_client, Loader({1: [_pos("A", 1.0)]}))
+
+    async def run():
+        never = asyncio.get_running_loop().create_future()
+        tab._phone_task = asyncio.create_task(asyncio.wait_for(never, None))
+        tab._task = asyncio.create_task(asyncio.wait_for(asyncio.get_running_loop().create_future(), None))
+        await asyncio.sleep(0)
+        assert len(nicegui_client.delete_handlers) >= 1
+        for handler in nicegui_client.delete_handlers:      # invoked as Client.handle_delete does
+            nicegui_client.safe_invoke(handler)
+        await asyncio.sleep(0)
+        return tab._phone_task.cancelled(), tab._task.cancelled()
+
+    assert asyncio.run(run()) == (True, True)
