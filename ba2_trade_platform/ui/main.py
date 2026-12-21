@@ -153,6 +153,7 @@ FAVICO = (STATICPATH / 'favicon.ico')
 
 # Get HTTP port from config
 from ..config import HTTP_PORT, STORAGE_SECRET
+from .resilient_loop import UVICORN_LOOP
 
 # Register shutdown handler to log application stop
 def on_shutdown():
@@ -196,5 +197,7 @@ ui.run(
     storage_secret=STORAGE_SECRET,
     # Enable dark mode by default
     dark=True,
+    # Keep listening when accepting one connection fails (see resilient_loop: prod 8081 lost its UI 2026-12-21)
+    loop=UVICORN_LOOP,
     #uvicorn_logging_level=logging.DEBUG,
 )
