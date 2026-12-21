@@ -895,6 +895,10 @@ python tools/download_av_option_chains.py --symbols-file tools/options_universe_
     --symbols-file tools/options_universe_nasdaq_av_extra.txt --start 2020-01-01 --end 2026-12-01 \
     --db ~/Documents/ba2/test/dl_forecasting.db --calls-per-minute 70 --report <logs>/reports/av_options_report.json
     # dry run 2026-12-16: 12,990 calls owed (866 symbols x 1,738 sessions; the store held every name to ~2026-11-06), ~3.1 h at 70/min
+# 2b. SPY and QQQ option chains (owner 2026-12-21, for index premium selling; no ThetaData plan needed)
+python tools/download_av_option_chains.py --symbols-file tools/options_universe_index_etf.txt --start 2020-01-01 \
+    --end 2026-12-01 --db ~/Documents/ba2/test/dl_forecasting.db --calls-per-minute 70 \
+    --report <logs>/reports/av_options_index_etf_report.json                                            # 3,476 calls
 # 3. FMP / FRED, one after the other
 python tools/refresh_fred_cache.py --series DGS3MO
 ba2-test prewarm --symbols @tools/options_universe_large_cap.txt --experts DeterministicScorer --end 2026-12-01 --estimates-source fmp --workers 2
