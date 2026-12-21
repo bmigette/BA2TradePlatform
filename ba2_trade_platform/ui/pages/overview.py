@@ -60,6 +60,7 @@ from ..components.PositionHeatmapTab import PositionHeatmapTab
 from ..components.MarketAnalysisDetailDialog import MarketAnalysisDetailDialog
 from ..components.account_scope import scope_transactions_to_account
 from ...services import stats as stats_service
+from ...services import portfolio as portfolio_service
 from ...services import growth as growth_service
 from ...services import price_history
 from ...services import growth_snapshot
@@ -74,6 +75,15 @@ from ..components.refresh_button import refresh_button
 # present a manual account's real, non-empty book.
 NO_TRADES_FOR_ACCOUNT = 'No trades recorded for this account'
 NO_TRADES_AT_ALL = 'No trades recorded'
+
+
+def with_dividends_text(pnl: float, dividends: Optional[float]) -> Optional[str]:
+    """The Trade Performance P&L line's dividend clause, the allocator's "w/ div" idiom: closed-trade P&L plus the
+    cash dividends received in the same window. None when the dividends are unknown (no stored copy): say nothing
+    rather than draw a P&L that silently left them out."""
+    if dividends is None:
+        return None
+    return f'(w/ div: ${pnl + dividends:,.2f})'
 
 class OverviewTab:
     def __init__(self, tabs_ref=None):
@@ -822,6 +832,13 @@ class OverviewTab:
             pnl_30d, pnl_prev_30d = perf['pnl_30d'], perf['pnl_prev_30d']
             total_wins, total_losses = perf['wins_30d'], perf['losses_30d']
             closed_count = perf['closed_count']
+            # "w/ div" from the STORED dividend copy (no broker call here); a missing or >15 min old copy is topped
+            # up in the background, as the allocator page does, and shows on the next load.
+            divs = stats_service.dividends_by_window(selected_account_id, now=datetime.now())
+            for refresh_id in divs['refresh_account_ids']:
+                portfolio_service.start_dividends_refresh(refresh_id)
+            div_tip = (f"Closed-trade P&L plus cash dividends received (net of tax). Dividends as of "
+                       f"{divs['as_of'].astimezone():%Y-%m-%d %H:%M}" if divs['as_of'] is not None else None)
 
             try:
                 loading_label.delete()
@@ -840,14 +857,18 @@ class OverviewTab:
                     pass
                 return
 
-            def render_pnl_comparison(label, current_pnl, prev_pnl):
-                """Render a P&L row with period-over-period comparison."""
+            def render_pnl_comparison(label, current_pnl, prev_pnl, dividends=None):
+                """Render a P&L row with period-over-period comparison and, when known, the "w/ div" total."""
                 change = current_pnl - prev_pnl
                 with ui.row().classes('w-full justify-between items-center'):
                     ui.label(label).classes('text-xs')
                     with ui.row().classes('items-center gap-2'):
                         pnl_color = 'text-green-600' if current_pnl >= 0 else 'text-red-600'
                         ui.label(f'${current_pnl:,.2f}').classes(f'text-sm font-bold {pnl_color}')
+                        div_text = with_dividends_text(current_pnl, dividends)
+                        if div_text is not None:
+                            div_color = 'text-green-600' if current_pnl + dividends >= 0 else 'text-red-600'
+                            ui.label(div_text).classes(f'text-xs {div_color}').tooltip(div_tip)
                         if change > 0:
                             ui.label(f'▲ +${change:,.2f}').classes('text-xs text-green-600')
                         elif change < 0:
@@ -879,8 +900,8 @@ class OverviewTab:
                     ui.separator().classes('my-1')
 
                     # P&L with comparison
-                    render_pnl_comparison('P&L (7d)', pnl_7d, pnl_prev_7d)
-                    render_pnl_comparison('P&L (30d)', pnl_30d, pnl_prev_30d)
+                    render_pnl_comparison('P&L (7d)', pnl_7d, pnl_prev_7d, divs['dividends_7d'])
+                    render_pnl_comparison('P&L (30d)', pnl_30d, pnl_prev_30d, divs['dividends_30d'])
             except RuntimeError:
                 pass
 
