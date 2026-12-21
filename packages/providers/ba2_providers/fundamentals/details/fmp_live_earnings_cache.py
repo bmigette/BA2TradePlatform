@@ -12,7 +12,8 @@ RULE. One history per symbol is kept in process, stamped with the New York day i
   i.e. the company has not reported (nor is it due to report today) since we fetched it;
 * a caller that needs today's analyst consensus (``fresh_today``) only reuses a history fetched
   TODAY, so estimates are never older than the day;
-* if the calendar cannot be read, nothing is reused (every read goes to FMP, as before) and that is
+* an EMPTY history is never remembered (it may be a vendor glitch);
+* if the calendar cannot be read, or comes back empty, nothing is reused (every read goes to FMP, as before) and that is
   logged as a WARNING -- never a silent guess.
 
 Backtests never come here: the FMP provider routes a TTL-frozen (backtest) read to the disk cache
@@ -71,7 +72,10 @@ class LiveEarningsHistoryCache:
                     return payload
         payload = fetch_fn()
         with self._lock:
-            self._entries[sym] = (payload, today)
+            if payload:
+                self._entries[sym] = (payload, today)
+            else:                       # an empty answer may be a vendor glitch: never remembered as "no earnings"
+                self._entries.pop(sym, None)
         return payload
 
     def _calendar_rows(self, today: date,
@@ -84,12 +88,14 @@ class LiveEarningsHistoryCache:
             return cal[2]
         try:
             raw = calendar_fn(start, today)
+            if not raw:                 # a whole market over MAX_AGE_DAYS is never empty: a failed read, not "nobody reported"
+                raise ValueError("empty answer")
         except Exception as e:  # noqa: BLE001 -- unreadable calendar: reuse NOTHING (every read goes to FMP), loudly
             logger.warning(f"FMP earnings calendar {start}..{today} unreadable ({type(e).__name__}: {e}); "
                            f"earnings histories are refetched per symbol until it reads again")
             return None
         rows: Dict[str, Set[date]] = {}
-        for row in raw or []:
+        for row in raw:
             sym = str(row.get("symbol") or "").upper()
             day = str(row.get("date") or "")[:10]
             if not sym or len(day) != 10:
