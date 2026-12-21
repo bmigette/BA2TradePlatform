@@ -124,6 +124,24 @@ represent:
 - **Live.** Only the Alpaca adapter (level 3) can trade this lane. The TastyTrade adapter has no option
   trading, and naked calls are not available live.
 
+### KNOWN BT/LIVE ASYMMETRY (owner decision pending)
+
+This must be accepted by the owner before any live deploy of a fast_premium genome.
+
+- **The DTE floor of 2 is a daily-clock artefact.** So is the hold-to-settlement at DTE 0 and DTE 1: the
+  backtest refuses DTE 0 and can never close a DTE 1 position, because it has one print a day and none after
+  the expiry-day decision.
+- **Live exits can act earlier.** A live instance runs intraday. It could take profit or stop out a position on
+  DTE 1 or on the expiry day itself, which the backtest never does. Live exits would therefore differ from
+  every backtested trade that reached its last two days.
+- **The entry fill is backtest-side selection.** In the backtest the entry is a sell limit at the decision
+  day's premium, filled at the next day's print. It fills mostly when the premium rose (the stock moved toward
+  the strike). A live limit placed during the session sees a different price path and fills on different days.
+  The backtest's 4-in-24 fill rate and its tilt toward adverse days are not what live would do.
+
+These are code paths that differ between BT and live by construction (`feedback-bt-live-100pct-identical`).
+They are listed here so that the owner decides on them, not so that they pass silently.
+
 ## 5. Smoke backtest (2024-09-03 .. 2024-10-31, daily clock, AV store, DeterministicScorer, $20k + cap)
 
 `test_files/fast_premium_smoke.py` runs the job's own backtest block (built by `ba2-test optimize` with the GA
@@ -189,6 +207,9 @@ large-cap screener with the wheel genes, and iv-v1 gates on the AV store. The ce
   `test_every_existing_style_decodes_its_dte_windows_exactly_as_before`.
 
 ## 8. Owner decisions
+
+0. **The BT/live asymmetry in section 4 ("KNOWN BT/LIVE ASYMMETRY").** It must be accepted before any live
+   deploy.
 
 1. **Fill model.** `next_bar_open` selects adverse fills at 2..7 DTE (4 of 24 filled in the smoke). Accept, or
    study a later-print entry?

@@ -80,7 +80,8 @@ def test_the_call_side_is_the_defined_risk_bear_call_vertical():
 def test_the_note_states_the_floor_and_the_known_limits():
     note = _style()["note"]
     for must in ("DTE floor 2", "decision label", "take-profit", "return-on-collateral",
-                 "next_bar_open", "volatility_1m", "max_spread_pct", "legacy-pct", "TastyTrade"):
+                 "next_bar_open", "volatility_1m", "max_spread_pct", "legacy-pct", "TastyTrade",
+                 "KNOWN BT/LIVE ASYMMETRY"):
         assert must in note, must
 
 
