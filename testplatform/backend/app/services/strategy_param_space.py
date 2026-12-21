@@ -1298,19 +1298,38 @@ def _apply_mode(node: Dict[str, Any], cid: str, token: str) -> None:
 
 def _apply_option_dte(action: Dict[str, Any], center_val: Any) -> None:
     """option_dte gene tunes the DTE WINDOW CENTER; keep a half-width so the [min, max] span
-    covers real (weekly) expiries instead of a single impossible day."""
+    covers real (weekly) expiries instead of a single impossible day.
+
+    Two OPTIONAL action keys (fast_premium lane, docs/plans/2026-12-21-fast-premium-lane.md), both
+    ABSENT on every action built before them, in which case this is the old rule byte for byte
+    (half-width = max(authored half-width, 7), start floored at 0; pinned by
+    tests/test_option_dte_half_width.py against a frozen copy):
+
+    * ``option_dte_half_width``: the half-width itself, replacing the 7-day minimum -- the only way
+      to express a 1..7-day window;
+    * ``option_dte_floor``: the window never starts below it (default 0), and never ends below its
+      start (a centre whose whole window is under the floor collapses onto the floor). The style
+      validator (``ba2test_launcher._style_check_dte_band``) refuses a band where that can happen."""
     center = int(round(center_val))
-    base_hw = 0
-    try:
-        bmin = action.get("option_dte_min")
-        bmax = action.get("option_dte_max")
-        if bmin is not None and bmax is not None and bmax > bmin:
-            base_hw = int((bmax - bmin) // 2)
-    except Exception:  # noqa: BLE001 - defensive: malformed base window -> default hw
+    if action.get("option_dte_half_width") is not None:
+        hw = int(action["option_dte_half_width"])
+    else:
         base_hw = 0
-    hw = max(base_hw, 7)  # at least +/-7 days so a weekly expiry falls in-window
-    action["option_dte_min"] = max(0, center - hw)
-    action["option_dte_max"] = center + hw
+        try:
+            bmin = action.get("option_dte_min")
+            bmax = action.get("option_dte_max")
+            if bmin is not None and bmax is not None and bmax > bmin:
+                base_hw = int((bmax - bmin) // 2)
+        except Exception:  # noqa: BLE001 - defensive: malformed base window -> default hw
+            base_hw = 0
+        hw = max(base_hw, 7)  # at least +/-7 days so a weekly expiry falls in-window
+    if action.get("option_dte_floor") is None:
+        action["option_dte_min"] = max(0, center - hw)
+        action["option_dte_max"] = center + hw
+        return
+    lo = max(int(action["option_dte_floor"]), center - hw)
+    action["option_dte_min"] = lo
+    action["option_dte_max"] = max(lo, center + hw)
 
 
 def _apply_option_strike(action: Dict[str, Any], agenes: Dict[str, Any]) -> None:

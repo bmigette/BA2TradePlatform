@@ -8753,9 +8753,14 @@ _STYLE_PRICE_CAP_POLICIES = {"group_min", "none"}
 #: full-notional member (CSP, wheel, jade lizard, ratio spread) can only use all the cash if its
 #: own sizing band reaches the per-instrument cap (the budget is ``min(option_sizing%, cap%)``;
 #: the authored band tops out at 50).
+#: ``option_dte_half_width`` / ``option_dte_floor`` (fast_premium lane, 2026-12-21): the decode's
+#: half-width (replacing its 7-day minimum) and the window's lowest start
+#: (``strategy_param_space._apply_option_dte``). Absent = the old decode exactly.
+_STYLE_DTE_SHAPE_KEYS = {"option_dte_half_width", "option_dte_floor"}
 _STYLE_ACTION_OVERRIDE_KEYS = {"option_dte_min", "option_dte_max", "option_dte_min_range",
                                "option_dte_max_range", "option_dte_step",
-                               "option_sizing_min", "option_sizing_max", "option_sizing_step"}
+                               "option_sizing_min", "option_sizing_max",
+                               "option_sizing_step"} | _STYLE_DTE_SHAPE_KEYS
 _STYLE_EXIT_OVERRIDE_FIELDS = {"value", "value_min", "value_max", "value_step"}
 #: Members whose DTE band carries an invariant of its OWN that a moved band would silently
 #: break, and that cannot be re-checked on a merged action (each is asserted only against the
@@ -8899,6 +8904,9 @@ def _validate_style_action_overrides(where: str, key: str, overrides) -> None:
     for step in ("option_dte_step", "option_sizing_step"):
         if step in overrides and overrides[step] == 0:
             raise ValueError(f"{where}: action_overrides {step} must be > 0")
+    if overrides.get("option_dte_half_width") == 0:
+        raise ValueError(f"{where}: action_overrides option_dte_half_width must be >= 1 (0 would ask "
+                         f"for one exact expiry date, which a weekly chain rarely lists)")
     for lo, hi in (("option_dte_min", "option_dte_max"),
                    ("option_dte_min_range", "option_dte_max_range"),
                    ("option_sizing_min", "option_sizing_max")):
@@ -9348,7 +9356,7 @@ def _style_check_dte_band(key: str, rid: str, action: dict, overrides: dict) -> 
                          f"(option_dte_min={lo!r}, option_dte_max={hi!r})")
     if lo > hi:
         raise ValueError(f"{where} leave option_dte_min={lo} > option_dte_max={hi}")
-    searched = {"option_dte_min_range", "option_dte_max_range", "option_dte_step"}
+    searched = {"option_dte_min_range", "option_dte_max_range", "option_dte_step"} | _STYLE_DTE_SHAPE_KEYS
     if not action.get("option_dte_optimize"):
         if searched & set(overrides):
             raise ValueError(f"{where} set {sorted(searched & set(overrides))} on an action "
@@ -9365,6 +9373,34 @@ def _style_check_dte_band(key: str, rid: str, action: dict, overrides: dict) -> 
             f"{where} leave the authored window's centre {centre:g} ({lo}..{hi}) outside the "
             f"searched centre range [{rlo}, {rhi}]: the template's own value would not be in "
             f"its gene's domain")
+    if _STYLE_DTE_SHAPE_KEYS & set(action):
+        _style_check_dte_shape(where, action, lo, hi, rlo, rhi)
+
+
+def _style_check_dte_shape(where: str, action: dict, lo: int, hi: int, rlo: int, rhi: int) -> None:
+    """An action carrying ``option_dte_half_width`` / ``option_dte_floor``: the authored window must
+    be exactly what the decode makes of its own centre (``authored_genome`` reads the centre as
+    ``(min + max) // 2``, so anything else would not round-trip), and no searched centre may open a
+    window that lies wholly under the floor (the decode would collapse it onto the floor, a window
+    the GA did not ask for)."""
+    from app.services.strategy_param_space import _apply_option_dte
+
+    hw, floor = action.get("option_dte_half_width"), action.get("option_dte_floor")
+    if hw is not None and hw < 1:
+        raise ValueError(f"{where}: option_dte_half_width must be >= 1, got {hw}")
+    probe = dict(action)
+    _apply_option_dte(probe, (lo + hi) // 2)
+    if (probe["option_dte_min"], probe["option_dte_max"]) != (lo, hi):
+        raise ValueError(
+            f"{where}: the authored window {lo}..{hi} does not reproduce under the decode "
+            f"(centre {(lo + hi) // 2}, half-width {hw}, floor {floor} -> "
+            f"{probe['option_dte_min']}..{probe['option_dte_max']})")
+    if floor is not None:
+        low_hw = hw if hw is not None else max((hi - lo) // 2 if hi > lo else 0, 7)
+        if rlo + low_hw < floor:
+            raise ValueError(
+                f"{where}: the searched centre {rlo} opens the window {rlo - low_hw}..{rlo + low_hw}, "
+                f"wholly under the floor {floor}")
 
 
 def _style_append_structure_share(key: str, rule: dict, band: dict) -> None:
