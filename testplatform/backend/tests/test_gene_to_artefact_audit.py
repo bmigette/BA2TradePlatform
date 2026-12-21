@@ -182,6 +182,18 @@ def _stage2_styles():
 STAGE2_AUDIT_STYLES = _stage2_styles()
 
 
+def _declares_narrow_bands(spec_path, name):
+    """True for a style whose members carry ``option_dte_half_width`` (fast_premium): several members'
+    narrow, overlapping bands (2..5 DTE centres beside a 2..4 roll floor, a 3..7 time stop, ...) leave no
+    free sentinel level on the three shared bases. Only such a style gets the per-gene fourth base
+    (``_clear_of``); every other style is audited exactly as before."""
+    import json
+    with open(spec_path, encoding="utf-8") as fh:
+        style = json.load(fh)["styles"][name]
+    return any((mem.get("action_overrides") or {}).get("option_dte_half_width") is not None
+               for mem in style.get("members") or [])
+
+
 @contextlib.contextmanager
 def _style(m, name, spec_path=None):
     """Build ``O_STYLE`` from style ``name`` of the candidate spec (or ``spec_path``) for the duration
@@ -282,7 +294,8 @@ def _low(gene, domain):
 
 
 def _clear_of(space, gene):
-    """The FOURTH base, built for ONE gene (fast_premium, 2026-12-21): toggles ON, and every other
+    """The FOURTH base, built for ONE gene, used ONLY for a style that declares the narrow-band overlap
+    (``_declares_narrow_bands``: a member carries ``option_dte_half_width``; fast_premium, 2026-12-21): toggles ON, and every other
     gene at the bottom of its domain unless that bottom lies INSIDE this gene's band, then at its
     top if the top lies outside. A style whose narrow bands overlap (three members' 2..5 DTE
     centres beside a 2..4 roll floor, a 3..7 time stop, a 4..16 strike and a 5..100 sizing band)
@@ -842,7 +855,7 @@ def test_every_gene_lands_at_its_own_destination(key, expert, screener, profiles
         _run_destination_audit(m, key, expert, screener)
 
 
-def _run_destination_audit(m, key, expert, screener):
+def _run_destination_audit(m, key, expert, screener, narrow_bands=False):
     strat, space = _space(m, key, expert, screener)
     bases = [{g: _non_default(d, choice) for g, d in space.items()} for choice in (-1, 0)]
     # A THIRD base, every other gene at the BOTTOM of its domain: a STYLE (O_STYLE) carries
@@ -870,7 +883,7 @@ def _run_destination_audit(m, key, expert, screener):
             complaint = _check_gene(m, key, expert, strat, bases[1], gene, domain, screener)
         if complaint is not None:
             complaint = _check_gene(m, key, expert, strat, bases[2], gene, domain, screener)
-        if complaint is not None:
+        if complaint is not None and narrow_bands:
             complaint = _check_gene(m, key, expert, strat, _clear_of(space, gene), gene, domain,
                                     screener)
         if complaint is not None:
@@ -913,7 +926,13 @@ def test_every_stage2_style_gene_lands_at_its_own_destination(style):
     assert "premium" in STAGE2_AUDIT_STYLES
     m = _M
     with _style(m, style, _STAGE2_SPEC):
-        _run_destination_audit(m, "O_STYLE", "FMPRating", False)
+        _run_destination_audit(m, "O_STYLE", "FMPRating", False,
+                               narrow_bands=_declares_narrow_bands(_STAGE2_SPEC, style))
+
+
+def test_only_a_style_with_the_dte_half_width_gets_the_fourth_audit_base():
+    narrow = [s for s in STAGE2_AUDIT_STYLES if _declares_narrow_bands(_STAGE2_SPEC, s)]
+    assert narrow == ["fast_premium"]
 
 
 @pytest.mark.parametrize("style", STAGE2_AUDIT_STYLES)
