@@ -56,6 +56,11 @@ A row that changes who manages a held OPTION is refused and no flag overrides it
 payload or a reset (``OPTION_MANAGEMENT_SETTINGS`` / ``OPTION_PASS_THRESHOLDS`` in the same file), or by
 exit rules that can no longer close it while today's can (``deploy_option_exits.py``).
 
+THE RUNNING APP IS NOT RELOADED. It caches settings and schedules but reads the rules from the database
+at every run, so until ``POST /api/reload`` (or a restart) an existing instance trades the NEW rules with
+the OLD settings and schedule, and a new one is not scheduled. The run ends by printing the calls to make;
+it ends that way after a failure too, when an earlier row is already live.
+
 A ``classic_options`` payload is REFUSED (whole file, before any write) unless it states every
 setting the live platform requires of such a sleeve -- ``option_lifecycle_service.REQUIRED_SETTINGS``
 plus ``OptionRiskManagement.REQUIRED_RAIL_SETTINGS``, read from the live code -- with the lifecycle
