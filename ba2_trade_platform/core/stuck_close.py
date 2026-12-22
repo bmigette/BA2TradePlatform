@@ -3,12 +3,16 @@
 The entry checks treat a CLOSING transaction as a held position (``CAPITAL_HOLDING_TRANSACTION_STATUSES``) and skip the
 symbol at INFO, which is right for a close that is filling and invisible for one that is not. Called where an entry is
 skipped; it never decides anything and never raises.
+
+ONE QUERY FOR A WHOLE PASS. An entry pass skips dozens of held symbols; the CLOSING transactions of the app are read
+together and kept ``REFRESH_SECONDS``, so nothing stuck costs one small query, not one per symbol.
 """
 from __future__ import annotations
 
 import threading
+import time
 from datetime import datetime, timedelta, timezone
-from typing import Dict, Optional, Tuple
+from typing import Dict, FrozenSet, Optional, Tuple
 from zoneinfo import ZoneInfo
 
 from sqlmodel import select
@@ -21,6 +25,9 @@ from .types import OrderType, TransactionStatus
 _NEW_YORK = ZoneInfo("America/New_York")
 _LOCK = threading.Lock()
 _WARNED: Dict[Tuple[int, str], str] = {}
+REFRESH_SECONDS = 60.0
+#: ``(monotonic time read, {(expert id, symbol)} with a CLOSING transaction)``
+_CLOSING: Tuple[float, FrozenSet[Tuple[int, str]]] = (float("-inf"), frozenset())
 
 
 def _utc(value: Optional[datetime]) -> Optional[datetime]:
@@ -45,12 +52,27 @@ def _a_session_ago(since: datetime, now: datetime) -> bool:
     return any(opened >= since and closed <= now for opened, closed in sessions)
 
 
+def _any_closing(key: Tuple[int, str]) -> bool:
+    global _CLOSING
+    with _LOCK:
+        read_at, pairs = _CLOSING
+        if time.monotonic() - read_at >= REFRESH_SECONDS:
+            with get_db() as session:
+                pairs = frozenset((e, s) for e, s in session.exec(
+                    select(Transaction.expert_id, Transaction.symbol)
+                    .where(Transaction.status == TransactionStatus.CLOSING)).all())
+            _CLOSING = (time.monotonic(), pairs)
+    return key in pairs
+
+
 def warn_if_close_is_stuck(expert_id: int, symbol: str, *, now: Optional[datetime] = None) -> None:
     now = now or datetime.now(timezone.utc)
     key, day = (int(expert_id), symbol), now.astimezone(_NEW_YORK).date().isoformat()
     if _WARNED.get(key) == day:
         return
     try:
+        if not _any_closing(key):
+            return
         stuck = []
         with get_db() as session:
             for txn in session.exec(select(Transaction).where(

@@ -2572,6 +2572,10 @@ class IBKRAccount(ProtectiveLegsMixin, IBKROptionsMixin, AccountInterface, Optio
     def get_cash_transfers(self, start_date=None, end_date=None):
         return self._flex_cash_transfers(start_date, end_date)
 
+    def get_cash_transfers_strict(self, start_date=None, end_date=None):
+        """``get_cash_transfers`` that RAISES when Flex is not configured or cannot be read: [] means none."""
+        return flex.cash_transfers_from(self._flex_statements_strict("cash-transfer history"), start_date, end_date)
+
     # ------------------------------------------------------------------ Flex Web Service seams
     #: HTTP seam (tests inject a fake); the real one is urllib against IBKR's fixed Flex host.
     _flex_http_get = staticmethod(default_http_get)

@@ -79,11 +79,11 @@ class DbBreakerStore:
 
     def adjust_for_cash_flows(self, expert_instance_id: int, account, state: BreakerState, equity: float, *,
                               decisive: bool) -> Tuple[Optional[float], str]:
-        """``(peak, note)``: the peak shifted by the deposits and withdrawals since the last checkpoint.
+        """``(peak, doubt)``: the peak shifted by the deposits and withdrawals of the last days.
 
         The broker is asked once per New York day, and when ``decisive`` (the breaker is about to trip, or to lift a
-        stand-down); otherwise this is one row read. ``note`` says what the transfers explain, for the trip message.
-        ``get_cash_transfers`` cannot tell a failed read from an empty list, so neither can the note.
+        stand-down); otherwise this is one row read. ``doubt`` is why a drawdown may still be a withdrawal: the
+        transfers could not be read, or a withdrawal is listed that the equity has not shown. Empty otherwise.
         """
         row = _row(expert_instance_id)
         stored = row.value_json if row is not None else {}
@@ -94,29 +94,39 @@ class DbBreakerStore:
             days, counted, new_day = [], {}, True        # nothing measured yet: this pass is the first checkpoint
         if not new_day and not decisive:
             return state.peak_equity, ""
-        transfers, note = [], ""
+        transfers, doubts = [], []
         if days:
             since = date.fromisoformat(days[0]["day"])
+            # The plain ``get_cash_transfers`` answers [] for a failed read too: only the strict one can be believed.
+            read = getattr(account, "get_cash_transfers_strict", None)
             try:
-                transfers = account.get_cash_transfers(start_date=since - timedelta(days=1), end_date=None)
-                note = f"the broker lists no unexplained withdrawal since {since} (a failed read looks the same)"
+                if read is None:
+                    raise NotImplementedError(f"{type(account).__name__} cannot list its cash transfers")
+                transfers = read(start_date=since - timedelta(days=1), end_date=None)
             except Exception as e:  # noqa: BLE001 -- the breaker still decides, on the unshifted peak
-                note = f"the cash transfers could not be read ({type(e).__name__}: {e})"
-                logger.warning(f"Option breaker of expert {expert_instance_id}: {note}", exc_info=True)
+                doubts.append(f"the cash transfers could not be read ({type(e).__name__}: {e})")
+                logger.warning(f"Option breaker of expert {expert_instance_id}: {doubts[0]}", exc_info=True)
         peak = float(equity if state.peak_equity is None else state.peak_equity)
         result = flows.apply_transfers(days=days, counted=counted, transfers=transfers, peak=peak, equity=equity,
                                        today=today)
         if result.applied:
             logger.warning(f"Option breaker of expert {expert_instance_id}: peak equity moved from {peak:,.2f} to "
                            f"{result.peak:,.2f} for cash moved in or out of the account: {'; '.join(result.applied)}")
-        if result.waiting:
-            note += f"; listed but not visible in the equity yet: {'; '.join(result.waiting)}"
+        if result.unseen:
+            logger.warning(f"Option breaker of expert {expert_instance_id}: listed by the broker more than "
+                           f"{flows.SETTLE_DAYS} days ago and never seen in the equity, so the peak was NOT moved: "
+                           f"{'; '.join(map(flows.describe, result.unseen))}. If the money did move, stop the app and run "
+                           f"tools/option_breaker.py --db-file <db> --expert-id {expert_instance_id} --forget")
+        # Only a withdrawal can explain a fall.
+        missing = [flows.describe(t) for t in result.waiting + result.unseen if t.amount < 0]
+        if missing:
+            doubts.append(f"listed but not seen in the equity: {'; '.join(missing)}")
         if new_day:
             flows.checkpoint(result, equity=equity, today=today)
-        if new_day or result.applied or result.counted != counted:
+        if new_day or result.counted != counted:
             shifted = BreakerState(peak_equity=result.peak, halted=state.halted, detail=state.detail)
             self._write(expert_instance_id, row, shifted, days=result.days, counted=result.counted)
-        return result.peak, note
+        return result.peak, "; ".join(doubts)
 
     def delete(self, expert_instance_id: int) -> bool:
         """Forget this expert's breaker entirely. True when there was a row."""

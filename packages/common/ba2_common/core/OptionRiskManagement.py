@@ -373,7 +373,7 @@ _BREAKER_STATE: Dict[Tuple[Optional[int], int], BreakerState] = {}
 
 #: LIVE persistence of the breaker: an object with ``load(expert_id) -> BreakerState | None``,
 #: ``save(expert_id, state)`` and ``adjust_for_cash_flows(expert_id, account, state, equity, decisive=) ->
-#: (peak, note)``, all raising on failure. None (the test platform, tests, a script) keeps the
+#: (peak, doubt)``, all raising on failure. None (the test platform, tests, a script) keeps the
 #: breaker in process memory only.
 _BREAKER_STORE: Any = None
 #: ``{expert id: (peak_equity, halted)}`` as last loaded from / saved to the store: what makes a write happen
@@ -450,12 +450,13 @@ def _save_breaker(expert_instance_id: int) -> None:
 def _cash_flow_adjusted(store: Any, expert_instance_id: int, account: Any, equity: float,
                         settings: Mapping[str, Any]) -> str:
     """LIVE: move the peak in memory by the cash that entered or left the account, before the drawdown is
-    judged; returns what the transfers say, for the trip message. A failure keeps the peak as it was."""
+    judged; returns why a drawdown may still be a withdrawal ("" when nothing suggests it). A failure keeps
+    the peak as it was."""
     prior = get_breaker_state(expert_instance_id)
     preview = update_breaker(prior, equity, settings)
     decisive = preview.tripped or (prior.halted and not preview.halted)
     try:
-        peak, note = store.adjust_for_cash_flows(expert_instance_id, account, prior, equity, decisive=decisive)
+        peak, doubt = store.adjust_for_cash_flows(expert_instance_id, account, prior, equity, decisive=decisive)
     except Exception as e:  # noqa: BLE001 -- the breaker decides on the unshifted peak, as without transfers
         logger.error(f"Option RM: the peak equity of expert {expert_instance_id} could not be adjusted for cash "
                      f"transfers ({type(e).__name__}: {e})", exc_info=True)
@@ -463,7 +464,7 @@ def _cash_flow_adjusted(store: Any, expert_instance_id: int, account: Any, equit
     if peak != prior.peak_equity:
         with _STATE_LOCK:
             set_breaker_state(expert_instance_id, BreakerState(peak, prior.halted, False, prior.detail))
-    return note
+    return doubt
 
 
 def get_breaker_state(expert_instance_id: int) -> BreakerState:
@@ -1652,7 +1653,7 @@ def update_sleeve_breaker(*, expert, account,
     equity = sleeve_true_equity(account, expert_instance_id)
     # LIVE only (no store in a backtest): a withdrawal is not a drawdown and a deposit is not a recovery.
     store = _breaker_store_for(_sleeve_key(expert_instance_id))
-    note = "" if store is None or equity is None else _cash_flow_adjusted(
+    doubt = "" if store is None or equity is None else _cash_flow_adjusted(
         store, expert_instance_id, account, equity, {BREAKER_SETTING: pct})
     # Ratchet on EVERY evaluation, including a flat sleeve: a just-flattened sleeve that
     # stopped tracking its peak would re-arm against a stale one.
@@ -1667,9 +1668,9 @@ def update_sleeve_breaker(*, expert, account,
                                {BREAKER_SETTING: pct})
         set_breaker_state(expert_instance_id, state)
     _save_breaker(expert_instance_id)
-    if store is not None and state.tripped:
+    if state.tripped and doubt:
         logger.error(f"Option RM: expert {expert_instance_id} TRIPPED its circuit breaker: {state.detail}. A cash "
-                     f"withdrawal could not be ruled out: {note}. If money was withdrawn, stop the app, run "
+                     f"withdrawal could not be ruled out: {doubt}. If money was withdrawn, stop the app, run "
                      f"tools/option_breaker.py --db-file <db> --expert-id {expert_instance_id} --forget, start it")
     return state
 

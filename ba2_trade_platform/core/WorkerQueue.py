@@ -585,8 +585,9 @@ class WorkerQueue:
     def drop_expert_tasks(self, expert_instance_id: int) -> int:
         """Cancel every queued task of a DELETED expert and forget its parked exit pass; returns how many. Left
         in the queue they fail one by one, or run for the next expert, which gets the same id from SQLite."""
-        with self._risk_manager_lock:
-            self._deferred_open_positions.pop(expert_instance_id, None)
+        # One atomic pop, WITHOUT ``_risk_manager_lock``: that lock is held for whole order-processing passes, and
+        # a pass parked a moment later only fails with "expert not found".
+        self._deferred_open_positions.pop(expert_instance_id, None)
         with self._task_lock:
             waiting = [task_id for task_id, task in self._tasks.items()
                        if getattr(task, "expert_instance_id", None) == expert_instance_id

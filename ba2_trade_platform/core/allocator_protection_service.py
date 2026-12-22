@@ -360,14 +360,16 @@ def _rescale(p: AllocatorProtection, verdict) -> AllocatorProtection:
 
 
 def _ensure_basis(account, p: AllocatorProtection, held: Optional[float] = None, *, order_moved: bool = False,
-                  watch_quantity: bool = False) -> Tuple[AllocatorProtection, Optional[str]]:
+                  watch_quantity: bool = False, prices: Optional[Tuple[Optional[float], Optional[float]]] = None
+                  ) -> Tuple[AllocatorProtection, Optional[str]]:
     """Asked before ANYTHING is placed from the stored prices, and by every reconcile: are they still on the
     share basis the market trades on?
 
     ``(p, None)``: yes -- as they were, or just rescaled for a confirmed split. ``(p, reason)``: a split may have
     happened and cannot be confirmed; the row carries CODE_SPLIT_UNCONFIRMED and the caller must place nothing.
     ``watch_quantity`` (the reconcile): a large unexplained change of the shares held is a reason to read the
-    calendar. Cancelling and selling never ask.
+    calendar. ``prices``: the broker's price now and its last session's close, from the position the reconcile already
+    read. Cancelling and selling never ask.
     """
     row = get_basis(p.id)
     basis_day = split_basis.trading_day(_basis_moment(p, row))
@@ -377,12 +379,18 @@ def _ensure_basis(account, p: AllocatorProtection, held: Optional[float] = None,
     calendar = split_basis.read_calendar(p.symbol, basis_day, today, suspicious=suspicious or order_moved)
     if held is None and calendar and any(basis_day < d <= today for d, _ in calendar):
         held = _read_position(account, p.symbol)[0]
+    ignored = DateTime.fromisoformat(row.ignored_day).date() if row and row.ignored_day else None
+    ratio = None
+    if ignored is not None and calendar and held is not None and before and abs(held - before) >= 1.0:
+        try:                                         # only to recognise an ignored split that is applied late
+            ratio = float((prices[0] if prices else None) or _read_price(account, p.symbol)) / float(row.watch_price)
+        except Exception as e:  # noqa: BLE001 -- unknown: ``decide`` says UNCONFIRMED if the shares match it
+            logger.warning(f"allocator TP/SL: {p.symbol}: the price could not be compared with the one noted: {e}")
     verdict = split_basis.decide(basis_day=basis_day, today=today, calendar=calendar, shares_before=before,
                                  shares_held=held if held is not None else 0.0, suspicious=suspicious,
-                                 order_moved=order_moved, ignored_through=(
-                                     DateTime.fromisoformat(row.ignored_day).date() if row and row.ignored_day else None))
+                                 order_moved=order_moved, ignored_through=ignored, price_ratio=ratio)
     if (verdict.state == split_basis.UNCONFIRMED and watch_quantity and verdict.unmoved_day is not None
-            and _split_not_applied(account, p, row, verdict)):
+            and prices is not None and _split_not_applied(p, row, verdict, prices)):
         return _clear_alert(_reload(p.id), [CODE_SPLIT_UNCONFIRMED]), None
     if verdict.state == split_basis.UNCONFIRMED:
         reason = (f"{verdict.detail}. The stop {float(p.sl_price):g} may be on the old share basis: no protective order "
@@ -393,25 +401,25 @@ def _ensure_basis(account, p: AllocatorProtection, held: Optional[float] = None,
     return _clear_alert(p, [CODE_SPLIT_UNCONFIRMED]), None
 
 
-def _split_not_applied(account, p: AllocatorProtection, row: Optional[AllocatorProtectionBasis], verdict) -> bool:
+def _split_not_applied(p: AllocatorProtection, row: Optional[AllocatorProtectionBasis], verdict,
+                       prices: Tuple[Optional[float], Optional[float]]) -> bool:
     """A listed split the broker's share count never followed: note its price while the split cannot show in it yet,
     and some sessions later conclude, from the broker's own figures, that it did not happen
-    (``split_basis.never_applied``). True once concluded, with a WARNING. Any failure or doubt: False."""
+    (``split_basis.never_applied``). True once concluded, with a WARNING. Any failure or doubt: False. It asks the
+    broker nothing: ``prices`` come with the positions of this pass."""
     day, now = verdict.unmoved_day.isoformat(), _now().replace(tzinfo=timezone.utc)
     try:
         if row is None or row.watch_day != day:
-            if not split_basis.price_predates(now, verdict.unmoved_day):
+            if not prices[0] or not split_basis.price_predates(now, verdict.unmoved_day):
                 return False
             fresh = row or AllocatorProtectionBasis(protection_id=p.id, basis_at=_basis_moment(p, None))
-            fresh.watch_day, fresh.watch_price = day, _read_price(account, p.symbol)
+            fresh.watch_day, fresh.watch_price = day, float(prices[0])
             with get_db() as session:
                 session.merge(fresh)
                 session.commit()
             return False
-        closes = [pos.lastday_price for pos in (account.get_positions() or []) if _norm(pos.symbol) == p.symbol]
-        prices = [_read_price(account, p.symbol), closes[0] if closes else None]
-        if not split_basis.never_applied(split_day=verdict.unmoved_day, factor=verdict.factor,
-                                         price_before=row.watch_price, prices_now=prices, now=now):
+        if not (split_basis.old_enough(verdict.unmoved_day, now) and split_basis.never_applied(
+                factor=verdict.factor, price_before=row.watch_price, prices_now=prices)):
             return False
         row.ignored_day = day
         row.note = f"split listed for {day} (x{verdict.factor:g}) not applied, found {now:%Y-%m-%d}"
@@ -2091,11 +2099,12 @@ SHRINK_CONFIRM_SECONDS = 60
 
 
 def _reconcile_one(account, p: AllocatorProtection, report: ReconcileReport,
-                   position: Optional[Tuple[float, bool]], may_place: bool = False) -> None:
+                   position: Optional[Tuple[float, bool]], may_place: bool = False,
+                   prices: Optional[Tuple[Optional[float], Optional[float]]] = None) -> None:
     key = (account.id, p.symbol)
     _SHRINK_TOUCHED.discard(key)
     try:
-        _reconcile_one_inner(account, p, report, position, may_place)
+        _reconcile_one_inner(account, p, report, position, may_place, prices)
     finally:
         if key not in _SHRINK_TOUCHED:
             _SHRINK_SEEN.pop(key, None)
@@ -2107,8 +2116,9 @@ def _fill_settled(p: AllocatorProtection) -> bool:
 
 
 def _reconcile_one_inner(account, p: AllocatorProtection, report: ReconcileReport,
-                         position: Optional[Tuple[float, bool]], may_place: bool = False) -> None:
-    """Reconcile one protection with the broker.
+                         position: Optional[Tuple[float, bool]], may_place: bool = False,
+                         prices: Optional[Tuple[Optional[float], Optional[float]]] = None) -> None:
+    """Reconcile one protection with the broker. ``prices``: the position's price now and last session's close.
 
     ``may_place`` True lets it act on its own (growth, shrink resize, disarm); ``prepare_for_trade``
     calls it False because it is about to cancel everything anyway.
@@ -2203,7 +2213,8 @@ def _reconcile_one_inner(account, p: AllocatorProtection, report: ReconcileRepor
     # broker cancelled because of it ends the pass): the prices are rescaled once, or nothing is placed.
     old_basis_already = _on_old_basis(get_basis(p.id), slices)
     p, wrong_basis = _ensure_basis(account, p, qty, order_moved=order_moved and not old_basis_already,
-                                   watch_quantity=not old_basis_already and _fill_settled(p))
+                                   watch_quantity=not old_basis_already and _fill_settled(p),
+                                   prices=prices)
     if wrong_basis:
         report.alarms.append(p.symbol)
         return
@@ -2451,9 +2462,11 @@ def reconcile_account(account) -> ReconcileReport:
                 logger.error(f"allocator TP/SL: position read failed: {e}", exc_info=True)
                 positions = None
             by_symbol: Dict[str, Tuple[float, bool]] = {}
+            prices: Dict[str, Tuple[Optional[float], Optional[float]]] = {}
             if positions is not None:
                 for pos in positions:
                     by_symbol[_norm(pos.symbol)] = position_magnitude_and_direction(pos.side, pos.qty)
+                    prices[_norm(pos.symbol)] = (getattr(pos, "current_price", None), getattr(pos, "lastday_price", None))
             may_place = not _run_in_flight(account)
             try:
                 split_basis.refresh_calendar(p.symbol for p in protections if p.enabled)
@@ -2463,7 +2476,7 @@ def reconcile_account(account) -> ReconcileReport:
             for p in protections:
                 try:
                     position = None if positions is None else by_symbol.get(p.symbol, (0.0, True))
-                    _reconcile_one(account, _reload(p.id), report, position, may_place)
+                    _reconcile_one(account, _reload(p.id), report, position, may_place, prices.get(p.symbol))
                 except Exception as e:  # noqa: BLE001 -- one symbol must not cost the others
                     report.failed_symbols.append(p.symbol)
                     logger.error(f"allocator TP/SL: reconcile of {p.symbol} failed: {e}",

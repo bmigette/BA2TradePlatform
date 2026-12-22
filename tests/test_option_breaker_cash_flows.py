@@ -27,7 +27,7 @@ class _Account:
     def true_equity(self):
         return self.equity
 
-    def get_cash_transfers(self, start_date=None, end_date=None):
+    def get_cash_transfers_strict(self, start_date=None, end_date=None):
         self.reads += 1
         if self.fails:
             raise RuntimeError("HTTP 500")
@@ -74,18 +74,47 @@ def test_a_withdrawal_does_not_trip_and_is_counted_once_across_restarts(world):
     assert world.on(3, 55_000.0).tripped                                 # a real 21%
 
 
-def test_a_real_loss_trips_the_same_and_says_what_could_not_be_ruled_out(world):
+def test_a_real_loss_trips_and_does_not_suggest_a_withdrawal(world):
+    """The text would lead the operator to ``--forget`` a real trip."""
     world.on(0, 100_000.0)
     assert world.on(1, 79_000.0).tripped
-    message = next(m for m in world.errors if "TRIPPED" in m)
-    assert "withdrawal could not be ruled out" in message and "option_breaker.py" in message and "--forget" in message
+    assert world.errors == []
 
 
-def test_an_unreadable_transfer_list_keeps_the_trip(world):
+@pytest.mark.parametrize("why", ["unreadable", "no strict read", "waiting"])
+def test_a_trip_that_may_be_a_withdrawal_says_so_and_how_to_clear_it(world, monkeypatch, why):
     world.on(0, 100_000.0)
-    world.account.fails = True
+    if why == "unreadable":
+        world.account.fails = True
+    elif why == "waiting":
+        world.lists(1, -5_000.0)
+    else:
+        monkeypatch.delattr(_Account, "get_cash_transfers_strict")
     assert world.on(1, 70_000.0).tripped
-    assert any("could not be read" in m and "TRIPPED" in m for m in world.errors)
+    message, = world.errors
+    assert "withdrawal could not be ruled out" in message and "option_breaker.py" in message and "--forget" in message
+    assert ("withdrawal 5,000.00 of 2026-12-02" if why == "waiting" else "could not be read") in message
+
+
+def test_a_withdrawal_never_matched_is_named_with_its_remedy(world, monkeypatch):
+    warned = []
+    monkeypatch.setattr(store_module.logger, "warning", lambda m, *a, **k: warned.append(str(m)))
+    world.on(0, 100_000.0)
+    world.lists(1, -10_000.0)
+    for day in range(1, 8):
+        world.on(day, 100_000.0)
+    message = next(m for m in warned if "never seen" in m)
+    assert "withdrawal 10,000.00" in message and "option_breaker.py" in message and "--forget" in message
+    assert world.errors == []
+    assert world.on(9, 75_000.0).tripped                    # debited late, on a day that also lost 15,000
+    trip, = world.errors
+    assert "could not be ruled out" in trip and "withdrawal 10,000.00" in trip and "--forget" in trip
+
+
+def test_a_deposit_not_landed_yet_is_no_reason_to_doubt_a_fall(world):
+    world.on(0, 100_000.0)
+    world.lists(1, 10_000.0)
+    assert world.on(1, 75_000.0).tripped and world.errors == []
 
 
 def test_a_dividend_is_a_return_not_a_transfer(world):

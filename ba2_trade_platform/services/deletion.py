@@ -94,20 +94,33 @@ def _refuse(what: str, blockers: List[str]) -> None:
                        + "; ".join(blockers), {"blockers": blockers})
 
 
-def _delete_rows(model, row_id: int, *owned) -> None:
-    """Delete the row and what it owns (``where`` clauses by model) in ONE transaction: all of it or nothing."""
-    with get_db() as session:
-        for child, clause in owned:
-            for row in session.exec(select(child).where(clause)).all():
-                session.delete(row)
-        session.delete(session.get(model, row_id))
-        session.commit()
+def _delete_rows(session, *owned) -> None:
+    """Mark the rows matching each ``(model, where clause)`` for deletion in the caller's transaction."""
+    for model, clause in owned:
+        for row in session.exec(select(model).where(clause)).all():
+            session.delete(row)
 
 
-def delete_expert(expert_id: int) -> None:
+def _afterwards(name: str, *steps) -> List[str]:
+    """The row is gone and committed: forget it everywhere else too. Each step runs whatever the others do; a
+    failure is logged and returned, never raised -- the deletion itself did happen."""
+    problems = []
+    for what, step in steps:
+        try:
+            step()
+        except Exception as e:  # noqa: BLE001 -- see above
+            logger.error(f"{name} is deleted, but its {what} could not be cleared: {e}", exc_info=True)
+            problems.append(f"its {what} could not be cleared ({type(e).__name__}: {e})")
+    return problems
+
+
+def delete_expert(expert_id: int) -> List[str]:
     """Delete one expert instance. Raises ``Conflict`` naming what still trades (or that a pass is processing it
-    right now), ``NotFound`` when it is gone. The instance and its settings go in one transaction, under the
-    expert's processing locks; what is only in memory, and the stored breaker, are forgotten after it."""
+    right now), ``NotFound`` when it is gone. Returns what could not be cleaned up after it (normally nothing).
+
+    The instance, its settings and its persisted tasks go in one transaction, under the expert's processing locks.
+    Call it OFF the event loop: it waits for those locks, and dropping the queued tasks can run the order
+    processing of another expert that was waiting for this one."""
     from ba2_common.core.OptionRiskManagement import forget_sleeve
     from ..core.option_breaker_store import DbBreakerStore
     from ..core.WorkerQueue import get_worker_queue
@@ -117,30 +130,41 @@ def delete_expert(expert_id: int) -> None:
     name = f"Expert {expert_id} ({row.alias or row.expert})"
     with expert_write_lock(expert_id):
         _refuse(name, expert_blockers(expert_id))
-        # A persisted task of a missing expert makes the queue's "restore" fail for every expert.
-        _delete_rows(ExpertInstance, expert_id, (ExpertSetting, ExpertSetting.instance_id == expert_id),
-                     (PersistedQueueTask, PersistedQueueTask.expert_instance_id == expert_id))
-        get_worker_queue().drop_expert_tasks(expert_id)
-        refresh_schedules(expert_id)         # removes its jobs; with the row gone it schedules nothing
-        _drop_caches(expert_id)
-        forget_sleeve(expert_id)
-        DbBreakerStore().delete(expert_id)
+        with get_db() as session:
+            # A persisted task of a missing expert makes the queue's "restore" fail for every expert.
+            _delete_rows(session, (ExpertSetting, ExpertSetting.instance_id == expert_id),
+                         (PersistedQueueTask, PersistedQueueTask.expert_instance_id == expert_id),
+                         (ExpertInstance, ExpertInstance.id == expert_id))
+            session.commit()
+    problems = _afterwards(
+        name,
+        ("schedules", lambda: refresh_schedules(expert_id)),     # with the row gone it only removes its jobs
+        ("cached instance", lambda: _drop_caches(expert_id)),
+        ("option circuit breaker in memory", lambda: forget_sleeve(expert_id)),
+        ("stored option circuit breaker", lambda: DbBreakerStore().delete(expert_id)),
+        ("queued tasks", lambda: get_worker_queue().drop_expert_tasks(expert_id)))
     logger.info(f"{name} deleted with its settings and schedules; its history rows are kept")
+    return problems
 
 
-def delete_account(account_id: int) -> None:
-    """Delete one account definition. Raises ``Conflict`` naming what still trades, ``NotFound`` when it is gone."""
+def delete_account(account_id: int) -> List[str]:
+    """Delete one account definition, its settings, its allocation plan and its allocator rows in ONE transaction:
+    a failure leaves all of it. Raises and returns like ``delete_expert``."""
     from ..core.AccountInstanceCache import AccountInstanceCache
     from ..core.portfolio_allocation_store import delete_account_allocation_data
     row = _row(AccountDefinition, account_id, "account")
     name = f"Account {account_id} ({row.name})"
     _refuse(name, account_blockers(account_id))
-    _delete_rows(AccountDefinition, account_id, (AccountSetting, AccountSetting.account_id == account_id))
-    AccountInstanceCache.invalidate_instance(account_id)
-    # an id reused by a future account must not inherit labels, weights, ledger, runs or a TP/SL configuration
-    counts = delete_account_allocation_data(account_id)
-    _delete_allocator_rows(account_id)
+    with get_db() as session:
+        # an id reused by a future account must not inherit labels, weights, ledger, runs or a TP/SL configuration
+        counts = delete_account_allocation_data(account_id, session)
+        _delete_allocator_rows(session, account_id)
+        _delete_rows(session, (AccountSetting, AccountSetting.account_id == account_id),
+                     (AccountDefinition, AccountDefinition.id == account_id))
+        session.commit()
+    problems = _afterwards(name, ("cached instance", lambda: AccountInstanceCache.invalidate_instance(account_id)))
     logger.info(f"{name} deleted with its settings and allocation data ({counts}); its history rows are kept")
+    return problems
 
 
 def _row(model, row_id: int, what: str):
@@ -152,16 +176,12 @@ def _row(model, row_id: int, what: str):
         return row
 
 
-def _delete_allocator_rows(account_id: int) -> None:
+def _delete_allocator_rows(session, account_id: int) -> None:
     from ..core import allocator_protection_models as m
-    with get_db() as session:
-        ids = [p.id for p in session.exec(select(m.AllocatorProtection).where(
-            m.AllocatorProtection.account_id == account_id)).all()]
-        for model in (m.AllocatorProtectionOrder, m.AllocatorProtectionBasis):
-            for row in session.exec(select(model).where(model.protection_id.in_(ids))).all():
-                session.delete(row)
-        for model in (m.AllocatorProtection, m.AllocatorExclusion, m.AllocatorFrozen, m.AllocatorWeightChange,
-                      m.AllocatorRebalanceReminder):
-            for row in session.exec(select(model).where(model.account_id == account_id)).all():
-                session.delete(row)
-        session.commit()
+    ids = [p.id for p in session.exec(select(m.AllocatorProtection).where(
+        m.AllocatorProtection.account_id == account_id)).all()]
+    _delete_rows(session, *((model, model.protection_id.in_(ids))
+                            for model in (m.AllocatorProtectionOrder, m.AllocatorProtectionBasis)),
+                 *((model, model.account_id == account_id)
+                   for model in (m.AllocatorProtection, m.AllocatorExclusion, m.AllocatorFrozen,
+                                 m.AllocatorWeightChange, m.AllocatorRebalanceReminder)))

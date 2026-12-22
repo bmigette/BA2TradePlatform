@@ -473,6 +473,62 @@ def test_any_doubt_stays_unconfirmed(acct, broker, calendar, clock, monkeypatch,
     assert get().alert_code == ap.CODE_SPLIT_UNCONFIRMED and status(broker).alarm
 
 
+def ignored_split(acct, calendar, clock, ratio):
+    """100 shares at 10 with a split listed for Monday that never happened; the protection is back to normal."""
+    protect(acct, days_ago=0)
+    calendar.lists(MONDAY, ratio)
+    clock.at(MONDAY, 0)
+    refresh(acct, 1)
+    sessions(acct, clock, 4)
+    assert aps.get_basis(get().id).ignored_day == "2026-12-14"
+
+
+@pytest.mark.parametrize("ratio,shares", [(0.5, 50), (2.0, 200)])
+def test_a_trade_of_exactly_an_ignored_ratio_is_not_a_split(acct, broker, calendar, clock, ratio, shares):
+    ignored_split(acct, calendar, clock, ratio)
+    broker.positions["ABC"] = Decimal(shares)                       # bought or sold by hand, the price did not move
+    refresh(acct, 3)
+    assert get().sl_price == 8.0 and get().alert_code is None
+    assert sum(q for q, stop, _tp in resting(broker)) == shares and {s for _q, s, _t in resting(broker)} == {8.0}
+
+
+def test_a_real_split_after_an_ignored_one_uses_its_own_ratio(acct, broker, calendar, clock):
+    ignored_split(acct, calendar, clock, 1.5)
+    tuesday = MONDAY + timedelta(days=8)
+    calendar.events, calendar.stored = [(MONDAY, 1.5), (tuesday, 0.1)], [MONDAY, tuesday]
+    clock.at(tuesday, 10)
+    split(broker, 0.1)
+    refresh(acct, 3)
+    assert resting(broker) == [(10, 80.0, None)] and get().alert_code is None
+
+
+def test_a_late_split_whose_price_cannot_be_read_is_not_guessed(acct, broker, calendar, clock, monkeypatch):
+    ignored_split(acct, calendar, clock, 0.1)
+    split(broker, 0.1, adjust_orders=False)
+    before = resting(broker)
+    real = type(acct).get_positions
+    monkeypatch.setattr(type(acct), "get_positions", lambda self: [
+        setattr(p, "current_price", None) or p for p in real(self)])
+    monkeypatch.setattr(aps, "_read_price", lambda *_a: (_ for _ in ()).throw(aps.BrokerReadError("no quote")))
+    refresh(acct, 3)
+    assert get().alert_code == ap.CODE_SPLIT_UNCONFIRMED and resting(broker) == before
+
+
+def test_waiting_for_a_listed_split_asks_the_broker_nothing_more(acct, broker, calendar, clock, monkeypatch):
+    protect(acct, days_ago=0)
+    calendar.lists(MONDAY, 1.281)
+    calls = []
+    real = type(acct).get_positions
+    monkeypatch.setattr(type(acct), "get_positions", lambda self: calls.append("positions") or real(self))
+    monkeypatch.setattr(aps, "_read_price", lambda *_a: calls.append("price") or 10.0)
+    clock.at(MONDAY, 0)
+    refresh(acct, 1)
+    broker.prices["ABC"] = 7.8                                      # a spin-off: it stays UNCONFIRMED for good
+    sessions(acct, clock, 8)
+    assert get().alert_code == ap.CODE_SPLIT_UNCONFIRMED
+    assert calls == ["positions"] * 9, "one position read per pass, no price request"
+
+
 def test_saving_again_forgets_the_ignored_split(acct, broker, calendar, clock):
     protect(acct, days_ago=0)
     calendar.lists(MONDAY, 0.1)

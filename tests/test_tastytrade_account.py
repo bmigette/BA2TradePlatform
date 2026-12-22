@@ -2627,6 +2627,16 @@ def test_get_cash_transfers_requests_money_movement_over_all_pages():
     assert kwargs["end_date"] == date(2026, 8, 20)
 
 
+def test_the_strict_cash_transfer_read_raises_where_the_plain_one_answers_empty():
+    acct = _bare_account()
+    acct._account.get_history = AsyncMock(return_value=[_money_movement(9001, "Deposit", "2500")])
+    assert acct.get_cash_transfers_strict() == acct.get_cash_transfers() != []
+    acct._account.get_history = AsyncMock(side_effect=RuntimeError("503"))
+    assert acct.get_cash_transfers() == []
+    with pytest.raises(RuntimeError):
+        acct.get_cash_transfers_strict()
+
+
 def test_get_cash_transfers_reports_a_deposit_as_positive_income():
     from ba2_trade_platform.core.account_types import CASH_TRANSFER_DEPOSIT
 

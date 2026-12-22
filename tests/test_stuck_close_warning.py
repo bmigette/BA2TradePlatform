@@ -19,6 +19,7 @@ def at(day, hour):
 @pytest.fixture
 def world(monkeypatch):
     stuck_close._WARNED.clear()
+    monkeypatch.setattr(stuck_close, "_CLOSING", (float("-inf"), frozenset()))
     account = factories.create_account_definition()
     expert = factories.create_expert_instance(account_id=account.id).id
     said = []
@@ -66,6 +67,24 @@ def test_silent_for_an_open_position_and_per_symbol(world):
     for symbol in ("MSFT", "AAPL", "NVDA"):
         stuck_close.warn_if_close_is_stuck(expert, symbol, now=at(16, 16))
     assert [m.split()[0] for m in said] == ["AAPL", "NVDA"]
+
+
+def test_a_pass_over_many_held_symbols_costs_one_query(world, monkeypatch):
+    expert, closing, said = world
+    for symbol in ("MSFT", "NVDA", "KO"):
+        closing(symbol, status=TransactionStatus.OPENED)
+    opened = []
+    real = stuck_close.get_db
+    monkeypatch.setattr(stuck_close, "get_db", lambda: opened.append(1) or real())
+    for _ in range(20):
+        for symbol in ("MSFT", "NVDA", "KO", "AAPL"):
+            stuck_close.warn_if_close_is_stuck(expert, symbol, now=at(16, 16))
+    assert len(opened) == 1 and said == []
+    closing("AAPL")
+    clock = stuck_close.time.monotonic() + stuck_close.REFRESH_SECONDS
+    monkeypatch.setattr(stuck_close.time, "monotonic", lambda: clock)
+    stuck_close.warn_if_close_is_stuck(expert, "AAPL", now=at(16, 16))
+    assert len(said) == 1, "seen at the next refresh"
 
 
 def test_the_check_never_breaks_the_skip(world, monkeypatch):
