@@ -255,7 +255,7 @@ def test_a_swallowed_calendar_failure_is_not_an_empty_calendar(monkeypatch):
         details = FakeFMPDetails(per_symbol_row=row)
         assert e._gather(_provider_bundle(details), as_of=None)["latest_earnings"] == row
         assert details.detail_fetch_called
-    assert calls["n"] == 4 and len(warnings) == 2          # one round of retries for the two symbols
+    assert calls["n"] == 2 and len(warnings) == 2          # one round of retries for the two symbols
 
     now = mod.time.monotonic()
     monkeypatch.setattr(mod.time, "monotonic", lambda: now + mod._CALENDAR_RETRY_SECONDS + 1)

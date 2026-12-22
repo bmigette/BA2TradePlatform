@@ -81,11 +81,11 @@ def test_the_own_patience_is_unchanged_and_the_shared_pause_never_exceeds_fmp_ht
     assert fc.gate_remaining_seconds() <= 30             # the longest pause fmp_http_get itself imposes
 
 
-@pytest.mark.parametrize("answer", [None, {"Error Message": "Invalid API KEY."}])
-def test_a_failure_that_is_not_a_rate_limit_does_not_stop_the_others(clock, answer):
+@pytest.mark.parametrize("answer,sleeps", [(None, [5]), ({"Error Message": "Invalid API KEY."}, [15, 30, 60])])
+def test_a_failure_that_is_not_a_rate_limit_does_not_stop_the_others(clock, answer, sleeps):
     with pytest.raises(fc.FMPError):
         fc.fmp_list_call(lambda: answer)
-    assert fc.gate_remaining_seconds() == 0.0 and clock.sleeps == [15, 30, 60]
+    assert fc.gate_remaining_seconds() == 0.0 and clock.sleeps == sleeps
 
 
 def test_an_http_200_rate_limit_body_arms_the_gate_too(clock):

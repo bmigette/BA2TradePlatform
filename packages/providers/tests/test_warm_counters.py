@@ -170,7 +170,7 @@ def test_every_attempt_of_a_failed_fmp_list_call_is_counted():
                                  delays=(0, 0), sleep=lambda _s: None)
 
     stats = fmp_common.get_purpose_stats()["warm"]
-    assert stats["requests"] == 3 and stats["bytes"] == 0
+    assert stats["requests"] == 2 and stats["bytes"] == 0
 
 
 def test_fred_refreshes_are_counted_in_the_same_ledger(monkeypatch, tmp_path):

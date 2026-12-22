@@ -67,14 +67,14 @@ def warned(monkeypatch):
 # ------------------------------------------------------------------------------ fmp_list_call
 def test_none_is_a_failed_call_retried_then_raised():
     calls, sleeps = [], []
-    with pytest.raises(fc.FMPError):
+    with pytest.raises(fc.FMPNoAnswer):
         fc.fmp_list_call(lambda: calls.append(1), symbol="AAPL", endpoint="income_statement",
                          delays=(15, 30, 60), sleep=sleeps.append)
-    assert len(calls) == 4 and sleeps == [15, 30, 60]
+    assert len(calls) == 2 and sleeps == [5]
 
 
 def test_none_then_a_list_recovers():
-    answers = iter([None, None, [{"a": 1}]])
+    answers = iter([None, [{"a": 1}]])
     assert fc.fmp_list_call(lambda: next(answers), sleep=lambda s: None) == [{"a": 1}]
 
 
@@ -106,7 +106,7 @@ def test_json_call_retries_an_undecodable_body_then_raises():
     calls = []
     with pytest.raises(fc.FMPError, match="not JSON"):
         fc.fmp_json_call(lambda: calls.append(1) or _Resp(ValueError("html")), expect=list)
-    assert len(calls) == 4
+    assert len(calls) == 2
 
 
 def test_json_call_other_error_bodies_raise_at_once():
