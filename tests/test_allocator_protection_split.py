@@ -51,6 +51,7 @@ def calendar(monkeypatch):
     monkeypatch.setattr(store, "queue_due", lambda symbols: 0)
     monkeypatch.setattr(sb, "_fetch", c.fetch)
     sb._FAILED_AT.clear()
+    sb._ANSWERS.clear()
     return c
 
 
@@ -292,6 +293,53 @@ def test_a_calendar_that_raises_does_not_stop_the_reconcile_of_the_others(acct, 
         broker.positions["ABC"] = Decimal(11)
         refresh(acct)
         assert get().alert_code == ap.CODE_SPLIT_UNCONFIRMED
+
+
+def test_a_listed_split_is_asked_about_once_a_day(acct, broker, calendar):
+    protect(acct)
+    calendar.lists(TODAY, 0.1)
+    refresh(acct, 10)                                   # listed, the broker has not applied it
+    assert calendar.fetches == 1 and get().alert_code == ap.CODE_SPLIT_UNCONFIRMED
+    split(broker, 0.1)
+    refresh(acct)
+    assert calendar.fetches == 1 and resting(broker) == [(10, 80.0, None)], "recognised from the cached ratio"
+
+
+def test_yesterdays_answer_is_not_used_on_the_split_day(calendar):
+    before = TODAY - timedelta(days=10)
+    assert sb.read_calendar("ABC", before, YESTERDAY, suspicious=True) == [] and calendar.fetches == 1
+    assert sb.read_calendar("ABC", before, YESTERDAY, suspicious=True) == [] and calendar.fetches == 1
+    calendar.events = [(TODAY, 0.1)]                    # FMP gained it overnight; the stored calendar has not
+    assert sb.read_calendar("ABC", before, TODAY, suspicious=True) == [(TODAY, 0.1)] and calendar.fetches == 2
+
+
+def test_an_answer_that_misses_a_newly_listed_date_is_read_again(calendar):
+    before = TODAY - timedelta(days=10)
+    assert sb.read_calendar("ABC", before, TODAY, suspicious=True) == []
+    calendar.lists(TODAY, 0.1)
+    assert sb.read_calendar("ABC", before, TODAY, suspicious=False) == [(TODAY, 0.1)] and calendar.fetches == 2
+
+
+def test_a_postponed_split_leaves_the_window_when_fmp_moves_its_date(acct, broker, calendar):
+    protect(acct)
+    calendar.stored, calendar.age_days = [TODAY], 0.5   # the stored copy still has the old date
+    calendar.events = [(TODAY + timedelta(days=7), 0.1)]
+    refresh(acct, 5)
+    assert calendar.fetches == 1 and get().alert_code is None and status(broker).code == ap.STATUS_PROTECTED
+
+
+def test_the_read_goes_past_the_shared_memo_and_refreshes_it(monkeypatch):
+    from ba2_common import config
+    from ba2_providers import fmp_common, symbol_info
+    payload = {"historical": [{"date": "2026-12-21", "numerator": 1, "denominator": 10}]}
+    calls = []
+    monkeypatch.setattr(config, "get_app_setting", lambda key, default=None: "k")
+    monkeypatch.setattr(symbol_info, "_get_json", lambda path, *a, **k: calls.append(path) or payload)
+    key = store._memo_key("BRK-B")
+    fmp_common.fmp_live_cache_put(key, {"historical": []}, symbol_info.CACHE_TTL_SECONDS)
+    assert sb._fetch("BRK.B") == [(date(2026, 12, 21), 0.1)]
+    assert calls == ["historical-price-full/stock_split/BRK-B"]
+    assert fmp_common.fmp_live_cache_get(key, symbol_info.CACHE_TTL_SECONDS) == payload
 
 
 def test_a_sale_is_never_refused_because_of_a_split(acct, broker, calendar):

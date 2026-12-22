@@ -37,6 +37,8 @@ READ_RETRY_SECONDS = 900.0
 
 _NEW_YORK = ZoneInfo("America/New_York")
 _FAILED_AT: Dict[str, float] = {}
+#: ``symbol -> (New York day, moment it was read, [(date, ratio)])``: FMP is asked at most once per symbol and day.
+_ANSWERS: Dict[str, Tuple[date, datetime, List[Tuple[date, Optional[float]]]]] = {}
 
 
 @dataclass(frozen=True)
@@ -96,8 +98,14 @@ def decide(*, basis_day: date, today: date, calendar: Optional[Sequence[Tuple[da
 
 def read_calendar(symbol: str, basis_day: date, today: date, *, suspicious: bool
                   ) -> Optional[List[Tuple[date, Optional[float]]]]:
-    """The splits of ``symbol`` with their ratios, or None when unreadable. On an ordinary day (nothing suspicious, a
-    recent stored calendar with no split since ``basis_day``) it answers ``[]`` from the store: no request."""
+    """The splits of ``symbol`` with their ratios, or None when unreadable. On an ordinary day (nothing suspicious, no
+    split listed since ``basis_day`` in the stored calendar) it answers ``[]`` from the store: no request.
+
+    A CACHED ANSWER NEVER DELAYS A SPLIT. A listed split enters the window at midnight New York of its date, from the
+    dates alone, whatever was read when. An answer is reused only on the New York day it was read: the first question
+    that needs one on the split day asks FMP again, past the 24-hour memo the other readers share. And an answer that
+    misses a date the stored calendar gained in a LATER read is read again.
+    """
     from ..services import split_calendar_store
     try:
         stored = split_calendar_store.split_inputs([symbol])
@@ -108,12 +116,20 @@ def read_calendar(symbol: str, basis_day: date, today: date, *, suspicious: bool
     listed = [d for d in (dates or []) if basis_day < d <= today]
     if not listed and not suspicious:
         return [] if dates is not None else None
-    if dates is not None and not listed and \
+    known = _ANSWERS.get(symbol)
+    if known is not None and known[0] == today and (
+            set(listed) <= {d for d, _ in known[2]} or stored.checked_at[symbol] < known[1]):
+        return known[2]
+    if listed:
+        unread: Optional[List[Tuple[date, Optional[float]]]] = [(d, None) for d in listed]
+    elif dates is not None and \
             datetime.now(timezone.utc) - stored.checked_at[symbol] <= timedelta(days=CALENDAR_TRUST_DAYS):
-        return []
+        unread = []                              # FMP is down, but it listed nothing a few days ago
+    else:
+        unread = None
     failed = _FAILED_AT.get(symbol)
     if failed is not None and time.monotonic() - failed < READ_RETRY_SECONDS:
-        return None if not listed else [(d, None) for d in listed]
+        return unread
     try:
         events = _fetch(symbol)
     except Exception as e:  # noqa: BLE001 -- unreadable is an answer (UNCONFIRMED), never "no split"
@@ -121,19 +137,26 @@ def read_calendar(symbol: str, basis_day: date, today: date, *, suspicious: bool
         _FAILED_AT[symbol] = time.monotonic()
         logger.error(f"allocator TP/SL: the split calendar of {symbol} could not be read: "
                      f"{redact_message(f'{type(e).__name__}: {e}')}")
-        return None if not listed else [(d, None) for d in listed]
+        return unread
     _FAILED_AT.pop(symbol, None)
+    _ANSWERS[symbol] = (today, datetime.now(timezone.utc), events)
     return events
 
 
 def _fetch(symbol: str) -> List[Tuple[date, Optional[float]]]:
+    """ONE request, never the shared memo (it may be yesterday's); the memo is refreshed with the answer."""
     from ba2_common.config import get_app_setting
     from ba2_providers import symbol_info
+    from ba2_providers.fmp_common import fmp_live_cache_put
+    from ..services.split_calendar_store import _memo_key
     from .fmp_live_price import to_fmp_symbol
     api_key = get_app_setting("FMP_API_KEY")
     if not api_key:
         raise RuntimeError("FMP_API_KEY is not configured")
-    return [(e.date, e.ratio) for e in symbol_info.parse_splits(symbol_info.fetch_splits(api_key, to_fmp_symbol(symbol)))]
+    fmp_symbol = to_fmp_symbol(symbol).upper()
+    payload = symbol_info._get_json(f"historical-price-full/stock_split/{fmp_symbol}", api_key, fmp_symbol, "stock_split")
+    fmp_live_cache_put(_memo_key(fmp_symbol), payload, symbol_info.CACHE_TTL_SECONDS)
+    return [(e.date, e.ratio) for e in symbol_info.parse_splits(payload)]
 
 
 def refresh_calendar(symbols: Iterable[str]) -> None:
