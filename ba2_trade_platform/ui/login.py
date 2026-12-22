@@ -26,6 +26,7 @@ from starlette.datastructures import Headers, MutableHeaders
 from starlette.requests import Request
 from starlette.responses import FileResponse, HTMLResponse, PlainTextResponse, RedirectResponse, Response
 
+from ..api.auth import LOCAL_HOSTNAMES, is_remote_scope
 from ..core.ui_login import COOKIE_MAX_AGE, MIN_PASSWORD_LENGTH, AttemptLimiter, Claims, UiLogin, password_problem
 from ..logger import logger
 
@@ -86,6 +87,18 @@ def safe_next(target: str) -> str:
     return target
 
 
+def is_this_machine(request: Request) -> bool:
+    """Whether the request comes from a browser on the PC itself. The API's rule: the peer is loopback AND no proxy
+    header is present (uvicorn replaces a loopback peer by what X-Forwarded-For says, and leaves the header) AND
+    the page was asked for as localhost, which also catches a tunnel that adds no header and DNS rebinding."""
+    if is_remote_scope(request.scope):
+        return False
+    try:
+        return (request.url.hostname or "").lower() in LOCAL_HOSTNAMES
+    except ValueError:                                       # an unparseable Host header
+        return False
+
+
 def _same_origin(headers: Headers) -> Optional[bool]:
     """Whether ``Origin`` names the host this request was sent to; None when there is no ``Origin``."""
     origin = headers.get("origin")
@@ -119,7 +132,7 @@ class LoginMiddleware:
         if scope["type"] == "lifespan":
             await self.app(scope, receive, send)
         elif scope["type"] == "http":
-            await self._http(scope, receive, send)
+            await self._http(scope, receive, _with_page_headers(scope["path"], send))
         elif scope["type"] == "websocket":
             await self._websocket(scope, receive, send)
         # anything else is not served
@@ -169,7 +182,12 @@ class LoginMiddleware:
                                     status_code=503)(scope, receive, send)
             return
         if path in PUBLIC_PATHS or (claims is not None and path in COOKIE_PATHS):
-            response = await self._own_page(request, has_password, claims)
+            try:
+                response = await self._own_page(request, has_password, claims)
+            except Exception as exc:  # noqa: BLE001 -- the forms hold a password: answer and log it ourselves
+                logger.error(f"UI login: {path} failed: {exc}", exc_info=True)
+                response = PlainTextResponse("This could not be saved or checked. See the application log.",
+                                             status_code=503)
             await response(scope, receive, send)
             return
         if claims is None:
@@ -253,7 +271,7 @@ class LoginMiddleware:
             wanted = LOGIN_PATH if has_password else SETUP_PATH
             if path != wanted:
                 return _redirect(wanted)
-            return self._login_page(target) if has_password else self._setup_page(target)
+            return self._login_page(target) if has_password else self._setup_page(request, target)
         if request.method != "POST":
             return PlainTextResponse("Method not allowed", status_code=405, headers={"Allow": "GET, POST"})
         if _same_origin(request.headers) is not True:
@@ -278,9 +296,15 @@ class LoginMiddleware:
         if (await run_in_threadpool(self.login.state, True)).password_hash is not None:
             return _redirect(LOGIN_PATH)
         target = safe_next(_field(form, "next"))
+        if not is_this_machine(request):
+            refused = await self._attempt(request, self.login.check_setup_code, _field(form, "setup_code"),
+                                          "Wrong setup code.", 403)
+            if refused is not None:
+                message, status = refused
+                return self._setup_page(request, target, message, status)
         problem = _new_password_problem(form)
         if problem is not None:
-            return self._setup_page(target, problem, 400)
+            return self._setup_page(request, target, problem, 400)
         await run_in_threadpool(self.login.set_password, form["new_password"])
         logger.warning(f"UI login: first password set from {_address(request)}")
         return await self._logged_in(request, _redirect(target))
@@ -309,18 +333,23 @@ class LoginMiddleware:
                                 '<p><a class="button" href="/settings">Back to the settings</a></p>'))
 
     async def _check_password(self, request: Request, form: Dict[str, str]):
-        """None when the password is right, else (message, status). The lock is held."""
+        return await self._attempt(request, self.login.verify_password, _field(form, "password"),
+                                   "Wrong password.", 401)
+
+    async def _attempt(self, request: Request, check: Callable[[str], bool], typed: str, message: str, status: int):
+        """One guess at the password or the setup code: None when ``check`` accepts it, else (message, status).
+        The caller holds the lock."""
         address = _address(request)
         wait = self.limiter.seconds_blocked(address)
         if wait == 0:
-            if await run_in_threadpool(self.login.verify_password, _field(form, "password")):
+            if await run_in_threadpool(check, typed):
                 self.limiter.clear(address)
                 return None
             if not self.limiter.record_failure(address):
-                return "Wrong password.", 401
+                return message, status
             wait = self.limiter.seconds_blocked(address)
-            logger.warning(f"UI login: too many wrong passwords from {address}, refused for {wait} seconds")
-        return f"Too many wrong passwords. Try again in {wait} seconds.", 429
+            logger.warning(f"UI login: too many wrong attempts from {address}, refused for {wait} seconds")
+        return f"Too many wrong attempts. Try again in {wait} seconds.", 429
 
     async def _logged_in(self, request: Request, response: Response) -> Response:
         token = await run_in_threadpool(self.login.issue_token)
@@ -339,11 +368,13 @@ class LoginMiddleware:
         return self._page("Log in", self._form(LOGIN_PATH, "Log in", _password_input(
             "password", "Password", "current-password", focus=True), target) + _FORGOTTEN, error, status)
 
-    def _setup_page(self, target: str, error: str = "", status: int = 200) -> Response:
+    def _setup_page(self, request: Request, target: str, error: str = "", status: int = 200) -> Response:
         intro = ("<p>No password is set on this instance yet. Choose one: every browser will ask for it from now "
                  "on.</p>")
-        return self._page("Choose a password", intro + self._form(SETUP_PATH, "Save and log in", _new_password_inputs(
-            focus=True), target), error, status)
+        on_the_pc = is_this_machine(request)
+        code = "" if on_the_pc else _setup_code_input(self.login.port)
+        return self._page("Choose a password", intro + self._form(
+            SETUP_PATH, "Save and log in", code + _new_password_inputs(focus=on_the_pc), target), error, status)
 
     def _change_page(self, error: str = "", status: int = 200) -> Response:
         fields = _password_input("password", "Current password", "current-password", focus=True)
@@ -358,6 +389,22 @@ class LoginMiddleware:
                 f'<input class="manager" type="text" name="username" value="ba2-{self.login.port}" '
                 f'autocomplete="username" readonly tabindex="-1" aria-hidden="true">'
                 f'{fields}<button type="submit">{escape(button)}</button></form>')
+
+
+def _with_page_headers(path: str, send):
+    """No HTML of this app may be framed (it embeds none of its own pages), and no page behind the login may stay
+    in a browser cache. The assets keep their own caching; the API's only HTML is its docs page."""
+    storable = has_own_api_gate(path) or any(_is_below(path, prefix) for prefix in _NOT_A_PAGE)
+
+    async def send_with_headers(message):
+        if message["type"] == "http.response.start":
+            headers = MutableHeaders(scope=message)
+            if headers.get("content-type", "").lower().startswith("text/html"):
+                headers["X-Frame-Options"] = "DENY"
+                if not storable:
+                    headers["Cache-Control"] = "no-store"
+        await send(message)
+    return send_with_headers
 
 
 def _redirect(target: str) -> Response:
@@ -392,6 +439,14 @@ def _password_input(name: str, label: str, autocomplete: str, focus: bool = Fals
     rule = f' minlength="{MIN_PASSWORD_LENGTH}"' if autocomplete == "new-password" else ""
     return (f'<label for="{name}">{label}</label><input id="{name}" name="{name}" type="password" '
             f'autocomplete="{autocomplete}" required{rule}{" autofocus" if focus else ""}>')
+
+
+def _setup_code_input(port: int) -> str:
+    return ('<label for="setup_code">Setup code (8 digits)</label>'
+            '<input id="setup_code" name="setup_code" type="text" inputmode="numeric" autocomplete="one-time-code" '
+            'required autofocus>'
+            f'<p class="hint near">It is shown in the app&#x27;s window on the PC, and in its log. '
+            f'Opening http://localhost:{port} on the PC itself needs no code.</p>')
 
 
 def _new_password_inputs(focus: bool = False) -> str:
@@ -431,6 +486,7 @@ a {{ color: #00d4aa; }}
 a.button {{ color: #10231f; }}
 .error {{ margin: 0; padding: 10px 12px; color: #ffd9d9; background: #5a2430; border-radius: 8px; }}
 .hint {{ margin: 24px 0 0; color: #a0aec0; font-size: 14px; }}
+.near {{ margin-top: 6px; }}
 code {{ overflow-wrap: anywhere; color: #e8eaed; }}
 </style>
 </head>

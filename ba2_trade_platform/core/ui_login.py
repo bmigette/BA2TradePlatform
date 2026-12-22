@@ -14,6 +14,9 @@ platform's "import keys from the trade app" picks the rows it copies.
 
 The cookie is ``v1.<issued>.<session id>.<mac>``. The MAC key is derived from the signing key, the port AND the
 stored password hash, so a new password (its salt is random) invalidates every cookie without any bookkeeping.
+
+While no password is stored, a one-time SETUP CODE exists in memory: whoever is not on the PC itself must type it to
+choose the first password, or the first device on the network to open the page would own the instance.
 """
 import base64
 import hashlib
@@ -31,6 +34,8 @@ from ..logger import logger
 
 PASSWORD_KEY = "ui_login_password_scrypt"
 SIGNING_KEY = "ui_login_cookie_hmac"
+#: Skipped by everything that exports, imports or copies app settings. A new key keeps the ``ui_login_`` prefix:
+#: the stand-alone copy scripts, which cannot import this module, skip the rows by it.
 UI_LOGIN_KEYS = (PASSWORD_KEY, SIGNING_KEY)
 
 MIN_PASSWORD_LENGTH = 8
@@ -90,6 +95,10 @@ def password_problem(password: str) -> Optional[str]:
     return None
 
 
+class LoginStoreError(RuntimeError):
+    """A login row could not be written. Carries the reason, never the value."""
+
+
 class _State(NamedTuple):
     password_hash: Optional[str]
     signing_key: str
@@ -114,6 +123,8 @@ class UiLogin:
         self._cached_until = 0.0
         self._generation = 0
         self._revoked: Dict[str, int] = {}
+        #: 8 digits while no password is stored, else None. Never stored in the DB.
+        self.setup_code: Optional[str] = None
 
     # --- the two rows ---------------------------------------------------------------------------------------------
 
@@ -131,10 +142,31 @@ class UiLogin:
             signing_key = self._create_signing_key()
         state = _State(password_hash=(rows[PASSWORD_KEY] if PASSWORD_KEY in rows else None) or None,
                        signing_key=signing_key)
+        new_code = None
         with self._lock:
             if generation == self._generation:          # no password change while reading
                 self._state, self._cached_until = state, time.monotonic() + STATE_TTL_SECONDS
+                if state.password_hash is not None:
+                    self.setup_code = None
+                elif self.setup_code is None:           # at start, and after a reset from another process
+                    self.setup_code = new_code = f"{secrets.randbelow(10 ** 8):08d}"
+        if new_code is not None:
+            self._announce_setup_code(new_code)
         return state
+
+    def _announce_setup_code(self, code: str) -> None:
+        line = "=" * 78
+        print(f"{line}\n"
+              f" BA2 Trade Platform, port {self.port}: no web UI password is set yet.\n"
+              f" On this PC: open http://localhost:{self.port} and choose one. No code is needed.\n"
+              f" From another device: open the page there and type the setup code {code}\n"
+              f"{line}", flush=True)
+        logger.warning(f"UI login: no password is set yet. Choose the first password on this PC at "
+                       f"http://localhost:{self.port}, or from another device with the one-time setup code {code}")
+
+    def check_setup_code(self, typed: str) -> bool:
+        code = self.setup_code
+        return code is not None and hmac.compare_digest("".join(typed.split()).encode("utf-8"), code.encode("utf-8"))
 
     def _create_signing_key(self) -> str:
         with self._lock:
@@ -157,6 +189,7 @@ class UiLogin:
         with self._lock:
             self._generation += 1
             self._state, self._cached_until = None, 0.0
+            self.setup_code = None
         logger.info("UI login: password set; every existing login cookie of this instance is now invalid")
 
     def verify_password(self, password: str) -> bool:
@@ -215,7 +248,11 @@ class UiLogin:
 
 
 class AttemptLimiter:
-    """After ``MAX_FAILURES`` wrong passwords from one address, that address is refused for ``BLOCK_SECONDS``."""
+    """After ``MAX_FAILURES`` wrong passwords (or setup codes) from one address, that address is refused for
+    ``BLOCK_SECONDS``.
+
+    REVISIT IF THE SERVER IS EVER BOUND TO IPv6 (today it listens on 0.0.0.0, IPv4 only): one IPv6 client owns a
+    whole /64 and can use a new address for every guess, so the key would have to be the /64 prefix."""
 
     def __init__(self, clock: Callable[[], float] = time.monotonic):
         self._clock = clock
@@ -249,17 +286,27 @@ def _read_rows() -> Dict[str, Optional[str]]:
 
 
 def _write_row(key: str, value: str) -> None:
-    from sqlmodel import select
+    """Not ``add_instance`` / ``update_instance``: they log a failure with the SQLAlchemy error, which prints the
+    statement's parameters, here the password hash or the signing key. Same write lock; the error raised instead
+    says what went wrong and drops the original from the traceback."""
+    from ba2_common.core.db import _db_write_lock, get_engine
+    from sqlmodel import Session, select
 
-    from .db import add_instance, get_db, update_instance
     from .models import AppSetting
-    with get_db() as session:
-        row = session.exec(select(AppSetting).where(AppSetting.key == key)).first()
-        if row is None:
-            add_instance(AppSetting(key=key, value_str=value), session)
-        else:
+    reason = None
+    try:
+        with _db_write_lock, Session(get_engine()) as session:
+            row = session.exec(select(AppSetting).where(AppSetting.key == key)).first()
+            if row is None:
+                row = AppSetting(key=key, value_str=value)
             row.value_str = value
-            update_instance(row, session)
+            session.add(row)
+            session.commit()
+    except Exception as exc:  # noqa: BLE001 -- re-raised below without the statement
+        driver_error = getattr(exc, "orig", None)            # sqlite's own message: no parameters in it
+        reason = type(exc).__name__ if driver_error is None else f"{type(exc).__name__}: {driver_error}"
+    if reason is not None:                                   # outside the handler: no __context__ either
+        raise LoginStoreError(f"could not write {key}: {reason}")
 
 
 def reset_ui_password(db_file: str) -> int:
@@ -282,5 +329,6 @@ def reset_ui_password(db_file: str) -> int:
         print(f"Could not reset the UI password in {path}: {exc}")
         return 1
     print(f"UI password {'cleared' if removed else 'was not set'} in {path}. "
-          "The next visit of the web UI shows the setup page (no restart needed).")
+          "The next visit of the web UI shows the setup page (no restart needed): on this PC choose a new password "
+          "at once; from another device it asks for the setup code shown in the app's window and its log.")
     return 0

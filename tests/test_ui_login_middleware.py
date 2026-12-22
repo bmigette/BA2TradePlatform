@@ -41,6 +41,13 @@ def warnings_logged(monkeypatch):
     return lines
 
 
+@pytest.fixture
+def console(monkeypatch):
+    lines = []
+    monkeypatch.setattr("builtins.print", lambda *a, **k: lines.append(" ".join(str(x) for x in a)))
+    return lines
+
+
 def make_app(port=PORT, clock=None):
     app = FastAPI()
     register_management_api(app)
@@ -55,6 +62,12 @@ def make_app(port=PORT, clock=None):
     def page():
         app.state.hits.append("page")
         return PlainTextResponse("PROTECTED")
+
+    @app.get("/html")
+    @app.get("/static/page.html")
+    def html():
+        from fastapi.responses import HTMLResponse
+        return HTMLResponse("<p>x</p>", headers={"cache-control": "public, max-age=60"})
 
     @app.websocket("/_nicegui_ws/socket.io/")
     async def socket(ws: WebSocket):
@@ -83,13 +96,35 @@ def post(client, path, data, origin=BASE, **kwargs):
     return client.post(path, data=data, headers=headers, **kwargs)
 
 
-def setup(client, password=None, **kwargs):
+def setup(client, password=None, code=None, **kwargs):
     password = password or pw()
-    return post(client, "/setup", {"new_password": password, "repeat_password": password}, **kwargs)
+    data = {"new_password": password, "repeat_password": password}
+    if code is not None:
+        data["setup_code"] = code
+    return post(client, "/setup", data, **kwargs)
+
+
+def on_the_pc(app, **kwargs):
+    return browser(app, host="127.0.0.1", **kwargs)
+
+
+def another(code: str) -> str:
+    return "".join(str((int(digit) + 1) % 10) for digit in code)
 
 
 def sign_in(client, password=None, **kwargs):
     return post(client, "/login", {"password": password or pw(), **kwargs})
+
+
+def forget_password(app):
+    """What ``--reset-ui-password`` does from another process, once the running app has noticed."""
+    from sqlmodel import delete
+    from ba2_trade_platform.core.db import get_db
+    from ba2_trade_platform.core.models import AppSetting
+    with get_db() as session:
+        session.exec(delete(AppSetting).where(AppSetting.key == ui_login.PASSWORD_KEY))
+        session.commit()
+    app.state.login._cached_until = 0.0
 
 
 def cookie_of(client, port=PORT):
@@ -122,7 +157,7 @@ def test_before_setup_every_page_leads_to_the_setup_page_and_nothing_else_opens(
 
 
 def test_the_setup_stores_the_password_logs_in_and_cannot_be_repeated(app):
-    client = browser(app)
+    client = on_the_pc(app)
     page = client.get("/setup")
     assert page.status_code == 200 and page.text.count('autocomplete="new-password"') == 2
     answer = setup(client)
@@ -138,11 +173,110 @@ def test_the_setup_stores_the_password_logs_in_and_cannot_be_repeated(app):
 
 @pytest.mark.parametrize("new,repeat,message", [("short", "short", "at least 8"), (pw(), pw("b"), "do not match")])
 def test_the_setup_refuses_a_short_or_mistyped_password(app, new, repeat, message):
-    client = browser(app)
+    client = on_the_pc(app)
     answer = post(client, "/setup", {"new_password": new, "repeat_password": repeat})
     assert answer.status_code == 400 and message in answer.text
     assert new not in answer.text
     assert not app.state.login.has_password()
+
+
+# --- the setup code: who may choose the first password ---------------------------------------------------------------
+
+def test_a_remote_visitor_needs_the_setup_code(app, console, warnings_logged):
+    remote = browser(app)
+    page = remote.get("/setup")
+    code = app.state.login.setup_code
+    assert re.fullmatch(r"[0-9]{8}", code)
+    assert code not in page.text
+    assert 'name="setup_code"' in page.text and "shown in the app&#x27;s window on the PC" in page.text
+    assert f"http://localhost:{PORT}" in page.text and "needs no code" in page.text
+    assert setup(remote).status_code == 403
+    assert setup(remote, code="").status_code == 403
+    assert setup(remote, code=another(code)).status_code == 403
+    assert setup(remote, code="\u0661" * 8).status_code == 403
+    assert not app.state.login.has_password()
+    assert setup(remote, code=f" {code[:4]} {code[4:]} ").status_code == 303, "typed with blanks"
+    assert app.state.login.verify_password(pw()) and remote.get("/").text == "PROTECTED"
+    assert app.state.login.setup_code is None
+
+
+def test_the_code_is_announced_once_on_the_console_and_in_the_log(app, console, warnings_logged):
+    remote = browser(app)
+    for _ in range(3):
+        remote.get("/setup")
+    code = app.state.login.setup_code
+    assert len([line for line in console if code in line]) == 1
+    assert len([line for line in warnings_logged if code in line]) == 1
+    assert "first password" in [line for line in warnings_logged if code in line][0]
+
+
+def test_the_pc_itself_needs_no_code(app):
+    pc = on_the_pc(app)
+    assert "setup_code" not in pc.get("/setup").text
+    assert setup(pc).status_code == 303
+    assert app.state.login.verify_password(pw())
+
+
+@pytest.mark.parametrize("header", ["x-forwarded-for", "forwarded", "x-real-ip", "x-forwarded-host"])
+def test_a_request_relayed_by_a_local_proxy_is_not_the_pc(app, header):
+    relayed = on_the_pc(app, headers={header: "127.0.0.1"})
+    assert "setup_code" in relayed.get("/setup").text
+    assert setup(relayed).status_code == 403
+    assert not app.state.login.has_password()
+
+
+def test_a_loopback_request_for_another_host_name_is_not_the_pc(app):
+    # A tunnel that adds no header, or a web page whose name was re-pointed at 127.0.0.1 (DNS rebinding)
+    other = on_the_pc(app, base=f"http://evil.example:{PORT}")
+    assert "setup_code" in other.get("/setup").text
+    assert setup(other, origin=f"http://evil.example:{PORT}").status_code == 403
+    assert not app.state.login.has_password()
+
+
+def test_uvicorns_proxy_headers_do_not_turn_a_lan_client_into_the_pc(app):
+    """The server wraps the app in uvicorn's ProxyHeadersMiddleware, which rewrites the peer of a request that
+    comes from loopback to what X-Forwarded-For says."""
+    from uvicorn.middleware.proxy_headers import ProxyHeadersMiddleware
+    served = ProxyHeadersMiddleware(app, trusted_hosts="127.0.0.1")
+    for peer in ("127.0.0.1", "192.168.1.20"):
+        client = TestClient(served, base_url=BASE, client=(peer, 50000), follow_redirects=False,
+                            headers={"x-forwarded-for": "127.0.0.1"})
+        assert setup(client).status_code == 403, peer
+    assert not app.state.login.has_password()
+
+
+def test_guessing_the_code_is_limited_like_the_password(app, warnings_logged):
+    guesser = browser(app, host="192.168.1.66")
+    guesser.get("/setup")
+    code = app.state.login.setup_code
+    codes = [setup(guesser, code=another(code)).status_code for _ in range(6)]
+    assert codes == [403, 403, 403, 403, 429, 429]
+    assert setup(guesser, code=code).status_code == 429, "the right code during the pause"
+    assert len([line for line in warnings_logged if "192.168.1.66" in line]) == 1
+    assert setup(on_the_pc(app)).status_code == 303, "the PC itself is not held up"
+
+
+def test_a_reset_while_running_makes_a_new_code(ready):
+    assert ready.state.login.setup_code is None
+    forget_password(ready)
+    remote = browser(ready)
+    remote.get("/setup")
+    first = ready.state.login.setup_code
+    assert first and setup(remote).status_code == 403
+    assert setup(remote, code=first).status_code == 303
+    forget_password(ready)
+    browser(ready).get("/setup")
+    assert ready.state.login.setup_code not in (None, first)
+
+
+def test_an_old_code_is_dropped_when_the_password_appears_from_elsewhere(app):
+    browser(app).get("/setup")
+    assert app.state.login.setup_code
+    from ba2_trade_platform.core.ui_login import UiLogin
+    UiLogin(8098).set_password(pw())             # another instance on the same DB
+    app.state.login._cached_until = 0.0
+    assert browser(app).get("/").headers["location"].startswith("/login")
+    assert app.state.login.setup_code is None
 
 
 # --- 2. login and return --------------------------------------------------------------------------------------------
@@ -337,13 +471,7 @@ def test_logout_drops_the_cookie_and_the_session(ready):
 def test_after_a_reset_the_next_visit_is_the_setup_page(ready):
     client = browser(ready)
     sign_in(client)
-    from sqlmodel import delete
-    from ba2_trade_platform.core.db import get_db
-    from ba2_trade_platform.core.models import AppSetting
-    with get_db() as session:
-        session.exec(delete(AppSetting).where(AppSetting.key == ui_login.PASSWORD_KEY))
-        session.commit()
-    ready.state.login._cached_until = 0.0
+    forget_password(ready)
     assert client.get("/").headers["location"].startswith("/setup")
 
 
@@ -416,6 +544,31 @@ def test_favicon_is_public_and_touches_nothing_else(ready):
     answer = browser(ready).get("/favicon.ico")
     assert answer.status_code == 200 and answer.headers["content-type"].startswith("image/")
     assert "set-cookie" not in answer.headers
+
+
+def test_html_is_never_framed_and_protected_pages_are_never_stored(ready):
+    client = browser(ready)
+    assert client.get("/login").headers["x-frame-options"] == "DENY"
+    sign_in(client)
+    page = client.get("/html")
+    assert page.headers.get_list("x-frame-options") == ["DENY"]
+    assert page.headers.get_list("cache-control") == ["no-store"]
+    asset = client.get("/static/page.html")
+    assert asset.headers["cache-control"] == "public, max-age=60" and asset.headers["x-frame-options"] == "DENY"
+    assert "x-frame-options" not in client.get("/").headers, "plain text"
+    docs = on_the_pc(ready, base="http://localhost").get("/api/v1/docs")
+    assert docs.status_code == 200 and docs.headers["x-frame-options"] == "DENY"
+
+
+def test_a_failed_save_answers_cleanly(app, monkeypatch):
+    def broken(key, value):
+        raise ui_login.LoginStoreError("disk full")
+    monkeypatch.setattr(ui_login, "_write_row", broken)
+    app.state.login._state = ui_login._State(None, "k" * 43)
+    app.state.login._cached_until = float("inf")
+    monkeypatch.setattr(app.state.login, "state", lambda fresh=False: app.state.login._state)
+    answer = setup(on_the_pc(app))
+    assert answer.status_code == 503 and "set-cookie" not in answer.headers
 
 
 # --- the API keeps its own gate --------------------------------------------------------------------------------------------

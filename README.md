@@ -451,14 +451,15 @@ python main.py --db-file ~/Documents/ba2/trade/dev.db --port 8081
 Each instance (each database) has one password; there are no users or roles.
 
 - **First visit**: a setup page asks for a new password (at least 8 characters). Until then nothing else of the
-  UI opens. Whoever opens the page first chooses it, so do this right after starting the platform.
+  UI opens. On the PC itself (`http://localhost:<port>`) nothing more is needed; from another device the page also
+  asks for a one-time setup code of 8 digits, printed in the app's window at startup and written to its log.
 - **Afterwards**: every page, and the WebSocket behind it, needs the login cookie of this instance. It lasts 90
   days and is renewed while in use.
 - **Change it** on Settings → Global Settings → Web UI password (all other browsers are logged out). **Log out**
   is in the menu.
 - **Forgotten**: `ba2-trade --db-file <this instance's database> --reset-ui-password`, then reload the page and
   choose a new one. This works while the platform is running.
-- After 5 wrong passwords an address is refused for a minute, with a warning in the log.
+- After 5 wrong passwords or setup codes an address is refused for a minute, with a warning in the log.
 - The management API (`/api/v1`, `/api/reload`, ...) does not use this password: it keeps its own rule, this
   machine only or a bearer token.
 

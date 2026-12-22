@@ -32,7 +32,7 @@ def report(tmp_path_factory):
                          capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=300)
     lines = [line for line in run.stdout.splitlines() if line.startswith("REPORT ")]
     assert lines, f"the probe printed no report\n{run.stdout[-2000:]}\n{run.stderr[-4000:]}"
-    return json.loads(lines[-1][len("REPORT "):])
+    return {**json.loads(lines[-1][len("REPORT "):]), "console": run.stdout}
 
 
 def verdict(route) -> str:
@@ -94,6 +94,13 @@ def test_with_the_cookie_a_page_and_its_websocket_open(report):
     assert report["login"]["status"] == 303 and report["login"]["cookies"][0].startswith("ba2_login_8099=")
     assert report["page"]["status"] == 200 and report["page"]["nicegui"]
     assert report["ws_with_cookie"] == "0"
+
+
+def test_the_setup_code_is_on_the_console_at_start(report):
+    code = report["code_at_start"]
+    assert code and len(code) == 8
+    before_ready = report["console"].split("NiceGUI ready")[0]
+    assert f"type the setup code {code}" in before_ready and "http://localhost:8099" in before_ready
 
 
 def test_the_session_cookie_of_nicegui_carries_the_port(report):

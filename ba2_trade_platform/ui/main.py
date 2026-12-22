@@ -158,6 +158,7 @@ from .resilient_loop import UVICORN_LOOP
 
 # The login: one ASGI middleware around the whole app, WebSocket included. Everything registered above, below or
 # later is closed without the login cookie unless ui/login.py lists it as public.
+# While no password is stored this also prints the setup code (first read of the login state, storage_secret() below).
 login = install_login(app, HTTP_PORT)
 
 # Register shutdown handler to log application stop

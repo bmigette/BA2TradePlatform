@@ -100,6 +100,51 @@ def test_the_password_is_never_logged(monkeypatch):
     assert not [line for line in lines if pw() in line or pw("b") in line or secret in line or stored in line]
 
 
+def test_a_failed_write_never_logs_or_raises_the_value(caplog):
+    """SQLAlchemy errors print the statement's parameters, and the shared DB helpers log those errors."""
+    import logging
+    import traceback
+    from sqlalchemy import text
+
+    from ba2_common.core.db import get_engine
+    from ba2_common.logger import logger as common_logger
+    from ba2_trade_platform.logger import logger
+    login = UiLogin(8099)
+    login.set_password(pw())
+    old = rows()
+    with get_engine().begin() as con:
+        for event in ("INSERT", "UPDATE"):
+            con.execute(text(f"CREATE TRIGGER refuse_{event} BEFORE {event} ON appsetting "
+                             "BEGIN SELECT RAISE(ABORT, 'the disk said no'); END"))
+    seen = []
+
+    class Catch(logging.Handler):
+        def emit(self, record):
+            seen.append(logging.Formatter().format(record))
+    catch = Catch(level=logging.DEBUG)
+    written = []
+    real_hash = ui_login.hash_password
+    loggers = (logger, common_logger, logging.getLogger())
+    for log in loggers:
+        log.addHandler(catch)
+    try:
+        ui_login.hash_password = lambda p: written.append(real_hash(p)) or written[-1]
+        for key in ui_login.UI_LOGIN_KEYS:
+            with pytest.raises(ui_login.LoginStoreError) as failed:
+                login.set_password(pw("b")) if key == ui_login.PASSWORD_KEY else ui_login._write_row(key, "k" * 43)
+            logger.error("as a caller would log it", exc_info=failed.value)
+            seen.append("".join(traceback.format_exception(failed.value)))
+            assert "the disk said no" in str(failed.value), "the reason itself is worth keeping"
+    finally:
+        ui_login.hash_password = real_hash
+        for log in loggers:
+            log.removeHandler(catch)
+    text_seen = "\n".join(seen)
+    assert written and written[0] not in text_seen and "k" * 43 not in text_seen and pw("b") not in text_seen
+    assert "scrypt$" not in text_seen
+    assert rows() == old
+
+
 # --- signing secret -----------------------------------------------------------------------------------------------
 
 def test_the_signing_secret_is_random_and_generated_once_per_db():
@@ -233,22 +278,78 @@ def test_the_limiter_does_not_grow_without_bound():
 
 # --- where the rows could leak ------------------------------------------------------------------------------------
 
+def _function_of(path: str, name: str):
+    """One function of a file that cannot be imported here (the test platform has its own venv)."""
+    import ast
+    tree = ast.parse((REPO_ROOT / path).read_text(encoding="utf-8"))
+    node = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == name)
+    space = {"Path": Path}
+    exec(compile(ast.Module([node], []), path, "exec"), space)
+    return space[name]
+
+
 def test_the_rows_are_credentials_for_every_reader_of_app_settings():
+    credential_like = _function_of("testplatform/backend/app/api/settings.py", "_credential_like")
     from ba2_trade_platform.core.app_settings import APP_SETTINGS_DEFINITIONS
     from ba2_trade_platform.services._scrub import is_secret_key, mask_setting
     for key in ui_login.UI_LOGIN_KEYS:
         assert key not in APP_SETTINGS_DEFINITIONS, "a declared app setting is shown on the Settings page"
         assert is_secret_key(key), f"the management API would not redact {key}"
         assert mask_setting(key, "value", None) == {"set": True}
-        # testplatform/backend/app/api/settings.py::_credential_like: 'Import keys from the trade app' copies
-        # every row whose key holds one of these words into the test platform's DB and lists its last 4 characters.
-        assert not re.search(r"api_key|_key|token|secret", key.lower()), f"{key} would be copied to the test DB"
+        # 'Import keys from the trade app' copies every row this accepts into the test platform's DB and lists its
+        # last 4 characters.
+        assert not credential_like(key), f"{key} would be copied to the test DB"
+        assert key.startswith("ui_login_"), "the stand-alone copy scripts skip the rows by this prefix"
 
 
 def test_the_settings_page_does_not_even_load_the_rows():
     text = (REPO_ROOT / "ba2_trade_platform" / "ui" / "pages" / "settings.py").read_text(encoding="utf-8")
     loads = re.findall(r"select\(AppSetting\)(?!\.where)", text)
     assert loads == [], "the Settings page reads every AppSetting row, the UI password hash included"
+
+
+def test_the_settings_export_and_import_skip_the_rows(monkeypatch):
+    from tools import settings_export_import as tool
+    login = UiLogin(8099)
+    login.set_password(pw())
+    login.storage_secret()                      # creates the signing key
+    before = rows()
+    with get_db() as session:
+        session.add(AppSetting(key="worker_count", value_str="4"))
+        session.commit()
+        exported = tool.export_app_settings(session)
+        assert [s["key"] for s in exported] == ["worker_count"]
+        foreign = [{"key": k, "value_str": "foreign", "value_json": {}, "value_float": None}
+                   for k in (*ui_login.UI_LOGIN_KEYS, "worker_count")]
+        assert tool.import_app_settings(session, foreign, dry_run=True) == {"created": 0, "updated": 1, "skipped": 2}
+        assert tool.import_app_settings(session, foreign, dry_run=False) == {"created": 0, "updated": 1, "skipped": 2}
+        session.commit()
+    after = rows()
+    assert {k: after[k] for k in ui_login.UI_LOGIN_KEYS} == before and after["worker_count"] == "foreign"
+    assert login.verify_password(pw())
+
+
+def test_the_other_tools_that_copy_app_settings_skip_the_rows(tmp_path):
+    import json
+    trade, test, out = tmp_path / "trade.sqlite", tmp_path / "test.sqlite", tmp_path / "out.json"
+    _db_with(trade, [*ui_login.UI_LOGIN_KEYS, "fred_api_key"])
+    _db_with(test, [])
+
+    from tools import reset_test_instance
+    con = sqlite3.connect(trade)
+    try:
+        reset_test_instance._export_settings(con, str(out))
+    finally:
+        con.close()
+    assert [r["key"] for r in json.loads(out.read_text(encoding="utf-8"))["rows"]] == ["fred_api_key"]
+
+    seed = _function_of("testplatform/scripts/migrate_cache_layout.py", "_seed_keys_by_value")
+    assert seed(trade, test, True)["count"] == 1
+    assert _keys(test) == {"fred_api_key"}
+
+    script = (REPO_ROOT / "test_files" / "copy_keys_trade_to_test.py").read_text(encoding="utf-8")
+    copies = [line for line in script.splitlines() if "src.appsetting" in line]
+    assert copies and all("ui_login_" in line for line in copies)
 
 
 def test_the_version_footer_does_not_lie_over_the_menu():

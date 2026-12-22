@@ -39,6 +39,9 @@ from ba2_trade_platform.api.auth import require_access, set_allow_remote  # noqa
 from ba2_trade_platform.ui import login as login_ui  # noqa: E402
 
 app = served["app"]
+login = next(c.cell_contents for c in app.build_middleware_stack.__closure__
+             if isinstance(c.cell_contents, login_ui.UiLogin))
+code_at_start = login.setup_code
 BASE = "http://192.168.1.10:8099"
 #: engine.io refuses a handshake without it, which would hide what the login does.
 UPGRADE = {"upgrade": "websocket"}
@@ -96,13 +99,11 @@ def ask(client, method, path):
             "body": answer.text[:200]}
 
 
-report = {"routes": [], "extra": {}}
+report = {"routes": [], "extra": {}, "code_at_start": code_at_start}
 with TestClient(app, base_url=BASE, client=("192.168.1.66", 50000), follow_redirects=False) as client:
     set_allow_remote(True)              # the API gate at its most open: only the bearer token is left
     for has_password in (False, True):
         if has_password:
-            login = next(c.cell_contents for c in app.build_middleware_stack.__closure__
-                         if isinstance(c.cell_contents, login_ui.UiLogin))
             login.set_password("-".join(["fake", "x" * 8]))
         for path, methods, route in walk(app.routes):
             for method in methods:
