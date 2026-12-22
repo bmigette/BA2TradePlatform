@@ -340,11 +340,34 @@ def test_a_mixed_file_without_the_flag_is_refused_naming_each_row_that_needs_it(
     assert dump(tool) == before
 
 
-def test_a_flag_no_row_needs_says_it_did_nothing(tool, tmp_path, monkeypatch, capsys):
+@pytest.mark.parametrize("flag,other", [("--use-atr", dict(regime=True)),
+                                        ("--use-regime-overlay", dict(atr=True))])
+def test_a_flag_no_row_needs_is_refused(tool, tmp_path, monkeypatch, capsys, flag, other):
+    """Exit 0 here would leave the operator believing the feature is on."""
+    a, b = (seed(tool, tmp_path, monkeypatch, capsys, f"old-{x}") for x in "ab")
+    before = dump(tool)
+    assert run(tool, tmp_path, monkeypatch, [row("plain", a)], flag) == 1
+    out = capsys.readouterr().out
+    assert f"FATAL: {flag}" in out and "no row" in out and "NOTHING was written" in out
+    # a row that needs the OTHER feature does not excuse this one
+    assert run(tool, tmp_path, monkeypatch, [row("plain", a), row("other", b, **other)],
+               "--use-atr", "--use-regime-overlay") == 1
+    assert f"FATAL: {flag}" in capsys.readouterr().out
+    assert dump(tool) == before
+
+
+@pytest.mark.parametrize("extra", [["--use-art"], ["second.json"], ["--reset-leftover"], ["-h"]])
+def test_an_argument_the_tool_does_not_know_is_refused(tool, tmp_path, monkeypatch, capsys, extra):
     inst_id = seed(tool, tmp_path, monkeypatch, capsys)
-    assert run(tool, tmp_path, monkeypatch, [row("plain", inst_id)], "--use-atr") == 0
-    assert "--use-atr changed nothing" in capsys.readouterr().out
-    assert _toggles(tool, inst_id) == (False, False)
+    before = dump(tool)
+    with pytest.raises(SystemExit) as e:
+        run(tool, tmp_path, monkeypatch, [row("new", inst_id)], *extra)
+    assert extra[0] in str(e.value) and "usage:" in str(e.value)
+    monkeypatch.setattr(sys, "argv", ["import_deploy_payload.py", *extra, str(tmp_path / "payload.json")])
+    with pytest.raises(SystemExit) as e:
+        tool.main()
+    assert "usage:" in str(e.value)
+    assert dump(tool) == before
 
 
 # ========================================================== the round trip, before the commit

@@ -1064,9 +1064,12 @@ def main() -> int:
                 raise SystemExit(f"pass one of {_RESET_FLAG} and {_KEEP_FLAG}, not both")
             leftovers = flag
             argv.remove(flag)
-    if not argv:
+    # Exactly one argument is left: the payload. A misspelt flag must not be dropped in silence.
+    if len(argv) != 1 or argv[0].startswith("-"):
+        unknown = [a for a in argv if a.startswith("-")] or argv[1:]
         raise SystemExit(
-            "usage: import_deploy_payload.py <payload.json> [--shift-daily-clock-weekdays] "
+            (f"unknown argument(s): {' '.join(unknown)}\n" if unknown else "")
+            + "usage: import_deploy_payload.py <payload.json> [--shift-daily-clock-weekdays] "
             + " ".join(f"[{f}]" for f in _PINNED_RM_TOGGLES.values())
             + f" [{_RESET_FLAG} | {_KEEP_FLAG}]")
     payload_path = argv[0]
@@ -1096,9 +1099,16 @@ def main() -> int:
               f"(every row is checked before the first write).")
         return 1
 
-    for setting, flag in _PINNED_RM_TOGGLES.items():
-        if enabled[setting] and not any(p.expert_params[setting] for p in plans):
-            print(f"\nNOTE: {flag} changed nothing: no row's backtest ran with {setting}.")
+    # A confirmation nobody asked for: refused, or the operator would believe the feature is on.
+    idle = [(setting, flag) for setting, flag in _PINNED_RM_TOGGLES.items()
+            if enabled[setting] and not any(p.expert_params[setting] for p in plans)]
+    for setting, flag in idle:
+        print(f"\nFATAL: {flag} was passed, but no row's backtest ran with {setting}: every row would be "
+              f"deployed with it OFF. Drop the flag if that is what you want; if not, this is the wrong "
+              f"payload.")
+    if idle:
+        print("NOTHING was written.")
+        return 1
 
     # PHASE 2: one transaction per row; the first failure stops the file.
     for n, plan in enumerate(plans):
