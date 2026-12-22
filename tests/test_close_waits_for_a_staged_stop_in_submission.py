@@ -13,6 +13,7 @@ from ba2_trade_platform.core.db import get_instance, update_instance
 from ba2_trade_platform.core.models import TradingOrder, Transaction
 from ba2_trade_platform.core.types import OrderDirection, OrderStatus, OrderType, TransactionStatus
 from ba2_trade_platform.services import _locks
+from ba2_trade_platform.services import trades as trades_svc
 from ba2_trade_platform.ui.pages import live_trades
 from tests.api_write_fakes import RecordingAccount
 from tests.conftest import MockAccount
@@ -145,7 +146,7 @@ def test_recreate_tpsl_holds_the_transaction_lock(reset_test_db, page, monkeypat
     txn, held = _open_with_tpsl(), []
     account = RecordingAccount()
     account.adjust_tp_sl = lambda *a, **k: held.append(_locks.transaction_lock(txn).locked()) or True
-    monkeypatch.setattr(live_trades, "get_account_instance_from_id", lambda *_a, **_k: account)
+    monkeypatch.setattr(trades_svc, "get_account_class", lambda provider: (lambda account_id: account))
     page._recreate_tpsl_orders(txn)
     assert held == [True] and not _locks.transaction_lock(txn).locked()
     assert page.said[-1][1] == "positive"
@@ -153,8 +154,8 @@ def test_recreate_tpsl_holds_the_transaction_lock(reset_test_db, page, monkeypat
 
 def test_recreate_tpsl_does_nothing_while_the_transaction_is_being_changed(reset_test_db, page, monkeypatch):
     txn = _open_with_tpsl()
-    monkeypatch.setattr(live_trades, "get_account_instance_from_id",
-                        lambda *_a, **_k: pytest.fail("reached the account without the lock"))
+    monkeypatch.setattr(trades_svc, "get_account_class",
+                        lambda provider: pytest.fail("reached the account without the lock"))
     with _locks.transaction_lock(txn):
         page._recreate_tpsl_orders(txn)
     assert page.said and page.said[0][1] == "negative" and "being changed" in page.said[0][0]

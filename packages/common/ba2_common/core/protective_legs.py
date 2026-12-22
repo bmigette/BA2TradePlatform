@@ -45,8 +45,8 @@ from ba2_common.logger import logger
 OCO_STOP_LIMIT_CUSHION = 0.005
 
 #: ``Transaction.meta_data`` keys. When the OWNER last stated a stop / take-profit level (``{"sl": iso, "tp": iso}``): the
-#: price is then on that day's share basis. A level a rule computes is NOT dated: after a stock split a rule still starts
-#: from the transaction's old entry price or stop.
+#: price is then on that day's share basis, which ends a hold for a stock split. Only a save of the TP/SL dialog dates one
+#: (``date_stated_levels``): a rule still computes from the old entry price, and "recreate" sends the stored level again.
 EXIT_LEVELS_SET_AT_KEY = "exit_levels_set_at"
 #: The owner cancelled the protective order through this app and kept the level: nothing may put the order back by itself.
 EXIT_CANCELLED_BY_OWNER_KEY = "exit_cancelled_by_owner"
@@ -70,19 +70,24 @@ def mark_exit_cancelled_by_owner(transaction: Transaction, order_id: int) -> Non
         "order_id": order_id, "at": datetime.now(timezone.utc).isoformat()}}
 
 
-def note_exit_levels(transaction: Transaction, tp_price: Optional[float], sl_price: Optional[float], source: str) -> None:
-    """An exit is being set: the owner's earlier cancel no longer stands, and a price the owner states (``source`` "manual")
-    is dated. The caller persists the row."""
+def forget_owner_cancel(transaction: Transaction) -> None:
+    """An exit is being set: the owner's earlier cancel no longer stands. The caller persists the row."""
     meta = _meta(transaction)
-    meta.pop(EXIT_CANCELLED_BY_OWNER_KEY, None)
-    set_at = dict(meta.get(EXIT_LEVELS_SET_AT_KEY) or {})
-    now = datetime.now(timezone.utc).isoformat()
-    for side, price in (("tp", tp_price), ("sl", sl_price)):
-        if price is not None and source == "manual":
-            set_at[side] = now
-    if set_at:
-        meta[EXIT_LEVELS_SET_AT_KEY] = set_at
-    if meta != _meta(transaction):
+    if meta.pop(EXIT_CANCELLED_BY_OWNER_KEY, None) is not None:
+        transaction.meta_data = meta
+
+
+def date_stated_levels(transaction: Transaction, tp_price: Optional[float], sl_price: Optional[float]) -> None:
+    """The owner saved the TP/SL dialog with these prices (None = not stated): date the ones that differ from the stored
+    levels or, when none does, all of them (saved again as they are = confirmed). Call it BEFORE the prices are written onto
+    ``transaction``; the caller persists the row."""
+    stated = {side: price != stored for side, price, stored in (
+        ("tp", tp_price, transaction.take_profit), ("sl", sl_price, transaction.stop_loss)) if price}
+    sides = [side for side, differs in stated.items() if differs] or list(stated)
+    if sides:
+        now = datetime.now(timezone.utc).isoformat()
+        meta = _meta(transaction)
+        meta[EXIT_LEVELS_SET_AT_KEY] = {**(meta.get(EXIT_LEVELS_SET_AT_KEY) or {}), **{side: now for side in sides}}
         transaction.meta_data = meta
 
 
@@ -251,7 +256,7 @@ class ProtectiveLegsMixin:
                     # Commit the lock NOW: it is the operator's intent and must survive whatever
                     # happens later in this call (and a nested session opened below must not be
                     # able to discard it).
-                    note_exit_levels(txn, new_tp_price, new_sl_price, source)
+                    forget_owner_cancel(txn)
                     session.add(txn)
                     session.commit()
                 else:
@@ -350,7 +355,7 @@ class ProtectiveLegsMixin:
                                         f"exist with correct structure and prices")
                             return True
 
-                note_exit_levels(txn, new_tp_price, new_sl_price, source)
+                forget_owner_cancel(txn)
                 if new_tp_price is not None:
                     txn.take_profit = new_tp_price
                 if new_sl_price is not None:

@@ -1,7 +1,8 @@
 """What an adjustment of TP/SL records and what it must not mistake for a working exit (Alpaca and the shared mixin)."""
 import pytest
 
-from ba2_common.core.protective_legs import exit_cancelled_by_owner, exit_levels_set_at, mark_exit_cancelled_by_owner
+from ba2_common.core.protective_legs import (
+    date_stated_levels, exit_cancelled_by_owner, exit_levels_set_at, mark_exit_cancelled_by_owner)
 from ba2_trade_platform.core.db import get_instance, update_instance
 from ba2_trade_platform.core.models import Transaction
 from ba2_trade_platform.core.types import OrderDirection, OrderStatus, OrderType
@@ -73,10 +74,18 @@ def test_setting_the_exit_ends_the_owners_cancel(w):
     assert exit_cancelled_by_owner(_txn(txn)) is None
 
 
-def test_only_a_level_the_owner_states_is_dated(w):
-    """Its date says which side of a stock split the price is from; a rule still computes from the old entry price."""
+@pytest.mark.parametrize("source", ["ruleset", "manual"])
+def test_placing_an_exit_never_dates_its_level(w, source):
+    """"Recreate" sends the STORED level as "manual": dated today, a stop from before a stock split would pass for a new one."""
     acct, txn, stop, _, _ = w
-    acct.adjust_sl(_txn(txn), 75.0, source="ruleset")
+    acct.adjust_sl(_txn(txn), 78.16, source=source)
+    acct.adjust_sl(_txn(txn), 75.0, source=source)
     assert exit_levels_set_at(_txn(txn)) == {}
-    acct.adjust_sl(_txn(txn), 75.0, source="manual")          # the same price, confirmed
-    assert set(exit_levels_set_at(_txn(txn))) == {"sl"}
+
+
+@pytest.mark.parametrize("saved,dated", [((130.0, 75.0), {"sl"}), ((131.0, 78.16), {"tp"}), ((130.0, 78.16), {"tp", "sl"}),
+                                         ((None, 78.16), {"sl"}), ((None, 75.0), {"sl"}), ((None, None), set())])
+def test_saving_the_dialog_dates_what_was_typed_or_everything_when_nothing_was(saved, dated):
+    txn = Transaction(symbol="AAPL", quantity=1.0, take_profit=130.0, stop_loss=78.16)
+    date_stated_levels(txn, *saved)
+    assert set(exit_levels_set_at(txn)) == dated

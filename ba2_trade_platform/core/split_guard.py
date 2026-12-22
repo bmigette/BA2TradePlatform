@@ -9,7 +9,7 @@ transaction 465, order 1552): the stop at 632.98 fired at the open and sold the 
 the split's first session prevents that.
 
 ``hold_reason`` answers for the refresh sweeps of ``TradeManager``. It does not rescale anything: the owner checks the position
-and saves the TP/SL again, which dates the levels (``ba2_common.core.protective_legs.note_exit_levels``) and ends the hold.
+and saves the TP/SL again, which dates the levels (``ba2_common.core.protective_legs.date_stated_levels``) and ends the hold.
 
 WHAT COUNTS. The split calendar of ``allocator_split_basis`` lists one after the day the oldest of the two levels was set; or the
 broker's share count AND average entry price moved by the same ratio against the open transactions, which a trade cannot do; or
@@ -107,7 +107,7 @@ def hold_reason(account, txn: Transaction, *, price: Optional[float],
     listed = [(d, r) for d, r in calendar or [] if basis_day < d <= today and not (r and abs(r - 1.0) < NEGLIGIBLE_RATIO)]
     levels = f"stop {txn.stop_loss:g}" if txn.stop_loss else f"take-profit {txn.take_profit:g}"
     advice = (f"The stored {levels} (set {basis_day}) may be from before it, so nothing is sold or placed on it. Check the "
-              f"position and save its TP/SL again in the app")
+              f"position, then open its TP/SL dialog in the app, enter the prices that fit today's share price and save")
     if listed:
         last = max(d for d, _ in listed)
         factor = math.prod(r for _, r in listed) if all(r and r > 0 for _, r in listed) else None
