@@ -212,15 +212,12 @@ def test_rate_limited_quote_is_retried_with_backoff(fmp_gate):
     assert sum(slept) >= 5 + 15
 
 
-def test_quote_still_failing_after_a_retry_is_unpriced_within_seconds(fmp_gate, monkeypatch):
-    """A live price fails fast (2026-12-22): the callers watch stops and ask again; they never wait out 50 s."""
-    from ba2_providers import fmp_common as fc
-    monkeypatch.setattr(fc, "_FAIL_FAST_LEDGER", {})
+def test_quote_still_failing_after_retries_is_unpriced(fmp_gate):
+    """A throttled price keeps its full backoff: FMP rate limits every day at the open, and the retries succeed."""
     sleep, slept = fmp_gate
-    asked = []
-    call = lambda k, s: flp._fmp_http_quote(k, s, getter=lambda *a, **kw: asked.append(1) or _Resp(429), sleep=sleep)
+    call = lambda k, s: flp._fmp_http_quote(k, s, getter=lambda *a, **kw: _Resp(429), sleep=sleep)
     assert fetch(["AAPL"], call) == {}
-    assert len(asked) == 2 and sum(slept) <= fc.FAIL_FAST_PRICE.per_call_s
+    assert sum(slept) >= 5 + 15 + 30
 
 
 # ------------------------------------------------------------ staleness

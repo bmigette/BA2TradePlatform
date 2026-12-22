@@ -128,24 +128,17 @@ def rearmed(clock):
 def test_a_pause_that_is_always_rearmed_does_not_hold_a_call_for_ever(rearmed):
     start, fired = rearmed.now, []
     assert fc.fmp_list_call(lambda: fired.append(rearmed.now) or [1]) == [1]
-    assert fired[0] - start <= fc._GATE_EXTRA_WAIT_S + 3
+    assert fired[0] - start <= fc._GATE_MAX_WAIT_S + 3
     start = rearmed.now
     _http(lambda *a, **k: _Resp([]), rearmed)
-    assert rearmed.now - start <= fc._GATE_EXTRA_WAIT_S + 3
-
-
-def test_the_extra_wait_is_one_allowance_for_the_whole_call(rearmed):
-    start = rearmed.now
-    with pytest.raises(fc.FMPError):
-        _http(lambda *a, **k: _Resp(status=429), rearmed)
-    assert rearmed.now - start <= fc._GATE_EXTRA_WAIT_S + (5 + 15 + 30) + 12
+    assert rearmed.now - start <= fc._GATE_MAX_WAIT_S + 3
 
 
 def test_a_huge_retry_after_is_capped(clock):
     answers = iter([_Resp(status=429, headers={"Retry-After": "86400"}), _Resp([])])
     start = clock.now
     _http(lambda *a, **k: next(answers), clock)
-    assert 60 <= clock.now - start <= 65
+    assert 300 <= clock.now - start <= 305
 
 
 # ---------------------------------------------------------------------- fail fast
@@ -153,19 +146,11 @@ def _policy(name="test", **kw):
     return fc.FailFastPolicy(name, **{**dict(per_call_s=6, total_failed_s=6, gate_wait_s=2, cool_off_s=10), **kw})
 
 
-def test_fail_fast_waits_little_on_the_shared_pause_then_tries(clock):
-    fc._gate_arm(30)
-    start, fired = clock.now, []
-    with fc.fmp_fail_fast(_policy()):
-        assert fc.fmp_list_call(lambda: fired.append(clock.now) or [1]) == [1]
-    assert fired[0] - start <= 2.5
-
-
-@pytest.mark.parametrize("answer", [None, LIMIT])
-def test_fail_fast_retries_once_within_seconds(clock, answer):
+def test_fail_fast_retries_no_answer_once_within_seconds(clock):
+    """(A rate limit keeps its patience: ``test_fmp_rate_limit_is_normal``.)"""
     calls, start = [], clock.now
-    with fc.fmp_fail_fast(_policy()), pytest.raises(fc.FMPError):
-        fc.fmp_list_call(lambda: calls.append(1) or answer)
+    with fc.fmp_fail_fast(_policy()), pytest.raises(fc.FMPNoAnswer):
+        fc.fmp_list_call(lambda: calls.append(1))
     assert len(calls) == 2 and clock.now - start <= 6
 
 
@@ -178,6 +163,8 @@ def test_fail_fast_bounds_the_wall_clock_of_a_call_that_hangs(monkeypatch):
     t0 = real_time.monotonic()
     with fc.fmp_fail_fast(policy):
         with pytest.raises(fc.FMPNoAnswer):
+            fc.fmp_list_call(lambda: release.wait(20), endpoint="quote")
+        with pytest.raises(fc.FMPNoAnswer):                # one timeout is one slow call; two are a dead endpoint
             fc.fmp_list_call(lambda: release.wait(20), endpoint="quote")
         t1 = real_time.monotonic()
         for _ in range(50):                                # the other symbols of the pass
@@ -214,8 +201,9 @@ def test_the_endpoint_is_asked_again_after_the_cool_off_and_a_success_clears_it(
         clock.now += 7
         return None
     with fc.fmp_fail_fast(_policy()):
-        with pytest.raises(fc.FMPNoAnswer):
-            fc.fmp_list_call(slow_dead, endpoint="quote")
+        for sym in ("A", "B"):
+            with pytest.raises(fc.FMPNoAnswer):
+                fc.fmp_list_call(slow_dead, endpoint="quote", symbol=sym)
         with pytest.raises(fc.FMPNoAnswer, match="cool-off"):
             fc.fmp_list_call(lambda: [1], endpoint="quote")
         clock.now += 11
@@ -310,3 +298,18 @@ def test_the_policy_reaches_the_intraday_fetch_pool(monkeypatch, clock):
     seen.clear()
     p._fetch_intraday_data("AAA", end - timedelta(days=30), end, "5min")
     assert set(seen) == {None}                              # outside: the ordinary patience
+
+
+def test_an_endpoint_that_serves_only_error_pages_is_refused_too(clock):
+    """HTTP 200 with an HTML body: ``fmp_http_get`` sees an answer, ``fmp_json_call`` does not."""
+    def get(sym):
+        def slow(*a, **k):
+            clock.now += 4
+            return _Resp(ValueError("<html>"))
+        return lambda: fc.fmp_http_get("u", endpoint="x", symbol=sym, sleep=clock.sleep, getter=slow)
+    with fc.fmp_fail_fast(_policy()):
+        for sym in ("A", "B"):
+            with pytest.raises(fc.FMPNoAnswer, match="not JSON"):
+                fc.fmp_json_call(get(sym), expect=list, endpoint="x", symbol=sym)
+        with pytest.raises(fc.FMPNoAnswer, match="cool-off"):
+            fc.fmp_json_call(get("C"), expect=list, endpoint="x", symbol="C")

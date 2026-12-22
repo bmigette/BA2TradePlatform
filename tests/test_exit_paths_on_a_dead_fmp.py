@@ -121,7 +121,8 @@ def test_an_fmp_that_hangs_holds_the_exit_pass_for_one_call_not_one_per_position
 
 def test_a_quota_error_does_not_abort_the_exit_rules_either(exits, monkeypatch):
     expert_id, fired = exits
-    _tighten(monkeypatch, tm_mod, "FAIL_FAST_EXIT", 0.2)
+    monkeypatch.setattr(fc.time, "sleep", lambda s: None)      # it keeps its full patience, without the wait here
+    monkeypatch.setattr(fc, "_gate_arm", lambda d: None)
     _wire(monkeypatch, lambda: {"Error Message": "Limit Reach"})
     tm_mod.TradeManager().process_open_positions_recommendations(expert_id)
     assert fired == {s: ["protective close"] for s in SYMBOLS}
