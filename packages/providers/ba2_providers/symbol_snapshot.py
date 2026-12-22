@@ -25,8 +25,10 @@ def fetch_quote(api_key: str, symbol: str) -> Optional[Dict[str, Any]]:
     directly — ``fmpsdk.quote`` accepts either ``str`` or ``List[str]`` and
     joins a list with commas internally, so a bare string is equally valid
     and returns the same one-element list shape.
+
+    ``None`` = FMP has no such symbol; raises ``FMPError`` when the call failed.
     """
-    data = fmpsdk.quote(apikey=api_key, symbol=symbol)
+    data = fmp_list_call(lambda: fmpsdk.quote(apikey=api_key, symbol=symbol), symbol=symbol, endpoint="quote")
     return data[0] if isinstance(data, list) and data else None
 
 

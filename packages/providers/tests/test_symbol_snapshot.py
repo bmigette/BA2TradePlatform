@@ -30,9 +30,11 @@ def test_fetch_quote_empty_list_returns_none(monkeypatch):
     assert S.fetch_quote("key", "NOPE") is None
 
 
-def test_fetch_quote_non_list_returns_none(monkeypatch):
+def test_fetch_quote_failed_call_raises(monkeypatch):
+    monkeypatch.setattr("ba2_providers.fmp_common.time.sleep", lambda s: None)
     monkeypatch.setattr(S.fmpsdk, "quote", lambda apikey, symbol: None)
-    assert S.fetch_quote("key", "NOPE") is None
+    with pytest.raises(fmp_common.FMPError):
+        S.fetch_quote("key", "NOPE")
 
 
 def test_fetch_profile_returns_first_element(monkeypatch):
