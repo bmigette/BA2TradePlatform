@@ -38,6 +38,15 @@ from .types import WorkerTaskStatus
 # Scheduler id of the periodic account/order/transaction reconciliation job.
 ACCOUNT_REFRESH_JOB_ID = "account_refresh_job"
 
+#: Experts whose ENTER_MARKET analysis is so long (FMPSenateTraderWeight: ONE basket analysis, 20-45 minutes) that
+#: "entry before manage" would hold their exits back past the safety timer, every run day. Their OPEN_POSITIONS pass
+#: is never parked: it runs at its scheduled minute as its own ``ExpertRun``, and the entry run of the same minute
+#: orders nothing until it is finished. Every other expert keeps the backtest's order (entry, then manage;
+#: WorkerQueue.defer_open_positions_if_entry_in_flight). To put an expert back on that order, take it out of this set.
+EXITS_AHEAD_EXPERTS = frozenset({"FMPSenateTraderWeight"})
+#: Batch id suffix of that separate exit run.
+EXITS_BATCH_SUFFIX = "_exits"
+
 # Scheduler id of the daily ATM-IV sampler that feeds IVRankCondition.
 IV_SNAPSHOT_JOB_ID = "option_iv_snapshot_job"
 # 16:30 America/New_York, Mon-Fri: half an hour after the regular close, so the sample
@@ -1625,6 +1634,11 @@ class JobManager:
             logger.error(f"Error parsing schedule '{schedule_setting}': {e}", exc_info=True)
             return None
             
+    @staticmethod
+    def _exits_run_ahead(expert_instance_id: int) -> bool:
+        record = get_instance(ExpertInstance, expert_instance_id)
+        return record is not None and record.expert in EXITS_AHEAD_EXPERTS
+
     def _release_parked_open_positions(self, expert_instance_id: int) -> None:
         """Safety timer for an OPEN_POSITIONS pass parked behind an ENTER_MARKET pass.
 
@@ -1859,10 +1873,20 @@ class JobManager:
                         f"SKIPPED (the other {len(records)} due expert(s) still run): "
                         f"{type(e).__name__}: {e}", exc_info=True)
                     continue
+                batch_id = f"{record.id}_{scheduled_for.astimezone().strftime('%H%M_%Y%m%d')}"
+                # EXITS_AHEAD_EXPERTS: the exits are their own run, finished before the entry run orders.
+                passes = {job.args[2] for job in due if job.args[0] == record.id}
+                exits_ahead = ({AnalysisUseCase.ENTER_MARKET, AnalysisUseCase.OPEN_POSITIONS} <= passes
+                               and record.expert in EXITS_AHEAD_EXPERTS)
+                if exits_ahead:
+                    runs.append(ExpertRun(
+                        batch_id=batch_id + EXITS_BATCH_SUFFIX, cohort=slot, expert_id=record.id,
+                        account_id=record.account_id, priority=priority, self_trading=not uses_rm))
                 runs.append(ExpertRun(
-                    batch_id=f"{record.id}_{scheduled_for.astimezone().strftime('%H%M_%Y%m%d')}",
+                    batch_id=batch_id,
                     cohort=slot, expert_id=record.id, account_id=record.account_id,
-                    priority=priority, self_trading=not uses_rm))
+                    priority=priority, self_trading=not uses_rm,
+                    after=batch_id + EXITS_BATCH_SUFFIX if exits_ahead else None))
             if due_count and not runs:
                 # EVERY due expert failed: that is systemic, not a per-expert problem. Refuse
                 # BEFORE claiming the slot so it is loud and retryable, not a silently lost week.
@@ -1899,14 +1923,17 @@ class JobManager:
             time_str = now.strftime("%H%M")  # HHmm (e.g., "0930")
             date_str = now.strftime("%Y%m%d")  # YYYYMMDD (e.g., "20251030")
             batch_id = f"{expert_instance_id}_{time_str}_{date_str}"
+            exits_ahead = symbol == "OPEN_POSITIONS" and self._exits_run_ahead(expert_instance_id)
+            if exits_ahead and get_worker_queue()._expert_priority.contains(batch_id + EXITS_BATCH_SUFFIX):
+                batch_id += EXITS_BATCH_SUFFIX
             
             # Handle special symbols for dynamic and expert-driven selection - queue to worker
             if symbol in ["DYNAMIC", "EXPERT", "OPEN_POSITIONS", "SCREENER"]:
                 logger.info(f"Special symbol '{symbol}' detected in scheduled analysis - queuing expansion task with batch_id={batch_id}")
                 try:
                     worker_queue = get_worker_queue()
-                    if symbol == "OPEN_POSITIONS" and worker_queue.defer_open_positions_if_entry_in_flight(
-                            expert_instance_id, batch_id):
+                    if symbol == "OPEN_POSITIONS" and not exits_ahead and \
+                            worker_queue.defer_open_positions_if_entry_in_flight(expert_instance_id, batch_id):
                         # ENTRY BEFORE MANAGE (see WorkerQueue.defer_open_positions_if_entry_in_flight):
                         # the entry pass that fired this same minute runs first, exactly as the
                         # backtest's _run_expert_bar precedes _manage_open_positions. The queue
