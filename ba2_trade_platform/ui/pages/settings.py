@@ -1170,6 +1170,29 @@ class AppSettingsTab:
         except Exception as e:
             logger.error(f"Error saving settings: {str(e)}", exc_info=True)
             ui.notify('Error saving settings', type='negative')
+async def _delete_off_the_loop(delete, row_id: int, what: str) -> bool:
+    """Run a ``services.deletion`` call in a worker thread (it waits for locks) and say how it went. True when the
+    row is gone."""
+    from nicegui import run
+    from ...services.errors import Conflict
+    try:
+        problems = await run.io_bound(delete, row_id)
+    except Conflict as e:              # still trading, being processed, or something opened since the dialog
+        logger.warning(e.message)
+        ui.notify(e.message, type='negative', multi_line=True, timeout=0, close_button=True)
+        return False
+    except Exception as e:
+        logger.error(f'Error deleting {what}: {e}', exc_info=True)
+        ui.notify(f'Error deleting {what}: {e}', type='negative')
+        return False
+    if problems:
+        ui.notify(f'{what} deleted, but {"; ".join(problems)}. Restart the app to be sure.', type='warning',
+                  multi_line=True, timeout=0, close_button=True)
+    else:
+        ui.notify(f'{what} deleted', type='positive')
+    return True
+
+
 def _show_deletion_blocked(title: str, blockers: List[str]) -> None:
     """Why an expert / account cannot be deleted now, and what to do about it. No Delete button."""
     with ui.dialog() as dialog, ui.card().classes('w-full max-w-md'):
@@ -1377,19 +1400,11 @@ class AccountDefinitionsTab:
         if created is not None:
             delete_instance(created)
 
-    def delete_account(self, account: AccountDefinition) -> None:
+    async def delete_account(self, account: AccountDefinition) -> None:
         """Delete the account; refused (and said why) while it still trades. See ``services.deletion``."""
         from ...services import deletion
-        from ...services.errors import Conflict
-        try:
-            deletion.delete_account(account.id)
+        if await _delete_off_the_loop(deletion.delete_account, account.id, f'Account "{account.name}"'):
             self._update_table_rows()
-        except Conflict as e:
-            logger.warning(e.message)
-            ui.notify(e.message, type="negative", multi_line=True, timeout=0, close_button=True)
-        except Exception as e:
-            logger.error(f"Error deleting account: {str(e)}", exc_info=True)
-            ui.notify("Error deleting account", type="negative")
 
     def show_dialog(self, account: Optional[AccountDefinition] = None) -> None:
         logger.debug(f'Showing account dialog for account: {account.name if account else "new account"}')
@@ -1628,10 +1643,10 @@ class AccountDefinitionsTab:
         """Show confirmation dialog before deleting an account."""
         logger.debug(f'Showing delete confirmation dialog for account: {account.name}')
         
-        def confirm_delete():
+        async def confirm_delete():
             logger.info(f'User confirmed deletion of account: {account.name}')
-            self.delete_account(account)
-            confirmation_dialog.close()
+            confirmation_dialog.close()          # first: a second click must not delete twice
+            await self.delete_account(account)
         
         def cancel_delete():
             logger.debug(f'User cancelled deletion of account: {account.name}')
@@ -5664,29 +5679,13 @@ class ExpertSettingsTab:
         
         delete_dialog.open()
     
-    def _confirm_delete_expert(self, expert_instance, dialog):
+    async def _confirm_delete_expert(self, expert_instance, dialog):
         """Actually delete the expert after confirmation."""
-        expert_id = expert_instance.id
-        expert_name = expert_instance.expert
-        expert_alias = expert_instance.alias or "No alias"
-        
-        try:
-            logger.debug(f'Deleting expert instance {expert_id} ({expert_name} - {expert_alias})')
-            from ...services import deletion
-            from ...services.errors import Conflict
-            try:
-                deletion.delete_expert(expert_id)
-            except Conflict as e:              # something opened between the dialog and the click
-                logger.warning(e.message)
-                ui.notify(e.message, type='negative', multi_line=True, timeout=0, close_button=True)
-                dialog.close()
-                return
-            ui.notify(f'Expert "{expert_name}" deleted successfully', type='positive')
+        from ...services import deletion
+        dialog.close()                           # first: a second click must not delete twice
+        name = f'Expert {expert_instance.id} ({expert_instance.alias or expert_instance.expert})'
+        if await _delete_off_the_loop(deletion.delete_expert, expert_instance.id, name):
             self._update_table_rows()
-            dialog.close()
-        except Exception as e:
-            logger.error(f'Error deleting expert instance {expert_id}: {e}', exc_info=True)
-            ui.notify(f'Error deleting expert: {e}', type='negative')
 
 
 #: Action-config keys the rule editor has NO widget for, carried forward from the loaded rule

@@ -151,6 +151,63 @@ def test_the_queued_and_persisted_tasks_of_a_deleted_expert_never_run(world, que
     assert world.expert not in queue._deferred_open_positions
 
 
+def test_a_deletion_never_waits_for_a_running_pass_of_another_expert(world, queue):
+    """``_risk_manager_lock`` is held for a whole order-processing pass."""
+    import threading
+    queue._deferred_open_positions[world.expert] = {"batch_id": "b"}
+    with queue._risk_manager_lock:
+        done = threading.Event()
+        result = []
+        thread = threading.Thread(target=lambda: (result.append(queue.drop_expert_tasks(world.expert)), done.set()))
+        thread.start()
+        assert done.wait(5), "it waits for the lock of a pass"
+    thread.join()
+    assert result == [0] and world.expert not in queue._deferred_open_positions
+
+
+@pytest.mark.parametrize("broken", ["breaker", "queue"])
+def test_a_failed_cleanup_after_the_deletion_is_not_a_failed_deletion(world, queue, monkeypatch, broken):
+    import asyncio
+    from nicegui import run, ui
+    from ba2_trade_platform.core.option_breaker_store import DbBreakerStore
+    from ba2_trade_platform.ui.pages import settings as page
+
+    def boom(*_a, **_k):
+        raise RuntimeError("database is locked")
+    monkeypatch.setattr(*((DbBreakerStore, "delete") if broken == "breaker" else (queue, "drop_expert_tasks")), boom)
+    said = []
+
+    async def io_bound(fn, *args):
+        return fn(*args)
+    monkeypatch.setattr(run, "io_bound", io_bound)
+    monkeypatch.setattr(ui, "notify", lambda message, **kw: said.append((message, kw["type"])))
+    tab = object.__new__(page.ExpertSettingsTab)
+    tab._update_table_rows = lambda: said.append("refreshed")
+    asyncio.run(tab._confirm_delete_expert(rows(ExpertInstance)[0], MagicMock()))
+    (message, kind), refreshed = said
+    assert kind == "warning" and "deleted, but" in message and "database is locked" in message
+    assert refreshed == "refreshed" and rows(ExpertInstance) == [] and world.refreshed == [world.expert]
+
+
+def test_a_failure_leaves_the_whole_account(world, monkeypatch):
+    from ba2_trade_platform.core import allocator_protection_models as m
+    from ba2_trade_platform.core import portfolio_allocation_store as store
+    deletion.delete_expert(world.expert)
+    store.set_managed_label(world.account, "CORE", target_pct=100.0)
+    add_instance(m.AllocatorProtection(account_id=world.account, symbol="NUAI", sl_price=1.0))
+    add_instance(AccountSetting(account_id=world.account, key="k", value_str="v"))
+    with monkeypatch.context() as patched:
+        patched.setattr(deletion, "_delete_allocator_rows",
+                        lambda *a: (_ for _ in ()).throw(RuntimeError("database is locked")))
+        with pytest.raises(RuntimeError):
+            deletion.delete_account(world.account)
+    assert rows(AccountDefinition) and rows(AccountSetting) and rows(m.AllocatorProtection)
+    assert store.get_managed_labels(world.account)
+    deletion.delete_account(world.account)                  # the retry works
+    assert not (rows(AccountDefinition) or rows(AccountSetting) or rows(m.AllocatorProtection)
+                or store.get_managed_labels(world.account))
+
+
 def test_a_running_analysis_blocks_the_deletion(world, queue):
     from ba2_trade_platform.core.types import WorkerTaskStatus
     task_id = queue.submit_analysis_task(world.expert, "AAPL")
@@ -202,15 +259,23 @@ def test_a_missing_row_is_not_found():
 
 
 def test_the_page_reports_the_refusal_and_deletes_nothing(world, monkeypatch):
-    from nicegui import ui
+    import asyncio
+    from nicegui import run, ui
     from ba2_trade_platform.ui.pages import settings as page
-    said = []
+    said, off_loop = [], []
+
+    async def io_bound(fn, *args):
+        off_loop.append(fn)
+        return fn(*args)
+    monkeypatch.setattr(run, "io_bound", io_bound)
     monkeypatch.setattr(ui, "notify", lambda message, **kw: said.append((message, kw["type"])))
     txn, _ = position(world, TransactionStatus.OPENED)
     accounts = object.__new__(page.AccountDefinitionsTab)
-    accounts.delete_account(rows(AccountDefinition)[0])
+    asyncio.run(accounts.delete_account(rows(AccountDefinition)[0]))
     experts = object.__new__(page.ExpertSettingsTab)
     dialog = MagicMock()
-    experts._confirm_delete_expert(rows(ExpertInstance)[0], dialog)
+    asyncio.run(experts._confirm_delete_expert(rows(ExpertInstance)[0], dialog))
+    assert off_loop == [deletion.delete_account, deletion.delete_expert], "never on the event loop"
+    dialog.close.assert_called_once()
     assert len(said) == 2 and all(f"#{txn.id} AAPL" in m and t == "negative" for m, t in said)
     assert rows(ExpertInstance) and rows(AccountDefinition)

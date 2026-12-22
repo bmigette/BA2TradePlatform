@@ -19,6 +19,13 @@ from ba2_trade_platform.core.models import AccountDefinition, PortfolioAllocatio
 from tests.factories import create_account_definition
 
 
+@pytest.fixture(autouse=True)
+def _no_page(monkeypatch):
+    """There is no client to notify here."""
+    from nicegui import ui
+    monkeypatch.setattr(ui, "notify", lambda *a, **k: None)
+
+
 def _accounts_tab():
     from ba2_trade_platform.ui.pages.settings import AccountDefinitionsTab
     tab = object.__new__(AccountDefinitionsTab)
@@ -27,7 +34,14 @@ def _accounts_tab():
 
 
 def _delete_account(account):
-    _accounts_tab().delete_account(account)
+    """The page's own coroutine; its worker thread runs inline (the test database is private to this thread)."""
+    import asyncio
+    from unittest.mock import patch
+
+    async def inline(fn, *args):
+        return fn(*args)
+    with patch("nicegui.run.io_bound", inline):
+        asyncio.run(_accounts_tab().delete_account(account))
 
 
 def _seed(account_id):
