@@ -3,8 +3,8 @@
 Until 2026-12-22 the Settings page deleted the row and nothing else: open positions lost their owner (no exit rule
 reads them any more), the schedules kept firing and the cached instance kept answering.
 
-WHAT IS DELETED. Expert: the instance, its settings, its schedules, its cached instance, its stored option circuit
-breaker. Account: the account, its settings, its allocation plan and allocator TP/SL rows, its cached instance.
+WHAT IS DELETED. Expert: the instance, its settings, its schedules and queued tasks, its cached instance, its option
+circuit breaker. Account: the account, its settings, its allocation plan and allocator TP/SL rows, its cached instance.
 WHAT IS KEPT: every analysis, recommendation, order, transaction and activity-log row. (The database runs with
 foreign keys off, so no declared ON DELETE ever fires.)
 
@@ -17,7 +17,7 @@ from sqlmodel import or_, select
 
 from ..core.db import get_db
 from ..core.models import (AccountDefinition, AccountSetting, ExpertInstance, ExpertRecommendation, ExpertSetting,
-                           TradingOrder, Transaction)
+                           PersistedQueueTask, TradingOrder, Transaction)
 from ..core.types import CAPITAL_HOLDING_TRANSACTION_STATUSES, OrderStatus
 from ..logger import logger
 from .errors import Conflict, NotFound
@@ -55,8 +55,11 @@ def expert_blockers(expert_id: int) -> List[str]:
             .where(TradingOrder.status.in_(OrderStatus.get_active_statuses()),
                    or_(Transaction.expert_id == expert_id, ExpertRecommendation.instance_id == expert_id))
             .order_by(TradingOrder.id)).all()
-        return (_line("open or closing transaction(s)", _transaction_names(transactions))
-                + _line("working order(s)", _order_names(orders)))
+        blockers = (_line("open or closing transaction(s)", _transaction_names(transactions))
+                    + _line("working order(s)", _order_names(orders)))
+    from ..core.WorkerQueue import get_worker_queue
+    return blockers + _line("analysis task(s) running, wait for them to finish",
+                            get_worker_queue().running_tasks_of(expert_id))
 
 
 def account_blockers(account_id: int) -> List[str]:
@@ -107,13 +110,17 @@ def delete_expert(expert_id: int) -> None:
     expert's processing locks; what is only in memory, and the stored breaker, are forgotten after it."""
     from ba2_common.core.OptionRiskManagement import forget_sleeve
     from ..core.option_breaker_store import DbBreakerStore
+    from ..core.WorkerQueue import get_worker_queue
     from ._locks import expert_write_lock
     from .experts import _drop_caches, refresh_schedules
     row = _row(ExpertInstance, expert_id, "expert instance")
     name = f"Expert {expert_id} ({row.alias or row.expert})"
     with expert_write_lock(expert_id):
         _refuse(name, expert_blockers(expert_id))
-        _delete_rows(ExpertInstance, expert_id, (ExpertSetting, ExpertSetting.instance_id == expert_id))
+        # A persisted task of a missing expert makes the queue's "restore" fail for every expert.
+        _delete_rows(ExpertInstance, expert_id, (ExpertSetting, ExpertSetting.instance_id == expert_id),
+                     (PersistedQueueTask, PersistedQueueTask.expert_instance_id == expert_id))
+        get_worker_queue().drop_expert_tasks(expert_id)
         refresh_schedules(expert_id)         # removes its jobs; with the row gone it schedules nothing
         _drop_caches(expert_id)
         forget_sleeve(expert_id)

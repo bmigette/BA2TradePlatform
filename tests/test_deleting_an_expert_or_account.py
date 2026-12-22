@@ -127,6 +127,38 @@ def test_an_expert_being_processed_is_not_deleted(world, monkeypatch):
     deletion.delete_expert(world.expert)
 
 
+@pytest.fixture
+def queue(monkeypatch):
+    from ba2_trade_platform.core import WorkerQueue as wq
+    q = wq.WorkerQueue()                      # never started: nothing is executed
+    q._running = True
+    monkeypatch.setattr(wq, "get_worker_queue", lambda: q)
+    return q
+
+
+def test_the_queued_and_persisted_tasks_of_a_deleted_expert_never_run(world, queue):
+    from ba2_trade_platform.core.models import PersistedQueueTask
+    from ba2_trade_platform.core.types import WorkerTaskStatus
+    other = factories.create_expert_instance(account_id=world.account)
+    batch = "{}_0935_20261221".format
+    for expert_id in (world.expert, other.id):
+        queue.submit_analysis_task(expert_id, "AAPL", batch_id=batch(expert_id))
+        queue.submit_instrument_expansion_task(expert_id, "SCREENER", batch_id=batch(expert_id))
+    queue._deferred_open_positions[world.expert] = {"batch_id": batch(world.expert)}
+    deletion.delete_expert(world.expert)
+    assert {t.expert_instance_id for t in queue._tasks.values() if t.status == WorkerTaskStatus.PENDING} == {other.id}
+    assert {t.expert_instance_id for t in rows(PersistedQueueTask)} == {other.id}
+    assert world.expert not in queue._deferred_open_positions
+
+
+def test_a_running_analysis_blocks_the_deletion(world, queue):
+    from ba2_trade_platform.core.types import WorkerTaskStatus
+    task_id = queue.submit_analysis_task(world.expert, "AAPL")
+    queue._tasks[task_id].status = WorkerTaskStatus.RUNNING
+    with pytest.raises(Conflict, match="running, wait"):
+        deletion.delete_expert(world.expert)
+
+
 def test_the_schedule_refresh_of_a_deleted_expert_removes_its_jobs():
     from ba2_trade_platform.core.JobManager import JobManager
     jm = JobManager.__new__(JobManager)

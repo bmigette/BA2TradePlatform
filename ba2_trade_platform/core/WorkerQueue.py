@@ -573,6 +573,25 @@ class WorkerQueue:
         self._expert_priority.finished(task.batch_id, task.id)
         return True
     
+    def running_tasks_of(self, expert_instance_id: int) -> List[str]:
+        """The tasks of this expert a worker is executing right now (they cannot be cancelled)."""
+        with self._task_lock:
+            return [f"{task_id} {getattr(task, 'symbol', None) or getattr(task, 'expansion_type', None) or 'Smart RM'}"
+                    for task_id, task in self._tasks.items()
+                    if getattr(task, "expert_instance_id", None) == expert_instance_id
+                    and task.status == WorkerTaskStatus.RUNNING]
+
+    def drop_expert_tasks(self, expert_instance_id: int) -> int:
+        """Cancel every queued task of a DELETED expert and forget its parked exit pass; returns how many. Left
+        in the queue they fail one by one, or run for the next expert, which gets the same id from SQLite."""
+        with self._risk_manager_lock:
+            self._deferred_open_positions.pop(expert_instance_id, None)
+        with self._task_lock:
+            waiting = [task_id for task_id, task in self._tasks.items()
+                       if getattr(task, "expert_instance_id", None) == expert_instance_id
+                       and task.status == WorkerTaskStatus.PENDING]
+        return sum(1 for task_id in waiting if self.cancel_task(task_id))
+
     def cancel_analysis_task(self, expert_instance_id: int, symbol: str) -> tuple[bool, str]:
         """
         Cancel a pending analysis task by expert instance ID and symbol.
