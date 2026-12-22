@@ -274,7 +274,7 @@ class TestUpdateAndSubmit:
         return create_trading_order(a.id, symbol="WSC", quantity=0.0, transaction_id=t.id, stop_price=19.0), t
 
     def _press(self, order, quantity=5):
-        tab = overview.OverviewTab.__new__(overview.OverviewTab)
+        tab = overview.AccountOverviewTab.__new__(overview.AccountOverviewTab)
         tab.render = lambda: None
         tab._update_quantity_and_submit(order, quantity, _Dialog())
 

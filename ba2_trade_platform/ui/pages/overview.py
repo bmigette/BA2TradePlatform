@@ -1711,57 +1711,59 @@ class AccountOverviewTab:
             ui.notify(f'Error: {str(e)}', type='negative')
     
     def _update_quantity_and_submit(self, order: TradingOrder, new_quantity: float, dialog):
-        """Update order quantity, update linked transaction, and submit."""
+        """Update order quantity, update linked transaction, and submit.
+
+        ``order`` is what the dialog was opened on and is NEVER written back: the row is re-read under its
+        transaction's lock, and refused when it was sent, cancelled or changed since."""
+        from contextlib import nullcontext
+        from ...core.db import update_instance
+        from ...services._locks import transaction_write_lock
+        from ...services.errors import ServiceError
         try:
-            from ...core.db import update_instance
-            
             if not new_quantity or new_quantity <= 0:
                 ui.notify('Please enter a valid quantity (must be greater than 0)', type='warning')
                 return
-            
+
             # Convert to integer for whole shares
             new_quantity = int(new_quantity)
-            
-            logger.info(f"Updating order {order.id} quantity from {order.quantity} to {new_quantity}")
-            
-            # Update the order quantity
-            order.quantity = new_quantity
-            update_instance(order)
-            
-            # Update linked transaction if exists (order has transaction_id pointing to transaction)
-            if order.transaction_id:
-                session = get_db()
-                try:
-                    transaction = session.get(Transaction, order.transaction_id)
-                    
-                    if transaction:
-                        logger.info(f"Updating linked transaction {transaction.id} quantity from {transaction.quantity} to {new_quantity}")
-                        # Add abs() safety when updating from order quantity change
-                        if new_quantity < 0:
-                            logger.error(
-                                f"NEGATIVE QUANTITY DETECTED when updating transaction from order change: {new_quantity}",
-                                
-                            )
-                        transaction.quantity = abs(float(new_quantity))
-                        update_instance(transaction)
-                    else:
-                        logger.warning(f"Transaction {order.transaction_id} not found for order {order.id}")
-                        
-                finally:
-                    session.close()
-            else:
-                logger.debug(f"Order {order.id} has no linked transaction")
-            
-            # Close dialog
-            dialog.close()
-            
-            # Submit the order to broker
-            self._submit_order_to_broker(order)
-            
+
+            with (transaction_write_lock(order.transaction_id, with_expert=False) if order.transaction_id
+                  else nullcontext()):
+                fresh = get_instance(TradingOrder, order.id)
+                if fresh.broker_order_id or fresh.status != OrderStatus.PENDING:
+                    ui.notify(f'Order {order.id} was already sent or is no longer pending '
+                              f'({fresh.status.value}): nothing was changed or sent', type='negative')
+                    dialog.close()
+                    return
+                changed = [name for name in ('symbol', 'side', 'quantity', 'order_type', 'limit_price', 'stop_price',
+                                             'account_id', 'transaction_id')
+                           if getattr(fresh, name) != getattr(order, name)]
+                if changed:
+                    ui.notify(f'Order {order.id} changed since this dialog was opened ({", ".join(changed)}): '
+                              f'nothing was sent. Open it again', type='negative')
+                    dialog.close()
+                    return
+
+                logger.info(f"Updating order {fresh.id} quantity from {fresh.quantity} to {new_quantity}")
+                fresh.quantity = new_quantity
+                update_instance(fresh)
+
+                if fresh.transaction_id:
+                    transaction = get_instance(Transaction, fresh.transaction_id)
+                    logger.info(f"Updating linked transaction {transaction.id} quantity from "
+                                f"{transaction.quantity} to {new_quantity}")
+                    transaction.quantity = float(new_quantity)
+                    update_instance(transaction)
+
+                dialog.close()
+                self._submit_order_to_broker(fresh)
+
+        except ServiceError as e:
+            ui.notify(e.message, type='negative')
         except Exception as e:
             logger.error(f"Error updating quantity and submitting order: {e}", exc_info=True)
             ui.notify(f'Error: {str(e)}', type='negative')
-    
+
     def _submit_order_to_broker(self, order: TradingOrder):
         """Submit order to broker via account provider, WITH its protective stop.
 
