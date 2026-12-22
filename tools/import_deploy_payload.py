@@ -99,8 +99,8 @@ LIVE_DB = os.environ.get("BA2_LIVE_DB", os.path.expanduser(r"~\Documents\ba2\tra
 from ba2_common.core import db as _ba2_db  # noqa: E402
 _ba2_db.configure_db(LIVE_DB)
 
-from sqlalchemy import text  # noqa: E402
-from sqlmodel import Session, col, delete, select  # noqa: E402
+from sqlalchemy import func, inspect, text  # noqa: E402
+from sqlmodel import Session, SQLModel, col, delete, select  # noqa: E402
 
 from ba2_common.core.db import (  # noqa: E402
     InstanceNotFound, add_instance, get_instance, update_instance,
@@ -1101,6 +1101,35 @@ def _delete_settings(inst_id: int, keys: Optional[List[str]] = None) -> int:
     return n
 
 
+def _refuse_or_name_history(inst_id: int) -> None:
+    """What still refers to a NEW instance's id. SQLite hands the highest id out again once its row is
+    deleted, and deleting an instance leaves its other rows behind.
+
+    An OPEN position would be managed by the new strategy: refused. Closed history only pollutes what
+    is computed per instance (its trades, its last recommendations), so it is named and left alone."""
+    open_ids = [t.id for t in _held_positions(inst_id)]
+    if open_ids:
+        raise RowRefused(
+            f"SQLite gave the new instance id {inst_id}, and {len(open_ids)} open position(s) of a "
+            f"deleted instance (transaction {', '.join(map(str, open_ids))}) still carry that id: the new "
+            f"strategy would manage them. Close them, or detach them from id {inst_id}, first")
+    counts = []
+    with Session(_ba2_db.get_engine()) as session:
+        present = set(inspect(session.connection()).get_table_names())
+        for table in SQLModel.metadata.sorted_tables:
+            owner = [fk.parent for fk in table.foreign_keys if fk.target_fullname == "expertinstance.id"]
+            if table.name not in present or table.name == ExpertSetting.__tablename__:
+                continue
+            for column in owner:
+                n = session.execute(select(func.count()).select_from(table)
+                                    .where(column == inst_id)).scalar_one()
+                if n:
+                    counts.append(f"{table.name} {n}")
+    if counts:
+        print(f"  WARNING: id {inst_id} carries the HISTORY of a deleted instance, which the app will "
+              f"show and count as this one's: {', '.join(counts)}. Nothing was deleted.")
+
+
 def write_row(plan: RowPlan) -> int:
     """Write one checked row; returns the instance id. MUST run inside ``one_transaction``: outside
     it, each call below commits on its own."""
@@ -1116,6 +1145,7 @@ def write_row(plan: RowPlan) -> int:
         orphans = _delete_settings(inst_id)
         if orphans:
             print(f"  removed {orphans} setting(s) of a deleted instance that had id {inst_id}")
+        _refuse_or_name_history(inst_id)
     else:
         inst_id = plan.instance_id
     inst = get_instance(ExpertInstance, inst_id)

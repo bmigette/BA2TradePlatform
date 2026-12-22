@@ -160,6 +160,66 @@ def test_a_new_instance_does_not_inherit_the_settings_of_a_deleted_one(
     assert "1 setting(s) of a deleted instance" in capsys.readouterr().out
 
 
+def _deleted_instance(tool, *rows):
+    """An id whose instance row is gone and whose other rows stayed. Returns the id, which SQLite
+    gives to the next instance."""
+    from ba2_common.core.db import add_instance
+    from sqlalchemy import text
+    from sqlmodel import Session
+    inst_id = _instance()
+    for make_row in rows:
+        add_instance(make_row(inst_id))
+    with Session(tool._ba2_db.get_engine()) as s:
+        s.execute(text("DELETE FROM expertinstance WHERE id=:i"), {"i": inst_id})
+        s.commit()
+    return inst_id
+
+
+def _transaction(status):
+    from ba2_common.core.models import Transaction
+    from ba2_common.core.types import OrderDirection, TransactionStatus
+    return lambda i: Transaction(symbol="ACN", quantity=1, side=OrderDirection.BUY, expert_id=i,
+                                 status=TransactionStatus(status))
+
+
+@pytest.mark.parametrize("status", ["WAITING", "OPENED", "CLOSING"])
+def test_a_reused_id_that_still_has_open_positions_is_refused(
+        tool, tmp_path, monkeypatch, capsys, status):
+    """The new instance would manage the deleted one's positions with its own rules."""
+    inst_id = _deleted_instance(tool, _transaction(status), _transaction("CLOSED"))
+    before = dump(tool)
+    assert run(tool, tmp_path, monkeypatch, [row("new", None)]) == 1
+    out = capsys.readouterr().out
+    assert dump(tool) == before and "ROLLED BACK: no instance was created" in out
+    assert f"id {inst_id}" in out and "1 open position(s) of a deleted instance (transaction 1)" in out
+
+
+def test_a_reused_id_with_closed_history_only_is_a_warning_with_the_counts(
+        tool, tmp_path, monkeypatch, capsys):
+    from ba2_common.core.models import ExpertRecommendation, MarketAnalysis
+    from ba2_common.core.types import OrderRecommendation, RiskLevel, TimeHorizon
+
+    def recommendation(i):
+        return ExpertRecommendation(
+            instance_id=i, symbol="ACN", recommended_action=OrderRecommendation.BUY,
+            expected_profit_percent=1.0, price_at_date=1.0, confidence=50.0,
+            risk_level=RiskLevel.MEDIUM, time_horizon=TimeHorizon.SHORT_TERM)
+    inst_id = _deleted_instance(tool, _transaction("CLOSED"), _transaction("FAILED"), recommendation,
+                                lambda i: MarketAnalysis(symbol="ACN", expert_instance_id=i))
+    assert run(tool, tmp_path, monkeypatch, [row("new", None)]) == 0
+    line, = [ln for ln in capsys.readouterr().out.splitlines() if "HISTORY of a deleted" in ln]
+    assert "WARNING" in line and f"id {inst_id}" in line
+    for said in ("transaction 2", "expertrecommendation 1", "marketanalysis 1"):
+        assert said in line
+    after = dump(tool)
+    assert [len(after[t]) for t in ("transaction", "expertrecommendation", "marketanalysis")] == [2, 1, 1]
+
+
+def test_a_fresh_id_says_nothing_about_history(tool, tmp_path, monkeypatch, capsys):
+    assert run(tool, tmp_path, monkeypatch, [row("new", None)]) == 0
+    assert "deleted instance" not in capsys.readouterr().out
+
+
 # ------------------------------------------------------------------------------ the two groups
 def _experts():
     from ba2_trade_platform.modules.experts import experts
