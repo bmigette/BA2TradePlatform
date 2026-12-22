@@ -157,10 +157,20 @@ def test_a_retried_fmp_list_call_counts_each_attempt():
 
 def test_an_empty_fmp_list_call_result_is_a_request_with_no_bytes():
     with fmp_common.fmp_purpose(fmp_common.PURPOSE_WARM):
-        fmp_common.fmp_list_call(lambda: None, symbol="AAPL", endpoint="income")
+        fmp_common.fmp_list_call(lambda: [], symbol="AAPL", endpoint="income")
 
     stats = fmp_common.get_purpose_stats()["warm"]
-    assert stats["requests"] == 1 and stats["bytes"] == 0
+    assert stats["requests"] == 1 and stats["bytes"] <= len("[]")
+
+
+def test_every_attempt_of_a_failed_fmp_list_call_is_counted():
+    """fmpsdk answers None for a call that failed: each retry reached the provider."""
+    with fmp_common.fmp_purpose(fmp_common.PURPOSE_WARM), pytest.raises(fmp_common.FMPError):
+        fmp_common.fmp_list_call(lambda: None, symbol="AAPL", endpoint="income",
+                                 delays=(0, 0), sleep=lambda _s: None)
+
+    stats = fmp_common.get_purpose_stats()["warm"]
+    assert stats["requests"] == 3 and stats["bytes"] == 0
 
 
 def test_fred_refreshes_are_counted_in_the_same_ledger(monkeypatch, tmp_path):

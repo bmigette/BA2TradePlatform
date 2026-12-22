@@ -23,6 +23,7 @@ needed either) — only the remainder falls back to the existing per-symbol deta
 Backtest (``as_of`` set) is completely unchanged: same per-symbol fetch as before.
 """
 
+import time
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
 
@@ -46,7 +47,7 @@ from ba2_experts.expert_mixins import AnalysisStatusRenderMixin
 from ba2_experts.earnings_surprise import surprise_percent as _surprise_percent
 from ba2_experts.analyst_target_model import estimate_price_target, fetch_estimator_inputs
 from ba2_providers.cache.cached_get import past_earnings_get
-from ba2_providers.fmp_common import TTLCache, fmp_list_call
+from ba2_providers.fmp_common import _MISSING, FMPError, TTLCache, fmp_list_call
 from ba2_providers.fundamentals.details.FMPCompanyDetailsProvider import FMPCompanyDetailsProvider
 
 # 4h TTL: long enough that every symbol in one scheduled scan cycle (all analyzed within
@@ -55,6 +56,10 @@ from ba2_providers.fundamentals.details.FMPCompanyDetailsProvider import FMPComp
 # naturally busts the cache without needing explicit invalidation.
 _CALENDAR_CACHE_TTL_SECONDS = 4 * 3600
 _CALENDAR_CACHE = TTLCache(_CALENDAR_CACHE_TTL_SECONDS)
+# A FAILED calendar read is never cached as a calendar; only the fact that it failed is remembered,
+# this long, so a scan falls back per symbol at once instead of waiting out the calendar's own
+# retries (~105 s) again for every symbol. Same rule as fmp_live_earnings_cache.CALENDAR_RETRY_SECONDS.
+_CALENDAR_RETRY_SECONDS = 600
 
 
 def earning_calendar_identity(args):
@@ -93,7 +98,19 @@ def _fetch_earnings_calendar_by_symbol(api_key: str, from_date: str, to_date: st
             if prior is None or (row.get("date") or "") > (prior.get("date") or ""):
                 by_symbol[sym] = row
         return by_symbol
-    return _CALENDAR_CACHE.get_or_call((from_date, to_date), _do_fetch)
+    failed_key = ("failed", from_date, to_date)
+    failed = _CALENDAR_CACHE.peek(failed_key)
+    if failed is not _MISSING:
+        if time.monotonic() - failed[0] < _CALENDAR_RETRY_SECONDS:
+            raise FMPError(f"the earnings calendar {from_date}..{to_date} failed moments ago ({failed[1]}); "
+                           f"asked again within {_CALENDAR_RETRY_SECONDS // 60} min")
+        _CALENDAR_CACHE.invalidate(failed_key)
+    try:
+        return _CALENDAR_CACHE.get_or_call((from_date, to_date), _do_fetch)
+    except FMPError as e:
+        failure = (time.monotonic(), str(e))
+        _CALENDAR_CACHE.get_or_call(failed_key, lambda: failure)
+        raise
 
 
 def _calendar_row_to_latest_earnings(row: dict) -> Optional[Dict[str, Any]]:
@@ -344,7 +361,7 @@ class FMPEarningsDrift(ExpertDataExportInterface, AnalysisStatusRenderMixin, Mar
                 # if the calendar branch had produced it.
                 raise
             except Exception as e:  # noqa: BLE001 -- best-effort optimization; never break the run
-                self.logger.debug(
+                self.logger.warning(
                     f"Earnings calendar shortcut failed for {symbol}, falling back to "
                     f"per-symbol fetch: {e}")
 

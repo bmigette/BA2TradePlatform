@@ -233,3 +233,33 @@ def test_non_fmp_provider_falls_back_to_detail_fetch(monkeypatch):
 
     assert calls["n"] == 0
     assert bundle["latest_earnings"]["reported_eps"] == 1.2
+
+
+def test_a_swallowed_calendar_failure_is_not_an_empty_calendar(monkeypatch):
+    """fmpsdk returns None for a timeout. Read as "nobody reported" it turned every symbol of the scan
+    into a HOLD for 4 hours. Now: the per-symbol path, loudly, and the calendar is not waited for again
+    by every symbol, but asked again after _CALENDAR_RETRY_SECONDS."""
+    monkeypatch.setattr("ba2_providers.fmp_common.time.sleep", lambda s: None)
+    calls, answer = {"n": 0}, {"rows": None}
+
+    def fake_calendar(apikey, from_date, to_date):
+        calls["n"] += 1
+        return answer["rows"]
+
+    monkeypatch.setattr(mod.fmpsdk, "earning_calendar", fake_calendar)
+    row = {"report_date": "2026-06-10", "reported_eps": 1.2, "estimated_eps": 1.0}
+    e = _expert()
+    warnings = []
+    monkeypatch.setattr(e.logger, "warning", lambda m, *a, **k: warnings.append(m))
+    for _ in range(2):
+        details = FakeFMPDetails(per_symbol_row=row)
+        assert e._gather(_provider_bundle(details), as_of=None)["latest_earnings"] == row
+        assert details.detail_fetch_called
+    assert calls["n"] == 4 and len(warnings) == 2          # one round of retries for the two symbols
+
+    now = mod.time.monotonic()
+    monkeypatch.setattr(mod.time, "monotonic", lambda: now + mod._CALENDAR_RETRY_SECONDS + 1)
+    answer["rows"] = [{"symbol": "AAPL", "date": "2026-06-11", "eps": 3.0, "epsEstimated": 2.0}]
+    details = FakeFMPDetails(per_symbol_row=row)
+    assert e._gather(_provider_bundle(details), as_of=None)["latest_earnings"]["reported_eps"] == 3.0
+    assert not details.detail_fetch_called

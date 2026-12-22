@@ -190,8 +190,12 @@ def test_list_passes_through():
     assert fmp_list_call(lambda: data, sleep=lambda s: None) == data
 
 
-def test_none_returns_empty_list():
-    assert fmp_list_call(lambda: None, sleep=lambda s: None) == []
+def test_none_is_a_failed_call_not_no_data():
+    """fmpsdk returns None after swallowing a timeout / connection / decode error, [] for an empty body."""
+    sleeps = []
+    with pytest.raises(FMPError):
+        fmp_list_call(lambda: None, delays=(15, 30, 60), sleep=sleeps.append)
+    assert sleeps == [15, 30, 60]
 
 
 def test_empty_list_returns_empty_list():

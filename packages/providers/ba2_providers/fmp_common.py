@@ -8,9 +8,13 @@ Providers that assume a list then crash when they slice/index the dict
 ``fmp_list_call`` wraps an FMP call and guarantees a list result:
 
 * list           -> returned as-is
-* ``None`` / ``[]`` -> ``[]`` (legitimate "no data")
+* ``[]``         -> ``[]`` (legitimate "no data"; fmpsdk returns it for an empty body)
+* ``None``       -> a FAILED call: fmpsdk swallows timeouts, connection errors, HTML 5xx bodies
+  and JSON errors and returns ``None``. Retried like an error dict, then ``FMPError``
 * error dict     -> retried with backoff, then ``FMPError`` (raw payload logged)
 * unexpected dict -> ``FMPError`` immediately (raw payload logged, no retry)
+
+``fmp_json_call`` is the same guarantee for the direct HTTP reads (``fmp_http_get(...).json()``).
 """
 
 import contextvars
@@ -1031,13 +1035,73 @@ def fmp_http_get(
     )
 
 
+#: How FMP words a rate limit in an HTTP-200 body.
+_RATE_LIMIT_RE = _re.compile(r"limit\s*reach|rate\s*limit|too\s+many\s+requests", _re.IGNORECASE)
+
+
+def _is_rate_limit(message: Any) -> bool:
+    return message is not None and _RATE_LIMIT_RE.search(str(message)) is not None
+
+
+def fmp_json_call(
+    get: Callable[[], Any],
+    *,
+    expect,
+    symbol: str = "",
+    endpoint: str = "",
+    delays: tuple = (5, 15, 30),
+    sleep: Optional[Callable[[float], None]] = None,
+) -> Any:
+    """The decoded body of ``get()`` (a 0-arg wrapper around ``fmp_http_get``), or ``FMPError``.
+
+    ``fmp_http_get`` only sees HTTP statuses, while FMP also reports failures as **HTTP 200 + an error
+    dict**. A reader that maps such a body to "no rows" stores a failure as data. Here:
+
+    * a body that is an instance of ``expect`` (``list``, ``dict`` or a tuple of both) -> returned;
+      an empty dict where only a list is expected -> ``[]`` (no data, as fmpsdk reads it);
+    * a rate-limit body, or one that is not JSON (an HTML error page) -> retried with ``delays``
+      (the same patience ``fmp_http_get`` gives a 429), then ``FMPError``;
+    * any other error dict or shape -> ``FMPError`` at once (retrying "wrong plan" cannot help).
+
+    What ``get`` itself raises (``fmp_http_get`` has its own retries) propagates unchanged.
+    """
+    sleep = sleep or time.sleep
+    what = f"FMP {endpoint or 'call'} for {symbol or '?'}"
+    total_attempts = len(delays) + 1
+    reason = ""
+    for attempt in range(total_attempts):
+        if attempt > 0:
+            sleep(delays[attempt - 1])
+        resp = get()
+        try:
+            payload = resp.json()
+        except ValueError as e:
+            reason = f"the body is not JSON ({type(e).__name__})"
+        else:
+            err = _fmp_error_message(payload) if isinstance(payload, dict) else None
+            if err is None and isinstance(payload, str) and _is_rate_limit(payload):
+                err = payload
+            if err is None:
+                if isinstance(payload, expect):
+                    return payload
+                if payload == {}:
+                    return []
+                raise FMPError(f"{what} returned an unexpected payload ({type(payload).__name__}): "
+                               f"{redact(repr(payload)[:200])}")
+            reason = f"error body: {redact(err)}"
+            if not _is_rate_limit(err):
+                raise FMPError(f"{what} failed: {reason}")
+        logger.warning(f"{what} (attempt {attempt + 1}/{total_attempts}): {reason}")
+    raise FMPError(f"{what} failed after {total_attempts} attempts (last: {reason})")
+
+
 def fmp_list_call(
     fn: Callable[[], Any],
     *,
     symbol: str = "",
     endpoint: str = "",
     delays: tuple = (15, 30, 60),
-    sleep: Callable[[float], None] = time.sleep,
+    sleep: Optional[Callable[[float], None]] = None,
 ) -> List[Any]:
     """Call ``fn`` (a 0-arg wrapper around an FMP request) and normalize to a list.
 
@@ -1045,7 +1109,8 @@ def fmp_list_call(
         fn: Zero-arg callable that performs the FMP call (e.g. an fmpsdk call).
         symbol: Ticker symbol, for logging context.
         endpoint: FMP endpoint name, for logging context.
-        delays: Backoff delays (seconds) between retries on FMP error dicts.
+        delays: Backoff delays (seconds) between retries on a failed call (FMP error dict, or
+            the ``None`` fmpsdk returns after swallowing a timeout / connection / decode error).
             The call is retried ``len(delays)`` times.
         sleep: Sleep function (injectable for tests).
 
@@ -1053,10 +1118,11 @@ def fmp_list_call(
         A list (possibly empty) of FMP records.
 
     Raises:
-        FMPError: On a persistent FMP error dict (after retries) or on an
+        FMPError: On a persistent failure (after retries) or on an
             unexpected (non-list, non-error-dict) payload.
     """
     _assert_not_hermetic("fmp_list_call", endpoint, symbol)
+    sleep = sleep or time.sleep
     total_attempts = len(delays) + 1
     last_payload: Any = None
 
@@ -1084,7 +1150,13 @@ def fmp_list_call(
                 record_fmp_bytes(endpoint or "fmp_list_call", _decoded_payload_bytes(result))
             return result
         if result is None:
-            return []
+            # fmpsdk returns [] itself for a genuinely empty body, so None is ALWAYS a call that
+            # failed (it logged the timeout / connection / decode error and swallowed it).
+            logger.warning(
+                f"FMP {endpoint or 'call'} got no answer for {symbol or '?'} "
+                f"(attempt {attempt + 1}/{total_attempts}): fmpsdk swallowed the error"
+            )
+            continue
 
         if isinstance(result, dict):
             err = _fmp_error_message(result)
@@ -1114,7 +1186,7 @@ def fmp_list_call(
             f"{type(result).__name__} for {symbol or '?'}"
         )
 
-    # All attempts exhausted on FMP error dicts -> log raw payload and raise.
+    # All attempts exhausted -> log the last payload (None: fmpsdk had no answer) and raise.
     logger.error(
         f"FMP {endpoint or 'call'} error for {symbol or '?'} after "
         f"{total_attempts} attempts. Payload: {last_payload!r}"

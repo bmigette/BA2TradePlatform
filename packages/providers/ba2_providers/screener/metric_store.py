@@ -21,7 +21,7 @@ from ba2_common.core.ohlcv_history import (
     LEGACY_HISTORY_SOURCE, OHLCV_HISTORY_SOURCE_KEY, check_history_source)
 from ba2_common.core.ohlcv_history_stamp import (
     HistorySourceMismatch, require_matching_history_source, stamp_history_source, stored_history_source)
-from ba2_providers.fmp_common import fmp_http_get
+from ba2_providers.fmp_common import fmp_http_get, fmp_json_call, redact
 from ba2_common.logger import logger
 
 _SCREENER_URL = "https://financialmodelingprep.com/api/v3/stock-screener"
@@ -221,13 +221,16 @@ def fetch_historical_market_cap(symbol: str, api_key: str, start: str, end: str)
     fetch_ok = True
     for chunk_start, chunk_end in _date_chunks(fetch_start, end, _MCAP_CHUNK_DAYS):
         try:
-            r = fmp_http_get(f"{_HIST_MCAP_URL}/{symbol}",
-                             params={"apikey": api_key, "from": chunk_start, "to": chunk_end,
-                                     "limit": 100000},
-                             endpoint="historical-market-cap", timeout=30)
-            j = r.json()
-            rows.extend(j if isinstance(j, list) else [])
-        except Exception:  # noqa: BLE001 — per-symbol/per-chunk fetch failure
+            # an HTTP-200 error body raises: read as "no rows" it was recorded as covered
+            rows.extend(fmp_json_call(
+                lambda: fmp_http_get(f"{_HIST_MCAP_URL}/{symbol}",
+                                     params={"apikey": api_key, "from": chunk_start, "to": chunk_end,
+                                             "limit": 100000},
+                                     endpoint="historical-market-cap", timeout=30),
+                expect=list, symbol=symbol, endpoint="historical-market-cap"))
+        except Exception as e:  # noqa: BLE001 — per-symbol/per-chunk fetch failure
+            logger.warning(f"metric_store: market cap of {symbol} {chunk_start}..{chunk_end} not fetched "
+                           f"({type(e).__name__}: {redact(e)}); the range is NOT recorded as covered")
             fetch_ok = False  # don't record fetched_from below -- this range wasn't fully fetched
     df = pd.DataFrame(
         [{"date": x.get("date"), "market_cap": x.get("marketCap")}
@@ -298,11 +301,13 @@ def fetch_historical_float(symbol: str, api_key: str, start: str, end: str) -> "
     rows: list = []
     fetch_ok = True
     try:
-        r = fmp_http_get(_HIST_FLOAT_URL, params={"symbol": symbol, "apikey": api_key},
-                         endpoint="historical-shares-float", timeout=30)
-        j = r.json()
-        rows = j if isinstance(j, list) else []
-    except Exception:  # noqa: BLE001
+        rows = fmp_json_call(
+            lambda: fmp_http_get(_HIST_FLOAT_URL, params={"symbol": symbol, "apikey": api_key},
+                                 endpoint="historical-shares-float", timeout=30),
+            expect=list, symbol=symbol, endpoint="historical-shares-float")
+    except Exception as e:  # noqa: BLE001
+        logger.warning(f"metric_store: free float of {symbol} not fetched ({type(e).__name__}: "
+                       f"{redact(e)}); the range is NOT recorded as covered")
         rows = []
         fetch_ok = False
     from ba2_common.core.provider_utils import statement_effective_date
