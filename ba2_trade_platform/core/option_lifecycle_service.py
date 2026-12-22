@@ -136,14 +136,12 @@ path they lived at no longer exists, so nothing here should be read as still poi
 one -- and its behaviour was deliberately NOT treated as a specification.
 
 
-The breaker peak is process state
----------------------------------
+The breaker survives a restart
+------------------------------
 ``BreakerState`` is a value and something has to carry it between evaluations. It is held in
-a module-level map keyed by expert instance, exactly as ``OptionPortfolioManager`` held
-``self._peak_equity`` on the manager. **A process restart forgets the peak**, and the sleeve
-then measures its next drawdown from wherever equity stands at restart. That is a known
-limitation of this task (persisting it needs a column, i.e. a migration) and it is stated
-rather than hidden. ``rearm_breaker`` is the operator override.
+a module-level map keyed by expert instance, and its peak and latch are stored in the database
+(``option_breaker_store``). ``rearm_breaker`` is the operator override; from outside the app,
+``tools/option_breaker.py``.
 """
 from __future__ import annotations
 

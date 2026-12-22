@@ -194,6 +194,14 @@ def wire_all_seams() -> None:
         set_live_estimates_source_resolver(live_estimates_source_from_settings)
         _rm_module.set_indicator_provider_resolver(account_history.indicator_provider_for_expert)
 
+        # 4d) The option circuit breaker (peak equity + stand-down) is stored per expert, so a restart after a
+        #     trip does not resume trading.
+        from ba2_common.core.OptionRiskManagement import set_breaker_store
+
+        from .option_breaker_store import DbBreakerStore
+
+        set_breaker_store(DbBreakerStore())
+
         # 5) Instrument auto-adder hook (Penny screening queues symbols via ba2_experts).
         import ba2_experts
 

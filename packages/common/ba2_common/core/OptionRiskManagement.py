@@ -61,16 +61,18 @@ measurement function. The sleeve's committed capital comes from
 ``option_lifecycle.structure_metrics`` over netted order rows, the single definition
 ``option_book`` already consumes.
 
-The breaker peak is process state, and there is only one of it
---------------------------------------------------------------
+One breaker per sleeve, and LIVE it outlives the process
+--------------------------------------------------------
 ``BreakerState`` is a value and something must carry it between evaluations. It lives in a
 module-level map keyed by expert instance, here, so the **entry** gate and the **transition**
 pass read one latch. ``update_sleeve_breaker`` below owns the transitions; the entry gate
 only READS. That asymmetry is deliberate and load bearing — ``update_breaker`` reports
 ``tripped`` as an *edge*, so an entry gate that also updated the state could consume the edge
 on a bar where the transition pass had not yet run, and the flatten would never be signalled
-at all. A process restart forgets the peak (persisting it needs a migration); that is stated
-rather than hidden.
+at all. LIVE, the peak and the latch are also stored per expert instance through the
+``set_breaker_store`` seam (wired by the app, never by the test platform): read once per process,
+written only when one of them changes. Until 2026-12-22 a restart after a trip resumed trading and
+restarted the peak at the reduced equity. A stored state that cannot be read declines every entry.
 
 The breaker transitions in BOTH runtimes, through one function
 ---------------------------------------------------------------
@@ -369,13 +371,92 @@ _STATE_LOCK = threading.RLock()
 
 _BREAKER_STATE: Dict[Tuple[Optional[int], int], BreakerState] = {}
 
+#: LIVE persistence of the breaker: an object with ``load(expert_id) -> BreakerState | None`` and
+#: ``save(expert_id, state)``, both raising on failure. None (the test platform, tests, a script) keeps the
+#: breaker in process memory only.
+_BREAKER_STORE: Any = None
+#: ``{expert id: (peak_equity, halted)}`` as last loaded from / saved to the store: what makes a write happen
+#: only on a change, and a FAILED write happen again.
+_BREAKER_SAVED: Dict[int, Tuple[Optional[float], bool]] = {}
+#: Held across a save so the last writer stores the latest state. Separate from ``_STATE_LOCK``, which is
+#: never held across a database round trip.
+_BREAKER_SAVE_LOCK = threading.Lock()
+
+
+def set_breaker_store(store: Any) -> Any:
+    """Install (or remove, with None) the live store of the breaker; returns the previous one."""
+    global _BREAKER_STORE
+    previous, _BREAKER_STORE = _BREAKER_STORE, store
+    return previous
+
+
+def _breaker_store_for(key: Tuple[Optional[int], int]) -> Any:
+    """The store behind this key: None for a backtest key, whatever is installed."""
+    return _BREAKER_STORE if key[0] is None else None
+
+
+def _unreadable_breaker(expert_instance_id: int) -> Optional[BreakerState]:
+    """Bring this sleeve's stored breaker into memory. None when memory now answers; otherwise the
+    HALTED state that stands in for a stored one that could not be read (never cached: the next
+    question reads the store again)."""
+    key = _sleeve_key(expert_instance_id)
+    store = _breaker_store_for(key)
+    if store is None or key in _BREAKER_STATE:
+        return None
+    try:
+        loaded = store.load(expert_instance_id)
+    except Exception as e:  # noqa: BLE001 -- unknown is not "not tripped": refuse entries, whatever failed
+        detail = (f"the stored circuit-breaker state of expert {expert_instance_id} could not be read "
+                  f"({type(e).__name__}: {e}) - no new option entry until it can, or until it is "
+                  f"re-armed (tools/option_breaker.py)")
+        logger.error(f"Option RM: {detail}", exc_info=True)
+        return BreakerState(halted=True, detail=detail, blind=True)
+    with _STATE_LOCK:
+        if key not in _BREAKER_STATE:
+            _BREAKER_STATE[key] = loaded or BreakerState()
+            if loaded is not None:
+                _BREAKER_SAVED[expert_instance_id] = (loaded.peak_equity, loaded.halted)
+                if loaded.halted:
+                    logger.warning(f"Option RM: expert {expert_instance_id} was standing down before the "
+                                   f"restart and still is (peak {loaded.peak_equity}): {loaded.detail}")
+    return None
+
+
+def _save_breaker(expert_instance_id: int) -> None:
+    """Store this sleeve's breaker when its peak or its latch differs from what is stored. A failure is
+    logged and left owing: the next evaluation tries again."""
+    key = _sleeve_key(expert_instance_id)
+    store = _breaker_store_for(key)
+    if store is None:
+        return
+    with _BREAKER_SAVE_LOCK:
+        state = _BREAKER_STATE.get(key)
+        if state is None or _BREAKER_SAVED.get(expert_instance_id) == (state.peak_equity, state.halted):
+            return
+        if state == BreakerState() and expert_instance_id not in _BREAKER_SAVED:
+            return                                            # nothing measured yet, nothing stored
+        try:
+            store.save(expert_instance_id, state)
+        except Exception as e:  # noqa: BLE001 -- the latch in memory still gates; say what a restart would lose
+            logger.error(f"Option RM: the circuit-breaker state of expert {expert_instance_id} (peak "
+                         f"{state.peak_equity}, halted {state.halted}) could not be SAVED "
+                         f"({type(e).__name__}: {e}) - a restart now would forget it; retried on the next "
+                         f"evaluation", exc_info=True)
+            return
+        _BREAKER_SAVED[expert_instance_id] = (state.peak_equity, state.halted)
+
 
 def get_breaker_state(expert_instance_id: int) -> BreakerState:
     """The sleeve's breaker as it stands. A sleeve nobody has evaluated is un-halted.
 
-    Lock-free on purpose: one atomic ``dict.get`` (see ``_STATE_LOCK``), on the hot path.
+    Lock-free on purpose: one atomic ``dict.get`` (see ``_STATE_LOCK``), on the hot path. LIVE, the first
+    question of a process also reads the stored state (``_unreadable_breaker``).
     """
-    return _BREAKER_STATE.get(_sleeve_key(expert_instance_id), BreakerState())
+    state = _BREAKER_STATE.get(_sleeve_key(expert_instance_id))
+    if state is not None:
+        return state
+    return (_unreadable_breaker(expert_instance_id)
+            or _BREAKER_STATE.get(_sleeve_key(expert_instance_id), BreakerState()))
 
 
 def set_breaker_state(expert_instance_id: int, state: BreakerState) -> None:
@@ -394,21 +475,26 @@ def set_breaker_state(expert_instance_id: int, state: BreakerState) -> None:
 
 
 def reset_breaker_states() -> None:
-    """Forget every sleeve's breaker. Tests, and an operator starting clean."""
+    """Forget every sleeve's breaker IN MEMORY, as a restart does. LIVE, the stored state stays and is read
+    back; ``tools/option_breaker.py`` changes what is stored."""
     with _STATE_LOCK:
         _BREAKER_STATE.clear()
+        _BREAKER_SAVED.clear()
 
 
 def rearm_breaker(expert_instance_id: int) -> BreakerState:
     """Clear a stand-down UNCONDITIONALLY (``option_book.rearm``): the operator override.
 
     Nothing calls this automatically — it re-risks a sleeve that has not recovered. The peak
-    is deliberately KEPT, so the drawdown that caused the stand-down is not erased.
+    is deliberately KEPT, so the drawdown that caused the stand-down is not erased. LIVE it is
+    stored, so it survives a restart; it also replaces a stored state that cannot be read.
     """
+    _unreadable_breaker(expert_instance_id)  # loads; an unreadable one is what the operator overrides
     key = _sleeve_key(expert_instance_id)
     with _STATE_LOCK:
         state = rearm(_BREAKER_STATE.get(key, BreakerState()))
         _BREAKER_STATE[key] = state
+    _save_breaker(expert_instance_id)
     logger.warning(f"Option RM: circuit-breaker stand-down for expert "
                    f"{expert_instance_id} cleared by an explicit re-arm")
     return state
@@ -986,7 +1072,7 @@ def _journal_entry(expert_instance_id: int, verdict: OptionEntryVerdict,
 
 
 def reset_state() -> None:
-    """Forget EVERY thread's breaker latches, pending charges, journals and mode warnings.
+    """Forget EVERY thread's breaker latches (in memory), pending charges, journals and mode warnings.
 
     Process-wide, deliberately: this is the test fixture's and the operator's reset, the one
     that must leave nothing behind anywhere. A **running trial must never call it** -- see
@@ -1525,6 +1611,12 @@ def update_sleeve_breaker(*, expert, account,
                          f"name for the same reason")
         return None
 
+    # A stored state that cannot be read is neither cleared nor overwritten by a new measurement: with its
+    # peak unknown, today's equity would read as a full recovery.
+    unreadable = _unreadable_breaker(expert_instance_id)
+    if unreadable is not None:
+        return unreadable
+
     equity = sleeve_true_equity(account, expert_instance_id)
     # Ratchet on EVERY evaluation, including a flat sleeve: a just-flattened sleeve that
     # stopped tracking its peak would re-arm against a stale one.
@@ -1538,6 +1630,7 @@ def update_sleeve_breaker(*, expert, account,
         state = update_breaker(get_breaker_state(expert_instance_id), equity,
                                {BREAKER_SETTING: pct})
         set_breaker_state(expert_instance_id, state)
+    _save_breaker(expert_instance_id)
     return state
 
 
