@@ -714,8 +714,9 @@ def layout_render(navigation_title: str):
         ui.separator().classes('mb-2')
         sidemenu()
         
-        # Version info at bottom
-        with ui.column().classes('absolute bottom-4 left-4 right-4'):
+        # Version info at the bottom, IN the flow: absolutely positioned it lay over the last menu entry
+        # ("Log out") on a phone or a short window, and swallowed its clicks.
+        with ui.column().classes('w-full mt-auto px-4'):
             ui.separator().classes('mb-4')
             from ..version import APP_VERSION
             ui.label(APP_VERSION).classes('text-xs text-secondary-custom text-center w-full')

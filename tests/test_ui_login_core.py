@@ -251,6 +251,12 @@ def test_the_settings_page_does_not_even_load_the_rows():
     assert loads == [], "the Settings page reads every AppSetting row, the UI password hash included"
 
 
+def test_the_version_footer_does_not_lie_over_the_menu():
+    # On a 735px high window the absolutely positioned footer covered "Log out" and took its clicks.
+    text = (REPO_ROOT / "ba2_trade_platform" / "ui" / "layout.py").read_text(encoding="utf-8")
+    assert "absolute bottom" not in text
+
+
 # --- ba2-trade --reset-ui-password --------------------------------------------------------------------------------
 
 def _db_with(path: Path, keys) -> None:
