@@ -423,7 +423,7 @@ def test_a_working_deploy_says_what_it_compared(tool, tmp_path, monkeypatch, cap
 
 
 @pytest.mark.parametrize("key,value", [
-    ("atr_period", 14.5), ("atr_period", None), ("use_atr_stop", "maybe"),
+    ("atr_period", 14.5), ("use_atr_stop", "maybe"),
     ("max_virtual_equity_per_instrument_percent", "ten"), ("some_undeclared_switch", False)])
 def test_a_value_the_settings_table_cannot_hold_is_refused_before_any_write(
         tool, tmp_path, monkeypatch, capsys, key, value):
@@ -434,6 +434,18 @@ def test_a_value_the_settings_table_cannot_hold_is_refused_before_any_write(
     out = capsys.readouterr().out
     assert "FATAL: new:" in out and "NOTHING was written" in out
     assert dump(tool) == before
+
+
+@pytest.mark.parametrize("key,default", [
+    ("smart_risk_manager_model_kwargs", ""), ("atr_period", 14), ("atr_risk_budget_pct", None)])
+def test_none_in_the_payload_is_an_absent_setting(tool, tmp_path, monkeypatch, capsys, key, default):
+    """The settings reader answers a stored None with the class default, live and in a backtest."""
+    assert run(tool, tmp_path, monkeypatch, [row("new", None, **{key: None})]) == 0
+    out = capsys.readouterr().out
+    assert f"{key}=None" in out and f"default {default!r}" in out
+    con = sqlite3.connect(f"file:{tool.LIVE_DB}?mode=ro", uri=True)
+    assert con.execute("SELECT COUNT(*) FROM expertsetting WHERE key=?", (key,)).fetchone() == (0,)
+    con.close()
 
 
 # ======================================================= what a payload carries and is not applied

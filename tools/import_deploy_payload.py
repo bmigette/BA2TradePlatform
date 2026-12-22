@@ -379,8 +379,8 @@ def _setting_kind(expert_cls: type, key: str) -> Optional[str]:
 
 def _refuse_unstorable(expert_cls: type, expert_params: Dict[str, Any]) -> None:
     """Refuse a value the settings table cannot give back as it was scored, BEFORE any write:
-    ``14.5`` in an int setting comes back 14, None in a numeric one cannot be written, and a bool
-    under a name the class does not declare comes back as the text "false" (which reads as true)."""
+    ``14.5`` in an int setting comes back 14, and a bool under a name the class does not declare
+    comes back as the text "false" (which reads as true)."""
     bad = []
     for key, value in expert_params.items():
         kind = _setting_kind(expert_cls, key)
@@ -749,6 +749,13 @@ def check_row(entry: Dict[str, Any], enabled: Dict[str, bool], *,
         raise RowRefused(f"the settings were exported for expert {entry['settings']['expert']!r}, "
                          f"the row says {expert_name!r}")
     expert_cls = _expert_class(expert_name)
+    # NONE IS NOT A VALUE. The settings reader answers a stored None with the class default (live and
+    # in a backtest), so a payload None says the same as leaving the key out.
+    definitions = expert_cls.get_merged_settings_definitions()
+    for key in [k for k, v in expert_params.items() if v is None]:
+        del expert_params[key]
+        print(f"  {key}=None in the payload: treated as absent"
+              + (f" (default {definitions[key].get('default')!r})" if key in definitions else ""))
     #: What the instance stores today, typed ({} for a new one).
     stored = dict(expert_cls(inst_id).settings) if inst_id is not None else {}
 
@@ -756,7 +763,7 @@ def check_row(entry: Dict[str, Any], enabled: Dict[str, bool], *,
         value = stored[key] if key in stored else None
         if value is not None:
             return value
-        return expert_cls.get_merged_settings_definitions()[key].get("default")
+        return definitions[key].get("default")
 
     # THE UNIVERSE BLOCK, which this tool used to DROP -- the common root of review
     # findings V1 (the six screener:* genes) and V2 (the $100 underlying-price cap every
