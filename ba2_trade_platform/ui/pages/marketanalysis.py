@@ -4807,6 +4807,8 @@ class OrderRecommendationsTab:
                     account_id = self._resolve_order_account_id(recommendation_id)
                     account_select = ui.select(accounts, value=account_id if account_id in accounts else None,
                                                label='Account').classes('w-full mb-2')
+                    if recommendation_id is not None and account_id is not None:
+                        account_select.disable()       # the order is linked to that account's expert
                     price_label = ui.label('').classes('text-subtitle1 mb-4')
                     
                     # Order form
@@ -5107,6 +5109,11 @@ class OrderRecommendationsTab:
                 account_id = self._resolve_order_account_id(recommendation_id)
             if account_id is None:
                 ui.notify('Choose the account this order goes to', type='negative')
+                return True
+            from ...core.utils import get_account_id_for_recommendation
+            expert_account_id = get_account_id_for_recommendation(recommendation_id)
+            if expert_account_id is not None and expert_account_id != account_id:
+                ui.notify("Not sent: this recommendation belongs to an expert of another account", type='negative')
                 return True
             account = get_instance(AccountDefinition, account_id)
 

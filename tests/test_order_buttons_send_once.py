@@ -209,6 +209,13 @@ class TestPlaceOrder:
         assert _place(account_id=chosen.id) is not True
         assert [s[1] for s in brokers[chosen.id].sent] == [chosen.id] and list(brokers) == [chosen.id]
 
+    def test_a_recommendation_cannot_be_sent_to_another_account(self, brokers, notes):
+        """The order is linked to the recommendation's expert, which trades its own account."""
+        own, other = create_account_definition(), create_account_definition()
+        rec = create_recommendation(create_expert_instance(own.id).id, symbol="WSC")
+        assert _place(account_id=other.id, recommendation_id=rec.id) is True
+        assert brokers == {} and notes[-1][1] == "negative"
+
     @pytest.mark.parametrize("side,expected", [("BUY", OrderType.BUY_LIMIT), ("SELL", OrderType.SELL_LIMIT)])
     def test_a_limit_order_is_stored_and_sent_as_one(self, brokers, notes, side, expected):
         a = create_account_definition()
