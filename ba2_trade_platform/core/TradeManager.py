@@ -15,6 +15,7 @@ from .models import ExpertRecommendation, ExpertInstance, TradingOrder, Ruleset,
 from .types import OrderRecommendation, OrderStatus, OrderDirection, OrderOpenType, OrderType
 from .db import get_instance, get_all_instances, add_instance, update_instance
 from ba2_common.core.replay.clock import replay_now
+from ba2_providers.fmp_common import FAIL_FAST_EXIT, fmp_fail_fast
 from ba2_common.core.trade_cycle import (
     cancel_waiting_trigger_dependents, entry_submit_stop, fail_unsent_entry,
     fail_waiting_transaction, row_or_none, select_enter_candidates, stage_funded_entry,
@@ -667,6 +668,7 @@ class TradeManager:
         br.set_benchmark_regime(regime)
         br.set_benchmark_regime_failure(None)
 
+    @fmp_fail_fast(FAIL_FAST_EXIT)      # reads SPY from FMP BEFORE it sends staged stops: never wait minutes
     def refresh_accounts(self):
         """
         Refresh account information for all registered accounts.
@@ -4556,7 +4558,9 @@ class TradeManager:
 
         with self._decision_capture_scope(expert_instance_id, AnalysisUseCase.OPEN_POSITIONS,
                                           trigger=trigger) as pass_context:
-            created = self._process_open_positions_recommendations(expert_instance_id, lookback_days)
+            # An exit pass never waits out a dead FMP: seconds per endpoint, then the rules go on.
+            with fmp_fail_fast(FAIL_FAST_EXIT):
+                created = self._process_open_positions_recommendations(expert_instance_id, lookback_days)
             self._finish_decision_pass(pass_context, created, self._created_result_order_ids)
             return created
 

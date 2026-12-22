@@ -20,7 +20,7 @@ from ba2_common.core.db import get_db
 from ba2_common.core.rsi import wilder_rsi
 from ba2_common.logger import logger
 from sqlmodel import select
-from ba2_common.core.failure_modes import absorb_if_benign
+from ba2_common.core.failure_modes import absorb_if_benign, VendorUnavailable
 from ba2_common.core.replay import replay_now
 from ba2_common.core.replay.context import current_capture
 from ba2_common.core import benchmark_regime as _br
@@ -3423,6 +3423,13 @@ class DaysToEarningsCondition(CompareCondition):
             # "no scheduled report". The annual analyst-estimate period is a fiscal-year end,
             # not a report date, and is not readable at a historical as_of.
             return self._next_scheduled_report(provider, symbol, as_of)
+        except VendorUnavailable as e:
+            # Named, not left to absorb_if_benign (which re-raises it): propagated, it skipped every
+            # rule AFTER this one for the position -- its stop, take-profit and close rules included.
+            # Unknown is never a value here: this rule does not fire, the others go on. A hermetic
+            # backtest cannot reach this (a cache miss / network refusal is another class).
+            logger.warning(f"days_to_earnings of {symbol} is UNKNOWN, the data vendor did not answer: {e}")
+            return None
         except Exception as e:
             absorb_if_benign(e)
             logger.error(f"Error fetching next earnings date for {symbol}: {e}", exc_info=True)
