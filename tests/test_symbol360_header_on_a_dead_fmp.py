@@ -48,13 +48,22 @@ def test_both_failed_is_an_error_not_an_unknown_symbol(monkeypatch):
     assert page._fetch_header("NOPE") is None
 
 
+def test_every_card_runs_under_the_page_policy():
+    """The page renders when ALL cards are done, so one patient card would hold it."""
+    seen = []
+    assert page._fetch_card(lambda s: seen.append(fc.current_fail_fast()) or s, "AAA") == "AAA"
+    assert seen == [page.FAIL_FAST_PAGE] and fc.current_fail_fast() is None
+    import inspect
+    assert "asyncio.to_thread(_fetch_card, fetch_fn, symbol)" in inspect.getsource(page)
+
+
 def test_a_hanging_fmp_holds_the_header_for_seconds(monkeypatch):
     release = threading.Event()
     _vendor(monkeypatch, lambda: release.wait(20), lambda: release.wait(20))
     t0 = time.monotonic()
     for card in (page._fetch_header, page._fetch_rvol):
         with pytest.raises(fc.FMPNoAnswer):
-            card("AAA")
+            page._fetch_card(card, "AAA")
     took = time.monotonic() - t0
     release.set()
     assert took < 2 * 0.4 + 1
