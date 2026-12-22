@@ -249,6 +249,67 @@ def test_a_failure_at_any_step_leaves_no_trace_of_a_new_instance(
     assert "no instance was created" in capsys.readouterr().out
 
 
+def _app_writes(tool, monkeypatch, *statements):
+    """The running platform commits something right after the rollback, before the tool re-reads."""
+    real, calls = tool._state, []
+
+    def wrapped(*a, **kw):
+        calls.append(1)
+        if len(calls) == 2:
+            con = sqlite3.connect(tool.LIVE_DB)
+            for sql in statements:
+                con.execute(sql)
+            con.commit()
+            con.close()
+        return real(*a, **kw)
+    monkeypatch.setattr(tool, "_state", wrapped)
+
+
+@pytest.mark.parametrize("new", [False, True])
+def test_what_the_running_app_writes_meanwhile_is_not_blamed_on_the_rollback(
+        tool, tmp_path, monkeypatch, capsys, new):
+    inst_id = seed(tool, tmp_path, monkeypatch, capsys)
+    _app_writes(tool, monkeypatch,
+                f"INSERT INTO expertsetting (instance_id, key, value_str) VALUES ({inst_id}, 'breaker_state', 'x')",
+                f"UPDATE expertinstance SET enabled=0, virtual_equity_pct=5 WHERE id={inst_id}",
+                "INSERT INTO ruleset (name, type) VALUES ('somebody else''s', 'TRADING_RECOMMENDATION_RULE')",
+                "INSERT INTO expertinstance (account_id, expert, enabled, priority, virtual_equity_pct) "
+                "VALUES (1, 'FMPRating', 1, 1, 10)")
+    _fail_at_setting(monkeypatch, 6)
+    assert run(tool, tmp_path, monkeypatch, [row("new", None if new else inst_id, day="friday")]) == 1
+    out = capsys.readouterr().out
+    assert "ROLLED BACK:" in out and "BY HAND" not in out
+
+
+@pytest.mark.parametrize("change", [
+    "UPDATE expertsetting SET value_float=9 WHERE key='risk_per_trade_pct'",
+    "UPDATE expertinstance SET alias='edited'",
+    "UPDATE expertinstance SET enter_market_ruleset_id=NULL",
+    "DELETE FROM ruleset_eventaction_link"])
+def test_a_change_to_what_this_tool_writes_is_still_reported(
+        tool, tmp_path, monkeypatch, capsys, change):
+    inst_id = seed(tool, tmp_path, monkeypatch, capsys)
+    _app_writes(tool, monkeypatch, change)
+    _fail_at_setting(monkeypatch, 6)
+    assert run(tool, tmp_path, monkeypatch, [row("new", inst_id, day="friday")]) == 1
+    assert "BY HAND" in capsys.readouterr().out
+
+
+def test_a_database_that_cannot_be_locked_is_nothing_written(tool, tmp_path, monkeypatch, capsys):
+    inst_id = seed(tool, tmp_path, monkeypatch, capsys)
+    before = dump(tool)
+
+    @contextlib.contextmanager
+    def locked():
+        raise RuntimeError("database is locked")
+        yield
+    monkeypatch.setattr(tool, "one_transaction", locked)
+    assert run(tool, tmp_path, monkeypatch, [row("new", inst_id)]) == 1
+    out = capsys.readouterr().out
+    assert "database is locked" in out and "nothing was written" in out and "BY HAND" not in out
+    assert dump(tool) == before
+
+
 def test_an_interrupted_write_is_rolled_back_and_still_interrupts(tool, tmp_path, monkeypatch, capsys):
     inst_id = seed(tool, tmp_path, monkeypatch, capsys)
     before = dump(tool)

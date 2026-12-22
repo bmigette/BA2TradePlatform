@@ -356,26 +356,37 @@ def one_transaction():
             raise
 
 
-def _state(instance_id: Optional[int]) -> Dict[str, list]:
-    """The rows a deploy of ``instance_id`` can touch, raw: the instance, its settings, the rules of
-    both its rulesets, and how many instances / rulesets / rules exist. Compared before and after a
-    rollback, so "back to its previous state" is something the tool READ, not something it hopes."""
-    with _ba2_db.get_engine().connect() as conn:
-        def rows(sql, **kw):
-            return [tuple(r) for r in conn.execute(text(sql), kw)]
+def _state(plan: RowPlan) -> Dict[str, list]:
+    """What a deploy of ``plan`` writes, raw: the instance's five fields, the settings it sets or
+    resets, the rules of both its rulesets, and how many instances / rulesets carry the row's label.
+    Read before the write and again after a rollback, so "back to its previous state" is something the
+    tool READ, not something it hopes.
 
-        out = {"counts": rows("SELECT (SELECT COUNT(*) FROM expertinstance), "
-                              "(SELECT COUNT(*) FROM ruleset), (SELECT COUNT(*) FROM eventaction), "
-                              "(SELECT COUNT(*) FROM ruleset_eventaction_link)")}
-        if instance_id is not None:
-            out["instance"] = rows("SELECT * FROM expertinstance WHERE id=:i", i=instance_id)
-            out["settings"] = rows("SELECT * FROM expertsetting WHERE instance_id=:i ORDER BY id",
-                                   i=instance_id)
+    ONLY that. The running platform goes on writing to this database (another setting of the instance,
+    a user's edit elsewhere, a new instance), and none of it says anything about the rollback."""
+    with Session(_ba2_db.get_engine()) as session:
+        def rows(sql, **kw):
+            return [tuple(r) for r in session.execute(text(sql), kw)]
+
+        out = {"labelled": rows("SELECT COUNT(*) FROM expertinstance WHERE alias=:label",
+                                label=plan.label)}
+        for ruleset in plan.live_export["rulesets"]:
+            out[ruleset["name"]] = rows(
+                "SELECT id FROM ruleset WHERE substr(name, 1, length(:n)) = :n ORDER BY id",
+                n=ruleset["name"])
+        if plan.instance_id is not None:
+            written = {**plan.expert_params, **plan.resets}
+            out["instance"] = rows(
+                "SELECT alias, priority, user_description, enter_market_ruleset_id, "
+                "open_positions_ruleset_id FROM expertinstance WHERE id=:i", i=plan.instance_id)
+            out["settings"] = [r for r in rows(
+                "SELECT key, value_str, value_json, value_float FROM expertsetting "
+                "WHERE instance_id=:i ORDER BY key", i=plan.instance_id) if r[0] in written]
             out["rules"] = rows(
                 "SELECT l.*, e.* FROM expertinstance x JOIN ruleset_eventaction_link l ON "
                 "l.ruleset_id IN (x.enter_market_ruleset_id, x.open_positions_ruleset_id) "
                 "JOIN eventaction e ON e.id = l.eventaction_id WHERE x.id=:i "
-                "ORDER BY l.ruleset_id, l.order_index, e.id", i=instance_id)
+                "ORDER BY l.ruleset_id, l.order_index, e.id", i=plan.instance_id)
     return out
 
 
@@ -1041,22 +1052,25 @@ def _say_reload(deployed: List[tuple]) -> None:
 def deploy_row(plan: RowPlan) -> Optional[int]:
     """Write one row, all or nothing. Returns the instance id, or None when anything failed, after
     printing why and the state the instance is in."""
-    before = _state(plan.instance_id)
+    before = None
     try:
         with one_transaction():
+            before = _state(plan)                    # inside: nobody else can write until the end
             inst_id = write_row(plan)
             checked = verify_row(plan, inst_id)      # still inside: a difference undoes the row
     except BaseException as e:
         print(f"FATAL: {plan.label}: {type(e).__name__}: {e}")
-        if _state(plan.instance_id) == before:
+        if before is None:
+            print("The transaction did not start: nothing was written.")
+        elif _state(plan) == before:
             print("ROLLED BACK: " + (
                 "no instance was created" if plan.instance_id is None else
                 f"instance {plan.instance_id} is back to exactly its previous state (rulesets, "
                 f"rules, settings, schedule, alias, priority)")
                 + "; re-read from the database and compared.")
         else:
-            print("ROLLED BACK, but the target now differs from what was read before the write: "
-                  "something else is writing to this database. CHECK THE INSTANCE BY HAND.")
+            print("ROLLED BACK, but something this deploy writes now differs from what was read before "
+                  "the write: somebody else changed it in the meantime. CHECK THE INSTANCE BY HAND.")
         if not isinstance(e, Exception):
             raise      # Ctrl-C / SystemExit: said, rolled back, still an interruption
         return None
