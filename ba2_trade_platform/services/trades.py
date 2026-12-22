@@ -631,8 +631,16 @@ async def batch_close(transaction_id: int) -> Tuple[bool, str]:
     """One row of "Batch Close": ``(success, message)``, never raising. The same guards, lock and account (the one
     its ORDERS are on) as the single "Close Position"; a row that is closed or already closing is skipped."""
     prepared = None
+    # The thread takes the transaction's lock. If this coroutine is cancelled meanwhile (the page was closed), the thread
+    # still finishes: its lock must be given back, or the row could not be closed again before a restart.
+    preparing = asyncio.ensure_future(asyncio.to_thread(prepare_close, transaction_id, api=True))
     try:
-        prepared = await asyncio.to_thread(prepare_close, transaction_id, api=True)
+        try:
+            prepared = await asyncio.shield(preparing)
+        except asyncio.CancelledError:
+            preparing.add_done_callback(
+                lambda done: None if done.cancelled() or done.exception() is not None else done.result().release())
+            raise
         result = await run_close(prepared)
         return bool(result["success"]), result["message"]
     except ServiceError as e:

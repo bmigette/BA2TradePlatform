@@ -3037,8 +3037,11 @@ class ReadOnlyAccountInterface(ExtendableSettingsInterface):
         want = abs(float(txn.quantity or 0))
         # ``want`` is what is LEFT after earlier partial sales; those sales must not be read as
         # the fill that closed the rest, so our own exits count only when they cover the entry.
-        from ba2_common.core.closed_prices import filled_quantity
-        entered = sum(filled_quantity(o) for o in txn_orders if o.side == txn.side)
+        # Shares taken off by a hand-made quantity correction left without a price: they are not awaited here.
+        from ba2_common.core.closed_prices import _is_reconciliation, filled_quantity
+        entered = (sum(filled_quantity(o) for o in txn_orders if o.side == txn.side)
+                   - sum(filled_quantity(o) for o in txn_orders
+                         if o.side == closing_side and o.open_price is None and _is_reconciliation(o)))
         qty = value = 0.0
         for o in txn_orders:
             if o.side != closing_side or o.status != OrderStatus.FILLED:

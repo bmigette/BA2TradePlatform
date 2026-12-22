@@ -286,3 +286,26 @@ class TestOtherClosingDoors:
 def _orders(txn):
     from ba2_common.core.trade_store import orders_where
     return orders_where(transaction_id=txn.id)
+
+
+def test_a_hand_made_reduction_does_not_hide_the_fill_that_closed_the_rest():
+    """Buy 10, the owner corrects the quantity to 7 by hand (a SELL of 3 without a price), the 7-share stop fills at 90 and the
+    position is gone: 90 is the closing price."""
+    from ba2_common.core.trade_store import orders_where
+    from ba2_trade_platform.core.db import get_instance
+    from ba2_trade_platform.core.models import Transaction
+    from ba2_trade_platform.core.types import OrderDirection, OrderOpenType, OrderStatus, OrderType
+    from tests.conftest import MockAccount
+    from tests.factories import create_account_definition, create_trading_order, create_transaction
+    acct = create_account_definition()
+    txn = create_transaction(symbol="Z", quantity=7.0, open_price=100.0)
+
+    def fill(side, qty, price, **kw):
+        create_trading_order(account_id=acct.id, symbol="Z", quantity=qty, filled_qty=qty, side=side, status=OrderStatus.FILLED,
+                             order_type=kw.pop("order_type", OrderType.MARKET), open_price=price, transaction_id=txn.id, **kw)
+    fill(OrderDirection.BUY, 10.0, 100.0)
+    fill(OrderDirection.SELL, 3.0, None, open_type=OrderOpenType.EXTERNAL,
+         data={"quantity_reconciliation": {"quantity_before": 10, "quantity_after": 7}})
+    fill(OrderDirection.SELL, 7.0, 90.0, order_type=OrderType.SELL_STOP)
+    got = MockAccount(acct.id)._external_close_fill(get_instance(Transaction, txn.id), orders_where(transaction_id=txn.id))
+    assert got is not None and got[0] == 90.0

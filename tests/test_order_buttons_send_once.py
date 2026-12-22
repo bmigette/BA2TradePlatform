@@ -356,3 +356,34 @@ class TestBatch:
         tp = inspect.getsource(live_trades.LiveTradesTab._execute_batch_adjust_tp)
         assert "await batch_close(" in close and "batch_adjust_tp" in tp
         assert "ExpertInstance" not in close + tp           # the account is the ORDERS' account
+
+
+def test_closing_the_page_during_a_batch_close_gives_the_lock_back(monkeypatch):
+    """The guards run in a thread that takes the row's lock; a cancelled page used to leave it held until a restart."""
+    import asyncio
+    import threading
+    from ba2_trade_platform.services import trades as svc
+    entered, go, released = threading.Event(), threading.Event(), threading.Event()
+
+    class Lock:
+        def release(self):
+            released.set()
+
+    def slow_prepare(transaction_id, **kw):
+        entered.set()
+        go.wait(5)
+        return svc.PreparedClose(transaction_id, None, None, Lock())
+    monkeypatch.setattr(svc, "prepare_close", slow_prepare)
+
+    async def scenario():
+        task = asyncio.ensure_future(svc.batch_close(1))
+        await asyncio.to_thread(entered.wait, 5)
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+        go.set()
+        await asyncio.to_thread(released.wait, 5)
+    asyncio.run(scenario())
+    assert released.is_set()

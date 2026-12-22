@@ -1,5 +1,5 @@
 """tools/repair_closed_prices.py: finds the rows whose stored result is not their fills', and
-repairs prices only, after a backup. Real dev / options rows."""
+repairs prices and quantity, after a backup. Real dev / options rows."""
 import sqlite3
 
 import pytest
@@ -71,20 +71,19 @@ def test_the_default_lists_the_wrong_rows_and_writes_nothing(db, capsys):
     assert "QTY: 10 traded" in out and "-236.77" in out                      # DY
 
 
-def test_apply_backs_up_then_corrects_prices_only(db, capsys):
+def test_apply_backs_up_then_corrects_prices_and_quantity(db, capsys):
     original = _rows(db)
     assert tool.main(["--db", str(db), "--apply"]) == 0
     after = _rows(db)
     backups = [p for p in db.parent.iterdir() if p.name.startswith("trade.sqlite.before-close-price-repair-")]
     assert len(backups) == 1 and _rows(backups[0]) == original
-    assert {k: v[0] for k, v in after.items()} == {k: v[0] for k, v in original.items()}     # quantities untouched
+    assert after[798] == (10.0, 193.39, 169.713)               # DY stored the 1 share that was left, not the 10 traded
     assert after[357][2] == pytest.approx((3 * 14.07 + 72 * 14.79 + 34 * 12.25) / 109)
     assert after[57][1:] == (pytest.approx(21.2), pytest.approx(19.4))
     assert {k: after[k] for k in (1, 2, 3)} == {k: original[k] for k in (1, 2, 3)}
-    # DY's quantity is wrong, so a price repair cannot make its result right: it is still reported.
     assert "after the repair" in capsys.readouterr().out
     con = tool._connect(str(db), "ro")
-    assert [w.txn.id for w in tool.check(con)["wrong"]] == [798]
+    assert [w.txn.id for w in tool.check(con)["wrong"]] == []
     con.close()
 
 
