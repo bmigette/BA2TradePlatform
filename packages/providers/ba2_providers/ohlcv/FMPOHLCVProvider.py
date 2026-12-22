@@ -274,7 +274,7 @@ class FMPOHLCVProvider(MarketDataProviderInterface):
         import os as _os
         from datetime import timedelta as _td
         from concurrent.futures import ThreadPoolExecutor
-        from ba2_providers.fmp_common import carry_fail_fast, fmp_http_get
+        from ba2_providers.fmp_common import carry_fail_fast, fmp_http_get, fmp_json_call
         from ba2_common.core.replay.context import run_in_capture_context
 
         def _day(d):
@@ -299,9 +299,10 @@ class FMPOHLCVProvider(MarketDataProviderInterface):
                 "from": ws.strftime("%Y-%m-%d"),
                 "to": we.strftime("%Y-%m-%d"),
             }
-            resp = fmp_http_get(url, params=params, symbol=symbol, endpoint="historical-chart")
-            chunk = resp.json()
-            return chunk if isinstance(chunk, list) else []
+            # An HTTP-200 error body raises: read as "no bars" it left a hole of up to 8 days in the history.
+            return fmp_json_call(
+                lambda: fmp_http_get(url, params=params, symbol=symbol, endpoint="historical-chart"),
+                expect=list, symbol=symbol, endpoint="historical-chart")
 
         records: list = []
         if windows:
