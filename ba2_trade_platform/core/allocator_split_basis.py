@@ -72,17 +72,28 @@ def quantity_suspicious(before: Optional[float], held: float) -> bool:
 
 def decide(*, basis_day: date, today: date, calendar: Optional[Sequence[Tuple[date, Optional[float]]]],
            shares_before: Optional[float], shares_held: float, suspicious: bool, order_moved: bool,
-           ignored_through: Optional[date] = None) -> Verdict:
+           ignored_through: Optional[date] = None, price_ratio: Optional[float] = None) -> Verdict:
     """``calendar`` is ``[(effective date, ratio)]``, None when it could not be read. ``shares_before``: the whole
     shares the protection covered; ``order_moved``: the broker changed the price of a resting order by itself;
-    ``ignored_through``: splits listed up to that date were found not applied -- only a share count that moves by
-    exactly their ratio brings them back."""
+    ``ignored_through``: splits listed up to that date were found not applied, and count for nothing any more -- not
+    in the ratio of a later split, and not for a share count alone that happens to move by theirs (a partial sale).
+    One applied late after all needs the share count AND ``price_ratio``, the price now over the price noted before
+    it, to show its ratio."""
     if calendar is None:
         if suspicious or order_moved:
             return Verdict(UNCONFIRMED, detail="the position or its resting order changed as after a stock split and "
                                                "the split calendar could not be read")
         return Verdict(OK)
-    window = [(d, r) for d, r in calendar if basis_day < d <= today]
+    listed = [(d, r) for d, r in calendar if basis_day < d <= today]
+    window = [(d, r) for d, r in listed if ignored_through is None or d > ignored_through]
+    if not window and shares_before:
+        for d, r in listed:                          # ignored ones: applied late after all?
+            if r and _applied(shares_before, shares_held, r) and not _unmoved(shares_before, shares_held):
+                late = f"the stock split listed for {d} (ratio {r:g}), found not applied before, now shows in the shares"
+                if not price_ratio or price_ratio <= 0:
+                    return Verdict(UNCONFIRMED, detail=f"{late} but the price could not be compared")
+                if abs(math.log(price_ratio) + math.log(r)) < abs(math.log(r)) / 3.0:
+                    return Verdict(SPLIT, factor=r, detail=f"{late} and in the price")
     if not window:
         if order_moved:
             return Verdict(UNCONFIRMED, detail="the broker changed the price of a resting protective order, as after a "
@@ -95,21 +106,25 @@ def decide(*, basis_day: date, today: date, calendar: Optional[Sequence[Tuple[da
     if abs(factor - 1.0) < 1e-9:
         return Verdict(OK)
     last_day = max(d for d, _ in window)
-    ignored = ignored_through is not None and last_day <= ignored_through and not order_moved
     if not shares_before or shares_before <= 0:
-        return Verdict(OK) if ignored else Verdict(UNCONFIRMED, detail=f"a stock split is listed for {named} and there is no earlier share count "
+        return Verdict(UNCONFIRMED, detail=f"a stock split is listed for {named} and there is no earlier share count "
                                            f"to check it against")
     before, held = float(shares_before), float(shares_held)
-    # ``before`` is whole shares: up to one more fractional share was held. Cash in lieu can floor the result.
-    applied = math.floor(before * factor + 1e-6) - 1e-6 <= held < (before + 1.0) * factor + 1e-6
-    unchanged = before - 1e-6 <= held < before + 1.0
-    if applied and (not unchanged or (today > last_day and not ignored)):
+    unchanged = _unmoved(before, held)
+    if _applied(before, held, factor) and (not unchanged or today > last_day):
         return Verdict(SPLIT, factor=factor, detail=f"stock split {named}: {before:g} shares became {held:g}")
-    if ignored:
-        return Verdict(OK)
     return Verdict(UNCONFIRMED, factor=factor, unmoved_day=last_day if unchanged and not order_moved else None,
                    detail=f"a stock split is listed for {named} but the broker shows {held:g} shares where "
                           f"{before:g} were protected (about {before * factor:g} expected)")
+
+
+def _applied(before: float, held: float, factor: float) -> bool:
+    """``before`` is whole shares: up to one more fractional share was held. Cash in lieu can floor the result."""
+    return math.floor(before * factor + 1e-6) - 1e-6 <= held < (before + 1.0) * factor + 1e-6
+
+
+def _unmoved(before: float, held: float) -> bool:
+    return before - 1e-6 <= held < before + 1.0
 
 
 #: Finished sessions, the split's own included, after which an unmoved share count can mean "it did not happen".
@@ -126,16 +141,20 @@ def price_predates(now: datetime, split_day: date) -> bool:
     return now.astimezone(_NEW_YORK) < datetime(session.year, session.month, session.day, 4, tzinfo=_NEW_YORK)
 
 
-def never_applied(*, split_day: date, factor: float, price_before: Optional[float],
-                  prices_now: Sequence[Optional[float]], now: datetime) -> bool:
-    """The broker's share count did not move; do its prices agree that the split did not happen? Any doubt: False."""
+def old_enough(split_day: date, now: datetime) -> bool:
+    """``NOT_APPLIED_SESSIONS`` sessions have finished since ``split_day``, its own included."""
     from ba2_common.core.market_calendar import nyse_regular_sessions
+    if (trading_day(now) - split_day).days < NOT_APPLIED_SESSIONS - 1:
+        return False
+    return sum(close <= now for _open, close in nyse_regular_sessions(split_day, trading_day(now))) \
+        >= NOT_APPLIED_SESSIONS
+
+
+def never_applied(*, factor: float, price_before: Optional[float], prices_now: Sequence[Optional[float]]) -> bool:
+    """The broker's share count did not move; do its prices agree that the split did not happen? Any doubt: False."""
     if not price_before or price_before <= 0 or abs(math.log(factor)) < math.log(MIN_TELLABLE_RATIO):
         return False
     if any(p is None or p <= 0 for p in prices_now):
-        return False
-    finished = [close for _open, close in nyse_regular_sessions(split_day, trading_day(now)) if close <= now]
-    if len(finished) < NOT_APPLIED_SESSIONS:
         return False
     # A split moves the price by 1/factor. Less than a third of that way (in log) from the earlier price is no jump.
     return all(abs(math.log(p / price_before)) < abs(math.log(factor)) / 3.0 for p in prices_now)

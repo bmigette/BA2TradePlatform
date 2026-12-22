@@ -1166,10 +1166,10 @@ def test_one_symbols_reconcile_failure_does_not_cost_the_others(acct, broker, mo
     aps.save_protection(acct, "XYZ", 15.0, [T(30, 1.0)])
     real = aps._reconcile_one
 
-    def flaky(account, p, report, position, may_place=False):
+    def flaky(account, p, report, position, *rest):
         if p.symbol == "ABC":
             raise RuntimeError("boom")
-        return real(account, p, report, position, may_place)
+        return real(account, p, report, position, *rest)
     monkeypatch.setattr(aps, "_reconcile_one", flaky)
     broker.expire(_slices("XYZ")[0].complex_order_id)
     report = aps.reconcile_account(acct)
