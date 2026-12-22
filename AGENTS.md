@@ -101,6 +101,7 @@ uv pip install -r requirements.txt
 
 # Options (same for the `ba2-trade` console script)
 python main.py --port 9090 --db-file ./dev.db --cache-folder ./cache --log-folder ./logs
+python main.py --db-file ./dev.db --reset-ui-password   # forgotten UI password: clear it and exit
 ```
 
 Web UI: http://localhost:8080 (settings at `/settings`). Startup order matters: `wire_all_seams()` runs before any DB/provider/expert/LLM imports.

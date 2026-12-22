@@ -255,7 +255,9 @@ def _seed_keys_by_value(trade_db: Path, test_db: Path, apply: bool) -> dict:
                 return out
             ddl = ddl_row[0]
             cols = [r[1] for r in ro.execute("PRAGMA table_info(appsetting)").fetchall()]
-            rows = ro.execute(f"SELECT {', '.join(cols)} FROM appsetting").fetchall()
+            # Not the trade app's web UI password hash and cookie key (ba2_trade_platform/core/ui_login.py).
+            rows = ro.execute(
+                f"SELECT {', '.join(cols)} FROM appsetting WHERE key NOT LIKE 'ui_login_%'").fetchall()
         finally:
             ro.close()
     except sqlite3.OperationalError as exc:  # noqa: PERF203

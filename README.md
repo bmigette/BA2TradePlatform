@@ -30,7 +30,10 @@ python main.py --port 8081 --db-file ~/Documents/ba2/trade/dev.db   # a second i
 - **PyTorch on Windows:** the install scripts choose CPU or CUDA wheels for you. By hand, install the
   CPU-only build first and pin a known working version such as `torch==2.6.0+cpu`; recent builds
   (2.10+) can fail with `WinError 1114`. See [Troubleshooting](#-troubleshooting).
-- **Flags:** `--port` (default 8080), `--db-file`, `--log-folder`, `--cache-folder`.
+- **Flags:** `--port` (default 8080), `--db-file`, `--log-folder`, `--cache-folder`,
+  `--reset-ui-password`.
+- **Login:** the first visit asks you to choose a password for the web UI; every page needs it from then on.
+  See [Web UI Login](#web-ui-login).
 - **First-time setup:** enter API keys and broker accounts on the Settings page
   (`/settings`). They are stored in the app's database, not in `.env`. See
   [First-Time Configuration](#first-time-configuration).
@@ -423,7 +426,7 @@ migrate a database other than the default).
 ### Command-Line Arguments
 
 ```bash
-python main.py [--db-file PATH] [--cache-folder PATH] [--log-folder PATH] [--port PORT]
+python main.py [--db-file PATH] [--cache-folder PATH] [--log-folder PATH] [--port PORT] [--reset-ui-password]
 ```
 
 | Option | Description | Default |
@@ -432,6 +435,7 @@ python main.py [--db-file PATH] [--cache-folder PATH] [--log-folder PATH] [--por
 | `--cache-folder` | Provider cache folder (shared with the test platform) | `~/Documents/ba2/common/cache` |
 | `--log-folder` | Log folder | `~/Documents/ba2/trade/logs` |
 | `--port` | HTTP port for the web interface | `8080` |
+| `--reset-ui-password` | Clear the web UI password stored in `--db-file` and exit without starting the platform | off |
 
 The defaults follow `BA2_HOME` and can also be set with the `DB_FILE`, `CACHE_FOLDER` and `LOG_FOLDER`
 environment variables. At startup the application's file logs are moved next to the database, into
@@ -442,9 +446,29 @@ environment variables. At startup the application's file logs are moved next to 
 python main.py --db-file ~/Documents/ba2/trade/dev.db --port 8081
 ```
 
+### Web UI Login
+
+Each instance (each database) has one password; there are no users or roles.
+
+- **First visit**: a setup page asks for a new password (at least 8 characters). Until then nothing else of the
+  UI opens. On the PC itself (`http://localhost:<port>`) nothing more is needed; from another device the page also
+  asks for a one-time setup code of 8 digits, printed in the app's window at startup and written to its log.
+- **Afterwards**: every page, and the WebSocket behind it, needs the login cookie of this instance. It lasts 90
+  days and is renewed while in use.
+- **Change it** on Settings → Global Settings → Web UI password (all other browsers are logged out). **Log out**
+  is in the menu.
+- **Forgotten**: `ba2-trade --db-file <this instance's database> --reset-ui-password`, then reload the page and
+  choose a new one. This works while the platform is running.
+- After 5 wrong passwords or setup codes an address is refused for a minute, with a warning in the log.
+- The management API (`/api/v1`, `/api/reload`, ...) does not use this password: it keeps its own rule, this
+  machine only or a bearer token.
+
+The connection is plain HTTP: the password protects against other people on your network, not against someone
+who can read its traffic.
+
 ### First-Time Configuration
 
-1. **Open Settings** (`http://localhost:8080/settings`)
+1. **Open Settings** (`http://localhost:8080/settings`; the first visit asks you to choose the UI password)
 2. **Global Settings**: enter your LLM and data API keys
 3. **Account Settings**: add an Alpaca (or TastyTrade) account
 4. **Expert Settings**: create an expert instance, pick its instruments, schedule and virtual equity share

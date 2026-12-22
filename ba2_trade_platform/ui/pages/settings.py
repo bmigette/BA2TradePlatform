@@ -313,6 +313,7 @@ OPERATOR_REFUSED_NOTE = '⚠ The engine refuses {operator} on this trigger; allo
 from ...core.rules_documentation import get_event_type_documentation, get_action_type_documentation
 from ..utils.perf_logger import PerfLogger
 from ...core.app_settings import APP_SETTINGS_DEFINITIONS
+from ...core.ui_login import UI_LOGIN_KEYS
 from ..utils.setting_display import (
     NumericSettingNotSavable, SettingHasNoDisplayValue, ShownValues, display_text,
     has_stored_value, numeric_setting_for_save, resolve_setting_for_display,
@@ -918,9 +919,11 @@ class AppSettingsTab:
         # Every value comes from the stored row, else the DECLARED default
         # (core.app_settings.APP_SETTINGS_DEFINITIONS -- the default the runtime readers use
         # too), else empty. No literals here: they were second copies of the runtime's own.
+        # The UI login's own rows are not settings and are never loaded here.
         with get_db() as session:
             self._stored = {row.key: row.value_str
-                            for row in session.exec(select(AppSetting)).all()}
+                            for row in session.exec(select(AppSetting).where(
+                                AppSetting.key.not_in(UI_LOGIN_KEYS))).all()}
         
         # LLM Provider API Keys
         
@@ -1038,6 +1041,8 @@ class AppSettingsTab:
                      'A read-only token is enough; may stay empty.').classes('text-xs text-gray-500')
         
         from .api_token_card import render_api_token_card
+        from .ui_login_card import render_ui_login_card
+        render_ui_login_card()
         render_api_token_card()
 
         # =================================================================
