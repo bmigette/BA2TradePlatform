@@ -2413,7 +2413,11 @@ def reconcile_account(account) -> ReconcileReport:
                 for pos in positions:
                     by_symbol[_norm(pos.symbol)] = position_magnitude_and_direction(pos.side, pos.qty)
             may_place = not _run_in_flight(account)
-            split_basis.refresh_calendar(p.symbol for p in protections if p.enabled)
+            try:
+                split_basis.refresh_calendar(p.symbol for p in protections if p.enabled)
+            except Exception as e:  # noqa: BLE001 -- the calendars stay as they were read; every protection is still reconciled
+                logger.error(f"allocator TP/SL: the split calendars of account {account.id} could not be refreshed: "
+                             f"{e}", exc_info=True)
             for p in protections:
                 try:
                     position = None if positions is None else by_symbol.get(p.symbol, (0.0, True))

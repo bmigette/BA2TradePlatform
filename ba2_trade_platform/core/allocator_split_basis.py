@@ -99,7 +99,11 @@ def read_calendar(symbol: str, basis_day: date, today: date, *, suspicious: bool
     """The splits of ``symbol`` with their ratios, or None when unreadable. On an ordinary day (nothing suspicious, a
     recent stored calendar with no split since ``basis_day``) it answers ``[]`` from the store: no request."""
     from ..services import split_calendar_store
-    stored = split_calendar_store.split_inputs([symbol])
+    try:
+        stored = split_calendar_store.split_inputs([symbol])
+    except Exception as e:  # noqa: BLE001 -- no stored calendar: the same as one never read
+        logger.error(f"allocator TP/SL: the stored split calendar of {symbol} could not be read: {e}", exc_info=True)
+        stored = split_calendar_store.SplitInputs({}, {}, {}, (symbol,))
     dates = stored.splits.get(symbol)
     listed = [d for d in (dates or []) if basis_day < d <= today]
     if not listed and not suspicious:

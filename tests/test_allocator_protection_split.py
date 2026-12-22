@@ -274,6 +274,26 @@ def test_an_unreadable_calendar_never_blocks_an_ordinary_change(acct, broker, ca
     assert resting(broker) == [(10, 8.0, None), (100, 8.0, None)] and calendar.fetches == 0
 
 
+@pytest.mark.parametrize("broken", ["refresh", "stored"])
+def test_a_calendar_that_raises_does_not_stop_the_reconcile_of_the_others(acct, broker, calendar, monkeypatch, broken):
+    def boom(*a, **k):
+        raise RuntimeError("calendar store broken")
+    protect(acct)
+    broker.positions["XYZ"], broker.prices["XYZ"] = Decimal(10), 50.0
+    assert aps.save_protection(acct, "XYZ", 45.0, []).ok
+    calendar.fails = True
+    monkeypatch.setattr(sb, "refresh_calendar", boom) if broken == "refresh" else \
+        monkeypatch.setattr(store, "split_inputs", boom)
+    broker.positions["ABC"], broker.positions["XYZ"] = Decimal(110), Decimal(12)
+    report = refresh(acct)
+    assert report.failed_symbols == []
+    assert resting(broker) == [(2, 45.0, None), (10, 8.0, None), (10, 45.0, None), (100, 8.0, None)]
+    if broken == "stored":                      # unknown split state: as when the calendar cannot be read
+        broker.positions["ABC"] = Decimal(11)
+        refresh(acct)
+        assert get().alert_code == ap.CODE_SPLIT_UNCONFIRMED
+
+
 def test_a_sale_is_never_refused_because_of_a_split(acct, broker, calendar):
     protect(acct)
     calendar.lists(TODAY, 0.1)
