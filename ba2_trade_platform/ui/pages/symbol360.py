@@ -47,6 +47,7 @@ from ba2_experts.FactorRanker.factors import momentum_12_1
 from ba2_common.core.interfaces.ExpertDataExportInterface import (
     DETAIL_TOOLTIP_STYLE, plan_metric_detail,
 )
+from ba2_providers.fmp_common import FAIL_FAST_PAGE, FMPError, fmp_fail_fast
 from ba2_providers.symbol_snapshot import (
     fetch_profile, fetch_quote, rvol_from_quote, weinstein_from_closes,
 )
@@ -92,15 +93,31 @@ def _verdict_chip(verdict: Optional[str], *, large: bool = False) -> None:
 # _card_specs and closed over here as a plain dict.
 # --------------------------------------------------------------------------
 
+def _fetch_card(fetch_fn, symbol: str):
+    """One card's fetch, on its worker thread. The page renders when ALL cards are done, so on a dead or
+    throttled FMP each one gives up within seconds per endpoint (an error card) instead of minutes."""
+    with fmp_fail_fast(FAIL_FAST_PAGE):
+        return fetch_fn(symbol)
+
+
 def _fetch_header(symbol: str) -> Optional[Dict[str, Any]]:
     api_key = get_app_setting("FMP_API_KEY")
     if not api_key:
         return None
-    quote = fetch_quote(api_key, symbol)
-    profile = fetch_profile(api_key, symbol)
-    if quote is None and profile is None:
+    # Two reads that fail apart: a profile FMP did not answer for must not hide the price (nor the
+    # reverse). Both failed is an error card, not "unknown symbol".
+    out, errors = {"quote": None, "profile": None}, []
+    for key, fetch in (("quote", fetch_quote), ("profile", fetch_profile)):
+        try:
+            out[key] = fetch(api_key, symbol)
+        except FMPError as e:
+            errors.append(e)
+            logger.warning(f"Symbol360: the {key} of {symbol} is unavailable: {e}")
+    if len(errors) == 2:
+        raise errors[0]
+    if out["quote"] is None and out["profile"] is None:
         return None
-    return {"quote": quote, "profile": profile}
+    return out
 
 
 def _fetch_chart(symbol: str) -> Optional[Tuple[pd.DataFrame, Dict[str, pd.DataFrame]]]:
@@ -326,7 +343,7 @@ class Symbol360Tab:
             async def _run(key, title, fetch_fn):
                 nonlocal done
                 try:
-                    result = await asyncio.to_thread(fetch_fn, symbol)
+                    result = await asyncio.to_thread(_fetch_card, fetch_fn, symbol)
                 except Exception as e:
                     logger.error(f"Symbol360: card '{key}' failed for {symbol}: {e}", exc_info=True)
                     result = None

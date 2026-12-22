@@ -313,3 +313,41 @@ def test_a_provisional_last_bar_is_replaced_by_the_vendors_final_bar():
     row = after[after["Date"] == pd.Timestamp(CACHE_END)].iloc[0]
     want = truth[truth["Date"] == pd.Timestamp(CACHE_END)].iloc[0]
     assert row["Close"] == want["Close"] and row["Volume"] == want["Volume"]
+
+
+def _revised_world(symbol):
+    """(vendor, path): the vendor added a late print to the newest cached day, 5% under its old low;
+    it is now the open and the low, the close did not move (MARS 2026-12-11)."""
+    vendor = _truth()
+    path = _write_cache(symbol, vendor[vendor["Date"] <= pd.Timestamp(CACHE_END)].copy())
+    j = vendor.index[vendor["Date"] == pd.Timestamp(CACHE_END)][0]
+    vendor.loc[j, ["Open", "Low"]] = round(float(vendor.loc[j, "Low"]) * 0.95, 2)
+    return vendor, path
+
+
+def test_a_bar_the_vendor_revised_is_healed_and_the_history_moves_on(logged):
+    symbol = "XMARS"
+    truth, path = _revised_world(symbol)
+    before = pd.read_parquet(path)
+    provider = _Provider(truth, [])
+    provider._refresh_parquet_if_stale(before.copy(), symbol, "1d", PROVIDER)
+
+    after = pd.read_parquet(path)
+    assert len(after) == len(truth) and after["Date"].is_monotonic_increasing and after["Date"].is_unique
+    cols = ["Open", "High", "Low", "Close", "Volume"]
+    np.testing.assert_array_equal(after[cols].to_numpy(dtype=float), truth[cols].to_numpy(dtype=float))
+    older = before.iloc[:-1]                               # nothing but the revised bar was rewritten
+    pd.testing.assert_frame_equal(after.iloc[:len(older)].reset_index(drop=True), older.reset_index(drop=True))
+    assert _full_fetches(provider) == [] and logged["error"] == []
+    assert [m for m in logged["warning"] if "REVISED" in m and symbol in m]
+
+
+def test_an_additive_only_run_leaves_a_revised_bar_to_the_next_ordinary_topup(monkeypatch):
+    symbol = "XMARSADD"
+    truth, path = _revised_world(symbol)
+    before = open(path, "rb").read()
+    provider = _Provider(truth, [])
+    monkeypatch.setenv(mdpi_mod.FULL_REFETCH_ENV, "0")
+    with pytest.raises(OHLCVTopUpRefused, match="DEFERRED"):
+        provider._refresh_parquet_if_stale(pd.read_parquet(path), symbol, "1d", PROVIDER)
+    assert open(path, "rb").read() == before

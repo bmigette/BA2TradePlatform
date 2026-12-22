@@ -20,7 +20,7 @@ from ba2_common.core.db import get_db
 from ba2_common.core.rsi import wilder_rsi
 from ba2_common.logger import logger
 from sqlmodel import select
-from ba2_common.core.failure_modes import absorb_if_benign
+from ba2_common.core.failure_modes import absorb_if_benign, VendorUnavailable
 from ba2_common.core.replay import replay_now
 from ba2_common.core.replay.context import current_capture
 from ba2_common.core import benchmark_regime as _br
@@ -3424,6 +3424,10 @@ class DaysToEarningsCondition(CompareCondition):
             # "no scheduled report". The annual analyst-estimate period is a fiscal-year end,
             # not a report date, and is not readable at a historical as_of.
             return self._next_scheduled_report(provider, symbol, as_of)
+        except VendorUnavailable:
+            # "No date" and "the vendor did not say" are different facts: the evaluator decides, per rule,
+            # what an unreadable condition means (TradeActionEvaluator._evaluate). Never None here.
+            raise
         except Exception as e:
             absorb_if_benign(e)
             logger.error(f"Error fetching next earnings date for {symbol}: {e}", exc_info=True)
@@ -3456,6 +3460,9 @@ class DaysToEarningsCondition(CompareCondition):
 
             return self.operator_func(days, self.value)
 
+        except VendorUnavailable:
+            self.calculated_value = None
+            raise
         except Exception as e:
             absorb_if_benign(e)
             logger.error(f"Error evaluating days to earnings condition: {e}", exc_info=True)

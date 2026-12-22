@@ -22,7 +22,7 @@ from ba2_experts.price_target_basis import log_skipped_unadjusted, split_adjuste
 from ba2_experts.analyst_grades import GRADES_FIELD_ALIASES
 from ba2_common.config import get_app_setting
 from ba2_experts.expert_mixins import AnalysisStatusRenderMixin, FMPApiKeyMixin
-from ba2_providers.fmp_common import fmp_http_get, FMPError, TTLCache, fmp_history_disk_cached
+from ba2_providers.fmp_common import fmp_http_get, fmp_json_call, FMPError, TTLCache, fmp_history_disk_cached
 
 
 def symbol_identity(args):
@@ -103,12 +103,12 @@ def fetch_grades_historical_cached(api_key: str, symbol: str) -> list:
         params = {"symbol": symbol, "apikey": api_key}
         _logger.debug(f"Fetching FMP grades-historical for {symbol}")
         try:
-            response = fmp_http_get(url, params, symbol=symbol,
-                                    endpoint="grades-historical", timeout=60)
+            # An HTTP-200 error body raises: read as [] it was "no analyst coverage", for ever once prewarmed.
+            return fmp_json_call(lambda: fmp_http_get(url, params, symbol=symbol,
+                                                      endpoint="grades-historical", timeout=60),
+                                 expect=list, symbol=symbol, endpoint="grades-historical")
         except FMPError as e:
             raise ValueError(str(e)) from e
-        data = response.json()
-        return data if isinstance(data, list) else []
 
     # In-process TTLCache -> backtest-only disk cache -> FMP network. The disk layer lets
     # spawned GA workers read this per-symbol history from disk instead of re-fetching.
@@ -136,12 +136,12 @@ def fetch_price_target_history_cached(api_key: str, symbol: str) -> list:
         params = {"symbol": symbol, "apikey": api_key}
         _logger.debug(f"Fetching FMP price-target history for {symbol}")
         try:
-            response = fmp_http_get(url, params, symbol=symbol,
-                                    endpoint="price-target", timeout=60)
+            # An HTTP-200 error body raises: read as [] it was "no analyst coverage", for ever once prewarmed.
+            return fmp_json_call(lambda: fmp_http_get(url, params, symbol=symbol,
+                                                      endpoint="price-target", timeout=60),
+                                 expect=list, symbol=symbol, endpoint="price-target")
         except FMPError as e:
             raise ValueError(str(e)) from e
-        data = response.json()
-        return data if isinstance(data, list) else []
 
     # In-process TTLCache -> backtest-only disk cache -> FMP network (see grades-historical).
     return _PRICE_TARGET_HISTORY_CACHE.get_or_call(
@@ -164,12 +164,12 @@ def fetch_analyst_grades_cached(api_key: str, symbol: str) -> list:
         params = {"symbol": symbol, "apikey": api_key}
         _logger.debug(f"Fetching FMP analyst grades for {symbol}")
         try:
-            response = fmp_http_get(url, params, symbol=symbol,
-                                    endpoint="grades", timeout=60)
+            # An HTTP-200 error body raises: read as [] it was "no analyst coverage", for ever once prewarmed.
+            return fmp_json_call(lambda: fmp_http_get(url, params, symbol=symbol,
+                                                      endpoint="grades", timeout=60),
+                                 expect=list, symbol=symbol, endpoint="grades")
         except FMPError as e:
             raise ValueError(str(e)) from e
-        data = response.json()
-        return data if isinstance(data, list) else []
 
     # In-process TTLCache -> backtest-only disk cache -> FMP network (see grades-historical).
     return _ANALYST_GRADES_CACHE.get_or_call(
@@ -551,13 +551,13 @@ class FMPRating(ExpertDataExportInterface, AnalysisStatusRenderMixin, FMPApiKeyM
             self.logger.debug(f"Fetching FMP price target consensus for {symbol}")
             try:
                 # Shared backoff-retry helper handles HTTP 429 / 5xx / transient errors.
-                response = fmp_http_get(url, params, symbol=symbol,
-                                        endpoint="price-target-consensus", timeout=60)
+                data = fmp_json_call(lambda: fmp_http_get(url, params, symbol=symbol,
+                                                          endpoint="price-target-consensus", timeout=60),
+                                     expect=(list, dict), symbol=symbol, endpoint="price-target-consensus")
             except FMPError as e:
                 # Surface as ValueError to preserve the existing caller contract.
                 raise ValueError(str(e)) from e
 
-            data = response.json()
             self.logger.debug(f"Received price target consensus data for {symbol}")
 
             # FMP returns a list with one item; extract the first element.
@@ -595,15 +595,15 @@ class FMPRating(ExpertDataExportInterface, AnalysisStatusRenderMixin, FMPApiKeyM
             params = {"symbol": symbol, "apikey": self._api_key}
             self.logger.debug(f"Fetching FMP upgrade/downgrade consensus for {symbol}")
             try:
-                response = fmp_http_get(url, params, symbol=symbol,
-                                        endpoint="upgrades-downgrades-consensus", timeout=60)
+                data = fmp_json_call(lambda: fmp_http_get(url, params, symbol=symbol,
+                                                          endpoint="upgrades-downgrades-consensus", timeout=60),
+                                     expect=list, symbol=symbol, endpoint="upgrades-downgrades-consensus")
             except FMPError as e:
                 raise ValueError(str(e)) from e
 
-            data = response.json()
-            self.logger.debug(f"Received {len(data) if isinstance(data, list) else 0} upgrade/downgrade records")
+            self.logger.debug(f"Received {len(data)} upgrade/downgrade records")
             # Return the list as-is (used to count analysts).
-            return data if isinstance(data, list) else None
+            return data
 
         return _UPGRADE_CACHE.get_or_call(symbol, _do_fetch)
 

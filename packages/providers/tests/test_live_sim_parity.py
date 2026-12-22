@@ -162,8 +162,8 @@ def install_vendor(monkeypatch, world: World):
     monkeypatch.setattr(fc, "fmp_http_get", fake_get)
     monkeypatch.setattr(fc, "fmp_live_cache_enabled", lambda: False)
     # the live history cache is keyed by (symbol, window) and would serve a PREVIOUS synthetic world
-    monkeypatch.setattr(fc, "fmp_live_cache_get", lambda key: fc.FMP_LIVE_CACHE_MISS)
-    monkeypatch.setattr(fc, "fmp_live_cache_put", lambda key, value: None)
+    monkeypatch.setattr(fc, "fmp_live_cache_get", lambda key, ttl_seconds=0: fc.FMP_LIVE_CACHE_MISS)
+    monkeypatch.setattr(fc, "fmp_live_cache_put", lambda key, value, ttl_seconds=0: None)
     monkeypatch.setattr(fc, "fmp_live_cached", lambda key, fn, ttl_seconds=0: fn())
     monkeypatch.setattr(prov_mod, "get_app_setting", lambda k: "dummy", raising=False)
     provider = prov_mod.FMPScreenerProvider()

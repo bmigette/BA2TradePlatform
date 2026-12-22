@@ -6,7 +6,10 @@ and tests/test_fmp_company_details.py) of patching the callee attribute
 directly on the module object under test:
 ``monkeypatch.setattr(S.fmpsdk, "quote", ...)``.
 """
+import pytest
+
 import ba2_providers.symbol_snapshot as S
+from ba2_providers import fmp_common
 
 
 # ---------------------------------------------------------------------------
@@ -27,9 +30,11 @@ def test_fetch_quote_empty_list_returns_none(monkeypatch):
     assert S.fetch_quote("key", "NOPE") is None
 
 
-def test_fetch_quote_non_list_returns_none(monkeypatch):
+def test_fetch_quote_failed_call_raises(monkeypatch):
+    monkeypatch.setattr("ba2_providers.fmp_common.time.sleep", lambda s: None)
     monkeypatch.setattr(S.fmpsdk, "quote", lambda apikey, symbol: None)
-    assert S.fetch_quote("key", "NOPE") is None
+    with pytest.raises(fmp_common.FMPError):
+        S.fetch_quote("key", "NOPE")
 
 
 def test_fetch_profile_returns_first_element(monkeypatch):
@@ -46,9 +51,13 @@ def test_fetch_profile_empty_list_returns_none(monkeypatch):
     assert S.fetch_profile("key", "NOPE") is None
 
 
-def test_fetch_profile_non_list_returns_none(monkeypatch):
-    monkeypatch.setattr(S.fmpsdk, "company_profile", lambda apikey, symbol: {"error": "x"})
-    assert S.fetch_profile("key", "NOPE") is None
+@pytest.mark.parametrize("answer", [{"error": "x"}, None])
+def test_fetch_profile_failed_call_raises_never_reads_as_no_profile(monkeypatch, answer):
+    """symbol_info memoises the answer for a day: a failure must not become "FMP has no profile"."""
+    monkeypatch.setattr("ba2_providers.fmp_common.time.sleep", lambda s: None)
+    monkeypatch.setattr(S.fmpsdk, "company_profile", lambda apikey, symbol: answer)
+    with pytest.raises(fmp_common.FMPError):     # by attribute: another test reloads the module
+        S.fetch_profile("key", "NOPE")
 
 
 # ---------------------------------------------------------------------------

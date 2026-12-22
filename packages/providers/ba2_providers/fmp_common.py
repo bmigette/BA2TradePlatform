@@ -8,9 +8,13 @@ Providers that assume a list then crash when they slice/index the dict
 ``fmp_list_call`` wraps an FMP call and guarantees a list result:
 
 * list           -> returned as-is
-* ``None`` / ``[]`` -> ``[]`` (legitimate "no data")
+* ``[]``         -> ``[]`` (legitimate "no data"; fmpsdk returns it for an empty body)
+* ``None``       -> a FAILED call: fmpsdk swallows timeouts, connection errors, HTML 5xx bodies
+  and JSON errors and returns ``None``. Retried ONCE after a short pause, then ``FMPNoAnswer``
 * error dict     -> retried with backoff, then ``FMPError`` (raw payload logged)
 * unexpected dict -> ``FMPError`` immediately (raw payload logged, no retry)
+
+``fmp_json_call`` is the same guarantee for the direct HTTP reads (``fmp_http_get(...).json()``).
 """
 
 import contextvars
@@ -18,11 +22,13 @@ import os as _os
 import threading
 import time
 from contextlib import contextmanager
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Callable, List, Optional
 
 import requests
 
+from ba2_common.core.failure_modes import VendorUnavailable
 from ba2_common.logger import logger
 
 import re as _re
@@ -598,8 +604,56 @@ def fmp_history_disk_write(namespace: str, symbol: str, payload: Any) -> None:
 _FMP_ERROR_KEYS = ("Error Message", "error", "message")
 
 
-class FMPError(RuntimeError):
+class FMPError(VendorUnavailable):
     """Raised when an FMP call returns an error/unexpected payload (after retries)."""
+
+
+class FMPNoAnswer(FMPError):
+    """FMP did not answer: timeout, connection error, 5xx, or a body that is not JSON.
+
+    It says nothing about the quota (a rate limit stays a plain ``FMPError``), so a loop over symbols
+    may drop ONE symbol on it; many of them are an outage. Never "no data"."""
+
+
+class FMPOutage(FMPNoAnswer):
+    """The verdict of ``NoAnswerTally``: not about one symbol. A loop lets it through."""
+
+
+#: A loop over symbols calls it an outage after this many ``FMPNoAnswer`` in a row, and never on a
+#: share computed from fewer.
+NO_ANSWER_OUTAGE_RUN = 3
+
+
+class NoAnswerTally:
+    """One bad name, or an outage? For a loop over symbols that drops the ones FMP did not answer for.
+
+    ``no_answer(symbol, exc)`` counts a drop and RAISES ``FMPNoAnswer`` when it is no longer about one
+    name: ``NO_ANSWER_OUTAGE_RUN`` in a row (a dead FMP must not be asked for 600 symbols first), more
+    than ``max_fraction`` of the list (at least ``NO_ANSWER_OUTAGE_RUN`` names), or the whole list.
+
+    ``held``: symbols that must not be dropped at all, because the caller SELLS what it does not rank."""
+
+    def __init__(self, what: str, total: int, max_fraction: float, held=()):
+        self.what, self.total, self.max_fraction = what, total, max_fraction
+        self.held = frozenset(s.upper() for s in held)
+        self.dropped: List[str] = []
+        self.run = 0
+
+    def answered(self) -> None:
+        self.run = 0
+
+    def no_answer(self, symbol: str, exc: Exception) -> None:
+        self.dropped.append(symbol)
+        self.run += 1
+        n = len(self.dropped)
+        if symbol.upper() in self.held:
+            raise FMPOutage(f"{self.what}: no answer for {symbol}, which is held; dropped, it would be sold "
+                            f"for a missing answer ({exc})") from exc
+        if (self.run >= NO_ANSWER_OUTAGE_RUN or n >= self.total
+                or (n >= NO_ANSWER_OUTAGE_RUN and n > self.max_fraction * self.total)):
+            raise FMPOutage(
+                f"{self.what}: FMP outage, no answer for {n} of {self.total} symbols ({self.run} in a "
+                f"row; limit {self.max_fraction:.0%}): {', '.join(self.dropped[:8])} (last: {exc})") from exc
 
 
 class FMPHermeticViolation(RuntimeError):
@@ -689,21 +743,59 @@ _GATE_UNTIL = 0.0  # monotonic timestamp; no FMP request fires before this
 _now = time.monotonic
 
 
-def _gate_wait(sleep: Callable[[float], None]) -> None:
+#: TWO shared pauses. ``_GATE_UNTIL`` is armed by a RATE LIMIT: normal operation (every day at the open),
+#: waited out by every caller. ``_ERROR_GATE_UNTIL`` is armed by a transport error or a 5xx: waited out by
+#: the ordinary callers, hardly at all by the fail-fast ones.
+_ERROR_GATE_UNTIL = 0.0
+#: Longest wait on a pause before the call tries anyway (others may re-arm it for ever). A 429 on such a
+#: try is FREE -- it uses up none of the call's attempts -- ``_GATE_FREE_TRIES`` times (an hour of waiting),
+#: so the bound never makes a call fail that would have succeeded by waiting on.
+_GATE_MAX_WAIT_S = 300.0
+_GATE_FREE_TRIES = 12
+#: A ``Retry-After`` is honoured up to this: a quota that resets tomorrow is a failure now.
+_RETRY_AFTER_MAX_S = 300.0
+#: The one retry after "no answer" waits this long.
+_NO_ANSWER_PAUSE_S = 5.0
+
+
+def _gate_wait(sleep: Callable[[float], None], max_wait: float = _GATE_MAX_WAIT_S,
+               max_error_wait: Optional[float] = None) -> float:
+    """Wait out the shared pauses, at most ``max_wait`` seconds (``max_error_wait`` of them on the
+    transport-error one); returns the seconds waited."""
     import random as _random
+    waited = 0.0
     while True:
         with _GATE_LOCK:
-            remaining = _GATE_UNTIL - _now()
-        if remaining <= 0:
-            return
+            now = _now()
+            remaining, errors = _GATE_UNTIL - now, _ERROR_GATE_UNTIL - now
+        if max_error_wait is not None:
+            errors = min(errors, max_error_wait - waited)
+        remaining = max(remaining, errors)
+        if remaining <= 0 or waited >= max_wait:
+            return waited
         # cap each wait slice (so a later, shorter gate is re-read) + jitter to stagger resume
-        sleep(min(remaining, 2.0) + _random.uniform(0.0, 0.4))
+        step = min(remaining, 2.0, max_wait - waited) + _random.uniform(0.0, 0.4)
+        sleep(step)
+        waited += step
 
 
 def _gate_arm(delay: float) -> None:
+    """Pause every FMP request of this process: we are RATE LIMITED."""
     global _GATE_UNTIL
     with _GATE_LOCK:
         _GATE_UNTIL = max(_GATE_UNTIL, _now() + max(0.0, delay))
+
+
+def _error_gate_arm(delay: float) -> None:
+    """Pause the ordinary callers: FMP did not answer somebody."""
+    global _ERROR_GATE_UNTIL
+    with _GATE_LOCK:
+        _ERROR_GATE_UNTIL = max(_ERROR_GATE_UNTIL, _now() + max(0.0, delay))
+
+
+def _rate_limit_pause_remaining() -> float:
+    with _GATE_LOCK:
+        return max(0.0, _GATE_UNTIL - _now())
 
 
 def gate_remaining_seconds() -> float:
@@ -714,7 +806,244 @@ def gate_remaining_seconds() -> float:
     live requests first (spec section 6, "Live requests retain priority").
     """
     with _GATE_LOCK:
-        return max(0.0, _GATE_UNTIL - _now())
+        return max(0.0, max(_GATE_UNTIL, _ERROR_GATE_UNTIL) - _now())
+
+
+# ---- Fail fast on a DEAD FMP: live prices, exits, page cards --------------------------------------
+# DEAD = no answer: timeout, connection error, 5xx, a body that is not JSON. Waiting minutes for that is
+# right for an analysis and wrong for a loop that watches stops. Inside ``fmp_fail_fast(policy)`` a call
+# spends at most ``per_call_s`` on unanswered tries and retries once, and an endpoint that cost
+# ``total_failed_s`` is refused at once for ``cool_off_s``, so fifty symbols do not each pay for it. The
+# refusal needs evidence about the ENDPOINT, not about one symbol: two different symbols, or two timeouts.
+#
+# A RATE LIMIT IS NOT DEATH (decided 2026-12-22). FMP throttles the platform every day at the open; on
+# 2026-12-21 for 26 minutes, and every call succeeded within its retries. A 429 / "Limit Reach" therefore
+# keeps its full backoff inside every policy, charges nothing, and proves the endpoint alive. Only
+# ``patient=False`` (a page somebody is looking at) gives up early.
+@dataclass(frozen=True)
+class FailFastPolicy:
+    name: str
+    #: unanswered seconds one call may cost
+    per_call_s: float
+    #: unanswered seconds after which the endpoint is refused ...
+    total_failed_s: float
+    #: longest wait on a pause armed by somebody else's transport error
+    gate_wait_s: float
+    #: ... for this long
+    cool_off_s: float
+    retry_pause_s: float = 1.0
+    #: whether a rate limit keeps its full backoff
+    patient: bool = True
+    #: a pass over many symbols: a dead endpoint is one ERROR per pass, not one per symbol
+    is_pass: bool = False
+
+
+#: A live quote: the caller asks again within seconds anyway.
+FAIL_FAST_PRICE = FailFastPolicy("price", per_call_s=5, total_failed_s=5, gate_wait_s=2, cool_off_s=10)
+#: The extended-hours quote endpoints: an optional better source tried BEFORE the plain quote.
+FAIL_FAST_AFTERMARKET = FailFastPolicy("aftermarket", per_call_s=3, total_failed_s=3, gate_wait_s=1,
+                                       cool_off_s=10, retry_pause_s=0.5)
+#: Anything else read while exits are being decided (earnings date, daily history).
+FAIL_FAST_EXIT = FailFastPolicy("exit", per_call_s=10, total_failed_s=10, gate_wait_s=3, cool_off_s=30, is_pass=True)
+#: One card of a page somebody is looking at.
+FAIL_FAST_PAGE = FailFastPolicy("page", per_call_s=10, total_failed_s=10, gate_wait_s=3, cool_off_s=10,
+                                patient=False, is_pass=True)
+
+_fail_fast: "contextvars.ContextVar[Optional[FailFastPolicy]]" = contextvars.ContextVar(
+    "fmp_fail_fast", default=None)
+#: The unanswered seconds of an enclosing ``fmp_json_call``: its inner ``fmp_http_get`` calls share them.
+_outer_dead: "contextvars.ContextVar[Optional[list]]" = contextvars.ContextVar("fmp_outer_dead", default=None)
+#: The endpoints already reported dead in the current pass (``None``: not inside a pass).
+_pass_reported: "contextvars.ContextVar[Optional[set]]" = contextvars.ContextVar("fmp_pass_reported", default=None)
+
+
+class _DeadEntry:
+    """What one endpoint has cost under one policy since it last answered."""
+    __slots__ = ("seconds", "until", "symbols", "timeouts")
+
+    def __init__(self):
+        self.seconds, self.until, self.symbols, self.timeouts = 0.0, 0.0, set(), 0
+
+    def is_dead(self, policy: FailFastPolicy) -> bool:
+        return self.seconds >= policy.total_failed_s and (len(self.symbols) >= 2 or self.timeouts >= 2)
+
+
+#: ``{(policy name, endpoint): _DeadEntry}``, process-wide.
+_FAIL_FAST_LEDGER: dict = {}
+_FAIL_FAST_LOCK = _threading.Lock()
+
+
+def current_fail_fast() -> Optional[FailFastPolicy]:
+    return _fail_fast.get()
+
+
+@contextmanager
+def fmp_fail_fast(policy: FailFastPolicy):
+    """Every FMP call of this thread inside the block follows ``policy``; the innermost one wins."""
+    token = _fail_fast.set(policy)
+    reported = _pass_reported.set(set()) if policy.is_pass and _pass_reported.get() is None else None
+    try:
+        yield policy
+    finally:
+        if reported is not None:
+            _pass_reported.reset(reported)
+        _fail_fast.reset(token)
+
+
+def begin_fail_fast_pass() -> None:
+    """A long-lived ``fmp_fail_fast`` block (the penny monitor runs one all day) starts its next pass:
+    an endpoint that is still dead is reported again."""
+    reported = _pass_reported.get()
+    if reported is not None:
+        reported.clear()
+
+
+def carry_fail_fast(fn: Callable) -> Callable:
+    """``fn`` for a ``ThreadPoolExecutor``: runs under the CALLER's fail-fast policy (a pool copies no
+    context, so without this a stop evaluated on intraday bars waited out the ordinary patience)."""
+    policy, reported = _fail_fast.get(), _pass_reported.get()
+    if policy is None:
+        return fn
+
+    def run(*args, **kwargs):
+        token = _pass_reported.set(reported)
+        try:
+            with fmp_fail_fast(policy):
+                return fn(*args, **kwargs)
+        finally:
+            _pass_reported.reset(token)
+    return run
+
+
+def _no_answer(endpoint: str, message: str, *, refused: bool = False) -> "FMPNoAnswer":
+    """The ``FMPNoAnswer`` to raise, logged: one ERROR per pass and endpoint. Outside a pass every
+    failed call is an ERROR and a refusal (it was reported when the endpoint died) is not."""
+    reported = _pass_reported.get()
+    if reported is None:
+        loud = not refused
+    else:
+        loud = endpoint not in reported
+        reported.add(endpoint)
+    (logger.error if loud else logger.debug)(message)
+    return FMPNoAnswer(message)
+
+
+class _CallTimeout(Exception):
+    """The wall-clock limit of a fail-fast call ran out."""
+
+
+def _run_within(fn: Callable[[], Any], seconds: float) -> Any:
+    """``fn()`` with a hard wall-clock limit. fmpsdk's timeouts are module constants and a ``requests``
+    timeout is per socket read, so neither bounds a call; the thread is abandoned, not killed, and ends
+    with its own read timeout."""
+    box: dict = {}
+    ctx = contextvars.copy_context()
+    hermetic = _is_hermetic_fmp_history()       # thread-local: carried over, never silently dropped
+
+    def target():
+        _tls.hermetic_fmp_history = hermetic
+        try:
+            box["value"] = ctx.run(fn)
+        except BaseException as e:  # noqa: BLE001 -- re-raised in the caller
+            box["error"] = e
+    t = _threading.Thread(target=target, name="fmp-fail-fast", daemon=True)
+    t.start()
+    t.join(max(0.05, seconds))
+    if t.is_alive():
+        raise _CallTimeout(f"no answer within {seconds:.1f}s")
+    if "error" in box:
+        raise box["error"]
+    return box["value"]
+
+
+class _CallClock:
+    """The waiting rules of ONE FMP call (see "Fail fast" above): patient on a rate limit, short on no answer."""
+
+    def __init__(self, endpoint: str, symbol: str, sleep: Callable[[float], None]):
+        self.policy = _fail_fast.get()
+        self.endpoint, self.symbol, self.sleep = endpoint or "?", symbol or "?", sleep
+        self.start = _now()
+        #: inside an ``fmp_json_call``: it shares the unanswered seconds, and judges the 200 body itself
+        self.nested = _outer_dead.get() is not None
+        self.dead = _outer_dead.get() if self.nested else [0.0]
+        self.timeouts = self.free_tries = 0
+        self.free_try = False
+        if self.policy is None:
+            return
+        with _FAIL_FAST_LOCK:
+            entry = _FAIL_FAST_LEDGER.get(self._key())
+            if entry is None or not entry.is_dead(self.policy):
+                return
+            left = entry.until - self.start
+            if left <= 0:
+                return            # on probation: this call asks; one more failure refuses it again, an answer clears it
+        raise _no_answer(self.endpoint, f"FMP {self.endpoint} is not answering; not asked again for {left:.0f}s "
+                                        f"(cool-off, {self.policy.name})", refused=True)
+
+    def _key(self) -> tuple:
+        return self.policy.name, self.endpoint
+
+    @property
+    def patient(self) -> bool:
+        return self.policy is None or self.policy.patient
+
+    def limit_retries(self, n: int) -> int:
+        """How often a rate-limited call tries again."""
+        return n if self.patient else min(n, 1)
+
+    def gate(self) -> None:
+        """Wait on the shared pauses. A rate-limit one is waited out (bounded: then the try is free)."""
+        p = self.policy
+        if p is None:
+            _gate_wait(self.sleep, _GATE_MAX_WAIT_S)
+        else:
+            _gate_wait(self.sleep, _GATE_MAX_WAIT_S if p.patient else p.gate_wait_s, max_error_wait=p.gate_wait_s)
+        self.free_try = (self.patient and self.free_tries < _GATE_FREE_TRIES
+                         and _rate_limit_pause_remaining() > 0)
+        self.free_tries += self.free_try
+
+    def backoff(self, delay: float) -> None:
+        """This call's own wait after a rate limit or an error body."""
+        self.sleep(delay if self.patient else min(delay, self.policy.retry_pause_s))
+
+    def left(self) -> float:
+        """Unanswered seconds this call may still spend."""
+        return float("inf") if self.policy is None else self.policy.per_call_s - self.dead[0]
+
+    def run(self, fn: Callable[[], Any]) -> Any:
+        self.run_start = _now()
+        return fn() if self.policy is None else _run_within(fn, self.left())
+
+    def unanswered(self, *, timeout: bool = False) -> None:
+        """The last ``run`` got no answer: its seconds count."""
+        self.dead[0] += _now() - self.run_start
+        self.timeouts += timeout
+
+    def dead_retry(self, tries: int, n: int, delay: float) -> bool:
+        """After ``tries`` unanswered tries: wait and try again (True), or give up."""
+        if self.policy is not None:
+            n, delay = min(n, 1), min(delay, self.policy.retry_pause_s)
+        if tries > n or self.timeouts >= 2 or self.left() <= max(1.0, delay):
+            return False
+        if delay > 0:
+            self.sleep(delay)
+        return True
+
+    def answered(self) -> None:
+        """Any answer, a rate limit included, proves the endpoint alive."""
+        if self.policy is not None:
+            with _FAIL_FAST_LOCK:
+                _FAIL_FAST_LEDGER.pop(self._key(), None)
+
+    def gave_up(self) -> None:
+        if self.policy is None:
+            return
+        with _FAIL_FAST_LOCK:
+            entry = _FAIL_FAST_LEDGER.setdefault(self._key(), _DeadEntry())
+            entry.seconds += self.dead[0]
+            entry.until = _now() + self.policy.cool_off_s
+            entry.symbols.add(self.symbol)
+            entry.timeouts += self.timeouts
 
 
 # ---- Request / byte accounting by purpose ------------------------------------------------------
@@ -967,68 +1296,174 @@ def fmp_http_get(
     honouring a ``Retry-After`` header when present. Non-retryable HTTP errors
     (e.g. 401/404) raise immediately via ``raise_for_status``.
 
-    Returns the successful ``requests.Response``. Raises ``FMPError`` after the
-    retries are exhausted on a retryable condition.
+    A RATE LIMIT (429) is retried ``len(delays)`` times in every caller. A TIMEOUT is retried once: each
+    costs the full ``timeout``, and a second one is a dead endpoint; inside ``fmp_fail_fast`` the
+    unanswered tries of a call are bounded by the policy.
+
+    Returns the successful ``requests.Response``. Raises after the retries are exhausted:
+    ``FMPNoAnswer`` when FMP did not answer (timeout, connection, 5xx), ``FMPError`` on a rate limit.
     """
     getter = getter or requests.get
     _assert_not_hermetic("fmp_http_get", endpoint or url, symbol)
-    total_attempts = len(delays) + 1
-    last_reason: Any = None
-    retry_after: Optional[float] = None
+    clock = _CallClock(endpoint, symbol, sleep)
+    what, who = f"FMP {endpoint or 'call'}", symbol or "?"
+    limit_tries, no_answers, last_reason = clock.limit_retries(len(delays)) + 1, 0, None
+    limited = 0
 
-    for attempt in range(total_attempts):
+    while True:
         # Respect any GLOBAL cooldown armed by a concurrent 429 before firing (prevents the storm).
-        _gate_wait(sleep)
+        clock.gate()
 
         # Counted BEFORE the outcome is known: this attempt reached the provider (or tried
         # to), which is what a rate-limit budget has to see. Bytes are added below, only on
         # a response that actually carried a body.
         record_fmp_request(endpoint or "unknown")
+        read_timeout = min(timeout, max(0.1, clock.left()))
+        resp, status = None, None
         try:
-            resp = getter(url, params=params, timeout=timeout)
-        except requests.exceptions.RequestException as e:
+            resp = clock.run(lambda: getter(url, params=params, timeout=read_timeout))
+            status = getattr(resp, "status_code", None)
+        except (requests.exceptions.RequestException, _CallTimeout) as e:
             last_reason = redact(e)                      # requests' messages embed the URL with the key
-            _gate_arm(delays[min(attempt, len(delays) - 1)])  # brief global pause on transient err
-            logger.warning(
-                f"FMP {endpoint or 'call'} request error for {symbol or '?'} "
-                f"(attempt {attempt + 1}/{total_attempts}): {last_reason}"
-            )
-            continue
-
-        status = getattr(resp, "status_code", None)
-        if status in retry_statuses:
-            retry_after = _parse_retry_after(getattr(resp, "headers", {}).get("Retry-After"))
-            delay = delays[min(attempt, len(delays) - 1)]
-            if retry_after is not None:
-                delay = max(delay, retry_after)
-            # Arm the SHARED gate so EVERY concurrent FMP request backs off, not just this one.
-            _gate_arm(delay)
+            clock.unanswered(timeout=isinstance(e, (requests.exceptions.Timeout, _CallTimeout)))
+        else:
+            if status == 429 and status in retry_statuses:
+                clock.answered()
+                free = clock.free_try
+                limited += not free
+                delay = delays[min(max(limited, 1), len(delays)) - 1] if delays else 0.0
+                retry_after = _parse_retry_after(getattr(resp, "headers", {}).get("Retry-After"))
+                if retry_after is not None:
+                    delay = max(delay, min(retry_after, _RETRY_AFTER_MAX_S))
+                # Arm the SHARED gate so EVERY concurrent FMP request backs off, not just this one. The
+                # gate also serves this call's own backoff (a page's is short).
+                _gate_arm(delay)
+                logger.warning(f"{what} rate limited (HTTP 429) for {who} "
+                               f"({'still paused, free try' if free else f'attempt {limited}/{limit_tries}'}); "
+                               f"global backoff {delay:.0f}s")
+                if limited >= limit_tries:
+                    message = f"{what} still rate limited for {who} after {limited} attempts (HTTP 429)"
+                    logger.error(message)
+                    raise FMPError(message)
+                continue
+            if status not in retry_statuses:
+                # Any other 4xx (401/404/...) is a non-retryable client error -> raise. requests' HTTPError
+                # message embeds the FULL request URL, ``apikey=`` included, and every caller logs/propagates
+                # it: re-raise it redacted AT THE SOURCE (same class and ``.response``, so status-code
+                # handling still works).
+                try:
+                    resp.raise_for_status()
+                except requests.exceptions.HTTPError as http_err:
+                    raise requests.exceptions.HTTPError(redact(http_err), response=http_err.response) from None
+                # The attempt was already counted above; add what the body actually cost.
+                record_fmp_bytes(endpoint or "unknown", _response_bytes(resp))
+                if not clock.nested:
+                    clock.answered()
+                return resp
             last_reason = f"HTTP {status}"
-            logger.warning(
-                f"FMP {endpoint or 'call'} {status} for {symbol or '?'} "
-                f"(attempt {attempt + 1}/{total_attempts}); global backoff {delay:.0f}s"
-            )
-            continue
+            clock.unanswered()
 
-        # Any other 4xx (401/404/...) is a non-retryable client error -> raise. requests' HTTPError message
-        # embeds the FULL request URL, ``apikey=`` included, and every caller logs/propagates it: re-raise
-        # it redacted AT THE SOURCE (same class and ``.response``, so status-code handling still works).
-        try:
-            resp.raise_for_status()
-        except requests.exceptions.HTTPError as http_err:
-            raise requests.exceptions.HTTPError(redact(http_err), response=http_err.response) from None
-        # The attempt was already counted above; add what the body actually cost.
-        record_fmp_bytes(endpoint or "unknown", _response_bytes(resp))
-        return resp
+        # NO ANSWER: a transport error, a timeout or a 5xx.
+        no_answers += 1
+        delay = delays[min(no_answers, len(delays)) - 1] if delays else 0.0
+        _error_gate_arm(delay)                           # brief pause of the ordinary callers
+        logger.warning(f"{what} request error for {who} (attempt {no_answers}/{len(delays) + 1}): {last_reason}")
+        # The ordinary caller's own backoff is served by the pause it just armed.
+        if not clock.dead_retry(no_answers, len(delays), delay if clock.policy else 0.0):
+            clock.gave_up()
+            raise _no_answer(endpoint or "?", f"{what} failed for {who} after {no_answers} attempts "
+                                              f"(last: {last_reason})")
 
-    logger.error(
-        f"FMP {endpoint or 'call'} failed for {symbol or '?'} after "
-        f"{total_attempts} attempts (last: {last_reason})"
-    )
-    raise FMPError(
-        f"FMP {endpoint or 'call'} failed for {symbol or '?'} after "
-        f"{total_attempts} attempts (last: {last_reason})"
-    )
+
+#: How FMP words a rate limit in an HTTP-200 body.
+_RATE_LIMIT_RE = _re.compile(r"limit\s*reach|rate\s*limit|too\s+many\s+requests", _re.IGNORECASE)
+
+
+def _is_rate_limit(message: Any) -> bool:
+    return message is not None and _RATE_LIMIT_RE.search(str(message)) is not None
+
+
+#: The longest pause a rate-limited ``fmp_list_call`` imposes on EVERYONE: the longest one
+#: ``fmp_http_get`` imposes for a 429. Its own next try still waits its full delay (up to 60 s).
+_SHARED_PAUSE_MAX_S = 30.0
+
+
+def _pause_everyone(message: Any, delays: tuple, attempt: int) -> None:
+    """Arm the shared gate when ``message`` says FMP is rate limiting us (nothing otherwise: a
+    timeout or a wrong plan is this call's problem, not a reason to stop live prices)."""
+    if delays and _is_rate_limit(message):
+        _gate_arm(min(delays[min(attempt, len(delays) - 1)], _SHARED_PAUSE_MAX_S))
+
+
+def _named(err: Any) -> str:
+    """How the log calls an FMP error body."""
+    return f"rate limited ({redact(err)})" if _is_rate_limit(err) else f"error body: {redact(err)}"
+
+
+def fmp_json_call(
+    get: Callable[[], Any],
+    *,
+    expect,
+    symbol: str = "",
+    endpoint: str = "",
+    delays: tuple = (5, 15, 30),
+    sleep: Optional[Callable[[float], None]] = None,
+) -> Any:
+    """The decoded body of ``get()`` (a 0-arg wrapper around ``fmp_http_get``), or ``FMPError``.
+
+    ``fmp_http_get`` only sees HTTP statuses, while FMP also reports failures as **HTTP 200 + an error
+    dict**. A reader that maps such a body to "no rows" stores a failure as data. Here:
+
+    * a body that is an instance of ``expect`` (``list``, ``dict`` or a tuple of both) -> returned;
+      an empty dict where only a list is expected -> ``[]`` (no data, as fmpsdk reads it);
+    * a rate-limit body -> retried with ``delays`` (the patience ``fmp_http_get`` gives a 429), then
+      ``FMPError``;
+    * a body that is not JSON (an HTML error page) -> retried once after a short pause, then
+      ``FMPNoAnswer``;
+    * any other error dict or shape -> ``FMPError`` at once (retrying "wrong plan" cannot help).
+
+    What ``get`` itself raises (``fmp_http_get`` has its own retries) propagates unchanged.
+    """
+    what = f"FMP {endpoint or 'call'} for {symbol or '?'}"
+    clock = _CallClock(endpoint, symbol, sleep or time.sleep)
+    token = _outer_dead.set(clock.dead)
+    limited = undecodable = 0
+    try:
+        while True:
+            clock.run_start = _now()
+            resp = get()
+            try:
+                payload = resp.json()
+            except ValueError as e:
+                undecodable += 1
+                reason = f"the body is not JSON ({type(e).__name__})"
+                logger.warning(f"{what}: {reason}")
+                clock.unanswered()
+                if not clock.dead_retry(undecodable, min(1, len(delays)), min(_NO_ANSWER_PAUSE_S, *delays or (0,))):
+                    clock.gave_up()
+                    raise _no_answer(endpoint or "?", f"{what} failed (last: {reason})") from e
+                continue
+            err = _fmp_error_message(payload) if isinstance(payload, dict) else None
+            if err is None and isinstance(payload, str) and _is_rate_limit(payload):
+                err = payload
+            clock.answered()
+            if err is None:
+                if isinstance(payload, expect):
+                    return payload
+                if payload == {}:
+                    return []
+                raise FMPError(f"{what} returned an unexpected payload ({type(payload).__name__}): "
+                               f"{redact(repr(payload)[:200])}")
+            if not _is_rate_limit(err):
+                raise FMPError(f"{what} failed: {_named(err)}")
+            _pause_everyone(err, delays, limited)              # ``get`` waits on the gate
+            logger.warning(f"{what}: {_named(err)} (attempt {limited + 1}/{clock.limit_retries(len(delays)) + 1})")
+            if limited >= clock.limit_retries(len(delays)):
+                raise FMPError(f"{what} failed: still {_named(err)} after {limited + 1} attempts")
+            clock.backoff(delays[limited])
+            limited += 1
+    finally:
+        _outer_dead.reset(token)
 
 
 def fmp_list_call(
@@ -1037,32 +1472,41 @@ def fmp_list_call(
     symbol: str = "",
     endpoint: str = "",
     delays: tuple = (15, 30, 60),
-    sleep: Callable[[float], None] = time.sleep,
+    sleep: Optional[Callable[[float], None]] = None,
 ) -> List[Any]:
     """Call ``fn`` (a 0-arg wrapper around an FMP request) and normalize to a list.
+
+    Shares the rate-limit gate of ``fmp_http_get`` (one process, one quota): every attempt waits
+    out a pause someone else armed, and a rate-limit answer here arms it for the others. The gate
+    only ADDS waiting: the backoff between this call's own attempts is ``delays``, as before.
 
     Args:
         fn: Zero-arg callable that performs the FMP call (e.g. an fmpsdk call).
         symbol: Ticker symbol, for logging context.
         endpoint: FMP endpoint name, for logging context.
-        delays: Backoff delays (seconds) between retries on FMP error dicts.
-            The call is retried ``len(delays)`` times.
+        delays: Backoff delays (seconds) between retries on an FMP error dict (a rate limit): the
+            call is retried ``len(delays)`` times (``()``: never). The ``None`` fmpsdk returns after
+            swallowing a timeout / connection / decode error is retried ONCE, after at most
+            ``_NO_ANSWER_PAUSE_S``: waiting longer does not revive an endpoint.
         sleep: Sleep function (injectable for tests).
 
     Returns:
         A list (possibly empty) of FMP records.
 
     Raises:
+        FMPNoAnswer: FMP did not answer, twice.
         FMPError: On a persistent FMP error dict (after retries) or on an
             unexpected (non-list, non-error-dict) payload.
     """
     _assert_not_hermetic("fmp_list_call", endpoint, symbol)
-    total_attempts = len(delays) + 1
-    last_payload: Any = None
+    sleep = sleep or time.sleep
+    clock = _CallClock(endpoint, symbol, sleep)
+    what, who = f"FMP {endpoint or 'call'}", symbol or "?"
+    max_retries = clock.limit_retries(len(delays))
+    errors = unanswered = 0
 
-    for attempt in range(total_attempts):
-        if attempt > 0:
-            sleep(delays[attempt - 1])
+    while True:
+        clock.gate()
 
         # COUNTED HERE TOO, not only in fmp_http_get. This wrapper carries the DOMINANT
         # warm traffic -- the three statement histories and the earnings calendar all come
@@ -1070,8 +1514,11 @@ def fmp_list_call(
         # governed the minority of the bytes it claimed to govern.
         record_fmp_request(endpoint or "fmp_list_call")
 
-        result = fn()
-        last_payload = result
+        timed_out = False
+        try:
+            result = clock.run(fn)
+        except _CallTimeout:
+            result, timed_out = None, True
 
         # Legitimate results.
         if isinstance(result, list):
@@ -1082,18 +1529,37 @@ def fmp_list_call(
             # purpose; only the sizing is skipped where it has no consumer.
             if current_fmp_purpose() != PURPOSE_LIVE:
                 record_fmp_bytes(endpoint or "fmp_list_call", _decoded_payload_bytes(result))
+            clock.answered()
             return result
         if result is None:
-            return []
+            # fmpsdk returns [] itself for a genuinely empty body, so None is ALWAYS a call that
+            # failed (it logged the timeout / connection / decode error and swallowed it).
+            unanswered += 1
+            clock.unanswered(timeout=timed_out)
+            logger.warning(f"{what} got no answer for {who} ({unanswered}/2)")
+            if clock.dead_retry(unanswered, min(1, len(delays)), min(_NO_ANSWER_PAUSE_S, *delays or (0,))):
+                continue
+            clock.gave_up()
+            raise _no_answer(endpoint or "?", f"{what} did not answer for {who}")
 
-        if isinstance(result, dict):
-            err = _fmp_error_message(result)
+        if isinstance(result, dict) or (isinstance(result, str) and _is_rate_limit(result)):
+            # The bulk earnings calendar words a rate limit as a bare string.
+            err = result if isinstance(result, str) else _fmp_error_message(result)
             if err is not None:
                 # FMP error dict (e.g. rate limit) -> warn and retry with backoff.
-                logger.warning(
-                    f"FMP {endpoint or 'call'} error for {symbol or '?'} "
-                    f"(attempt {attempt + 1}/{total_attempts}): {err}"
-                )
+                clock.answered()
+                _pause_everyone(err, delays, errors)
+                free = clock.free_try and _is_rate_limit(err)
+                logger.warning(f"{what} {_named(err)} for {who} "
+                               f"({'still paused, free try' if free else f'attempt {errors + 1}/{max_retries + 1}'})")
+                if free:
+                    continue                             # the gate serves the wait
+                if errors >= max_retries:
+                    message = f"{what} still {_named(err)} for {who} after {errors + 1} attempts"
+                    logger.error(message)
+                    raise FMPError(message)
+                clock.backoff(delays[errors])
+                errors += 1
                 continue
             # Dict without a known error key -> unexpected shape, no retry.
             logger.error(
@@ -1113,12 +1579,3 @@ def fmp_list_call(
             f"FMP {endpoint or 'call'} returned unexpected payload type "
             f"{type(result).__name__} for {symbol or '?'}"
         )
-
-    # All attempts exhausted on FMP error dicts -> log raw payload and raise.
-    logger.error(
-        f"FMP {endpoint or 'call'} error for {symbol or '?'} after "
-        f"{total_attempts} attempts. Payload: {last_payload!r}"
-    )
-    raise FMPError(
-        f"FMP {endpoint or 'call'} error for {symbol or '?'} after {total_attempts} attempts"
-    )

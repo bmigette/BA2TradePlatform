@@ -62,6 +62,9 @@ def test_expert_gather_asks_the_seam_and_uses_its_value(name):
     e._decision_price = lambda providers, symbol, as_of: seen.append((symbol, as_of)) or 123.456
     providers = MagicMock()
     providers.price_at_date.side_effect = AssertionError("expert read the bundle directly")
+    # a real (empty) insider answer: anything that is not a transaction dict fails the gather
+    providers.insider.return_value.get_insider_transactions.return_value = {
+        "transactions": [], "start_date": "", "end_date": ""}
     bundle = _fill_missing_attrs(e, lambda: e._gather(providers, NOW))
     assert seen == [("AAPL", NOW)]
     assert bundle["current_price"] == 123.456

@@ -13,6 +13,7 @@ from typing import Any, Dict, List, Optional
 
 import fmpsdk
 
+from ba2_providers.fmp_common import fmp_list_call
 from ba2_common.core.weinstein import classify_weinstein_stage
 
 
@@ -24,14 +25,21 @@ def fetch_quote(api_key: str, symbol: str) -> Optional[Dict[str, Any]]:
     directly — ``fmpsdk.quote`` accepts either ``str`` or ``List[str]`` and
     joins a list with commas internally, so a bare string is equally valid
     and returns the same one-element list shape.
+
+    ``None`` = FMP has no such symbol; raises ``FMPError`` when the call failed.
     """
-    data = fmpsdk.quote(apikey=api_key, symbol=symbol)
+    data = fmp_list_call(lambda: fmpsdk.quote(apikey=api_key, symbol=symbol), symbol=symbol, endpoint="quote")
     return data[0] if isinstance(data, list) and data else None
 
 
 def fetch_profile(api_key: str, symbol: str) -> Optional[Dict[str, Any]]:
-    """Fetch FMP's company profile for a single symbol."""
-    data = fmpsdk.company_profile(apikey=api_key, symbol=symbol)
+    """Fetch FMP's company profile for a single symbol; ``None`` when FMP has none.
+
+    Raises ``FMPError`` when the call failed: ``symbol_info`` memoises this for a day, and a
+    timeout remembered as "no such profile" is a wrong answer for a day.
+    """
+    data = fmp_list_call(lambda: fmpsdk.company_profile(apikey=api_key, symbol=symbol),
+                         symbol=symbol, endpoint="company_profile")
     return data[0] if isinstance(data, list) and data else None
 
 

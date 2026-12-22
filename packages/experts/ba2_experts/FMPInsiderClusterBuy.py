@@ -27,6 +27,7 @@ from ba2_common.logger import get_expert_logger
 from ba2_experts.expert_mixins import AnalysisStatusRenderMixin
 from ba2_experts.analyst_target_model import estimate_price_target, fetch_estimator_inputs
 from ba2_providers.cache.cached_get import insider_get
+from ba2_providers.fmp_common import _is_hermetic_fmp_history
 
 
 def detect_insider_cluster(transactions: List[Dict[str, Any]],
@@ -187,6 +188,11 @@ class FMPInsiderClusterBuy(ExpertDataExportInterface, AnalysisStatusRenderMixin,
             insider_provider, symbol, as_of=as_of,
             lookback=lookback_days, format_type="dict")
         if not isinstance(insider_data, dict):
+            # The provider answers an error as TEXT. Read as "no transactions" it stored a COMPLETED
+            # HOLD (UGI, 2026-12-01): fail the analysis instead. A hermetic backtest keeps its
+            # behaviour (it cannot fetch, so no vendor failure reaches it).
+            if not _is_hermetic_fmp_history():
+                raise ValueError(f"Insider transactions of {symbol} are unavailable: {insider_data}")
             insider_data = {"transactions": [], "start_date": "", "end_date": ""}
         # Live (as_of=None) reads the account/broker quote (the original live
         # source); backtest (as_of set) reads the OHLCV close-at-as_of.
@@ -295,8 +301,8 @@ Confidence: {confidence:.1f}%
 
         No skip guard needed here: unlike DeterministicScorer (which SKIPs on
         thin OHLCV history), _process/_calculate_recommendation above never
-        sets skip=True -- a missing/non-dict insider response degrades to an
-        empty transaction list (see _gather's isinstance guard), which
+        sets skip=True -- a failed insider read raises in _gather, and an answer
+        without transactions is an empty list, which
         detect_insider_cluster resolves to a real (not skipped) HOLD with
         buyer_count=0. rec.skip is therefore always False for this expert;
         the base class's skip branch would be dead code here.

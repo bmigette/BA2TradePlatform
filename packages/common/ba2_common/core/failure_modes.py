@@ -82,6 +82,15 @@ logger = logging.getLogger(__name__)
 
 _MODE_ENV = "BA2_ERROR_MODE"
 
+
+class VendorUnavailable(RuntimeError):
+    """A data vendor failed to answer, or refused to (quota). The base of ``ba2_providers``' ``FMPError``,
+    here so that ``ba2_common`` can NAME it at a call site: ``absorb_if_benign(e, VendorUnavailable)``.
+
+    Deliberately NOT benign by default: most readers must fail on it. A hermetic backtest never raises
+    it (its cache misses and network refusals are other classes)."""
+
+
 # Genuinely benign EVERYWHERE: the world being uncooperative, never a statement about this
 # program's correctness. OSError covers ConnectionError/TimeoutError/FileNotFoundError and the
 # rest of the network+filesystem family.

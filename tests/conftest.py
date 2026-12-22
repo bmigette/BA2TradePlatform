@@ -709,3 +709,12 @@ def api_threadsafe_db(request, patch_db_engine, monkeypatch):
         yield
     finally:
         _pkg_db._engine = saved      # no dispose(): a straggler thread may still hold the connection
+
+@pytest.fixture(autouse=True)
+def _fresh_fmp_state():
+    """The shared FMP pauses and the dead-endpoint ledger are process-wide (that is their point): one test's
+    must not make the next one wait. By attribute, on the live module: a test reloads it."""
+    import ba2_providers.fmp_common as fc
+    fc._GATE_UNTIL = fc._ERROR_GATE_UNTIL = 0.0
+    fc._FAIL_FAST_LEDGER.clear()
+    yield
