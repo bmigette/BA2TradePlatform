@@ -204,6 +204,98 @@ def test_an_option_opened_between_the_check_and_the_write_undoes_the_row(
     assert instance(inst_id).alias == "old"
 
 
+# ----------------------------------------------------- the exit rules are a manager too
+def _exit(action, target=None, name="out", **trigger):
+    config = {"action_type": action, **({"close_target": target} if target else {})}
+    leaf = trigger or {"field": "days_opened", "comparison": ">", "value": 20.0}
+    return {"id": name, "name": name, "continue_processing": False, "actions": [config],
+            "conditions": {"operator": "AND", "type": "AND", "conditions": [{"id": "l", **leaf}]}}
+
+
+def _with_exits(r, *rules):
+    r["ruleset"]["exit_rules"] = list(rules)
+    return r
+
+
+@pytest.fixture
+def trading(tool, make, tmp_path, monkeypatch, capsys):
+    """An instance whose exit rules are the given ones."""
+    def _trading(*rules, **settings):
+        inst_id = make(**settings)
+        assert run(tool, tmp_path, monkeypatch, [_with_exits(row("old", inst_id, **settings), *rules)]) == 0
+        capsys.readouterr()
+        return inst_id
+    return _trading
+
+
+@pytest.mark.parametrize("settings", [{}, SLEEVE], ids=["classic", "classic_options"])
+@pytest.mark.parametrize("new", [
+    [], [_exit("close")], [_exit("adjust_stop_loss")], [_exit("close_option", name="plain")]],
+    ids=["no-rules", "close-is-for-stock", "stop-only", "plain-close_option-sees-the-stock"])
+def test_covered_calls_whose_only_closing_rule_disappears_are_refused(
+        tool, trading, tmp_path, monkeypatch, capsys, settings, new):
+    """8082 instance 5: two covered calls, closed by ``cc_dte`` alone."""
+    inst_id = trading(_exit("close_option", "covered_call", name="cc_dte"), **settings)
+    _hold(inst_id, "MSFT")
+    call = _hold(inst_id, "MSFT", option=True, option_strategy="covered_call")
+    before = dump(tool)
+    for rule in new:
+        if rule["actions"][0]["action_type"] == "adjust_stop_loss":
+            rule["actions"][0].update(reference_value="order_open_price", action_value=-5.0)
+    r = _with_exits(row("new", inst_id, **settings), *new)
+    for flags in ((), ("--keep-leftovers",), ("--reset-leftovers",)):
+        assert run(tool, tmp_path, monkeypatch, [r], *flags) == 1
+        fatal = capsys.readouterr().out.split("FATAL: new:")[1]
+        assert (f"today 'cc_dte' can close transaction {call} (MSFT covered_call), no new rule can"
+                in fatal) and "Close them first" in fatal
+    assert dump(tool) == before
+
+
+def test_new_rules_that_still_close_the_call_are_deployed(
+        tool, trading, tmp_path, monkeypatch, capsys):
+    inst_id = trading(_exit("close_option", "covered_call", name="cc_dte"))
+    _hold(inst_id, "MSFT")
+    _hold(inst_id, "MSFT", option=True, option_strategy="covered_call")
+    r = _with_exits(row("new", inst_id), _exit("close_option", "covered_call", name="other"), _exit("close"))
+    assert run(tool, tmp_path, monkeypatch, [r]) == 0
+
+
+def test_a_position_no_rule_could_close_before_either_is_a_warning(
+        tool, trading, tmp_path, monkeypatch, capsys):
+    inst_id = trading(_exit("close"))
+    stock, option = _hold(inst_id, "KO"), _hold(inst_id, "MSFT", option=True)
+    assert run(tool, tmp_path, monkeypatch, [row("new", inst_id)]) == 0
+    warning, = [ln for ln in capsys.readouterr().out.splitlines() if "the new exit rules will manage" in ln]
+    assert f"NO new rule can close: transaction {option}." in warning
+
+
+def test_an_exit_scoped_to_another_member_does_not_replace_the_old_one(
+        tool, trading, tmp_path, monkeypatch, capsys):
+    scoped = [_exit("close_option", name=f"m{n}") for n in (2, 3)]
+    for n, rule in zip((2, 3), scoped):
+        rule["conditions"]["conditions"].append(
+            {"id": "t", "field": "entry_tag", "comparison": "==", "value": n})
+    inst_id = trading(scoped[0])
+    txn = _hold(inst_id, option=True, tag=2)
+    assert run(tool, tmp_path, monkeypatch, [_with_exits(row("new", inst_id), scoped[1])]) == 1
+    assert f"today 'm2' can close transaction {txn}" in capsys.readouterr().out
+
+
+def test_the_current_rules_are_read_again_inside_the_transaction(
+        tool, trading, tmp_path, monkeypatch, capsys):
+    """An option that opens after the check meets the rules, not only the settings."""
+    inst_id = trading(_exit("close_option"))
+    real = tool.deploy_row
+
+    def opened_first(*a):
+        _hold(inst_id, option=True)
+        return real(*a)
+    monkeypatch.setattr(tool, "deploy_row", opened_first)
+    assert run(tool, tmp_path, monkeypatch, [_with_exits(row("new", inst_id))]) == 1
+    out = capsys.readouterr().out
+    assert "no new rule can" in out and "ROLLED BACK" in out and instance(inst_id).alias == "old"
+
+
 # ------------------------------------------------------------------- other positions, a warning
 def test_stock_positions_are_listed_and_the_deploy_goes_on(
         tool, make, tmp_path, monkeypatch, capsys):
@@ -224,12 +316,12 @@ def test_stock_positions_are_listed_and_the_deploy_goes_on(
 
 def test_new_exit_rules_that_can_close_nothing_are_said(tool, make, tmp_path, monkeypatch, capsys):
     inst_id = make()
-    _hold(inst_id)
+    txn = _hold(inst_id)
     r = row("new", inst_id)
     r["ruleset"]["exit_rules"][0]["actions"] = [
         {"action_type": "adjust_stop_loss", "reference_value": "order_open_price", "action_value": -5.0}]
     assert run(tool, tmp_path, monkeypatch, [r]) == 0
-    assert "none of them closes a position" in capsys.readouterr().out
+    assert f"NO new rule can close: transaction {txn}." in capsys.readouterr().out
 
 
 def test_an_instance_without_positions_says_nothing_about_them(
