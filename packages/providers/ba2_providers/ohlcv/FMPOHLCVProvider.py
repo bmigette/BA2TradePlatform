@@ -274,7 +274,7 @@ class FMPOHLCVProvider(MarketDataProviderInterface):
         import os as _os
         from datetime import timedelta as _td
         from concurrent.futures import ThreadPoolExecutor
-        from ba2_providers.fmp_common import fmp_http_get
+        from ba2_providers.fmp_common import carry_fail_fast, fmp_http_get
         from ba2_common.core.replay.context import run_in_capture_context
 
         def _day(d):
@@ -311,7 +311,7 @@ class FMPOHLCVProvider(MarketDataProviderInterface):
                 # capture context active it re-enters it inside each worker so a
                 # tap below this fan-out still records (spec step 2). Safe to
                 # reuse concurrently, unlike a shared contextvars.Context.
-                for chunk in _ex.map(run_in_capture_context(_fetch_window), windows):
+                for chunk in _ex.map(run_in_capture_context(carry_fail_fast(_fetch_window)), windows):
                     if chunk:
                         records.extend(chunk)
 

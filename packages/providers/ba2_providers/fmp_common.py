@@ -824,6 +824,19 @@ def fmp_fail_fast(policy: FailFastPolicy):
         _fail_fast.reset(token)
 
 
+def carry_fail_fast(fn: Callable) -> Callable:
+    """``fn`` for a ``ThreadPoolExecutor``: runs under the CALLER's fail-fast policy (a pool copies no
+    context, so without this a stop evaluated on intraday bars waited out the ordinary patience)."""
+    policy = _fail_fast.get()
+    if policy is None:
+        return fn
+
+    def run(*args, **kwargs):
+        with fmp_fail_fast(policy):
+            return fn(*args, **kwargs)
+    return run
+
+
 class _CallTimeout(Exception):
     """The wall-clock limit of a fail-fast call ran out."""
 

@@ -287,3 +287,26 @@ def test_a_tiny_list_with_no_answer_at_all_is_an_outage(total):
     with pytest.raises(fc.FMPNoAnswer, match="outage"):
         for i in range(total):
             t.no_answer(f"S{i}", fc.FMPNoAnswer("x"))
+
+
+def test_the_policy_reaches_the_intraday_fetch_pool(monkeypatch, clock):
+    """The bars a stop is evaluated on are fetched in a ThreadPoolExecutor, which copies no context."""
+    import importlib
+    from datetime import datetime, timedelta, timezone
+    mod = importlib.import_module("ba2_providers.ohlcv.FMPOHLCVProvider")
+    p = object.__new__(mod.FMPOHLCVProvider)
+    p.api_key = "k"
+    seen = []
+
+    def fake(url, params=None, **k):
+        seen.append(fc.current_fail_fast())
+        return _Resp([])
+    monkeypatch.setattr(fc, "fmp_http_get", fake)
+    end = datetime(2026, 12, 22, tzinfo=timezone.utc)
+    policy = _policy()
+    with fc.fmp_fail_fast(policy):
+        p._fetch_intraday_data("AAA", end - timedelta(days=30), end, "5min")
+    assert len(seen) > 1 and set(seen) == {policy}
+    seen.clear()
+    p._fetch_intraday_data("AAA", end - timedelta(days=30), end, "5min")
+    assert set(seen) == {None}                              # outside: the ordinary patience
