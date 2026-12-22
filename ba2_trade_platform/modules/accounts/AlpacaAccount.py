@@ -109,6 +109,17 @@ _ABSENT_MAX_AGE_HOURS = 24.0
 #: Statuses the unlisted-order pass never touches: the broker has said its last word.
 _SETTLED_STATUSES = (OrderStatus.FILLED, OrderStatus.CANCELED, OrderStatus.EXPIRED, OrderStatus.REPLACED,
                      OrderStatus.REJECTED)
+#: Final for this app, but not the broker's word about the order: asked about once a day, not every refresh.
+_ENDED_HERE_STATUSES = (OrderStatus.CLOSED, OrderStatus.STOPPED, OrderStatus.ERROR)
+_ENDED_HERE_RECHECK_SECONDS = 24 * 3600.0
+
+
+def _broker_not_answering(e: Exception) -> bool:
+    """An outage, a rate limit or a refused login: the next order would get the same answer. Anything else (an order
+    the SDK cannot parse, a refused id) is about ONE order."""
+    if isinstance(e, APIError):
+        return e.status_code is None or e.status_code in (401, 403, 429) or e.status_code >= 500
+    return isinstance(e, OSError)
 
 # --- Stock delivered by an option EXERCISE / ASSIGNMENT (BT/live parity) -------------------------
 # ``Transaction.meta_data["origin"]`` of the equity lots the option-activity reconciler books.
@@ -637,6 +648,8 @@ class AlpacaAccount(CoverProtectionMixin, AccountInterface, OptionsAccountInterf
             if str(getattr(leg, 'id', None)) == leg_order.broker_order_id:
                 status = self._sanitize_enum_field(getattr(leg, 'status', None), OrderStatus, 'status', nullable=True)
                 filled = self._safe_float(getattr(leg, 'filled_qty', None))
+                if leg_order.open_price is None and self._safe_float(getattr(leg, 'filled_avg_price', None)):
+                    return False                        # it traded and the row does not know at what price
                 return status == leg_order.status and (filled or 0.0) == float(leg_order.filled_qty or 0.0)
         return False
 
@@ -3649,7 +3662,7 @@ class AlpacaAccount(CoverProtectionMixin, AccountInterface, OptionsAccountInterf
 
         return has_changes
 
-    def _refresh_unlisted_orders(self, listed, answered) -> Tuple[int, int]:
+    def _refresh_unlisted_orders(self, listed, answered) -> Tuple[int, int, bool]:
         """Update every order that is active here and that the refresh's listing did not return as an order of its own.
 
         WHY. The listing is the newest ~500 rows, and Alpaca's limit counts nested legs. An order that falls out of it, and any
@@ -3668,11 +3681,14 @@ class AlpacaAccount(CoverProtectionMixin, AccountInterface, OptionsAccountInterf
         it brings back broker orders from before a DB wipe, whose ``client_order_id`` names an unrelated row by now (SQLite
         reuses ids). For the same reason a match here is by broker id only.
 
-        A failed read changes nothing and ends the pass (the broker is not answering; the next refresh starts with the others).
+        A failed read changes nothing. An outage or a rate limit ends the pass (the next refresh starts with the others); an
+        order that cannot be read or applied is an ERROR and the pass goes on. Rows that ended here only
+        (``_ENDED_HERE_STATUSES``) are asked about once a day.
         PENDING_CANCEL rows belong to ``_reconcile_pending_cancel_orders``.
 
         ``listed``: the listing's raw orders. ``answered``: the broker ids whose rows the caller has already settled (the listed
-        orders, and the legs of the listed OCOs, which it reads by id). Returns ``(rows updated, of which CANCELED)``.
+        orders, and the legs of the listed OCOs, which it reads by id). Returns ``(rows updated, of which CANCELED, did the
+        broker answer)``.
         """
         now = datetime.now(timezone.utc)
         with Session(get_db().bind) as session:
@@ -3680,6 +3696,7 @@ class AlpacaAccount(CoverProtectionMixin, AccountInterface, OptionsAccountInterf
                 TradingOrder.account_id == self.id, TradingOrder.broker_order_id.is_not(None),
                 TradingOrder.status.not_in([*_SETTLED_STATUSES, OrderStatus.PENDING_CANCEL]))).all()
             left = {}      # broker id -> row id, oldest row first
+            ended_here = {r.id for r in rows if r.status in _ENDED_HERE_STATUSES}
             for r in sorted(rows, key=lambda r: r.id):
                 age = self._order_age_hours(r.created_at)
                 if age is None or age * 60 >= 5:       # just sent: may not be in Alpaca's answers yet
@@ -3707,22 +3724,37 @@ class AlpacaAccount(CoverProtectionMixin, AccountInterface, OptionsAccountInterf
         def apply_all(raws) -> None:
             for raw in raws:
                 for candidate in (raw, *(getattr(raw, 'legs', None) or [])):
-                    if str(candidate.id) in left:
+                    if str(candidate.id) not in left:
+                        continue
+                    row_id = left[str(candidate.id)]
+                    try:
                         apply(candidate)
+                    except Exception as e:  # noqa: BLE001 -- one order must not cost the others their update
+                        logger.error(f"Order {row_id} (broker_order_id={candidate.id}): the broker's answer could not be "
+                                     f"applied, skipped: {e}", exc_info=True)
 
         for broker_order_id in answered:
             left.pop(broker_order_id, None)
         apply_all(listed)
 
+        checked = _UNLISTED_LAST_CHECK.setdefault(self.id, {})
+        now_s = time.monotonic()
+        for broker_order_id, row_id in list(left.items()):
+            if row_id in ended_here and now_s - checked.get(row_id, float("-inf")) < _ENDED_HERE_RECHECK_SECONDS:
+                left.pop(broker_order_id)
+
+        answers = bool(listed)
         if left:
             try:
                 apply_all(self._fetch_raw_alpaca_orders(OrderStatus.OPEN, fetch_all=True, full_history=True))
+                answers = True
             except Exception as e:  # noqa: BLE001 -- the by-id reads below cover the same orders, more slowly
                 logger.warning(f"Alpaca's open orders could not be listed ({type(e).__name__}: {e}): {len(left)} old "
                                f"order(s) are read one by one instead")
+                if not listed and _broker_not_answering(e):
+                    return counts[0], counts[1], False
 
-        checked = _UNLISTED_LAST_CHECK.setdefault(self.id, {})
-        for row_id in set(checked) - set(left.values()):
+        for row_id in set(checked) - set(left.values()) - ended_here:
             checked.pop(row_id, None)
         queue = sorted(left.items(), key=lambda kv: (checked.get(kv[1], float("-inf")), kv[1]))
         for done, (broker_order_id, row_id) in enumerate(queue):
@@ -3733,21 +3765,20 @@ class AlpacaAccount(CoverProtectionMixin, AccountInterface, OptionsAccountInterf
             checked[row_id] = time.monotonic()
             try:
                 raw, absent = self._read_raw_order_or_absent(broker_order_id)
-            except (APIError, OSError) as e:
-                logger.warning(
-                    f"Order {row_id} (broker_order_id={broker_order_id}) is in none of Alpaca's listings and could not be read "
-                    f"by id ({type(e).__name__}: {e}): its broker status is UNKNOWN, it is left unchanged. "
-                    f"{len(queue) - done - 1} more order(s) wait for the next refresh")
-                break
-            try:
                 if absent:
                     counts[1] += self._handle_absent_order(row_id, now)
                 else:
                     apply(raw)
-            except Exception as e:  # noqa: BLE001 -- one bad row must not cost the others their turn
-                logger.error(f"Order {row_id} (broker_order_id={broker_order_id}): the broker's answer could not be "
-                             f"applied: {e}", exc_info=True)
-        return counts[0], counts[1]
+            except Exception as e:  # noqa: BLE001 -- see the two cases
+                if _broker_not_answering(e):
+                    logger.warning(
+                        f"Order {row_id} (broker_order_id={broker_order_id}) is in none of Alpaca's listings and could not be "
+                        f"read by id ({type(e).__name__}: {e}): its broker status is UNKNOWN, it is left unchanged. "
+                        f"{len(queue) - done - 1} more order(s) wait for the next refresh")
+                    break
+                logger.error(f"Order {row_id} (broker_order_id={broker_order_id}) could not be read or updated, left unchanged "
+                             f"and skipped ({type(e).__name__}: {e})", exc_info=True)
+        return counts[0], counts[1], answers
 
     def _handle_absent_order(self, row_id: int, now: datetime) -> bool:
         """The broker CONFIRMED (HTTP 404) that it does not know this active order. True when the row was written CANCELED.
@@ -3803,10 +3834,15 @@ class AlpacaAccount(CoverProtectionMixin, AccountInterface, OptionsAccountInterf
 
             if not raw_alpaca_orders:
                 logger.warning("No orders returned from Alpaca during refresh")
-                # The listing answered NOTHING, so every PENDING_CANCEL is unresolved and
-                # the budgeted by-id pass is the only thing that can end their wait. It is
-                # capped, so an empty/failed listing cannot turn this into a flood.
+                # The listing answered NOTHING: the broker is down, or one order in it cannot be parsed (and then
+                # it fails every time). The open orders are asked for on their own; when they answer, the refresh
+                # goes on without the history. PENDING_CANCEL rows are read by id, capped, so this is no flood.
+                answers = False
+                if self._check_authentication():
+                    _, _, answers = self._refresh_unlisted_orders([], set())
                 self._reconcile_pending_cancel_orders(listed_broker_ids=())
+                if answers:
+                    self._check_and_submit_dependent_orders()
                 return True
 
             updated_count = 0
@@ -3886,49 +3922,53 @@ class AlpacaAccount(CoverProtectionMixin, AccountInterface, OptionsAccountInterf
                                 db_order = get_instance(TradingOrder, result.id)
 
                 # Step 3: Update order state if we found a match
-                if db_order:
-                    if self._apply_broker_order(db_order, raw_order):
-                        updated_count += 1
+                try:
+                    if db_order:
+                        if self._apply_broker_order(db_order, raw_order):
+                            updated_count += 1
 
-                    # Step 3a: Update or insert OCO order legs if this is an OCO order
-                    if db_order.order_type == CoreOrderType.OCO:
-                        legs_inserted = 0
-                        legs_updated = 0
+                        # Step 3a: Update or insert OCO order legs if this is an OCO order
+                        if db_order.order_type == CoreOrderType.OCO:
+                            legs_inserted = 0
+                            legs_updated = 0
 
-                        # Extract legs_broker_ids from raw order's legs array
-                        raw_legs = getattr(raw_order, 'legs', None)
-                        legs_broker_ids = None
-                        if raw_legs:
-                            legs_broker_ids = [str(leg.id) for leg in raw_legs if hasattr(leg, 'id') and leg.id]
+                            # Extract legs_broker_ids from raw order's legs array
+                            raw_legs = getattr(raw_order, 'legs', None)
+                            legs_broker_ids = None
+                            if raw_legs:
+                                legs_broker_ids = [str(leg.id) for leg in raw_legs if hasattr(leg, 'id') and leg.id]
 
-                        if legs_broker_ids:
-                            answered.update(legs_broker_ids)
-                            # Update existing OCO legs in database
-                            legs_updated = self._update_existing_oco_legs(db_order, raw_legs)
-                            # Insert any legs that don't exist yet (has duplicate check by broker_order_id)
-                            legs_inserted = self._insert_oco_legs_from_broker_ids(db_order, legs_broker_ids)
-                        elif raw_legs:
-                            # Fallback: full leg objects but no broker IDs extracted — use raw leg insertion
-                            self._insert_oco_order_legs(raw_order, db_order, db_order.transaction_id)
-                        else:
-                            # OCO order but no legs in response -- update existing legs from individual API calls
-                            legs_updated = self._update_existing_oco_legs(db_order)
+                            if legs_broker_ids:
+                                answered.update(legs_broker_ids)
+                                # Update existing OCO legs in database
+                                legs_updated = self._update_existing_oco_legs(db_order, raw_legs)
+                                # Insert any legs that don't exist yet (has duplicate check by broker_order_id)
+                                legs_inserted = self._insert_oco_legs_from_broker_ids(db_order, legs_broker_ids)
+                            elif raw_legs:
+                                # Fallback: full leg objects but no broker IDs extracted — use raw leg insertion
+                                self._insert_oco_order_legs(raw_order, db_order, db_order.transaction_id)
+                            else:
+                                # OCO order but no legs in response -- update existing legs from individual API calls
+                                legs_updated = self._update_existing_oco_legs(db_order)
 
-                        if legs_inserted > 0 or legs_updated > 0:
-                            logger.info(f"Order {db_order.id}: Updated {legs_updated} OCO legs, Inserted {legs_inserted} OCO leg orders")
+                            if legs_inserted > 0 or legs_updated > 0:
+                                logger.info(f"Order {db_order.id}: Updated {legs_updated} OCO legs, Inserted {legs_inserted} OCO leg orders")
 
-                    # Step 3b: Reconcile a multi-leg OPTION order's per-leg fills onto its
-                    # children. Separate from the OCO branch above because these are not
-                    # OCO legs: nothing cancels anything, all N legs execute together, and
-                    # the children already exist with their broker ids (written at submit).
-                    # They are simply never updated afterwards, which is why every leg row
-                    # of every spread in the live DB still says it did not execute.
-                    elif db_order.asset_class == CoreAssetClass.OPTION:
-                        self._reconcile_option_leg_fills(db_order, raw_order)
+                        # Step 3b: Reconcile a multi-leg OPTION order's per-leg fills onto its
+                        # children. Separate from the OCO branch above because these are not
+                        # OCO legs: nothing cancels anything, all N legs execute together, and
+                        # the children already exist with their broker ids (written at submit).
+                        # They are simply never updated afterwards, which is why every leg row
+                        # of every spread in the live DB still says it did not execute.
+                        elif db_order.asset_class == CoreAssetClass.OPTION:
+                            self._reconcile_option_leg_fills(db_order, raw_order)
+                except Exception as e:  # noqa: BLE001 -- one order must not cost the others, nor the steps below
+                    logger.error(f"Order {db_order.id} ({db_order.symbol}, broker_order_id={broker_order_id}): the "
+                                 f"listing's answer could not be applied, skipped: {e}", exc_info=True)
 
             # Step 4: Every order still active here that the listing did not return (it holds the newest ~500 rows only),
             # legs included. Runs before Step 5 for the same reason as Step 4b.
-            updated, canceled_count = self._refresh_unlisted_orders(raw_alpaca_orders, answered)
+            updated, canceled_count, _ = self._refresh_unlisted_orders(raw_alpaca_orders, answered)
             updated_count += updated
 
             # Step 4b: Any PENDING_CANCEL the listing did NOT mention is stuck — the list

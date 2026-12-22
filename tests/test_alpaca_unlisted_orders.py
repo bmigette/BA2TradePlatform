@@ -275,3 +275,84 @@ def test_the_leg_of_a_listed_oco_we_have_no_row_for_is_still_followed(account_de
     make_account(account_def, client).refresh_orders()
 
     assert (status_of(leg), client.asked) == (OrderStatus.CANCELED, [])
+
+
+def test_one_unreadable_order_costs_neither_the_others_nor_the_rest_of_the_refresh(account_def, log):
+    """The SDK raises whatever pydantic raises on an answer it cannot parse; that order is there again every refresh."""
+    orders = [row(account_def, f"b-{i}", status=OrderStatus.HELD) for i in range(3)]
+    client = FakeAlpaca([LISTED], [raw(f"b-{i}", "canceled") for i in range(3)])
+    client.errors["b-0"] = ValueError("1 validation error for Order")
+    client.errors["b-1"] = _api_error(422, '{"code":42210000,"message":"invalid order id"}')
+    acct = make_account(account_def, client)
+    ran = []
+    acct._reconcile_pending_cancel_orders = lambda **k: ran.append("pending cancels")
+    acct._check_and_submit_dependent_orders = lambda: ran.append("dependents") or 0
+
+    assert acct.refresh_orders() is True
+
+    assert [status_of(o) for o in orders] == [OrderStatus.HELD, OrderStatus.HELD, OrderStatus.CANCELED]
+    assert ran == ["pending cancels", "dependents"]
+    assert {b for b in ("b-0", "b-1") if any(b in m for m in log.at(logging.ERROR))} == {"b-0", "b-1"}
+
+
+def test_a_row_the_update_cannot_handle_is_skipped_wherever_its_answer_came_from(account_def, log, monkeypatch):
+    listed = [row(account_def, f"b-l{i}", days_old=1) for i in range(2)]
+    nested = row(account_def, "b-n", days_old=1, status=OrderStatus.HELD)
+    old = [row(account_def, f"b-o{i}") for i in range(2)]
+    client = FakeAlpaca([raw("b-l0", "canceled"), raw("b-l1", "canceled"),
+                         raw("b-buy", "filled", legs=[raw("b-n", "new")])],
+                        [raw("b-o0", "accepted"), raw("b-o1", "accepted")])
+    acct = make_account(account_def, client)
+    good = acct._apply_broker_order
+
+    def fragile(db_order, raw_order):
+        if raw_order.id in ("b-l0", "b-n", "b-o0"):
+            raise KeyError("boom")
+        return good(db_order, raw_order)
+    monkeypatch.setattr(acct, "_apply_broker_order", fragile)
+    acct._check_and_submit_dependent_orders = lambda: ran.append(1) or 0
+    ran = []
+
+    assert acct.refresh_orders() is True
+
+    assert ran == [1]
+    assert [status_of(o) for o in listed + [nested] + old] == [
+        OrderStatus.NEW, OrderStatus.CANCELED, OrderStatus.HELD, OrderStatus.NEW, OrderStatus.ACCEPTED]
+
+
+def test_a_listing_that_cannot_be_read_leaves_the_old_orders_followed(account_def, log):
+    """One order the SDK cannot parse empties the whole history page, every time."""
+    gone, works = row(account_def, "b-gone"), row(account_def, "b-works")
+    client = FakeAlpaca([], [raw("b-gone", "canceled"), raw("b-works", "held")])
+
+    assert make_account(account_def, client).refresh_orders() is True
+
+    assert (status_of(gone), status_of(works)) == (OrderStatus.CANCELED, OrderStatus.HELD)
+
+
+def test_a_filled_leg_without_its_price_is_read_again(account_def, log):
+    oco = row(account_def, "b-oco", days_old=9, status=OrderStatus.CANCELED, order_type=OrderType.OCO)
+    leg = row(account_def, "b-leg", days_old=9, status=OrderStatus.FILLED, filled_qty=10.0, parent_order_id=oco.id)
+    client = FakeAlpaca([raw("b-oco", "canceled", order_class="oco",
+                             legs=[raw("b-leg", "filled", filled_qty="10", price="70.5")])])
+    acct = make_account(account_def, client)
+
+    acct.refresh_orders()
+    acct.refresh_orders()
+
+    assert get_instance(TradingOrder, leg.id).open_price == 70.5
+    assert client.asked == ["b-leg"]
+
+
+@pytest.mark.parametrize("status", [OrderStatus.STOPPED, OrderStatus.CLOSED, OrderStatus.ERROR])
+def test_a_row_that_ended_here_is_asked_about_once_a_day_not_every_refresh(account_def, log, monkeypatch, status):
+    order = row(account_def, "b-1", status=status)
+    client = FakeAlpaca([LISTED], [raw("b-1", "stopped")])
+    client.orders["b-1"].status = "done_for_day" if status != OrderStatus.STOPPED else "stopped"
+    monkeypatch.setattr(AlpacaAccount, "_apply_broker_order", lambda self, o, r: False)    # the answer settles nothing
+
+    for _ in range(3):
+        make_account(account_def, client).refresh_orders()
+
+    assert (client.asked, client.listings) == (["b-1"], ["all", "open", "all", "all"])
+    assert status_of(order) == status
