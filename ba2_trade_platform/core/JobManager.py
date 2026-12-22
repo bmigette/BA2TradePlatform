@@ -32,6 +32,7 @@ from ..logger import logger
 from .db import get_all_instances, get_db, get_instance, get_setting
 from .interfaces import MarketExpertInterface
 from .models import ExpertInstance, ExpertSetting, Instrument
+from .stuck_close import warn_if_close_is_stuck
 from .WorkerQueue import get_worker_queue, AnalysisTask
 from .types import WorkerTaskStatus
 
@@ -536,6 +537,7 @@ class JobManager:
             # Occupied: WAITING, OPENED, or CLOSING (its close is still working)
             if has_existing_transactions_for_expert_and_symbol(expert_instance_id, symbol):
                 logger.info(f"Skipping ENTER_MARKET analysis for expert {expert_instance_id}, symbol {symbol}: existing transactions found (WAITING, OPENED or CLOSING)")
+                warn_if_close_is_stuck(expert_instance_id, symbol)
                 return None
             
         # Submit to worker queue with subtype
@@ -1945,6 +1947,7 @@ class JobManager:
                 from .utils import has_existing_transactions_for_expert_and_symbol
                 if has_existing_transactions_for_expert_and_symbol(expert_instance_id, symbol):
                     logger.info(f"Skipping ENTER_MARKET analysis for expert {expert_instance_id}, symbol {symbol}: existing transactions found (WAITING, OPENED or CLOSING)")
+                    warn_if_close_is_stuck(expert_instance_id, symbol)
                     return
             
             # For OPEN_POSITIONS analysis, only proceed if there are actual open transactions for this symbol

@@ -19,6 +19,7 @@ from .db import get_setting, add_instance, update_instance, get_db
 from .models import AppSetting, PersistedQueueTask
 from .types import (WorkerTaskStatus, AnalysisUseCase, CAPITAL_HOLDING_TRANSACTION_STATUSES,
                     MANAGEABLE_TRANSACTION_STATUSES)
+from .stuck_close import warn_if_close_is_stuck
 from .SmartPriorityQueue import SmartPriorityQueue
 from .ExpertPriority import ExpertPriority
 
@@ -1875,6 +1876,7 @@ class WorkerQueue:
                 has_transactions = self.has_existing_transactions(task.expert_instance_id, task.symbol)
                 if has_transactions:
                     logger.info(f"Skipping ENTER_MARKET analysis for expert {task.expert_instance_id}, symbol {task.symbol}: existing transactions found (WAITING, OPENED or CLOSING)")
+                    warn_if_close_is_stuck(task.expert_instance_id, task.symbol)
                     return "existing transactions found for enter_market analysis"
             
             elif task.subtype == AnalysisUseCase.OPEN_POSITIONS:
