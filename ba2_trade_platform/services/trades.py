@@ -11,6 +11,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from sqlalchemy import func
 from sqlmodel import select
 
+from ba2_common.core.protective_legs import exit_cancelled_by_owner, mark_exit_cancelled_by_owner, note_exit_levels
 from ba2_common.core.trade_store import orders_where
 from ba2_common.core.utils import calculate_transaction_pnl
 
@@ -269,8 +270,9 @@ def plan_tp_sl(txn: Transaction, tp_value: Optional[float], sl_value: Optional[f
     transaction's stored values, deletions included. The wording is the dialog's.
 
     While the last change is stored but its account call failed (``account_sync_failed``), BOTH sides count as
-    changed: the stored values say nothing about what the account holds, so the resulting state is sent whole."""
-    resend = account_sync_failed(txn)
+    changed: the stored values say nothing about what the account holds, so the resulting state is sent whole. The same
+    once the owner has cancelled the protective order and kept the level: saving it again asks for the order."""
+    resend = account_sync_failed(txn) or exit_cancelled_by_owner(txn) is not None
     tp_changed = resend or tp_value != txn.take_profit
     sl_changed = resend or sl_value != txn.stop_loss
     if tp_changed and sl_changed:
@@ -351,7 +353,12 @@ def _apply_tp_sl_locked(account, txn: Transaction, tp_price: Optional[float], sl
     sl_value = sl_price if sl_price else None
     step = plan_tp_sl(txn, tp_value, sl_value)
     if step is None:
+        if source == "manual" and (tp_value or sl_value):
+            note_exit_levels(txn, tp_value, sl_value, source)      # saved again as it is: the prices are confirmed
+            update_instance(txn)
         return TpSlResult(None, True, "", None)
+    note_exit_levels(txn, tp_value if tp_value != txn.take_profit else None,
+                     sl_value if sl_value != txn.stop_loss else None, source)
     if tp_value != txn.take_profit:
         txn.take_profit = tp_value
     if sl_value != txn.stop_loss:
@@ -984,6 +991,21 @@ def _cancel_warnings(order: TradingOrder) -> List[str]:
     return []
 
 
+def _remember_owner_cancel(order: TradingOrder) -> None:
+    """The owner cancelled a protective order and its level stays stored: note it on the transaction, or the account refresh
+    would put the order back (``TradeManager._reprotect_lost_exits``). Never raises: the cancel has been sent."""
+    if order.transaction_id is None:
+        return
+    try:
+        txn = _fresh_transaction(order.transaction_id)
+        if txn.status == TransactionStatus.OPENED and order.side != txn.side and (txn.take_profit or txn.stop_loss):
+            mark_exit_cancelled_by_owner(txn, order.id)
+            update_instance(txn)
+    except Exception as e:
+        logger.error(f"Transaction {order.transaction_id}: the cancel of protective order {order.id} could not be noted; the "
+                     f"next account refresh may put the order back: {e}", exc_info=True)
+
+
 def cancel_order(order_id: int, *, dry_run: bool) -> Dict[str, Any]:
     """POST /orders/{id}/cancel: ask the broker to cancel one working order -- the call the TP/SL flows already
     make for a standing leg (``account.cancel_order(order.id)``). The account marks the order PENDING_CANCEL; the
@@ -1014,6 +1036,8 @@ def cancel_order(order_id: int, *, dry_run: bool) -> Dict[str, Any]:
         if account is None:
             raise NotFound(f"No account with id {order.account_id}", {"id": order.account_id})
         accepted = broker_write(order.account_id, "the order cancel", account.cancel_order, order.id)
+        if accepted:
+            _remember_owner_cancel(order)
     if not accepted:
         raise BrokerRefused(f"The broker did not accept the cancel of order {order_id}", {"id": order_id})
     with get_db() as session:

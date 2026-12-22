@@ -44,6 +44,46 @@ from ba2_common.logger import logger
 #: values equal, so they cannot drift apart unnoticed.
 OCO_STOP_LIMIT_CUSHION = 0.005
 
+#: ``Transaction.meta_data`` keys. When a stop / take-profit LEVEL was last set (``{"sl": iso, "tp": iso}``; a level put
+#: back unchanged is not set again): it says which side of a stock split the price is from.
+EXIT_LEVELS_SET_AT_KEY = "exit_levels_set_at"
+#: The owner cancelled the protective order through this app and kept the level: nothing may put the order back by itself.
+EXIT_CANCELLED_BY_OWNER_KEY = "exit_cancelled_by_owner"
+
+
+def _meta(transaction: Transaction) -> dict:
+    return dict(transaction.meta_data) if isinstance(transaction.meta_data, dict) else {}
+
+
+def exit_levels_set_at(transaction: Transaction) -> dict:
+    return dict(_meta(transaction).get(EXIT_LEVELS_SET_AT_KEY) or {})
+
+
+def exit_cancelled_by_owner(transaction: Transaction) -> Optional[dict]:
+    return _meta(transaction).get(EXIT_CANCELLED_BY_OWNER_KEY)
+
+
+def mark_exit_cancelled_by_owner(transaction: Transaction, order_id: int) -> None:
+    """The caller persists the row."""
+    transaction.meta_data = {**_meta(transaction), EXIT_CANCELLED_BY_OWNER_KEY: {
+        "order_id": order_id, "at": datetime.now(timezone.utc).isoformat()}}
+
+
+def note_exit_levels(transaction: Transaction, tp_price: Optional[float], sl_price: Optional[float], source: str) -> None:
+    """An exit is being set: the owner's earlier cancel no longer stands, and each price that is NEW (or stated by the owner)
+    is dated. Call it BEFORE the prices are written onto ``transaction``; the caller persists the row."""
+    meta = _meta(transaction)
+    meta.pop(EXIT_CANCELLED_BY_OWNER_KEY, None)
+    set_at = dict(meta.get(EXIT_LEVELS_SET_AT_KEY) or {})
+    now = datetime.now(timezone.utc).isoformat()
+    for side, price, stored in (("tp", tp_price, transaction.take_profit), ("sl", sl_price, transaction.stop_loss)):
+        if price is not None and (source == "manual" or stored is None or abs(stored - price) >= 0.01):
+            set_at[side] = now
+    if set_at:
+        meta[EXIT_LEVELS_SET_AT_KEY] = set_at
+    if meta != _meta(transaction):
+        transaction.meta_data = meta
+
 
 class ProtectiveLegsMixin:
     """``adjust_tp`` / ``adjust_sl`` / ``adjust_tp_sl`` and the exit-order rows behind them."""
@@ -210,6 +250,7 @@ class ProtectiveLegsMixin:
                     # Commit the lock NOW: it is the operator's intent and must survive whatever
                     # happens later in this call (and a nested session opened below must not be
                     # able to discard it).
+                    note_exit_levels(txn, new_tp_price, new_sl_price, source)
                     session.add(txn)
                     session.commit()
                 else:
@@ -273,8 +314,9 @@ class ProtectiveLegsMixin:
                             TradingOrder.order_type.in_([
                                 CoreOrderType.OCO, CoreOrderType.SELL_LIMIT, CoreOrderType.BUY_LIMIT,
                                 CoreOrderType.SELL_STOP, CoreOrderType.BUY_STOP]),
-                            TradingOrder.status.notin_([OrderStatus.CANCELED, OrderStatus.EXPIRED,
-                                                        OrderStatus.ERROR, OrderStatus.REJECTED])
+                            # an ended exit is not one, and one being cancelled is about to be none
+                            TradingOrder.status.notin_([*OrderStatus.get_terminal_statuses(),
+                                                        OrderStatus.PENDING_CANCEL])
                         )
                     ).all()
                     valid = [o for o in valid if TransactionHelper.is_resting_protection(o)]
@@ -307,6 +349,7 @@ class ProtectiveLegsMixin:
                                         f"exist with correct structure and prices")
                             return True
 
+                note_exit_levels(txn, new_tp_price, new_sl_price, source)
                 if new_tp_price is not None:
                     txn.take_profit = new_tp_price
                 if new_sl_price is not None:

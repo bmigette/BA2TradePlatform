@@ -39,6 +39,7 @@ from ba2_common.core.assignment_hold import assigned_stock_entry_data, decide_li
 from ba2_common.core.assignment_liquidation import (
     LIQUIDATION_META_KEY, PENDING_META, pending_meta, sweep_pending_liquidations)
 from ba2_common.core.entry_tag import order_entry_tag
+from ba2_common.core.protective_legs import note_exit_levels
 from sqlmodel import Session, select, or_
 from .alpaca_cover_protection import (
     CoverProtectionMixin, PROTECTION_SUSPENDED_KEY, is_protection_suspended)
@@ -4728,6 +4729,10 @@ class AlpacaAccount(CoverProtectionMixin, AccountInterface, OptionsAccountInterf
                         transaction_in_session.tp_manual_override = True
                     if new_sl_price is not None:
                         transaction_in_session.sl_manual_override = True
+                    note_exit_levels(transaction_in_session, new_tp_price, new_sl_price, source)
+                    # The owner's intent survives whatever happens below, the "unchanged" return included.
+                    session.add(transaction_in_session)
+                    session.commit()
                 else:
                     if new_tp_price is not None and transaction_in_session.tp_manual_override:
                         logger.info(
@@ -4823,9 +4828,9 @@ class AlpacaAccount(CoverProtectionMixin, AccountInterface, OptionsAccountInterf
                                 CoreOrderType.SELL_LIMIT, CoreOrderType.BUY_LIMIT,
                                 CoreOrderType.SELL_STOP, CoreOrderType.BUY_STOP
                             ]),
+                            # an ended exit is not one, and one being cancelled is about to be none
                             TradingOrder.status.notin_([
-                                OrderStatus.CANCELED, OrderStatus.EXPIRED,
-                                OrderStatus.ERROR, OrderStatus.REJECTED
+                                *OrderStatus.get_terminal_statuses(), OrderStatus.PENDING_CANCEL
                             ])
                         )
                     ).all()
@@ -4901,6 +4906,7 @@ class AlpacaAccount(CoverProtectionMixin, AccountInterface, OptionsAccountInterf
                                        f"existing orders have wrong structure or prices")
 
                 # 4. Update transaction (source of truth)
+                note_exit_levels(transaction_in_session, new_tp_price, new_sl_price, source)
                 if new_tp_price is not None:
                     transaction_in_session.take_profit = new_tp_price
                 if new_sl_price is not None:
