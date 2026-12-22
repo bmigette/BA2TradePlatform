@@ -15,7 +15,7 @@ from typing import List
 
 from sqlmodel import or_, select
 
-from ..core.db import delete_instance, get_db
+from ..core.db import get_db
 from ..core.models import (AccountDefinition, AccountSetting, ExpertInstance, ExpertRecommendation, ExpertSetting,
                            TradingOrder, Transaction)
 from ..core.types import CAPITAL_HOLDING_TRANSACTION_STATUSES, OrderStatus
@@ -91,21 +91,33 @@ def _refuse(what: str, blockers: List[str]) -> None:
                        + "; ".join(blockers), {"blockers": blockers})
 
 
+def _delete_rows(model, row_id: int, *owned) -> None:
+    """Delete the row and what it owns (``where`` clauses by model) in ONE transaction: all of it or nothing."""
+    with get_db() as session:
+        for child, clause in owned:
+            for row in session.exec(select(child).where(clause)).all():
+                session.delete(row)
+        session.delete(session.get(model, row_id))
+        session.commit()
+
+
 def delete_expert(expert_id: int) -> None:
-    """Delete one expert instance. Raises ``Conflict`` naming what still trades, ``NotFound`` when it is gone."""
+    """Delete one expert instance. Raises ``Conflict`` naming what still trades (or that a pass is processing it
+    right now), ``NotFound`` when it is gone. The instance and its settings go in one transaction, under the
+    expert's processing locks; what is only in memory, and the stored breaker, are forgotten after it."""
+    from ba2_common.core.OptionRiskManagement import forget_sleeve
     from ..core.option_breaker_store import DbBreakerStore
+    from ._locks import expert_write_lock
     from .experts import _drop_caches, refresh_schedules
     row = _row(ExpertInstance, expert_id, "expert instance")
     name = f"Expert {expert_id} ({row.alias or row.expert})"
-    _refuse(name, expert_blockers(expert_id))
-    with get_db() as session:
-        for setting in session.exec(select(ExpertSetting).where(ExpertSetting.instance_id == expert_id)).all():
-            session.delete(setting)
-        session.commit()
-    DbBreakerStore().delete(expert_id)
-    delete_instance(row)
-    _drop_caches(expert_id)
-    refresh_schedules(expert_id)         # removes its jobs; with the row gone it schedules nothing
+    with expert_write_lock(expert_id):
+        _refuse(name, expert_blockers(expert_id))
+        _delete_rows(ExpertInstance, expert_id, (ExpertSetting, ExpertSetting.instance_id == expert_id))
+        refresh_schedules(expert_id)         # removes its jobs; with the row gone it schedules nothing
+        _drop_caches(expert_id)
+        forget_sleeve(expert_id)
+        DbBreakerStore().delete(expert_id)
     logger.info(f"{name} deleted with its settings and schedules; its history rows are kept")
 
 
@@ -116,15 +128,11 @@ def delete_account(account_id: int) -> None:
     row = _row(AccountDefinition, account_id, "account")
     name = f"Account {account_id} ({row.name})"
     _refuse(name, account_blockers(account_id))
-    with get_db() as session:
-        for setting in session.exec(select(AccountSetting).where(AccountSetting.account_id == account_id)).all():
-            session.delete(setting)
-        session.commit()
+    _delete_rows(AccountDefinition, account_id, (AccountSetting, AccountSetting.account_id == account_id))
+    AccountInstanceCache.invalidate_instance(account_id)
     # an id reused by a future account must not inherit labels, weights, ledger, runs or a TP/SL configuration
     counts = delete_account_allocation_data(account_id)
     _delete_allocator_rows(account_id)
-    delete_instance(row)
-    AccountInstanceCache.invalidate_instance(account_id)
     logger.info(f"{name} deleted with its settings and allocation data ({counts}); its history rows are kept")
 
 

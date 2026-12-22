@@ -131,7 +131,7 @@ def test_a_failed_deletion_notifies_with_a_valid_nicegui_type(monkeypatch):
     def _boom(*args, **kwargs):
         raise RuntimeError('db is on fire')
 
-    monkeypatch.setattr(deletion, 'delete_instance', _boom)
+    monkeypatch.setattr(deletion, '_delete_rows', _boom)
 
     account = create_account_definition(name='Doomed')
     _delete_account(account)      # swallowed, not raised

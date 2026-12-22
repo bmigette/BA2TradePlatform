@@ -83,6 +83,50 @@ def test_deleting_an_expert_removes_its_settings_schedules_cache_and_breaker_and
     assert rows(ExpertRecommendation, ExpertRecommendation.id == rec.id)
 
 
+def test_a_new_expert_with_the_reused_id_starts_with_a_clean_breaker(world):
+    from ba2_common.core import OptionRiskManagement as rm
+    from ba2_common.core.option_book import BreakerState
+    from ba2_trade_platform.core.option_breaker_store import DbBreakerStore
+    previous = rm.set_breaker_store(DbBreakerStore())
+    try:
+        rm.set_breaker_state(world.expert, BreakerState(peak_equity=100_000.0, halted=True))
+        rm._save_breaker(world.expert)
+        rm.record_submitted(world.expert, None, SimpleNamespace(strategy="long_call", underlying="AAPL"))
+        deletion.delete_expert(world.expert)
+        assert rm.get_breaker_state(world.expert) == BreakerState()
+        assert world.expert not in rm._BREAKER_SAVED and rm.pending_charges(world.expert) == ()
+    finally:
+        rm.set_breaker_store(previous)
+        rm.reset_state()
+
+
+def test_a_failure_half_way_leaves_the_expert_whole(world, monkeypatch):
+    from ba2_common.core import OptionRiskManagement as rm
+    from sqlmodel import Session
+    add_instance(ExpertSetting(instance_id=world.expert, key="k", value_str="v"))
+    add_instance(AppSetting(key=f"option_breaker_state:{world.expert}", value_json={"halted": True, "peak_equity": 1.0}))
+    forgotten = []
+    monkeypatch.setattr(rm, "forget_sleeve", forgotten.append)
+    with monkeypatch.context() as m:
+        m.setattr(Session, "commit", lambda self: (_ for _ in ()).throw(RuntimeError("database is locked")))
+        with pytest.raises(RuntimeError):
+            deletion.delete_expert(world.expert)
+    assert [s.instance_id for s in rows(ExpertSetting)] == [world.expert] and rows(ExpertInstance)
+    assert len(rows(AppSetting, AppSetting.key.like("option_breaker_state:%"))) == 1
+    assert forgotten == [] and world.refreshed == []
+
+
+def test_an_expert_being_processed_is_not_deleted(world, monkeypatch):
+    from ba2_trade_platform.core.TradeManager import get_trade_manager
+    from ba2_trade_platform.services import _locks
+    monkeypatch.setattr(_locks, "LOCK_WAIT_S", 0.05)
+    with get_trade_manager()._processing_lock(world.expert, "enter_market"):
+        with pytest.raises(Conflict, match="being processed"):
+            deletion.delete_expert(world.expert)
+    assert rows(ExpertInstance)
+    deletion.delete_expert(world.expert)
+
+
 def test_the_schedule_refresh_of_a_deleted_expert_removes_its_jobs():
     from ba2_trade_platform.core.JobManager import JobManager
     jm = JobManager.__new__(JobManager)

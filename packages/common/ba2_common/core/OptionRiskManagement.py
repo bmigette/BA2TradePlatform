@@ -502,6 +502,18 @@ def reset_breaker_states() -> None:
         _BREAKER_SAVED.clear()
 
 
+def forget_sleeve(expert_instance_id: int) -> None:
+    """Forget everything this process holds about one LIVE sleeve: breaker, in-flight charges, journal. Called
+    when the expert is deleted: SQLite gives its id to the next one."""
+    key = _sleeve_key(expert_instance_id)
+    with _STATE_LOCK:
+        _BREAKER_STATE.pop(key, None)
+        _BREAKER_SAVED.pop(expert_instance_id, None)
+        _JOURNAL.pop(key, None)
+        _WARNED_UNDECLARED_BREAKER.discard(expert_instance_id)
+    _reset_share_keys([key])
+
+
 def rearm_breaker(expert_instance_id: int) -> BreakerState:
     """Clear a stand-down UNCONDITIONALLY (``option_book.rearm``): the operator override.
 
