@@ -5674,6 +5674,9 @@ class AlpacaAccount(CoverProtectionMixin, AccountInterface, OptionsAccountInterf
                 + (f"; staged order {waiting_exit.id} withdrawn" if withdrawn else ""))
             return False
 
+        # Do not leave the position without a resting exit until the next 5-minute refresh.
+        from ...core import prompt_replacement
+        prompt_replacement.start(self, waiting_exit.id, [o.id for o in live_broker_orders])
         return True
 
     # ==================== END EXIT-ORDER HANDLERS ====================
