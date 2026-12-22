@@ -9,6 +9,9 @@ The insider transaction dicts use the dict-format keys the real provider emits
 (insider_name / transaction_type / value), reused from the Phase-0
 detect_insider_cluster fixtures for value parity.
 """
+import contextlib
+import importlib
+import logging
 from datetime import datetime, timezone
 
 import pandas as pd
@@ -17,6 +20,7 @@ import pytest
 from ba2_experts.FMPInsiderClusterBuy import FMPInsiderClusterBuy
 from ba2_common.core.types import OrderRecommendation
 from ba2_common.core.backtest_context import BacktestContext, LiveProviderBundle
+from ba2_providers.fmp_common import hermetic_fmp_history
 
 NOW = datetime(2026, 6, 13, tzinfo=timezone.utc)
 SETTINGS = {"lookback_days": 30, "min_insiders": 3, "min_total_value": 200_000.0,
@@ -114,15 +118,46 @@ def test_gather_threads_as_of_into_provider():
     assert captured["lookback_days"] == 30   # gather-time fetch window
 
 
-def test_gather_coerces_nondict_to_empty():
-    """A non-dict insider response must not crash _gather; it becomes an empty cluster."""
-    class BadInsider(FakeInsider):
-        def get_insider_transactions(self, *a, **k):
-            return "no data"
+class BadInsider(FakeInsider):
+    """The provider's error answer: text, not a transaction dict."""
+    def get_insider_transactions(self, *a, **k):
+        return "Error fetching insider transactions: boom"
 
+
+def _bad_bundle():
+    return LiveProviderBundle(lambda c, n, **k: BadInsider(None) if c == "insider" else FakeOHLCV())
+
+
+@pytest.mark.parametrize("as_of", [None, NOW])
+def test_an_error_answer_fails_the_gather_it_is_not_an_empty_cluster(as_of):
+    """UGI, 2026-12-01: an exhausted 429 was read as "no insider bought" and stored as a COMPLETED HOLD."""
+    with pytest.raises(ValueError, match="AAPL.*boom"):
+        _expert()._gather(_bad_bundle(), as_of=as_of)
+
+
+def test_a_failed_fetch_marks_the_live_analysis_failed_and_stores_no_recommendation(monkeypatch):
+    from types import SimpleNamespace
+    from ba2_common.core.types import MarketAnalysisStatus
+    mod = importlib.import_module("ba2_experts.FMPInsiderClusterBuy")
+    stored = []
+    monkeypatch.setattr(mod, "add_instance", lambda obj, *a, **k: stored.append(obj))
+    monkeypatch.setattr(mod, "update_instance", lambda *a, **k: None)
     e = _expert()
-    bundle = e._gather(LiveProviderBundle(
-        lambda c, n, **k: BadInsider(None) if c == "insider" else FakeOHLCV()), as_of=NOW)
+    e.logger = logging.getLogger("test")
+    monkeypatch.setattr(e, "_resolve_settings", lambda keys: dict(SETTINGS), raising=False)
+    monkeypatch.setattr(e, "_live_providers", _bad_bundle, raising=False)
+    monkeypatch.setattr(e, "_use_case_of", lambda ma: None, raising=False)
+    monkeypatch.setattr(e, "_analysis_capture", lambda *a, **k: contextlib.nullcontext(), raising=False)
+    ma = SimpleNamespace(id=1, status=None, state=None, symbol="AAPL")
+    with pytest.raises(ValueError, match="unavailable"):       # recorded, then re-raised to the worker
+        e.run_analysis("AAPL", ma)
+    assert ma.status == MarketAnalysisStatus.FAILED and "unavailable" in ma.state["error"] and stored == []
+
+
+def test_a_hermetic_backtest_keeps_its_empty_cluster():
+    e = _expert()
+    with hermetic_fmp_history():
+        bundle = e._gather(_bad_bundle(), as_of=NOW)
     assert bundle["insider_data"] == {"transactions": [], "start_date": "", "end_date": ""}
     rec = e._process(bundle, SETTINGS, as_of=NOW)
     assert rec.signal == OrderRecommendation.HOLD

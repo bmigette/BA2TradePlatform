@@ -9,7 +9,10 @@ API Documentation: https://site.financialmodelingprep.com/developer/docs#insider
 from typing import Dict, Any, Literal, Optional
 from datetime import datetime, timezone
 
-from ba2_providers.fmp_common import fmp_http_get, fmp_history_disk_cached
+import requests
+
+from ba2_providers.fmp_common import (
+    FMPError, _is_ttl_frozen, fmp_history_disk_cached, fmp_http_get, fmp_json_call)
 from ba2_common.core.interfaces import CompanyInsiderInterface
 from ba2_common.core.provider_utils import (
     calculate_date_range,
@@ -19,6 +22,9 @@ from ba2_common.core.provider_utils import (
 from ba2_common.core.knowability import intraday_decision_clock
 from ba2_common.config import get_app_setting
 from ba2_common.logger import logger
+
+#: Symbols whose history was reported as cut at the page cap (one WARNING per symbol per process).
+_CAP_WARNED: set = set()
 
 _UNPARSED = object()  # sentinel: "date not yet parsed for this row" (distinct from a parsed None)
 
@@ -82,27 +88,48 @@ class FMPInsiderProvider(CompanyInsiderInterface):
     # ``page`` param is the only way to reach history, so paginate it into the full per-symbol
     # series (which is then date/as_of-filtered downstream, and disk-cached per symbol).
     _INSIDER_V4_URL = "https://financialmodelingprep.com/api/v4/insider-trading"
-    _INSIDER_MAX_PAGES = 20  # safety cap; ~100 rows/page, stops early on the last (short) page
+    #: Page cap of the SHARED (disk-cached) history: 2,000 rows. Do not raise it on its own: the files
+    #: already stored were cut there, and ``ml_features.INSIDER_ROW_CAP`` recognises a cut file by it.
+    _INSIDER_MAX_PAGES = 20
+    #: A LIVE read (nothing stored) goes on past that, up to here, while its window is not covered yet.
+    _INSIDER_LIVE_MAX_PAGES = 100
 
-    def _fetch_insider_history(self, symbol: str) -> list:
-        """Paginate FMP v4 insider-trading into the full per-symbol history (newest-first).
+    def _fetch_insider_history(self, symbol: str, window_start: Optional[datetime] = None) -> list:
+        """Paginate FMP v4 insider-trading into the full per-symbol history (newest filing first).
 
-        Returns ``[]`` on no data (never cached, so it retries next run). Window-independent —
-        always fetches the same full series for a symbol, so the per-symbol disk cache stays
-        correct regardless of the requested as_of/date range."""
+        Returns ``[]`` on no data. RAISES when any page fails (``FMPError``, an HTTP-200 error body
+        included): the pages already read are the newest rows only, and returned as the whole
+        history they were cached as such.
+
+        Without ``window_start`` (prewarm) the result is window-independent, so the per-symbol disk
+        cache stays correct for any as_of/date range; it stops at ``_INSIDER_MAX_PAGES``. With it
+        (live) it may read further, but only until a filing older than the window is reached.
+        Older rows left behind for lack of pages are reported once per symbol."""
         rows: list = []
-        for page in range(self._INSIDER_MAX_PAGES):
-            resp = fmp_http_get(
-                self._INSIDER_V4_URL,
-                params={"symbol": symbol, "page": page, "apikey": self.api_key},
-                symbol=symbol, endpoint="insider-trading",
-            )
-            batch = resp.json()
-            if not isinstance(batch, list) or not batch:
-                break
+        start_day = window_start.date().isoformat() if window_start is not None else None
+        max_pages = self._INSIDER_MAX_PAGES if start_day is None else self._INSIDER_LIVE_MAX_PAGES
+        for page in range(max_pages):
+            batch = fmp_json_call(
+                lambda: fmp_http_get(
+                    self._INSIDER_V4_URL,
+                    params={"symbol": symbol, "page": page, "apikey": self.api_key},
+                    symbol=symbol, endpoint="insider-trading",
+                ), expect=list, symbol=symbol, endpoint="insider-trading")
             rows.extend(batch)
-            if len(batch) < 100:  # last page reached
-                break
+            if len(batch) < 100:  # last page reached (an empty one included)
+                return rows
+            if start_day is not None and page + 1 >= self._INSIDER_MAX_PAGES:
+                # A trade is filed on or after its day, so once the filings are older than the
+                # window every later page is outside it: nothing this read needs is missing.
+                filed = [str(r.get("filingDate") or "")[:10] for r in batch]
+                filed = [d for d in filed if d]
+                if filed and min(filed) < start_day:
+                    return rows
+        if symbol not in _CAP_WARNED:
+            _CAP_WARNED.add(symbol)
+            logger.warning(
+                f"FMP insider history of {symbol} is CUT at {len(rows)} rows ({max_pages} pages): older "
+                f"transactions are missing (oldest filing kept: {str(rows[-1].get('filingDate') or '?')[:10]})")
         return rows
 
     @log_provider_call
@@ -136,6 +163,9 @@ class FMPInsiderProvider(CompanyInsiderInterface):
 
         Raises:
             ValueError: If both start_date and lookback_days are provided, or if neither is provided
+            FMPError / requests.RequestException: the history could not be fetched. Never an error
+                string or an empty answer: "no insider bought" and "FMP did not answer" are
+                different facts, and the caller decides on the first.
         """
         # Validate date parameters
         if start_date and lookback_days:
@@ -165,9 +195,10 @@ class FMPInsiderProvider(CompanyInsiderInterface):
             # -> paginated FMP fetch. The in-process layer holds the loaded rows in memory so the
             # per-bar filter below neither re-reads disk nor re-parses the full history (date
             # parsing memoizes on the SAME row objects across bars).
-            insider_data = fmp_history_disk_cached(
-                "insider_v2", symbol, lambda: self._fetch_insider_history(symbol)
-            )
+            # Live (not frozen) nothing is stored, so the read may follow its own window.
+            fetch = ((lambda: self._fetch_insider_history(symbol)) if _is_ttl_frozen() else
+                     (lambda: self._fetch_insider_history(symbol, window_start=actual_start_date)))
+            insider_data = fmp_history_disk_cached("insider_v2", symbol, fetch)
 
             if not insider_data:
                 logger.warning(f"No insider data returned from FMP for {symbol}")
@@ -299,6 +330,9 @@ class FMPInsiderProvider(CompanyInsiderInterface):
             else:  # markdown
                 return markdown
                 
+        except (FMPError, requests.exceptions.RequestException) as e:
+            logger.error(f"Error fetching FMP insider transactions for {symbol}: {e}")
+            raise
         except Exception as e:
             logger.error(f"Error fetching FMP insider transactions for {symbol}: {e}")
             return f"Error fetching insider transactions: {str(e)}"
