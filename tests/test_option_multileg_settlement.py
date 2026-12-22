@@ -215,8 +215,35 @@ def test_the_LAST_leg_settling_DOES_close_the_structure(
     txn = get_instance(Transaction, txn_id)
     assert txn.status == TransactionStatus.CLOSED
     assert txn.close_reason == "assigned"
-    assert txn.close_price == 0.0
+    # an assigned leg moved its value to the shares: the structure's own result is unknown, never "the credit was kept"
+    assert txn.close_price is None
     assert _net_for(txn_id) == {PUT_OCC: 0.0, CALL_OCC: 0.0}
+
+
+def test_a_credit_spread_that_expires_worthless_books_its_credit_as_a_profit(
+        mock_account_def, mock_expert_instance):
+    """Alpaca signs the entry net (- = credit) and the open row keeps that sign: closing at 0 read as a LOSS of the credit."""
+    from ba2_common.core.utils import calculate_transaction_pnl
+    acct = _make_alpaca(mock_account_def.id)
+    long_put = "AAPL260116P00145000"
+    txn_id, parent_id = _seed_structure(
+        mock_account_def.id, mock_expert_instance.id,
+        [(PUT_OCC, OptionRight.PUT, 150.0, OrderDirection.SELL), (long_put, OptionRight.PUT, 145.0, OrderDirection.BUY)],
+        contracts=4.0, strategy="bull_put_spread")
+    from ba2_trade_platform.core.db import update_instance
+    txn = get_instance(Transaction, txn_id)
+    txn.open_price = -1.2
+    update_instance(txn)
+    for o in _orders_for(txn_id):
+        o.open_price = {None: -1.2, PUT_OCC: 2.0, long_put: 0.8}[o.contract_symbol]
+        update_instance(o)
+
+    acct.reconcile_option_assignments([_activity("exp-1", "OPEXP", PUT_OCC, "4"), _activity("exp-2", "OPEXP", long_put, "4")])
+
+    txn = get_instance(Transaction, txn_id)
+    assert txn.status == TransactionStatus.CLOSED
+    assert (txn.open_price, txn.close_price, txn.quantity) == (1.2, 0.0, 4.0)
+    assert calculate_transaction_pnl(txn) == 480.0
 
 
 def test_the_close_reason_does_not_depend_on_the_report_order(

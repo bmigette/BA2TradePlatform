@@ -9088,6 +9088,10 @@ class AlpacaAccount(CoverProtectionMixin, AccountInterface, OptionsAccountInterf
         txn.close_reason = close_reason
         if close_price is not None:
             txn.close_price = close_price
+            # The rule every closing door uses: a credit spread that expires worthless keeps its credit as a PROFIT
+            # (its entry net is stored negative while open, so close 0 alone read as a loss).
+            from ba2_common.core.trade_store import orders_where
+            self._book_closed_fills(txn, orders_where(transaction_id=txn.id))
         if not txn.close_date:
             txn.close_date = datetime.now(timezone.utc)
         update_instance(txn)
