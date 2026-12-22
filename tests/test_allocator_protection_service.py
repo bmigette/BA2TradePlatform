@@ -27,7 +27,7 @@ from ba2_trade_platform.core.models import PortfolioAllocationSymbol, TradingOrd
 from ba2_trade_platform.core.types import (
     ActivityLogSeverity, OrderDirection, OrderOpenType, OrderStatus, OrderType, TransactionStatus,
 )
-from tests.allocator_protection_fakes import FakeTastyBroker, make_account, patch_equity
+from tests.allocator_protection_fakes import FakeTastyBroker, make_account, no_splits, patch_equity
 
 T = ap.TpTarget
 THIRDS = [T(60, 1 / 3), T(65, 1 / 3), T(70, 1 / 3)]
@@ -43,6 +43,7 @@ def broker():
 
 @pytest.fixture
 def acct(broker, monkeypatch):
+    no_splits(monkeypatch)
     monkeypatch.setattr(aps, "SHRINK_CONFIRM_SECONDS", 0)
     with patch_equity(broker):
         yield make_account(broker)

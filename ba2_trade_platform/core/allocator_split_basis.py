@@ -1,0 +1,141 @@
+"""Did a stock split change the share basis of an allocator protection's stored prices?
+
+The operator's stop and take-profits are absolute prices. After a 1-for-10 reverse split a stop entered at 8 on a
+stock then at 10 must read 80: re-placed at 8 it sits 92% below the market while the page says "Protected".
+
+``decide`` is the rule (pure); ``read_calendar`` / ``refresh_calendar`` read FMP's split calendar, through the store
+the Overview heatmap keeps on disk (``services.split_calendar_store``). ``allocator_protection_service`` owns what
+happens next: rescale once, or refuse to place and say so.
+
+WHAT COUNTS AS CONFIRMED. The calendar lists a split after the day the prices were entered AND the shares the broker
+holds moved by that ratio. The calendar alone is not enough (FMP lists spin-offs and postponed reverse splits as
+splits, and on the split day the broker applies it hours after midnight); the shares alone are not either (selling
+half looks like a 1-for-2). Anything in between is UNCONFIRMED: nothing is re-placed until it settles or the operator
+saves the TP/SL again.
+"""
+from __future__ import annotations
+
+import math
+import time
+from dataclasses import dataclass
+from datetime import date, datetime, timedelta, timezone
+from typing import Dict, Iterable, List, Optional, Sequence, Tuple
+from zoneinfo import ZoneInfo
+
+from ..logger import logger
+
+OK = "OK"
+SPLIT = "SPLIT"
+UNCONFIRMED = "UNCONFIRMED"
+
+#: Splits are announced days ahead: a stored calendar this recent that lists none in the window says "no split".
+CALENDAR_TRUST_DAYS = 3
+#: A held quantity that moved by at least this ratio (or its inverse) could be a split.
+SUSPICIOUS_RATIO = 1.5
+#: After a failed read the calendar is not asked again for this long (the refresh runs every 5 minutes).
+READ_RETRY_SECONDS = 900.0
+
+_NEW_YORK = ZoneInfo("America/New_York")
+_FAILED_AT: Dict[str, float] = {}
+
+
+@dataclass(frozen=True)
+class Verdict:
+    state: str
+    factor: float = 1.0           # new shares per old share (4-for-1 -> 4.0, 1-for-10 -> 0.1)
+    detail: str = ""
+
+
+def trading_day(when: datetime) -> date:
+    """The New York date of ``when`` (naive = UTC): what a split's effective date is compared with."""
+    return (when if when.tzinfo else when.replace(tzinfo=timezone.utc)).astimezone(_NEW_YORK).date()
+
+
+def quantity_suspicious(before: Optional[float], held: float) -> bool:
+    """A large change, up or down. A position that reads as GONE is not one: that is an exit (or a wrong read), which
+    the reconcile already reports."""
+    if not before or before <= 0 or held <= 0:
+        return False
+    ratio = float(held) / float(before)
+    return ratio >= SUSPICIOUS_RATIO or ratio <= 1.0 / SUSPICIOUS_RATIO
+
+
+def decide(*, basis_day: date, today: date, calendar: Optional[Sequence[Tuple[date, Optional[float]]]],
+           shares_before: Optional[float], shares_held: float, suspicious: bool, order_moved: bool) -> Verdict:
+    """``calendar`` is ``[(effective date, ratio)]``, None when it could not be read. ``shares_before``: the whole
+    shares the protection covered; ``order_moved``: the broker changed the price of a resting order by itself."""
+    if calendar is None:
+        if suspicious or order_moved:
+            return Verdict(UNCONFIRMED, detail="the position or its resting order changed as after a stock split and "
+                                               "the split calendar could not be read")
+        return Verdict(OK)
+    window = [(d, r) for d, r in calendar if basis_day < d <= today]
+    if not window:
+        if order_moved:
+            return Verdict(UNCONFIRMED, detail="the broker changed the price of a resting protective order, as after a "
+                                               "stock split, but the split calendar lists none")
+        return Verdict(OK)
+    named = ", ".join(f"{d} (ratio {'unknown' if not r else format(r, 'g')})" for d, r in window)
+    if any(r is None or not math.isfinite(r) or r <= 0 for _, r in window):
+        return Verdict(UNCONFIRMED, detail=f"a stock split is listed for {named} without a usable ratio")
+    factor = math.prod(r for _, r in window)
+    if abs(factor - 1.0) < 1e-9:
+        return Verdict(OK)
+    if not shares_before or shares_before <= 0:
+        return Verdict(UNCONFIRMED, detail=f"a stock split is listed for {named} and there is no earlier share count "
+                                           f"to check it against")
+    before, held = float(shares_before), float(shares_held)
+    # ``before`` is whole shares: up to one more fractional share was held. Cash in lieu can floor the result.
+    applied = math.floor(before * factor + 1e-6) - 1e-6 <= held < (before + 1.0) * factor + 1e-6
+    unchanged = before - 1e-6 <= held < before + 1.0
+    if applied and (not unchanged or today > max(d for d, _ in window)):
+        return Verdict(SPLIT, factor=factor, detail=f"stock split {named}: {before:g} shares became {held:g}")
+    return Verdict(UNCONFIRMED, detail=f"a stock split is listed for {named} but the broker shows {held:g} shares where "
+                                       f"{before:g} were protected (about {before * factor:g} expected)")
+
+
+def read_calendar(symbol: str, basis_day: date, today: date, *, suspicious: bool
+                  ) -> Optional[List[Tuple[date, Optional[float]]]]:
+    """The splits of ``symbol`` with their ratios, or None when unreadable. On an ordinary day (nothing suspicious, a
+    recent stored calendar with no split since ``basis_day``) it answers ``[]`` from the store: no request."""
+    from ..services import split_calendar_store
+    stored = split_calendar_store.split_inputs([symbol])
+    dates = stored.splits.get(symbol)
+    listed = [d for d in (dates or []) if basis_day < d <= today]
+    if not listed and not suspicious:
+        return [] if dates is not None else None
+    if dates is not None and not listed and \
+            datetime.now(timezone.utc) - stored.checked_at[symbol] <= timedelta(days=CALENDAR_TRUST_DAYS):
+        return []
+    failed = _FAILED_AT.get(symbol)
+    if failed is not None and time.monotonic() - failed < READ_RETRY_SECONDS:
+        return None if not listed else [(d, None) for d in listed]
+    try:
+        events = _fetch(symbol)
+    except Exception as e:  # noqa: BLE001 -- unreadable is an answer (UNCONFIRMED), never "no split"
+        from ..services.price_history import redact_message
+        _FAILED_AT[symbol] = time.monotonic()
+        logger.error(f"allocator TP/SL: the split calendar of {symbol} could not be read: "
+                     f"{redact_message(f'{type(e).__name__}: {e}')}")
+        return None if not listed else [(d, None) for d in listed]
+    _FAILED_AT.pop(symbol, None)
+    return events
+
+
+def _fetch(symbol: str) -> List[Tuple[date, Optional[float]]]:
+    from ba2_common.config import get_app_setting
+    from ba2_providers import symbol_info
+    from .fmp_live_price import to_fmp_symbol
+    api_key = get_app_setting("FMP_API_KEY")
+    if not api_key:
+        raise RuntimeError("FMP_API_KEY is not configured")
+    return [(e.date, e.ratio) for e in symbol_info.parse_splits(symbol_info.fetch_splits(api_key, to_fmp_symbol(symbol)))]
+
+
+def refresh_calendar(symbols: Iterable[str]) -> None:
+    """Keep the stored calendars of the protected symbols fresh: at most one background request a day per symbol."""
+    from ba2_common.config import get_app_setting
+    from ..services import split_calendar_store
+    wanted = list(symbols)
+    if wanted and get_app_setting("FMP_API_KEY"):
+        split_calendar_store.queue_due(wanted)

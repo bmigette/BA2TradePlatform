@@ -6,7 +6,7 @@ import pytest
 
 from ba2_trade_platform.core import allocator_protection as ap
 from ba2_trade_platform.core import allocator_protection_service as aps
-from tests.allocator_protection_fakes import FakeTastyBroker, make_account, patch_equity
+from tests.allocator_protection_fakes import FakeTastyBroker, make_account, no_splits, patch_equity
 from tests.test_allocator_protection_round3 import _live_oco, _slices, activity  # noqa: F401
 from tests.test_allocator_protection_ui import nicegui_client  # noqa: F401
 
@@ -26,6 +26,7 @@ def broker():
 @pytest.fixture
 def acct(broker, monkeypatch):
     monkeypatch.setattr(aps, "FILL_SETTLE_SECONDS", 0)
+    no_splits(monkeypatch)
     monkeypatch.setattr(aps, "SHRINK_CONFIRM_SECONDS", 0)
     with patch_equity(broker):
         a = make_account(broker)
