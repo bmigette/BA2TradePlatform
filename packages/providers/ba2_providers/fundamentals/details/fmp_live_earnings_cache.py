@@ -33,6 +33,8 @@ NY = ZoneInfo("America/New_York")
 MAX_AGE_DAYS = 7
 #: How long one bulk calendar read is trusted (seconds).
 CALENDAR_TTL_SECONDS = 3600
+#: After a failed calendar read, how long before it is asked again (the read carries ~105 s of retries of its own).
+CALENDAR_RETRY_SECONDS = 600
 
 
 def _ny_today() -> date:
@@ -50,11 +52,13 @@ class LiveEarningsHistoryCache:
         self._entries: Dict[str, Tuple[Any, date]] = {}
         #: (window from, window to, {SYMBOL: {row days}}, read at) of the last calendar read
         self._calendar: Optional[Tuple[date, date, Dict[str, Set[date]], float]] = None
+        self._calendar_failed_at: Optional[float] = None
 
     def clear(self) -> None:
         with self._lock:
             self._entries.clear()
             self._calendar = None
+            self._calendar_failed_at = None
 
     def get(self, symbol: str, fetch_fn: Callable[[], Any],
             calendar_fn: Callable[[date, date], list], *, fresh_today: bool) -> Any:
@@ -83,16 +87,20 @@ class LiveEarningsHistoryCache:
         """{SYMBOL: days with a calendar row} over [today - MAX_AGE_DAYS, today]; None if unreadable."""
         start = today - timedelta(days=MAX_AGE_DAYS)
         with self._lock:
-            cal = self._calendar
+            cal, failed_at = self._calendar, self._calendar_failed_at
         if cal is not None and cal[0] == start and cal[1] == today and self._clock() - cal[3] < CALENDAR_TTL_SECONDS:
             return cal[2]
+        if failed_at is not None and self._clock() - failed_at < CALENDAR_RETRY_SECONDS:
+            return None                     # it just failed: do not stall every symbol on the same retries
         try:
             raw = calendar_fn(start, today)
             if not raw:                 # a whole market over MAX_AGE_DAYS is never empty: a failed read, not "nobody reported"
                 raise ValueError("empty answer")
         except Exception as e:  # noqa: BLE001 -- unreadable calendar: reuse NOTHING (every read goes to FMP), loudly
             logger.warning(f"FMP earnings calendar {start}..{today} unreadable ({type(e).__name__}: {e}); "
-                           f"earnings histories are refetched per symbol until it reads again")
+                           f"earnings histories are refetched per symbol; asked again in {CALENDAR_RETRY_SECONDS // 60} min")
+            with self._lock:
+                self._calendar_failed_at = self._clock()
             return None
         rows: Dict[str, Set[date]] = {}
         for row in raw:
@@ -106,6 +114,7 @@ class LiveEarningsHistoryCache:
                 continue
         with self._lock:
             self._calendar = (start, today, rows, self._clock())
+            self._calendar_failed_at = None
         return rows
 
 
