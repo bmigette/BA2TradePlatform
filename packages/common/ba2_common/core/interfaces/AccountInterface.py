@@ -2404,12 +2404,20 @@ class AccountInterface(ReadOnlyAccountInterface):
             order.status = OrderStatus.CANCELED
 
     @staticmethod
+    def _is_closing_order(order) -> bool:
+        """The transaction's own market close: ``close_transaction`` keeps or retries it, never withdraws it."""
+        return bool(order.order_type == OrderType.MARKET and order.comment
+                    and 'closing' in order.comment.lower())
+
+    @staticmethod
     def _claim_staged_orders(claim, orders, session, claimed: list) -> None:
         """Take the submitter's claim on every staged order about to be withdrawn (appended to ``claimed``) and
         re-read its row: it may have gone live while we waited, and is then cancelled at the broker like any
-        other. A claim that cannot be had is logged and skipped: it never stops a close."""
+        other. A staged CLOSE is left alone by the caller, so it is not claimed. A claim that cannot be had is
+        logged and skipped: it never stops a close."""
         for order in orders:
-            if order.status != OrderStatus.WAITING_TRIGGER or order.broker_order_id:
+            if (order.status != OrderStatus.WAITING_TRIGGER or order.broker_order_id
+                    or AccountInterface._is_closing_order(order)):
                 continue
             order_id = order.id
             try:
@@ -2614,11 +2622,7 @@ class AccountInterface(ReadOnlyAccountInterface):
                     # Check if this is a closing order (market order to close position)
                     # Closing orders are typically MARKET orders with opposite side to position
                     # and have a comment indicating they're closing orders
-                    is_closing_order = (
-                        order.order_type == OrderType.MARKET and
-                        order.comment and
-                        'closing' in order.comment.lower()
-                    )
+                    is_closing_order = self._is_closing_order(order)
 
                     if is_closing_order:
                         closing_orders.append(order)

@@ -79,6 +79,19 @@ def test_an_idle_staged_stop_is_withdrawn_as_before_and_its_claim_released(world
     assert tm._claim_dependent_submit(stop), "the claim was released"
 
 
+def test_a_staged_close_is_not_claimed(world):
+    """It is left alone, so waiting for its submission (20 s) would be for nothing."""
+    account, txn, stop = world
+    close = create_trading_order(account_id=account.id, symbol="AAPL", quantity=10.0, side=OrderDirection.SELL,
+                                 order_type=OrderType.MARKET, status=OrderStatus.WAITING_TRIGGER, transaction_id=txn,
+                                 comment=f"Closing position for transaction {txn}").id
+    claimed = []
+    iface.set_staged_order_claim(lambda order_id: claimed.append(order_id) or True, lambda _id: None)
+    result = account.close_transaction(txn)
+    assert claimed == [stop] and account.closes == []
+    assert result["success"] and get_instance(TradingOrder, close).status == OrderStatus.WAITING_TRIGGER
+
+
 @pytest.mark.parametrize("claim", ["stuck", "broken"])
 def test_a_claim_that_never_comes_does_not_stop_the_close(world, claim):
     account, txn, stop = world
