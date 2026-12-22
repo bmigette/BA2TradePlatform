@@ -61,25 +61,22 @@ def test_a_working_exit_at_the_right_level_is_still_left_alone(w):
     assert (cancels, submits) == ([], [])
 
 
-def test_setting_a_level_records_when_and_ends_the_owners_cancel(w):
+def test_setting_the_exit_ends_the_owners_cancel(w):
     acct, txn, stop, _, _ = w
     row = _txn(txn)
     mark_exit_cancelled_by_owner(row, 5)
     update_instance(row)
-    assert exit_cancelled_by_owner(_txn(txn)) and exit_levels_set_at(_txn(txn)) == {}
+    assert exit_cancelled_by_owner(_txn(txn))
 
     assert acct.adjust_sl(_txn(txn), 75.0, source="ruleset") is True
 
     assert exit_cancelled_by_owner(_txn(txn)) is None
-    first = exit_levels_set_at(_txn(txn))
-    assert set(first) == {"sl"}
 
 
-def test_putting_the_same_level_back_is_not_setting_it(w):
-    """Its age says which side of a stock split the price is from."""
+def test_only_a_level_the_owner_states_is_dated(w):
+    """Its date says which side of a stock split the price is from; a rule still computes from the old entry price."""
     acct, txn, stop, _, _ = w
-    stop(OrderStatus.CANCELED)
-    assert acct.adjust_tp_sl(_txn(txn), None, 78.16, source="refused_exit_reprotect") is True
+    acct.adjust_sl(_txn(txn), 75.0, source="ruleset")
     assert exit_levels_set_at(_txn(txn)) == {}
-    acct.adjust_sl(_txn(txn), 78.16, source="manual")          # the owner saying so again IS
+    acct.adjust_sl(_txn(txn), 75.0, source="manual")          # the same price, confirmed
     assert set(exit_levels_set_at(_txn(txn))) == {"sl"}

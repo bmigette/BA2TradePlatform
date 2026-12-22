@@ -20,6 +20,7 @@ from ba2_common.core.trade_store import orders_where
 from tests.factories import create_account_definition, create_trading_order, create_transaction
 from tests.test_alpaca_exit_legs_leave_working_orders import _account
 from tests.test_alpaca_unlisted_orders import FakeAlpaca, LISTED, log, raw  # noqa: F401 -- log is a fixture
+from tests.test_split_guard import calendar  # noqa: F401 -- a fixture
 
 pytestmark = pytest.mark.usefixtures("reset_test_db")
 SENT = datetime.now(timezone.utc) - timedelta(days=88)
@@ -37,12 +38,16 @@ class _Log:
 
 
 @pytest.fixture
-def w(monkeypatch, log):  # noqa: F811
+def w(monkeypatch, log, calendar):  # noqa: F811
     definition = create_account_definition(provider="AlpacaAccount")
     acct, cancels, submits = _account(monkeypatch, definition)
     acct._check_authentication = lambda: True
     world = types.SimpleNamespace(definition=definition, acct=acct, cancels=cancels, submits=submits, open=True, price=80.0,
-                                  available=14.0, tm=TradeManager())
+                                  available=14.0, tm=TradeManager(), calendar=calendar, book=None, said=[])
+    monkeypatch.setattr("ba2_trade_platform.core.TradeManager._UNPROTECTED_SAID", {})
+    monkeypatch.setattr("ba2_trade_platform.core.db.log_activity", lambda *a, **k: world.said.append(k or a))
+    acct.client = FakeAlpaca([LISTED])
+    acct.get_positions = lambda: world.book
     world.tm.logger = _Log()
     acct.is_market_open = lambda **k: world.open
     acct.get_instrument_current_price = lambda s, *a, **k: (
@@ -155,8 +160,137 @@ def test_shares_the_broker_holds_for_an_order_unknown_here_get_no_second_stop(w)
     txn, leg = _position(w)
     w.available = 0.0
     _sweep(w)
+    _sweep(w)
     assert w.submits == [] and _new(txn, leg) == []
-    assert any("free" in m and "AAPL" in m for m in w.tm.logger.at("error"))
+    assert len([m for m in w.tm.logger.at("error") if "free" in m and "AAPL" in m]) == 1      # said once a day
+    assert len(w.said) == 1
+
+
+def test_the_shares_of_another_naked_position_are_not_taken(w):
+    """Two lots of 14, the broker holds 20: a stop for one of them would sell shares of the other."""
+    txn, leg = _position(w)
+    other, other_leg = _position(w, qty=14.0)
+    w.available = 20.0
+    _sweep(w)
+    assert w.submits == []
+    w.available = 28.0
+    _sweep(w)
+    assert len(w.submits) == 2
+
+
+def test_another_lot_whose_stop_works_needs_no_free_shares(w):
+    txn, leg = _position(w)
+    _position(w, qty=14.0, stop=OrderStatus.NEW)
+    _sweep(w)
+    assert len(w.submits) == 1
+
+
+def test_a_lot_without_a_stop_level_keeps_its_shares_too(w):
+    """CRWD, dev: 3 shares with a lost stop, 1 share of an expert that sets none."""
+    txn, leg = _position(w)
+    _position(w, qty=1.0, stop_loss=None)
+    _sweep(w)
+    assert w.submits == []
+
+
+def test_an_open_sell_order_at_the_broker_the_app_does_not_track_blocks_the_stop(w):
+    txn, leg = _position(w)
+    w.acct.client = FakeAlpaca([LISTED], [raw("b-by-hand", "new")])
+    _sweep(w)
+    assert w.submits == []
+    assert any("b-by-hand" in m for m in w.tm.logger.at("error"))
+
+
+def test_the_known_stop_of_another_lot_does_not_block_it_and_one_listing_serves_the_pass(w):
+    for _ in range(3):
+        _position(w)
+    other, live = _position(w, stop=OrderStatus.NEW)
+    row = get_instance(TradingOrder, live.id)
+    row.broker_order_id = "b-live"
+    update_instance(row)
+    w.acct.client = FakeAlpaca([LISTED], [raw("b-live", "new")])
+    w.available = 42.0
+    _sweep(w)
+    assert len(w.submits) == 3 and w.acct.client.listings == ["open"]
+
+
+def test_no_stop_without_the_brokers_open_orders(w):
+    _position(w)
+    w.acct.client.open_listing_error = RuntimeError("down")
+    _sweep(w)
+    assert w.submits == []
+
+
+def test_a_broker_that_does_not_report_held_shares_gets_no_order(w):
+    """IBKR publishes the whole position as available: a stop we do not know about would be doubled."""
+    _position(w)
+    w.acct.reports_shares_held_for_orders = False
+    _sweep(w)
+    _sweep(w)
+    assert w.submits == []
+    assert len([m for m in w.tm.logger.at("error") if "UNPROTECTED" in m]) == 1
+
+
+def test_the_transaction_lock_is_taken_and_a_busy_one_is_left_to_the_next_refresh(w):
+    from ba2_trade_platform.services._locks import transaction_lock
+    txn, leg = _position(w)
+    with transaction_lock(txn.id):
+        _sweep(w)
+        assert w.submits == []
+    held = []
+    place = w.acct.submit_order
+    w.acct.submit_order = lambda order, **k: (held.append(transaction_lock(txn.id).locked()), place(order, **k))[1]
+    _sweep(w)
+    assert held == [True] and not transaction_lock(txn.id).locked()
+
+
+def test_a_stop_the_owner_cancelled_in_the_app_stays_cancelled(w):
+    from ba2_common.core.protective_legs import mark_exit_cancelled_by_owner
+    txn, leg = _position(w)
+    row = get_instance(Transaction, txn.id)
+    mark_exit_cancelled_by_owner(row, leg.id)
+    update_instance(row)
+    _sweep(w)
+    assert w.submits == []
+    assert w.acct.adjust_sl(get_instance(Transaction, txn.id), 77.0, source="manual") is True     # set again: protected again
+    assert len(w.submits) == 1
+
+
+def test_a_stop_put_back_says_how_to_remove_it_for_good(w):
+    txn, leg = _position(w)
+    _sweep(w)
+    (said,) = [m for m in w.tm.logger.at("warning") if "Live Trades" in m]
+    assert f"transaction {txn.id}" in said
+
+
+@pytest.mark.parametrize("sweep", ["lost", "breached", "refused"])
+def test_a_stock_split_sells_nothing_and_places_nothing(w, sweep):
+    txn, leg = _position(w, stop=OrderStatus.NEW if sweep == "breached" else OrderStatus.CANCELED)
+    row = get_instance(Transaction, txn.id)
+    row.open_date = SENT
+    update_instance(row)
+    w.calendar.split(0, 8.0)
+    w.price = 12.5
+    w.acct.close_transaction = lambda txn_id: pytest.fail("sold because of a split")
+    w.acct.get_signed_position_quantity = lambda s: 14.0
+    if sweep == "refused":
+        refused = _row(w, txn, None, status=OrderStatus.ERROR, stop_price=78.16, depends_on_order=leg.id,
+                       depends_order_status_trigger=OrderStatus.CANCELED, comment="20261101000000-SL-[ACC:1/TR:1/PORD:1]")
+        w.tm._reprotect_after_refused_replacement(w.acct, refused)
+    else:
+        run = _sweep if sweep == "lost" else (lambda w: w.tm._force_close_breached_stops(w.acct))
+        run(w)
+        run(w)
+    assert w.submits == []
+    assert len([m for m in w.tm.logger.at("error") if "stock split" in m]) == 1 and len(w.said) == 1
+
+
+def test_an_oco_is_not_sent_while_the_price_is_through_its_stop(w):
+    """The broker refuses it every time; beyond the cushion the breached-stop sweep sells."""
+    txn, leg = _position(w, take_profit=130.0)
+    w.price = 78.1
+    _sweep(w)
+    assert w.submits == [] and _new(txn, leg) == []
 
 
 def test_out_of_hours_a_price_through_the_stop_waits_for_the_open(w):
@@ -205,11 +339,27 @@ def test_a_refused_stop_is_loud_and_tried_again_after_a_while(w):
     _sweep(w)
     assert len(tries) == 1 and any("UNPROTECTED" in m for m in w.tm.logger.at("error"))
 
-    failed = get_instance(TradingOrder, tries[0])
-    failed.created_at = datetime.now(timezone.utc) - timedelta(minutes=31)
-    update_instance(failed)
+    def age(minutes):
+        for o in orders_where(transaction_id=txn.id):
+            if o.status == OrderStatus.ERROR:
+                o.created_at = o.created_at - timedelta(minutes=minutes)
+                update_instance(o)
+    age(31)
     _sweep(w)
     assert len(tries) == 2
+    for expected in (3, 4, 5):                                  # then hourly ...
+        age(31)
+        _sweep(w)
+        assert len(tries) == expected - 1
+        age(30)
+        _sweep(w)
+        assert len(tries) == expected
+    age(12 * 60)                                                # ... then daily
+    _sweep(w)
+    assert len(tries) == 5
+    age(12 * 60 + 1)
+    _sweep(w)
+    assert len(tries) == 6
 
 
 def test_an_account_that_claims_success_without_placing_anything_is_caught(w):
@@ -287,3 +437,24 @@ def test_the_position_left_by_a_sale_that_already_filled_is_not_sold_twice(w):
     w.tm._check_all_waiting_trigger_orders()
     assert w.submits == []
     assert get_instance(TradingOrder, close.id).status == OrderStatus.CLOSED
+
+
+def test_an_error_in_the_split_check_does_not_hold_up_an_emergency_close(w, monkeypatch):
+    txn, leg = _position(w, stop=OrderStatus.NEW)
+    w.price = 70.0
+    closed = []
+    w.acct.get_signed_position_quantity = lambda s: 14.0
+    w.acct.close_transaction = lambda i: closed.append(i) or {"success": False, "message": "x", "canceled_count": 0,
+                                                              "deleted_count": 0, "close_order_id": None}
+    monkeypatch.setattr("ba2_common.core.utils.log_close_order_activity", lambda **kw: None)
+    monkeypatch.setattr("ba2_trade_platform.core.split_guard.hold_reason", lambda *a, **k: 1 / 0)
+    w.tm._force_close_breached_stops(w.acct)
+    assert closed == [txn.id]
+
+
+def test_the_refresh_keeps_the_split_calendars_of_protected_positions_fresh(w, monkeypatch):
+    asked = []
+    monkeypatch.setattr("ba2_trade_platform.core.allocator_split_basis.refresh_calendar", lambda s: asked.append(list(s)))
+    _position(w)
+    w.tm._keep_split_calendars_fresh(w.acct)
+    assert asked == [["AAPL"]]

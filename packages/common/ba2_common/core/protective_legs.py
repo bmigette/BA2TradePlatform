@@ -44,8 +44,9 @@ from ba2_common.logger import logger
 #: values equal, so they cannot drift apart unnoticed.
 OCO_STOP_LIMIT_CUSHION = 0.005
 
-#: ``Transaction.meta_data`` keys. When a stop / take-profit LEVEL was last set (``{"sl": iso, "tp": iso}``; a level put
-#: back unchanged is not set again): it says which side of a stock split the price is from.
+#: ``Transaction.meta_data`` keys. When the OWNER last stated a stop / take-profit level (``{"sl": iso, "tp": iso}``): the
+#: price is then on that day's share basis. A level a rule computes is NOT dated: after a stock split a rule still starts
+#: from the transaction's old entry price or stop.
 EXIT_LEVELS_SET_AT_KEY = "exit_levels_set_at"
 #: The owner cancelled the protective order through this app and kept the level: nothing may put the order back by itself.
 EXIT_CANCELLED_BY_OWNER_KEY = "exit_cancelled_by_owner"
@@ -70,14 +71,14 @@ def mark_exit_cancelled_by_owner(transaction: Transaction, order_id: int) -> Non
 
 
 def note_exit_levels(transaction: Transaction, tp_price: Optional[float], sl_price: Optional[float], source: str) -> None:
-    """An exit is being set: the owner's earlier cancel no longer stands, and each price that is NEW (or stated by the owner)
-    is dated. Call it BEFORE the prices are written onto ``transaction``; the caller persists the row."""
+    """An exit is being set: the owner's earlier cancel no longer stands, and a price the owner states (``source`` "manual")
+    is dated. The caller persists the row."""
     meta = _meta(transaction)
     meta.pop(EXIT_CANCELLED_BY_OWNER_KEY, None)
     set_at = dict(meta.get(EXIT_LEVELS_SET_AT_KEY) or {})
     now = datetime.now(timezone.utc).isoformat()
-    for side, price, stored in (("tp", tp_price, transaction.take_profit), ("sl", sl_price, transaction.stop_loss)):
-        if price is not None and (source == "manual" or stored is None or abs(stored - price) >= 0.01):
+    for side, price in (("tp", tp_price), ("sl", sl_price)):
+        if price is not None and source == "manual":
             set_at[side] = now
     if set_at:
         meta[EXIT_LEVELS_SET_AT_KEY] = set_at

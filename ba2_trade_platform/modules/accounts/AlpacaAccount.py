@@ -3663,6 +3663,21 @@ class AlpacaAccount(CoverProtectionMixin, AccountInterface, OptionsAccountInterf
 
         return has_changes
 
+    #: ``get_available_position_quantity`` leaves out the shares held for open orders (Alpaca's ``qty_available``). Asked by
+    #: ``TradeManager._reprotect_lost_exits``, which sends nothing on an account that cannot say so.
+    reports_shares_held_for_orders = True
+
+    def open_orders_by_symbol(self) -> Dict[str, list]:
+        """Every raw order open at the broker, legs included, by symbol. Complete, and RAISES when it cannot be read."""
+        result: Dict[str, list] = {}
+        done = OrderStatus.get_terminal_statuses() | {OrderStatus.FILLED}
+        for parent in self._fetch_raw_alpaca_orders(OrderStatus.OPEN, fetch_all=True, full_history=True):
+            for order in (parent, *(getattr(parent, 'legs', None) or [])):
+                status = self._sanitize_enum_field(getattr(order, 'status', None), OrderStatus, 'status', nullable=True)
+                if order.symbol and status not in done:
+                    result.setdefault(order.symbol, []).append(order)
+        return result
+
     def _refresh_unlisted_orders(self, listed, answered) -> Tuple[int, int, bool]:
         """Update every order that is active here and that the refresh's listing did not return as an order of its own.
 
