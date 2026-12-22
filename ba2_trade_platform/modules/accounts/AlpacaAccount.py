@@ -92,6 +92,24 @@ _PENDING_CANCEL_WARN_AGE_HOURS = 1.0
 # degrade into "slower to heal", never into hundreds of calls per cycle.
 _PENDING_CANCEL_LOOKUP_BUDGET = 20
 
+# --- Orders still active here that the refresh's listing does not return ---------------------------
+# Hard ceiling on by-id reads of them in ONE refresh (its own budget, next to the one above; 200 requests
+# a minute are shared by everything on the account). Normally nothing is left to read: orders still
+# working are answered by ONE listing of the open orders, so only an order that ENDED is read, once.
+_UNLISTED_LOOKUP_BUDGET = 20
+#: {account id: {order id: time.monotonic() of its last by-id read}}: oldest check first. Module level
+#: because TradeManager builds a new account object per refresh. Lost at a restart = start with the oldest.
+_UNLISTED_LAST_CHECK: Dict[int, Dict[int, float]] = {}
+#: ``TradingOrder.data``: since when the broker answers "no such order" about an order older than
+#: ``_ABSENT_RECENT_DAYS`` (a younger one is written CANCELED at once). After ``_ABSENT_MAX_AGE_HOURS``
+#: of it the row is written CANCELED too: a row that stays active for ever hides a position with no stop.
+_ABSENT_SINCE_KEY = "broker_absent_since"
+_ABSENT_RECENT_DAYS = 30.0
+_ABSENT_MAX_AGE_HOURS = 24.0
+#: Statuses the unlisted-order pass never touches: the broker has said its last word.
+_SETTLED_STATUSES = (OrderStatus.FILLED, OrderStatus.CANCELED, OrderStatus.EXPIRED, OrderStatus.REPLACED,
+                     OrderStatus.REJECTED)
+
 # --- Stock delivered by an option EXERCISE / ASSIGNMENT (BT/live parity) -------------------------
 # ``Transaction.meta_data["origin"]`` of the equity lots the option-activity reconciler books.
 # NOT ``csp_assignment``: that origin marks wheel stock (``has_assigned_shares``, the called-away
@@ -608,7 +626,21 @@ class AlpacaAccount(CoverProtectionMixin, AccountInterface, OptionsAccountInterf
         else:
             raise ValueError(f"Unknown value '{value}' for required enum field '{field_name}' and no default provided")
 
-    def _update_existing_oco_legs(self, parent_order: TradingOrder) -> int:
+    def _leg_is_settled(self, leg_order: TradingOrder, raw_legs) -> bool:
+        """True when a leg row is final AND the listing's nested copy of the leg says the same.
+
+        Such a leg needs no by-id read. They were 9 of 10 reads of a refresh (prod 2026-12-22: 132 reads, 12.5 s, every
+        5 minutes, for legs of OCOs that ended weeks ago)."""
+        if leg_order.status not in _SETTLED_STATUSES:
+            return False
+        for leg in raw_legs or []:
+            if str(getattr(leg, 'id', None)) == leg_order.broker_order_id:
+                status = self._sanitize_enum_field(getattr(leg, 'status', None), OrderStatus, 'status', nullable=True)
+                filled = self._safe_float(getattr(leg, 'filled_qty', None))
+                return status == leg_order.status and (filled or 0.0) == float(leg_order.filled_qty or 0.0)
+        return False
+
+    def _update_existing_oco_legs(self, parent_order: TradingOrder, raw_legs=None) -> int:
         """
         Update status and other fields of existing OCO leg orders in the database.
 
@@ -624,6 +656,8 @@ class AlpacaAccount(CoverProtectionMixin, AccountInterface, OptionsAccountInterf
 
         Args:
             parent_order: The parent OCO TradingOrder record
+            raw_legs: the legs nested in the listing's copy of the parent, when there is one; a leg that is final
+                both there and here is not read again (``_leg_is_settled``)
 
         Returns:
             int: Number of leg orders updated
@@ -651,6 +685,8 @@ class AlpacaAccount(CoverProtectionMixin, AccountInterface, OptionsAccountInterf
             for leg_order in leg_orders:
                 if not leg_order.broker_order_id:
                     logger.warning(f"Leg order {leg_order.id} has no broker_order_id, cannot fetch from Alpaca")
+                    continue
+                if self._leg_is_settled(leg_order, raw_legs):
                     continue
                 
                 try:
@@ -3249,8 +3285,8 @@ class AlpacaAccount(CoverProtectionMixin, AccountInterface, OptionsAccountInterf
             return False
 
     @alpaca_api_retry
-    def _get_broker_order_or_absent(self, broker_order_id: str):
-        """Ask Alpaca about ONE order by id. Returns ``(TradingOrder | None, absent)``.
+    def _read_raw_order_or_absent(self, broker_order_id: str):
+        """Ask Alpaca about ONE order by id. Returns ``(raw Alpaca order | None, absent)``.
 
         ``absent`` is True ONLY when the broker positively answers that it does not know
         this id (``40410000`` / HTTP 404). Every other failure — transport, auth, rate
@@ -3285,7 +3321,12 @@ class AlpacaAccount(CoverProtectionMixin, AccountInterface, OptionsAccountInterf
             if str(alpaca_code) == "40410000":
                 return None, True
             raise
-        return self.alpaca_order_to_tradingorder(raw), False
+        return raw, False
+
+    def _get_broker_order_or_absent(self, broker_order_id: str):
+        """``_read_raw_order_or_absent`` with the order converted: ``(TradingOrder | None, absent)``."""
+        raw, absent = self._read_raw_order_or_absent(broker_order_id)
+        return (None if raw is None else self.alpaca_order_to_tradingorder(raw)), absent
 
     def _reconcile_pending_cancel_orders(self, listed_broker_ids) -> int:
         """Resolve STUCK PENDING_CANCEL orders by asking the broker about each DIRECTLY.
@@ -3533,6 +3574,210 @@ class AlpacaAccount(CoverProtectionMixin, AccountInterface, OptionsAccountInterf
             created_at = created_at.replace(tzinfo=timezone.utc)
         return (datetime.now(timezone.utc) - created_at).total_seconds() / 3600.0
 
+    def _apply_broker_order(self, db_order: TradingOrder, raw_order) -> bool:
+        """Write one raw Alpaca order's state (status, filled quantity, fill price) onto its row; True when it changed.
+
+        The one path for every order the refresh hears about: listed, nested under a listed parent, or read by id."""
+        has_changes = False
+
+        # Convert Alpaca status to our OrderStatus enum
+        alpaca_status = self._sanitize_enum_field(
+            getattr(raw_order, 'status', None),
+            OrderStatus,
+            'status',
+            nullable=False,
+            default_value=OrderStatus.UNKNOWN
+        )
+        alpaca_filled_qty = self._safe_float(getattr(raw_order, 'filled_qty', None))
+        alpaca_open_price = self._safe_float(getattr(raw_order, 'filled_avg_price', None))
+        broker_order_id = str(raw_order.id)
+
+        # PENDING_CANCEL: we've requested a cancel and are waiting for the broker
+        # to confirm it (a dependent replacement triggers on the real CANCELED, so
+        # it must not fire until the broker actually releases the qty). Advance only
+        # once the order reaches a FINAL broker state — CANCELED (confirmed) or a
+        # completion the cancel raced (FILLED/EXPIRED/REJECTED/...); otherwise stay
+        # PENDING_CANCEL and keep waiting.
+        if db_order.status == OrderStatus.PENDING_CANCEL:
+            resolved = OrderStatus.resolve_pending_cancel(alpaca_status)
+            if resolved is not None and resolved != db_order.status:
+                logger.info(f"Order {db_order.id} PENDING_CANCEL -> {resolved.value} (broker reported {alpaca_status})")
+                db_order.status = resolved
+                has_changes = True
+            else:
+                logger.debug(f"Order {db_order.id} in PENDING_CANCEL - broker {alpaca_status}, still waiting for confirmation")
+        # Normal status update for non-PENDING_CANCEL orders
+        elif db_order.status != alpaca_status:
+            logger.debug(f"Order {db_order.id} status changed: {db_order.status} -> {alpaca_status}")
+            db_order.status = alpaca_status
+            has_changes = True
+
+        if alpaca_filled_qty is not None and (db_order.filled_qty is None or float(db_order.filled_qty) != float(alpaca_filled_qty)):
+            logger.debug(f"Order {db_order.id} filled_qty changed: {db_order.filled_qty} -> {alpaca_filled_qty}")
+            db_order.filled_qty = alpaca_filled_qty
+            has_changes = True
+
+        # Update open_price if it changed (use broker's filled_avg_price)
+        if alpaca_open_price and (db_order.open_price is None or float(db_order.open_price) != float(alpaca_open_price)):
+            logger.debug(f"Order {db_order.id} open_price changed: {db_order.open_price} -> {alpaca_open_price}")
+            db_order.open_price = alpaca_open_price
+            has_changes = True
+
+        # Update broker_order_id if it wasn't set before
+        if not db_order.broker_order_id:
+            logger.debug(f"Order {db_order.id} broker_order_id set to: {broker_order_id}")
+            db_order.broker_order_id = broker_order_id
+            has_changes = True
+
+        # The broker answered about it: an earlier "no such order" no longer counts.
+        if db_order.data and _ABSENT_SINCE_KEY in db_order.data:
+            db_order.data = {k: v for k, v in db_order.data.items() if k != _ABSENT_SINCE_KEY}
+            has_changes = True
+
+        # Use thread-safe update if there were changes
+        if has_changes:
+            update_instance(db_order)
+            logger.debug(f"Updated database order {db_order.id} with changes from Alpaca order {broker_order_id}")
+
+            # A cancel that raced a live fill leaves the order CANCELED with
+            # filled_qty > 0: those shares really traded at the broker, so fold
+            # them back into the transaction (otherwise the book over-counts the
+            # position -> "Quantity Mismatch" warning). Idempotent no-op otherwise.
+            if db_order.status == OrderStatus.CANCELED and (db_order.filled_qty or 0) > 0:
+                from ba2_trade_platform.core.TransactionHelper import TransactionHelper
+                TransactionHelper.reconcile_canceled_partial_fill(db_order)
+
+        return has_changes
+
+    def _refresh_unlisted_orders(self, listed, answered) -> Tuple[int, int]:
+        """Update every order that is active here and that the refresh's listing did not return as an order of its own.
+
+        WHY. The listing is the newest ~500 rows, and Alpaca's limit counts nested legs. An order that falls out of it, and any
+        leg of a parent that is not a listed OCO, was never refreshed again. Dev 8080, 2026-12-22: SYRE's stop leg 814 was
+        CANCELED at the broker for six weeks and HELD here, so the market close staged behind it was never sent; BAC's stop leg
+        255 was gone at the broker and NEW here. A FILL out there was missed the same way.
+
+        HOW, cheapest answer first:
+        1. a leg nested under a listed parent: its state is in the listing already (no request);
+        2. if anything is left, ONE listing of the OPEN orders, complete (paged by rows): an order that still works is in it,
+           however old, with its legs;
+        3. what is still left has ENDED (or sits under a finished parent): read BY ID, at most ``_UNLISTED_LOOKUP_BUDGET`` per
+           refresh, never-checked first, then the oldest check, so every order gets its turn whatever the others answer.
+
+        WHY NOT THE FULL HISTORY every 5 minutes: it costs a page per ~500 rows ever sent, for orders that ended long ago, and
+        it brings back broker orders from before a DB wipe, whose ``client_order_id`` names an unrelated row by now (SQLite
+        reuses ids). For the same reason a match here is by broker id only.
+
+        A failed read changes nothing and ends the pass (the broker is not answering; the next refresh starts with the others).
+        PENDING_CANCEL rows belong to ``_reconcile_pending_cancel_orders``.
+
+        ``listed``: the listing's raw orders. ``answered``: the broker ids whose rows the caller has already settled (the listed
+        orders, and the legs of the listed OCOs, which it reads by id). Returns ``(rows updated, of which CANCELED)``.
+        """
+        now = datetime.now(timezone.utc)
+        with Session(get_db().bind) as session:
+            rows = session.exec(select(TradingOrder).where(
+                TradingOrder.account_id == self.id, TradingOrder.broker_order_id.is_not(None),
+                TradingOrder.status.not_in([*_SETTLED_STATUSES, OrderStatus.PENDING_CANCEL]))).all()
+            left = {}      # broker id -> row id, oldest row first
+            for r in sorted(rows, key=lambda r: r.id):
+                age = self._order_age_hours(r.created_at)
+                if age is None or age * 60 >= 5:       # just sent: may not be in Alpaca's answers yet
+                    left[r.broker_order_id] = r.id
+        counts = [0, 0]
+
+        def apply(raw) -> None:
+            row_id = left.pop(str(raw.id))
+            fresh = get_instance(TradingOrder, row_id)
+            if fresh.status in _SETTLED_STATUSES:       # settled by another thread since the query above
+                return
+            before = fresh.status
+            changed = self._apply_broker_order(fresh, raw)
+            if fresh.asset_class == CoreAssetClass.OPTION and getattr(raw, 'legs', None):
+                self._reconcile_option_leg_fills(fresh, raw)
+            if not changed:
+                return
+            counts[0] += 1
+            counts[1] += fresh.status == OrderStatus.CANCELED
+            if fresh.status in _SETTLED_STATUSES and before != fresh.status:
+                logger.warning(
+                    f"Order {row_id} ({fresh.symbol}, broker_order_id={raw.id}) had ended at the broker: "
+                    f"{before.value} -> {fresh.status.value} (filled {fresh.filled_qty} of {fresh.quantity})")
+
+        def apply_all(raws) -> None:
+            for raw in raws:
+                for candidate in (raw, *(getattr(raw, 'legs', None) or [])):
+                    if str(candidate.id) in left:
+                        apply(candidate)
+
+        for broker_order_id in answered:
+            left.pop(broker_order_id, None)
+        apply_all(listed)
+
+        if left:
+            try:
+                apply_all(self._fetch_raw_alpaca_orders(OrderStatus.OPEN, fetch_all=True, full_history=True))
+            except Exception as e:  # noqa: BLE001 -- the by-id reads below cover the same orders, more slowly
+                logger.warning(f"Alpaca's open orders could not be listed ({type(e).__name__}: {e}): {len(left)} old "
+                               f"order(s) are read one by one instead")
+
+        checked = _UNLISTED_LAST_CHECK.setdefault(self.id, {})
+        for row_id in set(checked) - set(left.values()):
+            checked.pop(row_id, None)
+        queue = sorted(left.items(), key=lambda kv: (checked.get(kv[1], float("-inf")), kv[1]))
+        for done, (broker_order_id, row_id) in enumerate(queue):
+            if done == _UNLISTED_LOOKUP_BUDGET:
+                logger.warning(f"{len(queue)} active orders are in none of Alpaca's listings: {done} read by id, "
+                               f"{len(queue) - done} left to the next refresh")
+                break
+            checked[row_id] = time.monotonic()
+            try:
+                raw, absent = self._read_raw_order_or_absent(broker_order_id)
+            except (APIError, OSError) as e:
+                logger.warning(
+                    f"Order {row_id} (broker_order_id={broker_order_id}) is in none of Alpaca's listings and could not be read "
+                    f"by id ({type(e).__name__}: {e}): its broker status is UNKNOWN, it is left unchanged. "
+                    f"{len(queue) - done - 1} more order(s) wait for the next refresh")
+                break
+            try:
+                if absent:
+                    counts[1] += self._handle_absent_order(row_id, now)
+                else:
+                    apply(raw)
+            except Exception as e:  # noqa: BLE001 -- one bad row must not cost the others their turn
+                logger.error(f"Order {row_id} (broker_order_id={broker_order_id}): the broker's answer could not be "
+                             f"applied: {e}", exc_info=True)
+        return counts[0], counts[1]
+
+    def _handle_absent_order(self, row_id: int, now: datetime) -> bool:
+        """The broker CONFIRMED (HTTP 404) that it does not know this active order. True when the row was written CANCELED.
+
+        Younger than ``_ABSENT_RECENT_DAYS``: CANCELED at once, nothing works under that id. Older: only after
+        ``_ABSENT_MAX_AGE_HOURS`` of the same answer. Always an ERROR: Alpaca knows every order it accepted on this account."""
+        fresh = get_instance(TradingOrder, row_id)
+        if fresh.status in _SETTLED_STATUSES or fresh.status == OrderStatus.PENDING_CANCEL:
+            return False
+        what = (f"Order {row_id} ({fresh.symbol}, {fresh.status.value}): Alpaca does NOT KNOW broker order "
+                f"{fresh.broker_order_id}")
+        age = self._order_age_hours(fresh.created_at)
+        if age is None or age > _ABSENT_RECENT_DAYS * 24:
+            since = (fresh.data or {}).get(_ABSENT_SINCE_KEY)
+            if since is None:
+                fresh.data = {**(fresh.data or {}), _ABSENT_SINCE_KEY: now.isoformat()}
+                update_instance(fresh)
+                logger.error(f"{what}. The row is left as it is; it is marked CANCELED if the broker says so for "
+                             f"{_ABSENT_MAX_AGE_HOURS:g} h")
+                return False
+            if now - datetime.fromisoformat(since) < timedelta(hours=_ABSENT_MAX_AGE_HOURS):
+                logger.debug(f"{what} (since {since})")
+                return False
+        logger.error(f"{what}: marked CANCELED, nothing is working under this id")
+        fresh.status = OrderStatus.CANCELED
+        if fresh.data and _ABSENT_SINCE_KEY in fresh.data:
+            fresh.data = {k: v for k, v in fresh.data.items() if k != _ABSENT_SINCE_KEY}
+        update_instance(fresh)
+        return True
+
     def refresh_orders(self, heuristic_mapping: bool = False, fetch_all: bool = True) -> bool:
         """
         Refresh/synchronize account orders from Alpaca broker.
@@ -3566,6 +3811,7 @@ class AlpacaAccount(CoverProtectionMixin, AccountInterface, OptionsAccountInterf
 
             updated_count = 0
             mapped_count = 0
+            answered = {str(o.id) for o in raw_alpaca_orders if o.id}   # broker ids whose rows this pass has settled
 
             # Pre-load broker_order_id map for faster lookups when heuristic_mapping is enabled
             broker_id_map = {}
@@ -3641,69 +3887,8 @@ class AlpacaAccount(CoverProtectionMixin, AccountInterface, OptionsAccountInterf
 
                 # Step 3: Update order state if we found a match
                 if db_order:
-                    has_changes = False
-
-                    # Convert Alpaca status to our OrderStatus enum
-                    alpaca_status = self._sanitize_enum_field(
-                        getattr(raw_order, 'status', None),
-                        OrderStatus,
-                        'status',
-                        nullable=False,
-                        default_value=OrderStatus.UNKNOWN
-                    )
-                    alpaca_filled_qty = getattr(raw_order, 'filled_qty', None)
-                    alpaca_open_price = getattr(raw_order, 'filled_avg_price', None)
-
-                    # PENDING_CANCEL: we've requested a cancel and are waiting for the broker
-                    # to confirm it (a dependent replacement triggers on the real CANCELED, so
-                    # it must not fire until the broker actually releases the qty). Advance only
-                    # once the order reaches a FINAL broker state — CANCELED (confirmed) or a
-                    # completion the cancel raced (FILLED/EXPIRED/REJECTED/...); otherwise stay
-                    # PENDING_CANCEL and keep waiting.
-                    if db_order.status == OrderStatus.PENDING_CANCEL:
-                        resolved = OrderStatus.resolve_pending_cancel(alpaca_status)
-                        if resolved is not None and resolved != db_order.status:
-                            logger.info(f"Order {db_order.id} PENDING_CANCEL -> {resolved.value} (broker reported {alpaca_status})")
-                            db_order.status = resolved
-                            has_changes = True
-                        else:
-                            logger.debug(f"Order {db_order.id} in PENDING_CANCEL - broker {alpaca_status}, still waiting for confirmation")
-                    # Normal status update for non-PENDING_CANCEL orders
-                    elif db_order.status != alpaca_status:
-                        logger.debug(f"Order {db_order.id} status changed: {db_order.status} -> {alpaca_status}")
-                        db_order.status = alpaca_status
-                        has_changes = True
-
-                    if alpaca_filled_qty is not None and (db_order.filled_qty is None or float(db_order.filled_qty) != float(alpaca_filled_qty)):
-                        logger.debug(f"Order {db_order.id} filled_qty changed: {db_order.filled_qty} -> {alpaca_filled_qty}")
-                        db_order.filled_qty = alpaca_filled_qty
-                        has_changes = True
-
-                    # Update open_price if it changed (use broker's filled_avg_price)
-                    if alpaca_open_price and (db_order.open_price is None or float(db_order.open_price) != float(alpaca_open_price)):
-                        logger.debug(f"Order {db_order.id} open_price changed: {db_order.open_price} -> {alpaca_open_price}")
-                        db_order.open_price = alpaca_open_price
-                        has_changes = True
-
-                    # Update broker_order_id if it wasn't set before
-                    if not db_order.broker_order_id:
-                        logger.debug(f"Order {db_order.id} broker_order_id set to: {broker_order_id}")
-                        db_order.broker_order_id = broker_order_id
-                        has_changes = True
-
-                    # Use thread-safe update if there were changes
-                    if has_changes:
-                        update_instance(db_order)
+                    if self._apply_broker_order(db_order, raw_order):
                         updated_count += 1
-                        logger.debug(f"Updated database order {db_order.id} with changes from Alpaca order {broker_order_id}")
-
-                        # A cancel that raced a live fill leaves the order CANCELED with
-                        # filled_qty > 0: those shares really traded at the broker, so fold
-                        # them back into the transaction (otherwise the book over-counts the
-                        # position -> "Quantity Mismatch" warning). Idempotent no-op otherwise.
-                        if db_order.status == OrderStatus.CANCELED and (db_order.filled_qty or 0) > 0:
-                            from ba2_trade_platform.core.TransactionHelper import TransactionHelper
-                            TransactionHelper.reconcile_canceled_partial_fill(db_order)
 
                     # Step 3a: Update or insert OCO order legs if this is an OCO order
                     if db_order.order_type == CoreOrderType.OCO:
@@ -3717,8 +3902,9 @@ class AlpacaAccount(CoverProtectionMixin, AccountInterface, OptionsAccountInterf
                             legs_broker_ids = [str(leg.id) for leg in raw_legs if hasattr(leg, 'id') and leg.id]
 
                         if legs_broker_ids:
+                            answered.update(legs_broker_ids)
                             # Update existing OCO legs in database
-                            legs_updated = self._update_existing_oco_legs(db_order)
+                            legs_updated = self._update_existing_oco_legs(db_order, raw_legs)
                             # Insert any legs that don't exist yet (has duplicate check by broker_order_id)
                             legs_inserted = self._insert_oco_legs_from_broker_ids(db_order, legs_broker_ids)
                         elif raw_legs:
@@ -3740,177 +3926,10 @@ class AlpacaAccount(CoverProtectionMixin, AccountInterface, OptionsAccountInterf
                     elif db_order.asset_class == CoreAssetClass.OPTION:
                         self._reconcile_option_leg_fills(db_order, raw_order)
 
-            # Step 4: Mark database orders with broker_order_ids that don't exist in Alpaca as CANCELED
-            # This catches orders that were canceled in Alpaca but status wasn't updated in database
-            canceled_count = 0
-            alpaca_broker_ids = {str(order.id) for order in raw_alpaca_orders if order.id}
-
-            # CRITICAL: Add OCO leg broker IDs to safe set
-            # OCO legs are not returned by get_orders() as separate items, but they exist in our database
-            # We must include their broker IDs in the safe set so they don't get incorrectly marked as CANCELED
-            oco_leg_broker_ids = set()
-            with Session(get_db().bind) as session:
-                oco_legs = session.exec(
-                    select(TradingOrder).where(
-                        TradingOrder.account_id == self.id,
-                        TradingOrder.parent_order_id.is_not(None),  # Has a parent = is an OCO leg
-                        TradingOrder.broker_order_id.is_not(None)
-                    )
-                ).all()
-                oco_leg_broker_ids = {leg.broker_order_id for leg in oco_legs}
-
-            # Combine both sets: parent orders + OCO legs
-            alpaca_broker_ids = alpaca_broker_ids.union(oco_leg_broker_ids)
-            logger.debug(f"Total broker IDs to check (parents + OCO legs): {len(alpaca_broker_ids)} (parents: {len(alpaca_broker_ids) - len(oco_leg_broker_ids)}, legs: {len(oco_leg_broker_ids)})")
-
-            with Session(get_db().bind) as session:
-                # Get all database orders for this account with broker_order_id and non-terminal status
-                db_active_orders = session.exec(
-                    select(TradingOrder).where(
-                        TradingOrder.account_id == self.id,
-                        TradingOrder.broker_order_id.is_not(None),
-                        TradingOrder.status.not_in([
-                            OrderStatus.FILLED, OrderStatus.CANCELED,
-                            OrderStatus.EXPIRED, OrderStatus.REPLACED, OrderStatus.REJECTED
-                        ])
-                    )
-                ).all()
-
-                for db_order in db_active_orders:
-                    # If this broker_order_id doesn't exist in Alpaca anymore, check if we should mark as CANCELED
-                    if db_order.broker_order_id not in alpaca_broker_ids:
-                        # Safety check: Don't mark as CANCELED if order was created very recently
-                        # This prevents race conditions where order was just submitted but not yet in Alpaca's response
-                        if db_order.created_at:
-                            # Ensure both datetimes have the same timezone awareness
-                            created_at = db_order.created_at
-                            if created_at.tzinfo is None:
-                                # created_at is offset-naive, make it aware in UTC
-                                created_at = created_at.replace(tzinfo=timezone.utc)
-
-                            order_age_minutes = (datetime.now(timezone.utc) - created_at).total_seconds() / 60
-                            if order_age_minutes < 5:
-                                logger.debug(
-                                    f"Order {db_order.id} (broker_order_id={db_order.broker_order_id}) "
-                                    f"not found in Alpaca but is only {order_age_minutes:.1f} minutes old - skipping cancellation"
-                                )
-                                continue
-
-                        # CRITICAL: Before marking as CANCELED, try to verify order status at broker
-                        # Alpaca's get_orders() API has retention limits and may not return old orders
-                        # We should only mark as CANCELED if we can explicitly confirm the order is canceled
-                        # NOT get_order(): it collapses every failure into None, so a network error
-                        # or a 429 read as "the broker does not know this order" and a live order
-                        # (a protective stop included) was written off as CANCELED. Only a CONFIRMED
-                        # absence (HTTP 404) may lead there; an unknown outcome changes nothing.
-                        try:
-                            broker_order, absent = self._get_broker_order_or_absent(db_order.broker_order_id)
-                        except (APIError, OSError) as check_err:
-                            logger.warning(
-                                f"Order {db_order.id} (broker_order_id={db_order.broker_order_id}) is missing "
-                                f"from the Alpaca order listing and the by-id lookup FAILED "
-                                f"({type(check_err).__name__}: {check_err}) - its broker status is UNKNOWN, "
-                                f"leaving it unchanged; retrying next refresh"
-                            )
-                            continue
-                        except Exception as check_err:
-                            logger.error(
-                                f"Order {db_order.id} (broker_order_id={db_order.broker_order_id}) is missing "
-                                f"from the Alpaca order listing and the by-id lookup raised an unexpected "
-                                f"{type(check_err).__name__}: {check_err} - its broker status is UNKNOWN, "
-                                f"leaving it unchanged",
-                                exc_info=True
-                            )
-                            continue
-
-                        # If we successfully retrieved the order from broker, update to match broker status
-                        if broker_order:
-                            if broker_order.status == OrderStatus.FILLED:
-                                logger.info(
-                                    f"Order {db_order.id} (broker_order_id={db_order.broker_order_id}) "
-                                    f"is FILLED at broker but not in get_orders() list (old order) - updating status to FILLED"
-                                )
-                                fresh_order = get_instance(TradingOrder, db_order.id)
-                                if fresh_order:
-                                    fresh_order.status = OrderStatus.FILLED
-                                    fresh_order.filled_qty = broker_order.filled_qty
-                                    if broker_order.open_price:
-                                        fresh_order.open_price = broker_order.open_price
-                                    update_instance(fresh_order)
-                                    updated_count += 1
-                                continue
-                            elif broker_order.status == OrderStatus.CANCELED:
-                                # Explicitly confirmed as CANCELED at broker
-                                logger.info(
-                                    f"Order {db_order.id} (broker_order_id={db_order.broker_order_id}) "
-                                    f"confirmed as CANCELED at broker"
-                                )
-                                fresh_order = get_instance(TradingOrder, db_order.id)
-                                if fresh_order:
-                                    fresh_order.status = OrderStatus.CANCELED
-                                    # Copy any partial execution that happened before the cancel
-                                    if broker_order.filled_qty:
-                                        fresh_order.filled_qty = float(broker_order.filled_qty)
-                                    if broker_order.open_price:
-                                        fresh_order.open_price = broker_order.open_price
-                                    update_instance(fresh_order)
-                                    canceled_count += 1
-                                    # Fold a cancel-raced partial fill back into the transaction
-                                    if (fresh_order.filled_qty or 0) > 0:
-                                        from ba2_trade_platform.core.TransactionHelper import TransactionHelper
-                                        TransactionHelper.reconcile_canceled_partial_fill(fresh_order)
-                                continue
-                            else:
-                                # Order exists at broker with other status - update only if changed
-                                fresh_order = get_instance(TradingOrder, db_order.id)
-                                if fresh_order:
-                                    status_changed = fresh_order.status != broker_order.status
-
-                                    # Compare filled_qty with type conversion (broker may return string "0" vs float 0.0)
-                                    broker_filled = float(broker_order.filled_qty) if broker_order.filled_qty else 0.0
-                                    db_filled = float(fresh_order.filled_qty) if fresh_order.filled_qty else 0.0
-                                    filled_qty_changed = broker_filled != db_filled
-
-                                    if status_changed or filled_qty_changed:
-                                        logger.info(
-                                            f"Order {db_order.id} (broker_order_id={db_order.broker_order_id}) "
-                                            f"has status {broker_order.status} at broker (was {fresh_order.status}) - updating"
-                                        )
-                                        fresh_order.status = broker_order.status
-                                        if broker_order.filled_qty:
-                                            fresh_order.filled_qty = float(broker_order.filled_qty)
-                                        update_instance(fresh_order)
-                                        updated_count += 1
-                                continue
-
-                        # The broker CONFIRMED it does not know this order (HTTP 404):
-                        # DON'T automatically mark as CANCELED - this could be an old order beyond retention period
-                        # Only mark as CANCELED if it's recent (less than 30 days old)
-                        if absent:
-                            if db_order.created_at:
-                                created_at = db_order.created_at
-                                if created_at.tzinfo is None:
-                                    created_at = created_at.replace(tzinfo=timezone.utc)
-
-                                order_age_days = (datetime.now(timezone.utc) - created_at).total_seconds() / 86400
-                                if order_age_days > 30:
-                                    # Old order - probably beyond retention period, leave it alone
-                                    logger.debug(
-                                        f"Order {db_order.id} (broker_order_id={db_order.broker_order_id}) "
-                                        f"not found at broker but is {order_age_days:.1f} days old (likely beyond retention period) - skipping"
-                                    )
-                                    continue
-
-                            # Recent order not found - mark as CANCELED
-                            logger.warning(
-                                f"Order {db_order.id} (broker_order_id={db_order.broker_order_id}) "
-                                f"not found in Alpaca (recent order), marking as CANCELED"
-                            )
-                            fresh_order = get_instance(TradingOrder, db_order.id)
-                            if fresh_order:
-                                fresh_order.status = OrderStatus.CANCELED
-                                update_instance(fresh_order)
-                                canceled_count += 1
+            # Step 4: Every order still active here that the listing did not return (it holds the newest ~500 rows only),
+            # legs included. Runs before Step 5 for the same reason as Step 4b.
+            updated, canceled_count = self._refresh_unlisted_orders(raw_alpaca_orders, answered)
+            updated_count += updated
 
             # Step 4b: Any PENDING_CANCEL the listing did NOT mention is stuck — the list
             # can never end its wait, because being absent from the list is exactly why it
