@@ -192,7 +192,12 @@ class TransactionHelper:
                     # calculate_transaction_pnl multiplies by it, so zeroing it booked the
                     # close at P&L 0.0. Closed through the shared helper for the standard
                     # status/close_date/activity-log bookkeeping (it does not commit).
+                    # Earlier partial exits belong to the result too; fills that do not balance
+                    # leave the price above.
                     txn.close_price = fill_price
+                    from ba2_common.core.closed_prices import book_closed_fills
+                    book_closed_fills(txn, session.exec(select(TradingOrder).where(
+                        TradingOrder.transaction_id == txn.id)).all())
                     from ba2_common.core.utils import close_transaction_with_logging
                     close_transaction_with_logging(
                         transaction=txn,
