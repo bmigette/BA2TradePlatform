@@ -26,6 +26,7 @@ from typing import Any, Callable, Dict, Optional, Set, Tuple
 from zoneinfo import ZoneInfo
 
 from ba2_common.logger import logger
+from ba2_providers.fmp_common import current_fail_fast
 
 NY = ZoneInfo("America/New_York")
 
@@ -35,6 +36,10 @@ MAX_AGE_DAYS = 7
 CALENDAR_TTL_SECONDS = 3600
 #: After a failed calendar read, how long before it is asked again (the read carries ~105 s of retries of its own).
 CALENDAR_RETRY_SECONDS = 600
+#: ... and after a read that was only given a few seconds (an exit pass, ``fmp_fail_fast``).
+CALENDAR_RETRY_FAIL_FAST_SECONDS = 60
+#: Longest wait for the calendar ANOTHER caller is reading (its own retries fit in it).
+CALENDAR_WAIT_SECONDS = 180
 
 
 def _ny_today() -> date:
@@ -52,13 +57,16 @@ class LiveEarningsHistoryCache:
         self._entries: Dict[str, Tuple[Any, date]] = {}
         #: (window from, window to, {SYMBOL: {row days}}, read at) of the last calendar read
         self._calendar: Optional[Tuple[date, date, Dict[str, Set[date]], float]] = None
-        self._calendar_failed_at: Optional[float] = None
+        #: until when a failed calendar is not asked again
+        self._calendar_retry_at: Optional[float] = None
+        #: held by the ONE caller that reads the calendar; the others wait for its result
+        self._calendar_flight = threading.Lock()
 
     def clear(self) -> None:
         with self._lock:
             self._entries.clear()
             self._calendar = None
-            self._calendar_failed_at = None
+            self._calendar_retry_at = None
 
     def get(self, symbol: str, fetch_fn: Callable[[], Any],
             calendar_fn: Callable[[date, date], list], *, fresh_today: bool) -> Any:
@@ -84,23 +92,46 @@ class LiveEarningsHistoryCache:
 
     def _calendar_rows(self, today: date,
                        calendar_fn: Callable[[date, date], list]) -> Optional[Dict[str, Set[date]]]:
-        """{SYMBOL: days with a calendar row} over [today - MAX_AGE_DAYS, today]; None if unreadable."""
+        """{SYMBOL: days with a calendar row} over [today - MAX_AGE_DAYS, today]; None if unreadable.
+
+        SINGLE FLIGHT: concurrent callers wait for the one that is reading it (an exit pass only for
+        its own few seconds) instead of each waiting out the same retries."""
         start = today - timedelta(days=MAX_AGE_DAYS)
+        known, rows = self._known_calendar(start, today)
+        if known:
+            return rows
+        policy = current_fail_fast()
+        if not self._calendar_flight.acquire(timeout=policy.per_call_s if policy else CALENDAR_WAIT_SECONDS):
+            logger.debug(f"FMP earnings calendar {start}..{today} is still being read by another caller; "
+                         f"this earnings history is refetched")
+            return None
+        try:
+            known, rows = self._known_calendar(start, today)     # answered while we waited
+            return rows if known else self._read_calendar(start, today, calendar_fn, fail_fast=policy is not None)
+        finally:
+            self._calendar_flight.release()
+
+    def _known_calendar(self, start: date, today: date) -> Tuple[bool, Optional[Dict[str, Set[date]]]]:
+        """``(True, rows)`` from a recent read, ``(True, None)`` when it just failed, else ``(False, None)``."""
         with self._lock:
-            cal, failed_at = self._calendar, self._calendar_failed_at
+            cal, retry_at = self._calendar, self._calendar_retry_at
         if cal is not None and cal[0] == start and cal[1] == today and self._clock() - cal[3] < CALENDAR_TTL_SECONDS:
-            return cal[2]
-        if failed_at is not None and self._clock() - failed_at < CALENDAR_RETRY_SECONDS:
-            return None                     # it just failed: do not stall every symbol on the same retries
+            return True, cal[2]
+        # just failed: do not stall every symbol on the same retries
+        return retry_at is not None and self._clock() < retry_at, None
+
+    def _read_calendar(self, start: date, today: date, calendar_fn: Callable[[date, date], list], *,
+                       fail_fast: bool) -> Optional[Dict[str, Set[date]]]:
         try:
             raw = calendar_fn(start, today)
             if not raw:                 # a whole market over MAX_AGE_DAYS is never empty: a failed read, not "nobody reported"
                 raise ValueError("empty answer")
         except Exception as e:  # noqa: BLE001 -- unreadable calendar: reuse NOTHING (every read goes to FMP), loudly
+            retry = CALENDAR_RETRY_FAIL_FAST_SECONDS if fail_fast else CALENDAR_RETRY_SECONDS
             logger.warning(f"FMP earnings calendar {start}..{today} unreadable ({type(e).__name__}: {e}); "
-                           f"earnings histories are refetched per symbol; asked again in {CALENDAR_RETRY_SECONDS // 60} min")
+                           f"earnings histories are refetched per symbol; asked again in {retry // 60} min")
             with self._lock:
-                self._calendar_failed_at = self._clock()
+                self._calendar_retry_at = self._clock() + retry
             return None
         rows: Dict[str, Set[date]] = {}
         for row in raw:
@@ -114,7 +145,7 @@ class LiveEarningsHistoryCache:
                 continue
         with self._lock:
             self._calendar = (start, today, rows, self._clock())
-            self._calendar_failed_at = None
+            self._calendar_retry_at = None
         return rows
 
 

@@ -255,7 +255,7 @@ def test_a_swallowed_calendar_failure_is_not_an_empty_calendar(monkeypatch):
         details = FakeFMPDetails(per_symbol_row=row)
         assert e._gather(_provider_bundle(details), as_of=None)["latest_earnings"] == row
         assert details.detail_fetch_called
-    assert calls["n"] == 2 and len(warnings) == 2          # one round of retries for the two symbols
+    assert calls["n"] == 2 and len(warnings) == 1          # one round of retries and one WARNING for the two symbols
 
     now = mod.time.monotonic()
     monkeypatch.setattr(mod.time, "monotonic", lambda: now + mod._CALENDAR_RETRY_SECONDS + 1)
@@ -263,3 +263,29 @@ def test_a_swallowed_calendar_failure_is_not_an_empty_calendar(monkeypatch):
     details = FakeFMPDetails(per_symbol_row=row)
     assert e._gather(_provider_bundle(details), as_of=None)["latest_earnings"]["reported_eps"] == 3.0
     assert not details.detail_fetch_called
+
+
+def test_concurrent_analyses_wait_for_one_calendar_read(monkeypatch):
+    import threading
+    import time as t
+    calls, warnings = [], []
+
+    def slow_dead(apikey, from_date, to_date):
+        calls.append(1)
+        t.sleep(0.2)
+        return None
+    monkeypatch.setattr(mod.fmpsdk, "earning_calendar", slow_dead)
+    monkeypatch.setattr("ba2_providers.fmp_common._NO_ANSWER_PAUSE_S", 0.01)
+    row = {"report_date": "2026-06-10", "reported_eps": 1.2, "estimated_eps": 1.0}
+    out, gate = [], threading.Barrier(6)
+
+    def one():
+        e = _expert()
+        e.logger = type("L", (), {"warning": lambda s, m, *a: warnings.append(m), "debug": lambda *a: None,
+                                  "info": lambda *a: None})()
+        gate.wait()
+        out.append(e._gather(_provider_bundle(FakeFMPDetails(per_symbol_row=row)), as_of=None)["latest_earnings"])
+    threads = [threading.Thread(target=one) for _ in range(6)]
+    t0 = t.monotonic()
+    [x.start() for x in threads], [x.join(20) for x in threads]
+    assert out == [row] * 6 and len(calls) == 2 and len(warnings) == 1 and t.monotonic() - t0 < 2
