@@ -17,7 +17,8 @@ from sqlmodel import Session
 from ..logger import logger
 from .db import get_setting, add_instance, update_instance, get_db
 from .models import AppSetting, PersistedQueueTask
-from .types import WorkerTaskStatus, AnalysisUseCase
+from .types import (WorkerTaskStatus, AnalysisUseCase, CAPITAL_HOLDING_TRANSACTION_STATUSES,
+                    MANAGEABLE_TRANSACTION_STATUSES)
 from .SmartPriorityQueue import SmartPriorityQueue
 from .ExpertPriority import ExpertPriority
 
@@ -1793,13 +1794,17 @@ class WorkerQueue:
                 except Exception as e:
                     logger.error(f"IV gate summary failed for expert {expert_instance_id}: {e}", exc_info=True)
     
-    def has_existing_transactions(self, expert_id: int, symbol: str) -> bool:
+    def has_existing_transactions(self, expert_id: int, symbol: str,
+                                  statuses=CAPITAL_HOLDING_TRANSACTION_STATUSES) -> bool:
         """
         Check if there are existing transactions for the given expert_id and symbol.
         
         Args:
             expert_id: The expert instance ID
             symbol: The trading symbol
+            statuses: which transactions count. Default: every one that still holds capital, CLOSING
+                included -- "is the symbol occupied", the ENTRY question. An exit pass passes
+                ``MANAGEABLE_TRANSACTION_STATUSES`` (a position being closed is not managed again).
             
         Returns:
             True if existing transactions are found, False otherwise
@@ -1808,18 +1813,12 @@ class WorkerQueue:
             from sqlmodel import select, Session
             from .db import get_db
             from .models import Transaction
-            from .types import TransactionStatus
             
             with Session(get_db().bind) as session:
-                # Check for transactions with this expert_id and symbol
-                # that are not closed or failed
                 statement = select(Transaction).where(
                     Transaction.expert_id == expert_id,
                     Transaction.symbol == symbol,
-                    Transaction.status.in_([
-                        TransactionStatus.WAITING,
-                        TransactionStatus.OPENED
-                    ])
+                    Transaction.status.in_(statuses)
                 )
                 
                 transaction = session.exec(statement).first()
@@ -1856,7 +1855,7 @@ class WorkerQueue:
                 # ENTER_MARKET: Check if there are existing transactions for this specific symbol
                 has_transactions = self.has_existing_transactions(task.expert_instance_id, task.symbol)
                 if has_transactions:
-                    logger.info(f"Skipping ENTER_MARKET analysis for expert {task.expert_instance_id}, symbol {task.symbol}: existing transactions found (OPENED or WAITING)")
+                    logger.info(f"Skipping ENTER_MARKET analysis for expert {task.expert_instance_id}, symbol {task.symbol}: existing transactions found (WAITING, OPENED or CLOSING)")
                     return "existing transactions found for enter_market analysis"
             
             elif task.subtype == AnalysisUseCase.OPEN_POSITIONS:
@@ -1869,7 +1868,8 @@ class WorkerQueue:
                         return "no open positions found for open_positions analysis"
                 else:
                     # For regular symbols, check if transactions exist for this specific symbol
-                    has_transactions = self.has_existing_transactions(task.expert_instance_id, task.symbol)
+                    has_transactions = self.has_existing_transactions(
+                        task.expert_instance_id, task.symbol, MANAGEABLE_TRANSACTION_STATUSES)
                     if not has_transactions:
                         logger.info(f"Skipping OPEN_POSITIONS analysis for expert {task.expert_instance_id}, symbol {task.symbol}: no existing transactions found")
                         return "no existing transactions found for open_positions analysis"
@@ -1895,16 +1895,12 @@ class WorkerQueue:
             from sqlmodel import select, Session
             from .db import get_db
             from .models import Transaction
-            from .types import TransactionStatus
             
             with Session(get_db().bind) as session:
                 # Check for ANY transactions with this expert_id that are open
                 statement = select(Transaction).where(
                     Transaction.expert_id == expert_id,
-                    Transaction.status.in_([
-                        TransactionStatus.WAITING,
-                        TransactionStatus.OPENED
-                    ])
+                    Transaction.status.in_(MANAGEABLE_TRANSACTION_STATUSES)
                 )
                 
                 transaction = session.exec(statement).first()

@@ -145,6 +145,15 @@ class PennyTradeManager:
         Returns:
             The TradingOrder id on success, or None on failure.
         """
+        # A position whose close is still working is still held: no second one over it.
+        from ba2_common.core.trade_repository import get_trade_repository
+        closing = get_trade_repository().transactions(
+            expert_id=self.expert_instance_id, statuses=[TransactionStatus.CLOSING], symbol=symbol)
+        if closing:
+            logger.warning(f"Cannot execute entry for {symbol}: transaction {closing[0].id} is still "
+                           f"being closed (its close order has not filled)")
+            return None
+
         # Re-check available balance at execution time
         available = self.expert.get_available_balance()
         current_price = self.account.get_instrument_current_price(symbol)

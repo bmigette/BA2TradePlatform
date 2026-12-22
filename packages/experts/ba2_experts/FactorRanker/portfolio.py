@@ -319,7 +319,13 @@ class FactorPortfolioManager:
         # removing it changes no result that was ever produced.
         submitted: List[TradingOrder] = []
         refused: List[str] = []
+        closing = self._symbols_being_closed()
         for sym, delta in deltas.items():
+            if delta > 0 and sym in closing:
+                logger.warning(
+                    f"FactorRanker[{self.expert_instance_id}]: not buying {delta:g} {sym}: its position "
+                    f"is still being closed (the close order has not filled), so it is still held")
+                continue
             # ``int`` on the whole-share grid, exactly as before -- it truncates toward zero,
             # which a sub-share residue on a whole-grid symbol has always relied on. A
             # fractional delta is already on its grid and passes through unchanged.
@@ -346,6 +352,17 @@ class FactorPortfolioManager:
                 f"add(s) under the per-symbol max-loss rule (the other {len(submitted)} "
                 f"order(s) stand): " + "; ".join(refused))
         return submitted
+
+    def _symbols_being_closed(self) -> set:
+        """LIVE: the symbols with a CLOSING transaction of this expert. ``get_holdings`` leaves them out
+        (nothing may trim or stop a position whose close is working), so without this a target weight
+        re-bought the full position over the resting close. Empty on a backtest account, whose holdings
+        come from its own ledger snapshot and whose results this must not move."""
+        if getattr(self.account, "opened_position_snapshot", None) is not None:
+            return set()
+        from ba2_common.core.trade_repository import get_trade_repository
+        return {t.symbol for t in get_trade_repository().transactions(
+            expert_id=self.expert_instance_id, statuses=[TransactionStatus.CLOSING])}
 
     def _quantity_units(self, symbols) -> Dict[str, float]:
         """``{symbol: grid step}`` for a rebalance; ``{}`` (whole shares) unless opted in.

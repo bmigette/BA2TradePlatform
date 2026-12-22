@@ -10,7 +10,8 @@ from sqlmodel import Session, select
 
 from ..core.db import get_db
 from ..core.models import AccountDefinition, ExpertInstance, TradingOrder, Transaction
-from ..core.types import OrderDirection, OrderStatus, OrderType, TransactionStatus
+from ..core.types import (CAPITAL_HOLDING_TRANSACTION_STATUSES, OrderDirection, OrderStatus, OrderType,
+                          TransactionStatus)
 from ..core.utils import get_account_instance_from_id
 from ..logger import logger
 from ._positions_cache import read_positions
@@ -185,10 +186,11 @@ class FloatingPLCalculator:
         """
         session = get_db()
         try:
-            # Build query for open transactions
+            # Every transaction that still holds something, CLOSING included: until its close fills the
+            # position is held and moves, and ``balance_usage`` counts it as used capital.
             query = (
                 select(Transaction)
-                .where(Transaction.status.in_([TransactionStatus.OPENED, TransactionStatus.WAITING]))
+                .where(Transaction.status.in_(CAPITAL_HOLDING_TRANSACTION_STATUSES))
             )
 
             # Subclass-specific filters (e.g. expert_id IS NOT NULL)
@@ -487,7 +489,9 @@ class FloatingPLCalculator:
 
         # Use transaction.quantity as source of truth for current position
         # Calculate P/L: (current_price - avg_price) * position_quantity
-        pl = (current_price - avg_price) * trans.quantity
+        # A CLOSING position holds what its close has not filled yet; ``quantity`` stays the whole.
+        quantity = abs(net_filled_qty) if trans.status == TransactionStatus.CLOSING else trans.quantity
+        pl = (current_price - avg_price) * quantity
         if position_direction == OrderDirection.SELL:
             pl = -pl  # Invert for short positions
         return pl

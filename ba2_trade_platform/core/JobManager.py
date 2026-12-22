@@ -533,9 +533,9 @@ class JobManager:
         if analysis_use_case == AnalysisUseCase.ENTER_MARKET:
             from .utils import has_existing_transactions_for_expert_and_symbol
             
-            # Check for transactions in OPENED or WAITING status
+            # Occupied: WAITING, OPENED, or CLOSING (its close is still working)
             if has_existing_transactions_for_expert_and_symbol(expert_instance_id, symbol):
-                logger.info(f"Skipping ENTER_MARKET analysis for expert {expert_instance_id}, symbol {symbol}: existing transactions found (OPENED or WAITING)")
+                logger.info(f"Skipping ENTER_MARKET analysis for expert {expert_instance_id}, symbol {symbol}: existing transactions found (WAITING, OPENED or CLOSING)")
                 return None
             
         # Submit to worker queue with subtype
@@ -1944,7 +1944,7 @@ class JobManager:
             if subtype == AnalysisUseCase.ENTER_MARKET:
                 from .utils import has_existing_transactions_for_expert_and_symbol
                 if has_existing_transactions_for_expert_and_symbol(expert_instance_id, symbol):
-                    logger.info(f"Skipping ENTER_MARKET analysis for expert {expert_instance_id}, symbol {symbol}: existing transactions found (OPENED or WAITING)")
+                    logger.info(f"Skipping ENTER_MARKET analysis for expert {expert_instance_id}, symbol {symbol}: existing transactions found (WAITING, OPENED or CLOSING)")
                     return
             
             # For OPEN_POSITIONS analysis, only proceed if there are actual open transactions for this symbol
@@ -2226,13 +2226,13 @@ class JobManager:
             from sqlmodel import select, Session
             from .db import get_db
             from .models import Transaction
-            from .types import TransactionStatus
+            from .types import MANAGEABLE_TRANSACTION_STATUSES
             
             # Get all symbols with open transactions for this expert
             with Session(get_db().bind) as session:
                 statement = select(Transaction.symbol).distinct().where(
                     Transaction.expert_id == expert_instance_id,
-                    Transaction.status.in_([TransactionStatus.WAITING, TransactionStatus.OPENED])
+                    Transaction.status.in_(MANAGEABLE_TRANSACTION_STATUSES)
                 )
                 open_symbols = session.exec(statement).all()
             
@@ -2340,19 +2340,18 @@ class JobManager:
             logger.error(f"Error in screener analysis for expert {expert_instance_id}: {e}", exc_info=True)
 
     def _has_open_transactions_for_symbol(self, expert_instance_id: int, symbol: str) -> bool:
-        """Check if there are open transactions for a specific expert and symbol."""
+        """Does this expert hold a position in ``symbol`` an OPEN_POSITIONS pass may work on (not CLOSING)?"""
         try:
             from sqlmodel import select, Session
             from .db import get_db
             from .models import Transaction
-            from .types import TransactionStatus
+            from .types import MANAGEABLE_TRANSACTION_STATUSES
             logger.debug(f"Checking for open transactions for expert {expert_instance_id}, symbol {symbol}")
             with Session(get_db().bind) as session:
-                # Check for transactions in WAITING or OPENED state for this expert and symbol
                 statement = select(Transaction).where(
                     Transaction.symbol == symbol,
                     Transaction.expert_id == expert_instance_id,
-                    Transaction.status.in_([TransactionStatus.WAITING, TransactionStatus.OPENED])
+                    Transaction.status.in_(MANAGEABLE_TRANSACTION_STATUSES)
                 )
                 transactions = session.exec(statement).all()
                 

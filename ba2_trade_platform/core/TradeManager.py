@@ -3963,12 +3963,13 @@ class TradeManager:
                         
                         self.logger.info(f"Recommendation {recommendation.id} for {recommendation.symbol} passed ruleset - {len(action_summaries)} action(s) to execute")
                         
-                        # SAFETY CHECK: For enter_market, check if there's already an open/waiting transaction
+                        # SAFETY CHECK: For enter_market, check if there's already an open/waiting/closing transaction
                         # for this symbol and expert to prevent duplicate positions. The SHARED gate
                         # the backtest engine applies too (trade_cycle.open_or_waiting_position).
                         from .trade_cycle import open_or_waiting_position
                         existing_txn = open_or_waiting_position(
-                            expert_instance_id, recommendation.symbol, session=session)
+                            expert_instance_id, recommendation.symbol, session=session,
+                            include_closing=True)
                         
                         note_gate(recommendation.symbol, "open_or_waiting_position", existing_txn is None,
                                   None if existing_txn is None else
