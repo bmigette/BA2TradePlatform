@@ -1068,6 +1068,11 @@ def check_row(entry: Dict[str, Any], enabled: Dict[str, bool], *,
     # POSITIONS THE PREVIOUS STRATEGY LEFT OPEN. The new exit rules and settings take them over.
     held = _held_positions(inst_id) if inst_id is not None else []
     options = [t for t in held if is_option(t)]
+    if inst is not None and not inst.enabled:       # the app schedules nothing for it, exits included
+        print(f"  {'WARNING' if held else 'NOTE'}: {label}: instance {inst_id} is DISABLED and stays so: it "
+              f"will not trade until you enable it"
+              + (f", and NOBODY runs the exit rules of its {len(held)} open position(s), before or after "
+                 f"this deploy" if held else "") + ".")
     if held:
         print(f"  {label}: {len(held)} open position(s) on instance {inst_id} "
               f"({len(held) - len(options)} stock, {len(options)} option):")

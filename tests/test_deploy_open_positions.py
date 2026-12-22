@@ -351,6 +351,28 @@ def test_an_instance_without_positions_says_nothing_about_them(
     assert "open position(s)" not in out and "exit rules will manage" not in out
 
 
+@pytest.mark.parametrize("holds", [False, True])
+def test_a_disabled_target_is_said_and_louder_when_it_holds_positions(
+        tool, make, tmp_path, monkeypatch, capsys, holds):
+    from ba2_common.core.db import update_instance
+    inst_id = make()
+    inst = instance(inst_id)
+    inst.enabled = False
+    update_instance(inst)
+    if holds:
+        _hold(inst_id)
+    assert run(tool, tmp_path, monkeypatch, [row("new", inst_id)]) == 0
+    line, = [ln for ln in capsys.readouterr().out.splitlines() if "DISABLED" in ln]
+    assert ("WARNING" if holds else "NOTE") in line and f"instance {inst_id}" in line
+    assert ("NOBODY runs the exit rules of its 1 open position(s)" in line) is holds
+    assert instance(inst_id).enabled is False          # the tool does not enable it
+
+
+def test_an_enabled_target_says_nothing_about_it(tool, make, tmp_path, monkeypatch, capsys):
+    assert run(tool, tmp_path, monkeypatch, [row("new", make()), row("fresh", None)]) == 0
+    assert "DISABLED" not in capsys.readouterr().out
+
+
 # ------------------------------------------------------------------------------- the list itself
 def test_every_threshold_the_live_option_pass_reads_is_counted_except_the_entry_rails():
     """From the live constants: a threshold added upstream fails here until it is listed."""
