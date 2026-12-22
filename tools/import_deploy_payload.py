@@ -41,10 +41,15 @@ THE ROUND TRIP. Before that transaction is committed, ``verify_row`` reads the i
 the expert's own settings reader and the rules exporter and compares every setting and every rule
 with the payload. A difference is an error like any other: the row is undone.
 
-WHAT IS NOT APPLIED IS SAID. A payload field this tool does not know, a rule part the converter
-drops, a setting left on the instance by a previous strategy: each is printed in the check phase
-(``_say_what_is_not_applied``). Silence is how the universe block, the schedule and the manage time
-were each lost for weeks.
+WHAT IS NOT APPLIED IS SAID. A payload field this tool does not know or a rule part the converter
+drops is printed in the check phase (``_say_what_is_not_applied``). Silence is how the universe
+block, the schedule and the manage time were each lost for weeks.
+
+LEFTOVERS. This tool deletes no setting, so an instance that traded another strategy keeps each one the
+new payload does not state. Those that differ from the class default are listed and the row is REFUSED
+until the operator chooses: ``--reset-leftovers`` puts them on the default (same transaction, read
+back), ``--keep-leftovers`` leaves them. Settings the operator owns are never touched nor counted:
+``deploy_setting_owners.py`` says which, and why.
 
 A ``classic_options`` payload is REFUSED (whole file, before any write) unless it states every
 setting the live platform requires of such a sleeve -- ``option_lifecycle_service.REQUIRED_SETTINGS``
@@ -66,6 +71,7 @@ deploy: each row gets what ITS OWN backtest ran with, and one line per row says 
 which a row that ran with the feature is refused (see ``_apply_rm_toggles``).
 
 Usage: python tools/import_deploy_payload.py <payload.json> [--use-atr] [--use-regime-overlay]
+           [--reset-leftovers | --keep-leftovers] [--shift-daily-clock-weekdays]
 """
 import contextlib
 import json
@@ -88,6 +94,7 @@ from ba2_common.core import db as _ba2_db  # noqa: E402
 _ba2_db.configure_db(LIVE_DB)
 
 from sqlalchemy import text  # noqa: E402
+from sqlmodel import Session, col, delete  # noqa: E402
 
 from ba2_common.core.db import (  # noqa: E402
     InstanceNotFound, add_instance, get_instance, update_instance,
@@ -103,7 +110,7 @@ from ba2_common.core.deploy_parity import (  # noqa: E402
     reportable_backtest_only, unmapped_screener_keys,
 )
 from ba2_common.core.interfaces.ExtendableSettingsInterface import coerce_bool  # noqa: E402
-from ba2_common.core.models import ExpertInstance  # noqa: E402
+from ba2_common.core.models import ExpertInstance, ExpertSetting  # noqa: E402
 from ba2_common.core.rule_builders import tree_leaves, trigger_leaf_ids  # noqa: E402
 from ba2_common.core.rules_convert import (  # noqa: E402
     live_actions_from_trade_rule, trade_rules_to_live_export,
@@ -115,6 +122,7 @@ from ba2_trade_platform.core.option_lifecycle_service import (  # noqa: E402
     REQUIRED_SETTINGS as LIFECYCLE_REQUIRED_SETTINGS,
 )
 from deploy_option_lifecycle import assert_deployable_lifecycle  # noqa: E402
+from deploy_setting_owners import is_operator_setting  # noqa: E402
 
 #: What the live platform requires BY NAME of a ``classic_options`` sleeve: the lifecycle pass's
 #: thresholds (it refuses to manage a sleeve without them, breaker and cover checks included) and
@@ -305,6 +313,10 @@ class RowPlan:
     entry: Dict[str, Any]
     live_export: Dict[str, Any]
     expert_params: Dict[str, Any]
+    #: Settings of the previous strategy to put back on the class default ({key: default}).
+    resets: Dict[str, Any]
+    #: ... or left in force because the operator said so, as printed text.
+    kept: List[str]
 
 
 @contextlib.contextmanager
@@ -434,12 +446,13 @@ def verify_row(plan: RowPlan, inst_id: int) -> str:
 
     definitions = plan.expert_cls.get_merged_settings_definitions()
     settings = plan.expert_cls(inst_id).settings
-    for key, want in plan.expert_params.items():
+    for key, want in {**plan.expert_params, **plan.resets}.items():
         got = settings[key] if key in settings else None
         if got is None and key in definitions:
             got = definitions[key].get("default")
         if not _same_value(_setting_kind(plan.expert_cls, key), want, got):
-            wrong.append(f"setting {key}: payload {want!r}, stored {got!r}")
+            said = "default" if key in plan.resets else "payload"
+            wrong.append(f"setting {key}: {said} {want!r}, stored {got!r}")
 
     n_rules = 0
     expected = {rs["subtype"]: rs for rs in plan.live_export["rulesets"]}
@@ -470,7 +483,11 @@ def verify_row(plan: RowPlan, inst_id: int) -> str:
         raise RoundTripMismatch("ROUND TRIP: what was stored is not what the payload says -- "
                                 + "; ".join(wrong))
     return (f"round trip: {n_rules} rule(s) and {len(plan.expert_params)} setting(s) read back, "
-            f"identical to the payload")
+            f"identical to the payload"
+            + (f"; {len(plan.resets)} leftover setting(s) RESET to the default and read back"
+               if plan.resets else "")
+            + (f"; but {len(plan.kept)} leftover setting(s) KEPT, which the backtest did not run with: "
+               f"{', '.join(plan.kept)}" if plan.kept else ""))
 
 
 #: Every field of a payload row this tool knows, by place: applied, or named below as not applied.
@@ -505,11 +522,36 @@ def _show(key: str, value: Any) -> str:
     return f"{key}={text_ if len(text_) <= 80 else text_[:77] + '...'}"
 
 
+_RESET_FLAG = "--reset-leftovers"
+_KEEP_FLAG = "--keep-leftovers"
+
+
+def _leftovers(expert_cls: type, stored: Dict[str, Any], expert_params: Dict[str, Any], *,
+               label: str) -> Dict[str, Any]:
+    """{key: stored value} of the PREVIOUS strategy's settings the new payload does not state.
+
+    ``save_settings`` deletes nothing, so each of these would stay in force, while this row's backtest
+    ran with the class default. Not counted: a value that IS the default, and what belongs to the
+    operator (``deploy_setting_owners``, with the reasons). A stored key the class does not declare is
+    only named: nothing reads it and it has no default to go back to."""
+    definitions = expert_cls.get_merged_settings_definitions()
+    undeclared = sorted(k for k, v in stored.items()
+                        if v is not None and k not in definitions and k not in expert_params)
+    if undeclared:
+        print(f"  NOTE: {label}: the instance also stores {undeclared}, which {expert_cls.__name__} does "
+              f"not declare: left alone, read by nothing")
+    return {k: v for k, v in sorted(stored.items())
+            if v is not None and k in definitions and k not in expert_params
+            and v != definitions[k].get("default")
+            and not is_operator_setting(expert_cls.__name__, k)}
+
+
 def _say_what_is_not_applied(entry: Dict[str, Any], inst: Optional[ExpertInstance],
                              stored: Dict[str, Any], expert_cls: type,
                              expert_params: Dict[str, Any]) -> None:
-    """Print everything the row states that will NOT reach the instance, and everything the instance
-    keeps that the row's backtest did not have. Refuses nothing: each line is for the operator."""
+    """Print everything the row states that will NOT reach the instance. ``stored`` is what the
+    instance holds next to ``expert_params`` (resets included). Refuses nothing: each line is for the
+    operator."""
     label = entry["label"]
     for place, known in _KNOWN_FIELDS.items():
         node = entry
@@ -558,7 +600,9 @@ def _say_what_is_not_applied(entry: Dict[str, Any], inst: Optional[ExpertInstanc
         now = expert_params.get(method) or stored.get(method) or "static"
         print(f"  {'NOTE' if now != 'screener' else 'WARNING'}: {label}: static universe of "
               f"{len(universe.get('symbols') or [])} symbol(s): NOT applied; the instance selects its "
-              f"instruments by {method}={now!r}")
+              f"instruments by {method}={now!r}"
+              + (" and has NO instrument enabled: it will not trade until you set the list"
+                 if now == "static" and not stored.get("enabled_instruments") else ""))
 
     for row in BACKTEST_FORCED_SETTINGS:
         key = row.live_setting
@@ -583,18 +627,6 @@ def _say_what_is_not_applied(entry: Dict[str, Any], inst: Optional[ExpertInstanc
     if entry.get("account_id") is not None and int(entry["account_id"]) != inst.account_id:
         print(f"  WARNING: {label}: the payload names account {entry['account_id']}, instance "
               f"{inst.id} is on account {inst.account_id} and stays there")
-    # ``save_settings`` deletes nothing, so a gene of the PREVIOUS strategy that this payload does
-    # not state stays in force, while this backtest ran on the class default.
-    definitions = expert_cls.get_merged_settings_definitions()
-    kept = [f"{_show(k, v)} (default {definitions[k].get('default')!r})" if k in definitions
-            else _show(k, v)
-            for k, v in sorted(stored.items())
-            if v is not None and k not in expert_params
-            and not (k in definitions and v == definitions[k].get("default"))]
-    if kept:
-        print(f"  WARNING: {label}: {len(kept)} setting(s) already on the instance are not in the "
-              f"payload and are KEPT: {'; '.join(kept)}. The backtest did not state them; reset any "
-              f"that belong to the previous strategy.")
 
 
 def _live_schedules(entry: Dict[str, Any], *, shift_daily_clock: bool) -> Optional[Dict[str, dict]]:
@@ -648,13 +680,16 @@ def _live_schedules(entry: Dict[str, Any], *, shift_daily_clock: bool) -> Option
 
 
 def check_row(entry: Dict[str, Any], enabled: Dict[str, bool], *,
-              shift_daily_clock: bool) -> RowPlan:
+              shift_daily_clock: bool, leftovers: Optional[str]) -> RowPlan:
     """Everything that can REFUSE one row, and the plan of what will be written for it.
 
     READS ONLY. ``main`` calls this for every row of the file before the first write of the first
     one, so a refusal can never leave an instance half deployed (found 2026-12-21: the ATR/regime
     refusal ran after the instance was already pointed at the new rulesets). A new check belongs
     HERE; raise ``RowRefused`` or another ``ValueError`` with the reason.
+
+    ``leftovers`` is the operator's choice for the previous strategy's settings: ``_RESET_FLAG``,
+    ``_KEEP_FLAG`` or None (a row that has any is refused).
     """
     inst_id = entry["target_instance_id"]
     label = entry["label"]
@@ -883,12 +918,6 @@ def check_row(entry: Dict[str, Any], enabled: Dict[str, bool], *,
                      "ERROR logged at every assignment)" if all(
                          (stored[x] if x in stored else None) is None
                          and x not in expert_params for x in _hold_keys) else ""))
-    if (expert_params.get("hold_assigned_stock_tags") is None
-            and (stored["hold_assigned_stock_tags"] if "hold_assigned_stock_tags" in stored
-                 else None) is not None):
-        print("  WARNING: the instance still stores hold_assigned_stock_tags from an earlier "
-              "deploy and this payload has none -- clear it by hand or the policy resolver "
-              "refuses the combination with hold_assigned_stock=True (stock held, ERROR)")
     print(f"  assigned-stock policy: hold_assigned_stock="
           f"{expert_params.get('hold_assigned_stock')!r} "
           f"hold_assigned_stock_tags={expert_params.get('hold_assigned_stock_tags')!r}")
@@ -899,14 +928,46 @@ def check_row(entry: Dict[str, Any], enabled: Dict[str, bool], *,
     for k, v in reportable_backtest_only(entry["settings"].get("backtest_only")).items():
         print(f"  BACKTEST-ONLY, not applied: {k}={v!r}")
     _refuse_unstorable(expert_cls, expert_params)
-    _say_what_is_not_applied(entry, inst, stored, expert_cls, expert_params)
+
+    # THE PREVIOUS STRATEGY'S SETTINGS: the operator chooses, the tool never does.
+    left = _leftovers(expert_cls, stored, expert_params, label=label)
+    resets = {k: definitions[k].get("default") for k in left} if leftovers == _RESET_FLAG else {}
+    lines = [f"{_show(k, v).replace('=', ' = ', 1)} (default {definitions[k].get('default')!r})"
+             for k, v in left.items()]
+    if left:
+        print(f"  {label}: {len(left)} setting(s) of the previous strategy are on the instance and not in "
+              f"the payload; this row's backtest ran with the default:")
+        for line in lines:
+            print(f"      {line}")
+        if "hold_assigned_stock_tags" in left and leftovers == _KEEP_FLAG:
+            print("  WARNING: hold_assigned_stock_tags kept: the policy resolver refuses it together with "
+                  "hold_assigned_stock=True (stock held, ERROR at every assignment)")
+        if leftovers is None:
+            raise RowRefused(
+                f"{len(left)} setting(s) of the previous strategy would stay in force: {', '.join(left)}. "
+                f"Pass {_RESET_FLAG} to put them on the default this row's backtest ran with, or "
+                f"{_KEEP_FLAG} to leave them as they are.")
+        print(f"      -> {'RESET to the default' if resets else 'KEPT as they are'} ({leftovers})")
+    _say_what_is_not_applied(entry, inst, {**stored, **resets}, expert_cls, expert_params)
 
     return RowPlan(
         label=label, backtest_id=entry["backtest_id"], expert_name=expert_name,
         expert_cls=expert_cls, instance_id=inst_id,
         account_id=None if entry.get("account_id") is None else int(entry["account_id"]),
         virtual_equity_pct=float(entry.get("virtual_equity_pct") or 10.0),
-        entry=entry, live_export=live_export, expert_params=expert_params)
+        entry=entry, live_export=live_export, expert_params=expert_params,
+        resets=resets, kept=[] if resets else lines)
+
+
+def _delete_settings(inst_id: int, keys: Optional[List[str]] = None) -> int:
+    """Delete the instance's rows for ``keys`` (all of them when None); returns how many."""
+    with Session(_ba2_db.get_engine()) as session:
+        query = delete(ExpertSetting).where(col(ExpertSetting.instance_id) == inst_id)
+        if keys is not None:
+            query = query.where(col(ExpertSetting.key).in_(keys))
+        n = session.execute(query).rowcount
+        session.commit()
+    return n
 
 
 def write_row(plan: RowPlan) -> int:
@@ -919,6 +980,11 @@ def write_row(plan: RowPlan) -> int:
         inst_id = add_instance(inst)
         print(f"CREATED ExpertInstance {inst_id} ({plan.expert_name}, account {plan.account_id}, "
               f"{plan.virtual_equity_pct:g}% virtual equity)")
+        # SQLite gives the highest id out again once its row is deleted, and deleting an instance
+        # leaves its settings behind: the new instance would start with them.
+        orphans = _delete_settings(inst_id)
+        if orphans:
+            print(f"  removed {orphans} setting(s) of a deleted instance that had id {inst_id}")
     else:
         inst_id = plan.instance_id
     inst = get_instance(ExpertInstance, inst_id)
@@ -943,8 +1009,13 @@ def write_row(plan: RowPlan) -> int:
     update_instance(inst)
     print(f"expertinstance {inst_id}: rulesets repointed, alias/description updated")
 
-    plan.expert_cls(inst_id).save_settings({k: (v, None) for k, v in plan.expert_params.items()})
+    # A leftover goes back to its default as a stated value; one whose default is None cannot be
+    # stated (a number has no None), so its row goes and the reader answers the default.
+    _delete_settings(inst_id, [k for k, default in plan.resets.items() if default is None])
+    plan.expert_cls(inst_id).save_settings(
+        {k: (v, None) for k, v in {**plan.expert_params, **plan.resets}.items() if v is not None})
     print(f"expertsetting: saved {len(plan.expert_params)} keys for instance {inst_id}"
+          + (f", {len(plan.resets)} leftover(s) reset" if plan.resets else "")
           + ("  (incl. allow_automated_trade_opening)" if plan.instance_id is None else ""))
     return inst_id
 
@@ -986,10 +1057,18 @@ def main() -> int:
         if flag in argv:
             enabled[setting] = True
             argv.remove(flag)
+    leftovers = None
+    for flag in (_RESET_FLAG, _KEEP_FLAG):
+        if flag in argv:
+            if leftovers is not None:
+                raise SystemExit(f"pass one of {_RESET_FLAG} and {_KEEP_FLAG}, not both")
+            leftovers = flag
+            argv.remove(flag)
     if not argv:
         raise SystemExit(
             "usage: import_deploy_payload.py <payload.json> [--shift-daily-clock-weekdays] "
-            + " ".join(f"[{f}]" for f in _PINNED_RM_TOGGLES.values()))
+            + " ".join(f"[{f}]" for f in _PINNED_RM_TOGGLES.values())
+            + f" [{_RESET_FLAG} | {_KEEP_FLAG}]")
     payload_path = argv[0]
     with open(payload_path) as f:
         payloads = json.load(f)
@@ -1007,7 +1086,8 @@ def main() -> int:
                 raise RowRefused(f"instance {inst_id} is also the target of {targets[inst_id]!r} in "
                                  f"this file; the second deploy would replace the first")
             targets[inst_id] = label
-            plans.append(check_row(entry, enabled, shift_daily_clock=shift_daily_clock))
+            plans.append(check_row(entry, enabled, shift_daily_clock=shift_daily_clock,
+                                   leftovers=leftovers))
         except ValueError as e:
             print(f"FATAL: {label}: {e}")
             refused.append(label)

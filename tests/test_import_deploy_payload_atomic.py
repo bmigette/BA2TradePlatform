@@ -475,20 +475,6 @@ def test_an_ordinary_payload_names_no_unknown_field(tool, tmp_path, monkeypatch,
     assert "does not know" not in capsys.readouterr().out
 
 
-def test_a_setting_left_from_the_previous_strategy_is_named(tool, tmp_path, monkeypatch, capsys):
-    """``save_settings`` deletes nothing: a gene of the OLD genome that the new payload does not state
-    stays in force, while the new backtest ran on the default."""
-    from ba2_common.core.db import add_instance
-    from ba2_common.core.models import ExpertInstance
-    inst_id = add_instance(ExpertInstance(account_id=1, expert="FMPRating", alias="x", enabled=True))
-    assert run(tool, tmp_path, monkeypatch, [row("old", inst_id, min_stop_loss_pct=17.5)]) == 0
-    capsys.readouterr()
-    assert run(tool, tmp_path, monkeypatch, [row("new", inst_id)]) == 0
-    out = _warnings(capsys)
-    assert "min_stop_loss_pct=17.5" in out and "KEPT" in out
-    assert "risk_per_trade_pct" not in out          # stated by the payload
-
-
 def test_a_static_universe_on_an_instance_that_screens_is_named(tool, tmp_path, monkeypatch, capsys):
     from ba2_common.core.db import add_instance
     from ba2_common.core.models import ExpertInstance
@@ -498,9 +484,12 @@ def test_a_static_universe_on_an_instance_that_screens_is_named(tool, tmp_path, 
     capsys.readouterr()
     r = row("new", inst_id)
     r["settings"]["universe"] = {"mode": "static", "symbols": ["AAA", "BBB"]}
-    assert run(tool, tmp_path, monkeypatch, [r]) == 0
+    assert run(tool, tmp_path, monkeypatch, [r], "--keep-leftovers") == 0
     out = _warnings(capsys)
     assert "static universe of 2 symbol(s)" in out and "'screener'" in out
+    assert run(tool, tmp_path, monkeypatch, [r], "--reset-leftovers") == 0
+    out = _warnings(capsys)
+    assert "'static'" in out and "will not trade until you set the list" in out
 
 
 def test_the_equity_share_and_account_of_an_existing_instance_are_kept_and_said(
