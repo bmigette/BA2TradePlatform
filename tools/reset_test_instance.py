@@ -115,7 +115,9 @@ def _tables(con):
 
 def _export_settings(con, out_path):
     cols = [r[1] for r in con.execute("PRAGMA table_info(appsetting)")]
-    rows = [dict(zip(cols, r)) for r in con.execute("SELECT * FROM appsetting")]
+    # Not the web UI's password hash and cookie key (core/ui_login.py): the table itself is preserved, and they have
+    # no business in a JSON file.
+    rows = [dict(zip(cols, r)) for r in con.execute("SELECT * FROM appsetting WHERE key NOT LIKE 'ui_login_%'")]
     with open(out_path, "w", encoding="utf-8") as f:
         json.dump({"table": "appsetting", "columns": cols, "rows": rows}, f, indent=2)
     return rows

@@ -45,6 +45,7 @@ from typing import Dict, Any, List, Optional
 
 from sqlmodel import select, Session
 from ba2_trade_platform.core.db import get_db
+from ba2_trade_platform.core.ui_login import UI_LOGIN_KEYS
 from ba2_trade_platform.core.models import (
     AppSetting,
     AccountDefinition,
@@ -67,8 +68,9 @@ def _setting_to_dict(setting) -> Dict[str, Any]:
 # ─── EXPORT ─────────────────────────────────────────────────────────
 
 def export_app_settings(session: Session) -> List[Dict[str, Any]]:
-    """Export all AppSetting records."""
-    settings = session.exec(select(AppSetting)).all()
+    """Export all AppSetting records, except the web UI's password hash and cookie key: they belong to one
+    instance and must not travel in a JSON file."""
+    settings = session.exec(select(AppSetting).where(AppSetting.key.not_in(UI_LOGIN_KEYS))).all()
     return [_setting_to_dict(s) for s in settings]
 
 
@@ -180,9 +182,13 @@ def _upsert_setting(session: Session, model_class, lookup_filters: dict, setting
 
 
 def import_app_settings(session: Session, settings_list: List[Dict], dry_run: bool) -> Dict[str, int]:
-    """Import AppSettings. Merges/overwrites by key."""
+    """Import AppSettings. Merges/overwrites by key. The web UI login of the target is never overwritten, whatever
+    an (older) file holds."""
     stats = {"created": 0, "updated": 0, "skipped": 0}
     for s in settings_list:
+        if s["key"] in UI_LOGIN_KEYS:
+            stats["skipped"] += 1
+            continue
         if dry_run:
             existing = session.exec(
                 select(AppSetting).where(AppSetting.key == s["key"])
