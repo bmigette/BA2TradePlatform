@@ -122,7 +122,7 @@ def test_a_failed_deletion_notifies_with_a_valid_nicegui_type(monkeypatch):
     positive/negative/warning/info. The failure branch has to use one of them or
     the only signal the user gets from a failed delete is a mis-styled toast."""
     from nicegui import ui as nicegui_ui
-    from ba2_trade_platform.ui.pages import settings as settings_page
+    from ba2_trade_platform.services import deletion
 
     captured = {}
     monkeypatch.setattr(nicegui_ui, 'notify',
@@ -131,7 +131,7 @@ def test_a_failed_deletion_notifies_with_a_valid_nicegui_type(monkeypatch):
     def _boom(*args, **kwargs):
         raise RuntimeError('db is on fire')
 
-    monkeypatch.setattr(settings_page, 'delete_instance', _boom)
+    monkeypatch.setattr(deletion, 'delete_instance', _boom)
 
     account = create_account_definition(name='Doomed')
     _delete_account(account)      # swallowed, not raised

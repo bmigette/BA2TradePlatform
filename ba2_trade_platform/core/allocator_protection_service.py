@@ -2709,6 +2709,7 @@ def open_alerts(account_id: int) -> List[AllocatorProtection]:
 
 # Public names for the UI (the underscored ones stay the implementation).
 read_position = _read_position
+may_rest = _blocks
 read_price = _read_price
 read_average_cost = _read_average_cost
 read_tick_sizes = _tick_sizes

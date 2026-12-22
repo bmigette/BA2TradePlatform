@@ -1,0 +1,140 @@
+"""Deleting an expert or an account: refused while it still trades (naming what), and nothing keeps running after."""
+from threading import Lock
+from types import SimpleNamespace
+from unittest.mock import MagicMock
+
+import pytest
+from sqlmodel import select
+
+from ba2_trade_platform.core.AccountInstanceCache import AccountInstanceCache
+from ba2_trade_platform.core.db import add_instance, get_db
+from ba2_trade_platform.core.ExpertInstanceCache import ExpertInstanceCache
+from ba2_trade_platform.core.models import (AccountDefinition, AccountSetting, AppSetting, ExpertInstance,
+                                            ExpertRecommendation, ExpertSetting, TradingOrder, Transaction)
+from ba2_trade_platform.core.types import OrderDirection, OrderStatus, TransactionStatus
+from ba2_trade_platform.services import deletion
+from ba2_trade_platform.services.errors import Conflict, NotFound
+from tests import factories
+
+pytestmark = pytest.mark.usefixtures("reset_test_db")
+
+
+@pytest.fixture
+def world(monkeypatch):
+    account = factories.create_account_definition()
+    expert = factories.create_expert_instance(account_id=account.id)
+    refreshed = []
+    monkeypatch.setattr("ba2_trade_platform.services.experts.refresh_schedules", refreshed.append)
+    return SimpleNamespace(account=account.id, expert=expert.id, refreshed=refreshed)
+
+
+def rows(model, *where):
+    with get_db() as session:
+        return session.exec(select(model).where(*where)).all()
+
+
+def position(world, status, order_status=OrderStatus.FILLED):
+    txn = factories.create_transaction(symbol="AAPL", status=status, expert_id=world.expert)
+    order = factories.create_trading_order(account_id=world.account, symbol="AAPL", side=OrderDirection.BUY,
+                                           status=order_status, transaction_id=txn.id)
+    return txn, order
+
+
+@pytest.mark.parametrize("status", [TransactionStatus.WAITING, TransactionStatus.OPENED, TransactionStatus.CLOSING])
+def test_an_expert_or_account_that_still_holds_something_is_refused_by_name(world, status):
+    txn, _ = position(world, status)
+    for delete, target in ((deletion.delete_expert, world.expert), (deletion.delete_account, world.account)):
+        with pytest.raises(Conflict) as refused:
+            delete(target)
+        assert f"#{txn.id} AAPL ({status.value})" in refused.value.message
+    assert rows(ExpertInstance) and rows(AccountDefinition) and world.refreshed == []
+
+
+@pytest.mark.parametrize("status", [OrderStatus.WAITING_TRIGGER, OrderStatus.NEW, OrderStatus.PARTIALLY_FILLED,
+                                    OrderStatus.PENDING_CANCEL, OrderStatus.WASHTRADE_LOCKED])
+@pytest.mark.parametrize("linked_by", ["transaction", "recommendation"])
+def test_a_working_order_alone_refuses(world, status, linked_by):
+    if linked_by == "transaction":
+        _, order = position(world, TransactionStatus.CLOSED, status)
+    else:
+        rec = factories.create_recommendation(instance_id=world.expert, symbol="AAPL")
+        order = factories.create_trading_order(account_id=world.account, symbol="AAPL", status=status,
+                                               expert_recommendation_id=rec.id)
+    with pytest.raises(Conflict) as refused:
+        deletion.delete_expert(world.expert)
+    assert f"#{order.id} AAPL" in refused.value.message and "working order" in refused.value.message
+
+
+def test_deleting_an_expert_removes_its_settings_schedules_cache_and_breaker_and_keeps_history(world, monkeypatch):
+    txn, order = position(world, TransactionStatus.CLOSED)
+    rec = factories.create_recommendation(instance_id=world.expert, symbol="AAPL")
+    other = factories.create_expert_instance(account_id=world.account)
+    for expert_id in (world.expert, other.id):
+        add_instance(ExpertSetting(instance_id=expert_id, key="k", value_str="v"))
+    add_instance(AppSetting(key=f"option_breaker_state:{world.expert}",
+                            value_json={"halted": True, "peak_equity": 1.0}))
+    monkeypatch.setitem(ExpertInstanceCache._cache, world.expert, SimpleNamespace())
+    deletion.delete_expert(world.expert)
+    assert [e.id for e in rows(ExpertInstance)] == [other.id]
+    assert [s.instance_id for s in rows(ExpertSetting)] == [other.id]
+    assert rows(AppSetting, AppSetting.key.like("option_breaker_state:%")) == []
+    assert world.expert not in ExpertInstanceCache._cache and world.refreshed == [world.expert]
+    assert rows(Transaction, Transaction.id == txn.id) and rows(TradingOrder, TradingOrder.id == order.id)
+    assert rows(ExpertRecommendation, ExpertRecommendation.id == rec.id)
+
+
+def test_the_schedule_refresh_of_a_deleted_expert_removes_its_jobs():
+    from ba2_trade_platform.core.JobManager import JobManager
+    jm = JobManager.__new__(JobManager)
+    jm._lock, jm._scheduler = Lock(), MagicMock()
+    jm._scheduled_jobs = {"expert_999_AAPL_a": 1, "expert_9_AAPL_a": 1, "account_refresh_job": 1}
+    jm._stop_live_expert = jm._schedule_iv_chain_prefetch_job = MagicMock()
+    jm._refresh_expert_schedules_sync(999)
+    assert set(jm._scheduled_jobs) == {"expert_9_AAPL_a", "account_refresh_job"}
+    jm._scheduler.remove_job.assert_called_once_with("expert_999_AAPL_a")
+
+
+def test_an_account_with_experts_is_refused_and_deleted_once_they_are_gone(world, monkeypatch):
+    add_instance(AccountSetting(account_id=world.account, key="k", value_str="v"))
+    monkeypatch.setitem(AccountInstanceCache._cache, world.account, SimpleNamespace())
+    with pytest.raises(Conflict, match="delete them first"):
+        deletion.delete_account(world.account)
+    deletion.delete_expert(world.expert)
+    deletion.delete_account(world.account)
+    assert rows(AccountDefinition) == [] and rows(AccountSetting) == []
+    assert world.account not in AccountInstanceCache._cache
+
+
+def test_an_account_with_a_resting_allocator_stop_is_refused_and_its_configuration_goes_with_it():
+    from ba2_trade_platform.core import allocator_protection_models as m
+    account = factories.create_account_definition().id
+    pid = add_instance(m.AllocatorProtection(account_id=account, symbol="NUAI", enabled=True, sl_price=1.0))
+    sid = add_instance(m.AllocatorProtectionOrder(protection_id=pid, quantity=18, state=m.SLICE_LIVE, sl_order_id=5))
+    with pytest.raises(Conflict, match="NUAI"):
+        deletion.delete_account(account)
+    with get_db() as session:
+        session.get(m.AllocatorProtectionOrder, sid).state = m.SLICE_CANCELLED_BY_US
+        session.commit()
+    deletion.delete_account(account)
+    assert rows(m.AllocatorProtection) == [] and rows(m.AllocatorProtectionOrder) == []
+
+
+def test_a_missing_row_is_not_found():
+    for delete in (deletion.delete_expert, deletion.delete_account):
+        with pytest.raises(NotFound):
+            delete(12345)
+
+
+def test_the_page_reports_the_refusal_and_deletes_nothing(world, monkeypatch):
+    from nicegui import ui
+    from ba2_trade_platform.ui.pages import settings as page
+    said = []
+    monkeypatch.setattr(ui, "notify", lambda message, **kw: said.append((message, kw["type"])))
+    txn, _ = position(world, TransactionStatus.OPENED)
+    accounts = object.__new__(page.AccountDefinitionsTab)
+    accounts.delete_account(rows(AccountDefinition)[0])
+    experts = object.__new__(page.ExpertSettingsTab)
+    dialog = MagicMock()
+    experts._confirm_delete_expert(rows(ExpertInstance)[0], dialog)
+    assert len(said) == 2 and all(f"#{txn.id} AAPL" in m and t == "negative" for m, t in said)
+    assert rows(ExpertInstance) and rows(AccountDefinition)
