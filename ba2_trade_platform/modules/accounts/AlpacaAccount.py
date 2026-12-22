@@ -2886,6 +2886,54 @@ class AlpacaAccount(CoverProtectionMixin, AccountInterface, OptionsAccountInterf
             return price, datetime.fromisoformat(str(day)).replace(tzinfo=timezone.utc)
         return None
 
+    @staticmethod
+    def _activity_date(raw):
+        try:
+            return datetime.fromisoformat(str(raw)[:10]).date()
+        except (ValueError, TypeError):
+            return None
+
+    def _deposits_and_withdrawals(self, fetch, params: Dict[str, Any]) -> List[CashTransfer]:
+        """The CSD / CSW activities ``fetch`` reads, as ``CashTransfer`` rows (see ``get_cash_transfers``)."""
+        transfers: List[CashTransfer] = []
+        for act_type, event_type in (("CSD", CASH_TRANSFER_DEPOSIT),
+                                     ("CSW", CASH_TRANSFER_WITHDRAWAL)):
+            for act in fetch(act_type, params):
+                event_date = self._activity_date(act.get('date') or act.get('transaction_time'))
+                if event_date is None:
+                    logger.warning(f"[Account {self.id}] Skipping {act_type} activity "
+                                   f"with no usable date: {act}")
+                    continue
+                amount = self._safe_float(act.get('net_amount'))
+                if amount is None:
+                    logger.warning(f"[Account {self.id}] Skipping {act_type} activity "
+                                   f"with no usable amount: {act}")
+                    continue
+                external_id = str(act.get('id')
+                                  or f"{act_type}:{event_date.isoformat()}:{amount}")
+                if external_id.startswith(_DIVIDEND_KEY_PREFIX):
+                    # Unreachable with real Alpaca ids (<17 digits>::<uuid>), but
+                    # external_id is an UPSERT key: a broker id that shadowed a
+                    # synthetic dividend key would silently merge two different
+                    # events into one ledger row. Namespace it instead of hoping.
+                    external_id = f"{act_type}:{external_id}"
+                transfers.append(CashTransfer(
+                    external_id=external_id,
+                    event_date=event_date,
+                    event_type=event_type,
+                    amount=amount if event_type == CASH_TRANSFER_DEPOSIT else -abs(amount),
+                    symbol=None,
+                    description=act.get('description'),
+                ))
+        return transfers
+
+    def get_cash_transfers_strict(self, start_date=None, end_date=None) -> List[CashTransfer]:
+        """The deposits and withdrawals of ``get_cash_transfers`` (no dividends), RAISING when the broker cannot be
+        read: [] means there were none."""
+        self._require_client()
+        params = {key: day.isoformat() for key, day in (("after", start_date), ("until", end_date)) if day}
+        return self._deposits_and_withdrawals(self._fetch_activities_strict, params)
+
     def get_cash_transfers(self, start_date=None, end_date=None) -> List[CashTransfer]:
         """Deposits, withdrawals and dividends over a window, from the activities API.
 
@@ -2930,46 +2978,10 @@ class AlpacaAccount(CoverProtectionMixin, AccountInterface, OptionsAccountInterf
         if end_date:
             params["until"] = end_date.isoformat()
 
-        def _as_date(raw):
-            try:
-                return datetime.fromisoformat(str(raw)[:10]).date()
-            except (ValueError, TypeError):
-                return None
-
-        transfers: List[CashTransfer] = []
-
-        for act_type, event_type in (("CSD", CASH_TRANSFER_DEPOSIT),
-                                     ("CSW", CASH_TRANSFER_WITHDRAWAL)):
-            for act in self._fetch_activities(act_type, params):
-                event_date = _as_date(act.get('date') or act.get('transaction_time'))
-                if event_date is None:
-                    logger.warning(f"[Account {self.id}] Skipping {act_type} activity "
-                                   f"with no usable date: {act}")
-                    continue
-                amount = self._safe_float(act.get('net_amount'))
-                if amount is None:
-                    logger.warning(f"[Account {self.id}] Skipping {act_type} activity "
-                                   f"with no usable amount: {act}")
-                    continue
-                external_id = str(act.get('id')
-                                  or f"{act_type}:{event_date.isoformat()}:{amount}")
-                if external_id.startswith(_DIVIDEND_KEY_PREFIX):
-                    # Unreachable with real Alpaca ids (<17 digits>::<uuid>), but
-                    # external_id is an UPSERT key: a broker id that shadowed a
-                    # synthetic dividend key would silently merge two different
-                    # events into one ledger row. Namespace it instead of hoping.
-                    external_id = f"{act_type}:{external_id}"
-                transfers.append(CashTransfer(
-                    external_id=external_id,
-                    event_date=event_date,
-                    event_type=event_type,
-                    amount=amount if event_type == CASH_TRANSFER_DEPOSIT else -abs(amount),
-                    symbol=None,
-                    description=act.get('description'),
-                ))
+        transfers = self._deposits_and_withdrawals(self._fetch_activities, params)
 
         for div in self.get_dividends(start_date=start_date, end_date=end_date):
-            event_date = _as_date(div.get('date'))
+            event_date = self._activity_date(div.get('date'))
             if event_date is None:
                 logger.warning(f"[Account {self.id}] Skipping dividend with no usable date: {div}")
                 continue

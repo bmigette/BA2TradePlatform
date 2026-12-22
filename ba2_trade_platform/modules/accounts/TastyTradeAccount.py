@@ -3021,7 +3021,16 @@ class TastyTradeAccount(AccountInterface):
             List[CashTransfer]: ``[]`` on failure as well as on genuine emptiness (this
             seam does not distinguish the two); the failure is logged.
         """
+        return self._cash_transfers_impl(start_date, end_date, strict=False)
+
+    def get_cash_transfers_strict(self, start_date=None, end_date=None) -> List[CashTransfer]:
+        """``get_cash_transfers`` that RAISES when the broker cannot be read: [] means there were none."""
+        return self._cash_transfers_impl(start_date, end_date, strict=True)
+
+    def _cash_transfers_impl(self, start_date, end_date, strict: bool) -> List[CashTransfer]:
         if not self._check_authentication():
+            if strict:
+                raise ConnectionError(f"TastyTradeAccount {self.id}: not authenticated with the broker")
             return []
 
         params = {"types": ["Money Movement"], "sort": "Asc", "page_offset": None}
@@ -3033,6 +3042,8 @@ class TastyTradeAccount(AccountInterface):
         try:
             transactions = self._run_async(self._account.get_history(self._session, **params))
         except Exception as e:
+            if strict:
+                raise
             logger.error(f"[Account {self.id}] Error fetching cash transfers: "
                 f"{self._describe_broker_error(e, 'the cash-transfer fetch')}", exc_info=True)
             return []
