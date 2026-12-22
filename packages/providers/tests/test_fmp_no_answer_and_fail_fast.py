@@ -249,3 +249,41 @@ def test_a_hermetic_run_is_refused_first_whatever_the_policy(clock):
     with fc.hermetic_fmp_history(), fc.fmp_fail_fast(_policy()), pytest.raises(fc.FMPHermeticViolation) as e:
         fc.fmp_list_call(lambda: [1], endpoint="quote")
     assert not isinstance(e.value, VendorUnavailable) and clock.sleeps == []
+
+
+# ---------------------------------------------------------------------- one bad name or an outage
+def _tally(total):
+    return fc.NoAnswerTally("test inputs", total, 0.10)
+
+
+def test_a_few_names_without_an_answer_are_not_an_outage():
+    t = _tally(100)
+    for i in range(100):
+        if i % 12 == 0:                                     # 9 of 100, never two in a row
+            t.no_answer(f"S{i}", fc.FMPNoAnswer("x"))
+        else:
+            t.answered()
+    t = _tally(10)                                          # 2 of a small universe: still two names
+    t.no_answer("A", fc.FMPNoAnswer("x")), t.answered(), t.no_answer("B", fc.FMPNoAnswer("x"))
+
+
+def test_three_in_a_row_are_an_outage_at_once():
+    t = _tally(600)
+    t.no_answer("A", fc.FMPNoAnswer("x")), t.no_answer("B", fc.FMPNoAnswer("x"))
+    with pytest.raises(fc.FMPNoAnswer, match="outage.*3 in a row"):
+        t.no_answer("C", fc.FMPNoAnswer("x"))
+
+
+def test_a_share_above_the_limit_is_an_outage():
+    t = _tally(20)
+    with pytest.raises(fc.FMPNoAnswer, match="outage.*3 of 20"):
+        for i in range(20):
+            t.no_answer(f"S{i}", fc.FMPNoAnswer("x")) if i % 3 == 0 else t.answered()
+
+
+@pytest.mark.parametrize("total", [1, 2])
+def test_a_tiny_list_with_no_answer_at_all_is_an_outage(total):
+    t = _tally(total)
+    with pytest.raises(fc.FMPNoAnswer, match="outage"):
+        for i in range(total):
+            t.no_answer(f"S{i}", fc.FMPNoAnswer("x"))

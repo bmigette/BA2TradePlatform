@@ -1531,7 +1531,13 @@ class StockScreener:
         symbols = [(c.get("symbol") or "").upper() for c in candidates]
         fetch_failed: List[str] = []
 
+        def condemned() -> bool:
+            """The screen is already lost (raised below): do not ask a dead vendor for the rest."""
+            return len(fetch_failed) >= 3 and len(fetch_failed) / len(symbols) > SCREENER_DATA_FAILURE_MAX_FRACTION
+
         def one(sym: str):
+            if condemned():
+                return wf.QualityState("unavailable", wf.FETCH_FAILED)
             try:
                 return wf.quality_at(wf.load_statement_rows(sym), t)
             except FMPError as e:

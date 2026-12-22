@@ -263,3 +263,15 @@ def test_a_hermetic_run_still_refuses_before_any_call_and_reads_stored_files_as_
             "income_statement_annual", s, lambda: fc.fmp_list_call(lambda: calls.append(1)))
         assert read("AAA") == [] and read("BBB") == [{"date": "2024-12-31"}]
     assert calls == [] and fc.gate_remaining_seconds() == 0.0
+
+
+def test_a_lost_quality_stage_stops_asking_a_dead_vendor(screener, monkeypatch):
+    asked = []
+
+    def dead(sym):
+        asked.append(sym)
+        raise fc.FMPNoAnswer(sym)
+    monkeypatch.setattr(SCR.wf, "load_statement_rows", dead)
+    with pytest.raises(SCR.ScreenerDataError, match="could not be fetched"):
+        screener._apply_quality_stage([{"symbol": f"S{i}"} for i in range(100)])
+    assert len(asked) <= 11 + 4                             # the 10 % limit plus the workers in flight

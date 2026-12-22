@@ -615,6 +615,37 @@ class FMPNoAnswer(FMPError):
     may drop ONE symbol on it; many of them are an outage. Never "no data"."""
 
 
+#: A loop over symbols calls it an outage after this many ``FMPNoAnswer`` in a row, and never on a
+#: share computed from fewer.
+NO_ANSWER_OUTAGE_RUN = 3
+
+
+class NoAnswerTally:
+    """One bad name, or an outage? For a loop over symbols that drops the ones FMP did not answer for.
+
+    ``no_answer(symbol, exc)`` counts a drop and RAISES ``FMPNoAnswer`` when it is no longer about one
+    name: ``NO_ANSWER_OUTAGE_RUN`` in a row (a dead FMP must not be asked for 600 symbols first), more
+    than ``max_fraction`` of the list (at least ``NO_ANSWER_OUTAGE_RUN`` names), or the whole list."""
+
+    def __init__(self, what: str, total: int, max_fraction: float):
+        self.what, self.total, self.max_fraction = what, total, max_fraction
+        self.dropped: List[str] = []
+        self.run = 0
+
+    def answered(self) -> None:
+        self.run = 0
+
+    def no_answer(self, symbol: str, exc: Exception) -> None:
+        self.dropped.append(symbol)
+        self.run += 1
+        n = len(self.dropped)
+        if (self.run >= NO_ANSWER_OUTAGE_RUN or n >= self.total
+                or (n >= NO_ANSWER_OUTAGE_RUN and n > self.max_fraction * self.total)):
+            raise FMPNoAnswer(
+                f"{self.what}: FMP outage, no answer for {n} of {self.total} symbols ({self.run} in a "
+                f"row; limit {self.max_fraction:.0%}): {', '.join(self.dropped[:8])} (last: {exc})") from exc
+
+
 class FMPHermeticViolation(RuntimeError):
     """A backtest tried to reach the FMP network. The hermetic contract forbids it.
 

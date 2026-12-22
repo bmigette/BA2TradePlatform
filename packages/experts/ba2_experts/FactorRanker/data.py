@@ -24,6 +24,10 @@ here and would turn one normal missing-data symbol into a dead universe). The on
 exception is ``FMPError``: a rate-limit/quota failure hits every symbol identically,
 so 400 individual "dropping SYM (data unavailable)" warnings is worse than one loud
 failure. Each fetcher below re-raises ``FMPError`` before its per-symbol catch-all.
+``FMPNoAnswer`` (a timeout, a 5xx: no quota problem) is a symbol-level gap like the others, until
+``NoAnswerTally`` calls it an outage: 3 in a row, or more than ``SCREENER_DATA_FAILURE_MAX_FRACTION``
+(10 %, the limit of the screener that feeds this expert) of the list. A ranking of whatever survived an
+outage would sell the held names it could not read.
 """
 
 from datetime import datetime, timezone
@@ -33,7 +37,12 @@ import pandas as pd
 
 from ba2_common.core.estimates_pit import EstimatesNotPointInTime
 from ba2_common.logger import logger
-from ba2_providers.fmp_common import FMPError
+from ba2_providers.fmp_common import FMPError, FMPNoAnswer, NoAnswerTally
+from ba2_providers.StockScreener import SCREENER_DATA_FAILURE_MAX_FRACTION
+
+
+def _tally(what: str, symbols) -> NoAnswerTally:
+    return NoAnswerTally(f"FactorRanker {what}", len(symbols), SCREENER_DATA_FAILURE_MAX_FRACTION)
 
 
 def _routed_details(details=None):
@@ -219,11 +228,16 @@ def fetch_close_prices(symbols, lookback_days: int = 400,
     provider = _history_provider(ohlcv_provider, as_of, "FactorRanker.fetch_close_prices")
     end = as_of or datetime.now(timezone.utc)
     out: Dict[str, pd.Series] = {}
+    tally = _tally("prices", symbols)
     for sym in symbols:
         try:
             df = provider.get_ohlcv_data(sym, end_date=end, lookback_days=lookback_days, interval="1d")
+            tally.answered()
             if df is not None and not df.empty and "Close" in df:
                 out[sym] = df["Close"].reset_index(drop=True)
+        except FMPNoAnswer as e:
+            logger.warning(f"FactorRanker: price fetch failed for {sym}: {e}")
+            tally.no_answer(sym, e)
         except Exception as e:
             logger.warning(f"FactorRanker: price fetch failed for {sym}: {e}")
     return out
@@ -275,6 +289,7 @@ def fetch_value_inputs(symbols, as_of: Optional[datetime] = None,
         return _ohlcv_cache["provider"]
 
     out: Dict[str, dict] = {}
+    tally = _tally("value inputs", symbols)
     for sym in symbols:
         try:
             # as_of MUST be passed by KEYWORD. The 3rd positional parameter is
@@ -305,6 +320,7 @@ def fetch_value_inputs(symbols, as_of: Optional[datetime] = None,
             # ``close`` as-of), use it instead of an OHLCV fetch — same value (store close == the
             # as_of close at an aligned scan date), but no per-symbol 400-day series in memory.
             price = price_as_of.get(sym) if price_as_of is not None else _as_of_close(_get_ohlcv(), sym, as_of)
+            tally.answered()
             if not price or price <= 0:
                 logger.warning(
                     f"FactorRanker: dropping {sym} from value inputs "
@@ -331,6 +347,9 @@ def fetch_value_inputs(symbols, as_of: Optional[datetime] = None,
                 total_debt=total_debt,
                 cash=balance.get("cash_and_cash_equivalents"),
             )
+        except FMPNoAnswer as e:
+            logger.warning(f"FactorRanker: dropping {sym} from value inputs (FMP did not answer): {e}")
+            tally.no_answer(sym, e)
         except (FMPError, OhlcvHistoryUnavailable):
             raise  # quota/rate-limit hits every symbol -- one loud failure, not a silent batch drop
         except Exception as e:
@@ -362,6 +381,7 @@ def fetch_quality_inputs(symbols, as_of: Optional[datetime] = None, details=None
     as_of = as_of or datetime.now(timezone.utc)
     details = _routed_details(details)
     out: Dict[str, dict] = {}
+    tally = _tally("quality inputs", symbols)
     for sym in symbols:
         try:
             # as_of MUST be passed by KEYWORD. The 3rd positional parameter is
@@ -386,6 +406,7 @@ def fetch_quality_inputs(symbols, as_of: Optional[datetime] = None, details=None
                                         as_of=as_of, format_type="dict"),
                 "statements", "cash flow statement",
             )
+            tally.answered()
             inputs = build_quality_inputs(
                 net_income=income.get("net_income"),
                 equity=balance.get("total_shareholder_equity"),
@@ -406,6 +427,9 @@ def fetch_quality_inputs(symbols, as_of: Optional[datetime] = None, details=None
                 )
                 continue
             out[sym] = inputs
+        except FMPNoAnswer as e:
+            logger.warning(f"FactorRanker: dropping {sym} from quality inputs (FMP did not answer): {e}")
+            tally.no_answer(sym, e)
         except FMPError:
             raise  # quota/rate-limit hits every symbol -- one loud failure, not a silent batch drop
         except Exception as e:
@@ -424,11 +448,14 @@ def fetch_pead_inputs(symbols, as_of: Optional[datetime] = None, details=None) -
     as_of = as_of or datetime.now(timezone.utc)
     details = _routed_details(details)
     out: Dict[str, dict] = {}
+    tally = _tally("PEAD inputs", symbols)
+    estimates_tally = _tally("earnings estimates", symbols)
     for sym in symbols:
         try:
             # Earnings are the critical PEAD input — drop the symbol if missing/error.
             history = details.get_past_earnings(sym, "quarterly", as_of, lookback_periods=PEAD_LOOKBACK_ROWS,
                                                 format_type="dict")
+            tally.answered()
             _require_statement(history, "earnings", "past earnings")
             # The last REPORTED quarter: a row due today carries no actual yet, and its 0 scored as a total miss.
             earnings = next((e for e in history["earnings"] if e.get("reported", True)), None)
@@ -438,10 +465,15 @@ def fetch_pead_inputs(symbols, as_of: Optional[datetime] = None, details=None) -
             # missing/error we keep the symbol with estimate_std=None rather than
             # dropping it, since SUE still needs only actual vs estimate.
             try:
-                estimates = _require_statement(
-                    details.get_earnings_estimates(sym, "quarterly", as_of, lookback_periods=1, format_type="dict"),
-                    "estimates", "earnings estimates",
-                )
+                raw_estimates = details.get_earnings_estimates(sym, "quarterly", as_of, lookback_periods=1,
+                                                               format_type="dict")
+                estimates_tally.answered()
+                estimates = _require_statement(raw_estimates, "estimates", "earnings estimates")
+            except FMPNoAnswer as est_err:
+                logger.warning(f"FactorRanker: {sym} earnings estimates not answered by FMP "
+                               f"(continuing without dispersion std): {est_err}")
+                estimates_tally.no_answer(sym, est_err)
+                estimates = {}
             except (FMPError, EstimatesNotPointInTime):
                 raise  # same quota/rate-limit reasoning as the outer catch below; a lookahead read is loud
             except Exception as est_err:
@@ -459,6 +491,9 @@ def fetch_pead_inputs(symbols, as_of: Optional[datetime] = None, details=None) -
                 ),
                 "days_since": days_since(report_date, as_of),
             }
+        except FMPNoAnswer as e:
+            logger.warning(f"FactorRanker: dropping {sym} from PEAD inputs (FMP did not answer): {e}")
+            tally.no_answer(sym, e)
         except (FMPError, EstimatesNotPointInTime):
             raise  # quota/rate-limit hits every symbol -- one loud failure, not a silent batch drop
         except Exception as e:
