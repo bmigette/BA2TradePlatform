@@ -615,6 +615,10 @@ class FMPNoAnswer(FMPError):
     may drop ONE symbol on it; many of them are an outage. Never "no data"."""
 
 
+class FMPOutage(FMPNoAnswer):
+    """The verdict of ``NoAnswerTally``: not about one symbol. A loop lets it through."""
+
+
 #: A loop over symbols calls it an outage after this many ``FMPNoAnswer`` in a row, and never on a
 #: share computed from fewer.
 NO_ANSWER_OUTAGE_RUN = 3
@@ -625,10 +629,13 @@ class NoAnswerTally:
 
     ``no_answer(symbol, exc)`` counts a drop and RAISES ``FMPNoAnswer`` when it is no longer about one
     name: ``NO_ANSWER_OUTAGE_RUN`` in a row (a dead FMP must not be asked for 600 symbols first), more
-    than ``max_fraction`` of the list (at least ``NO_ANSWER_OUTAGE_RUN`` names), or the whole list."""
+    than ``max_fraction`` of the list (at least ``NO_ANSWER_OUTAGE_RUN`` names), or the whole list.
 
-    def __init__(self, what: str, total: int, max_fraction: float):
+    ``held``: symbols that must not be dropped at all, because the caller SELLS what it does not rank."""
+
+    def __init__(self, what: str, total: int, max_fraction: float, held=()):
         self.what, self.total, self.max_fraction = what, total, max_fraction
+        self.held = frozenset(s.upper() for s in held)
         self.dropped: List[str] = []
         self.run = 0
 
@@ -639,9 +646,12 @@ class NoAnswerTally:
         self.dropped.append(symbol)
         self.run += 1
         n = len(self.dropped)
+        if symbol.upper() in self.held:
+            raise FMPOutage(f"{self.what}: no answer for {symbol}, which is held; dropped, it would be sold "
+                            f"for a missing answer ({exc})") from exc
         if (self.run >= NO_ANSWER_OUTAGE_RUN or n >= self.total
                 or (n >= NO_ANSWER_OUTAGE_RUN and n > self.max_fraction * self.total)):
-            raise FMPNoAnswer(
+            raise FMPOutage(
                 f"{self.what}: FMP outage, no answer for {n} of {self.total} symbols ({self.run} in a "
                 f"row; limit {self.max_fraction:.0%}): {', '.join(self.dropped[:8])} (last: {exc})") from exc
 

@@ -27,7 +27,8 @@ failure. Each fetcher below re-raises ``FMPError`` before its per-symbol catch-a
 ``FMPNoAnswer`` (a timeout, a 5xx: no quota problem) is a symbol-level gap like the others, until
 ``NoAnswerTally`` calls it an outage: 3 in a row, or more than ``SCREENER_DATA_FAILURE_MAX_FRACTION``
 (10 %, the limit of the screener that feeds this expert) of the list. A ranking of whatever survived an
-outage would sell the held names it could not read.
+outage would sell the held names it could not read; for the same reason ONE held name without an answer
+fails the analysis (``held``, passed by the expert).
 """
 
 from datetime import datetime, timezone
@@ -37,12 +38,12 @@ import pandas as pd
 
 from ba2_common.core.estimates_pit import EstimatesNotPointInTime
 from ba2_common.logger import logger
-from ba2_providers.fmp_common import FMPError, FMPNoAnswer, NoAnswerTally
+from ba2_providers.fmp_common import FMPError, FMPNoAnswer, FMPOutage, NoAnswerTally
 from ba2_providers.StockScreener import SCREENER_DATA_FAILURE_MAX_FRACTION
 
 
-def _tally(what: str, symbols) -> NoAnswerTally:
-    return NoAnswerTally(f"FactorRanker {what}", len(symbols), SCREENER_DATA_FAILURE_MAX_FRACTION)
+def _tally(what: str, symbols, held=()) -> NoAnswerTally:
+    return NoAnswerTally(f"FactorRanker {what}", len(symbols), SCREENER_DATA_FAILURE_MAX_FRACTION, held=held)
 
 
 def _routed_details(details=None):
@@ -209,7 +210,7 @@ def _history_provider(ohlcv_provider, as_of: Optional[datetime], where: str):
 
 def fetch_close_prices(symbols, lookback_days: int = 400,
                        as_of: Optional[datetime] = None,
-                       ohlcv_provider=None) -> Dict[str, pd.Series]:
+                       ohlcv_provider=None, held=()) -> Dict[str, pd.Series]:
     """{symbol: daily Close Series}. Symbols that fail to fetch are omitted.
 
     ``as_of`` is the point-in-time anchor (Phase 1 backtest contract): closes are
@@ -228,7 +229,7 @@ def fetch_close_prices(symbols, lookback_days: int = 400,
     provider = _history_provider(ohlcv_provider, as_of, "FactorRanker.fetch_close_prices")
     end = as_of or datetime.now(timezone.utc)
     out: Dict[str, pd.Series] = {}
-    tally = _tally("prices", symbols)
+    tally = _tally("prices", symbols, held)
     for sym in symbols:
         try:
             df = provider.get_ohlcv_data(sym, end_date=end, lookback_days=lookback_days, interval="1d")
@@ -239,6 +240,8 @@ def fetch_close_prices(symbols, lookback_days: int = 400,
             logger.warning(f"FactorRanker: price fetch failed for {sym}: {e}")
             tally.no_answer(sym, e)
         except Exception as e:
+            if isinstance(e, FMPError) and sym.upper() in tally.held:
+                raise                    # still rate limited after every retry: never sell a holding for that
             logger.warning(f"FactorRanker: price fetch failed for {sym}: {e}")
     return out
 
@@ -246,7 +249,7 @@ def fetch_close_prices(symbols, lookback_days: int = 400,
 def fetch_value_inputs(symbols, as_of: Optional[datetime] = None,
                        ohlcv_provider=None,
                        price_as_of: Optional[Dict[str, float]] = None,
-                       details=None) -> Dict[str, dict]:
+                       details=None, held=()) -> Dict[str, dict]:
     """{symbol: {eps_ttm, price, fcf_ttm, enterprise_value}} from latest annual fundamentals.
 
     NO-LOOKAHEAD: ``price`` and ``market_cap`` are computed from AS_OF-correct sources,
@@ -289,7 +292,7 @@ def fetch_value_inputs(symbols, as_of: Optional[datetime] = None,
         return _ohlcv_cache["provider"]
 
     out: Dict[str, dict] = {}
-    tally = _tally("value inputs", symbols)
+    tally = _tally("value inputs", symbols, held)
     for sym in symbols:
         try:
             # as_of MUST be passed by KEYWORD. The 3rd positional parameter is
@@ -376,12 +379,12 @@ def _as_of_close(ohlcv, symbol: str, as_of: datetime) -> Optional[float]:
     return float(closes.iloc[-1])
 
 
-def fetch_quality_inputs(symbols, as_of: Optional[datetime] = None, details=None) -> Dict[str, dict]:
+def fetch_quality_inputs(symbols, as_of: Optional[datetime] = None, details=None, held=()) -> Dict[str, dict]:
     """{symbol: {roe, gross_profit, total_assets, accruals_ratio}} from latest annual fundamentals."""
     as_of = as_of or datetime.now(timezone.utc)
     details = _routed_details(details)
     out: Dict[str, dict] = {}
-    tally = _tally("quality inputs", symbols)
+    tally = _tally("quality inputs", symbols, held)
     for sym in symbols:
         try:
             # as_of MUST be passed by KEYWORD. The 3rd positional parameter is
@@ -443,12 +446,13 @@ def fetch_quality_inputs(symbols, as_of: Optional[datetime] = None, details=None
 PEAD_LOOKBACK_ROWS = 4
 
 
-def fetch_pead_inputs(symbols, as_of: Optional[datetime] = None, details=None) -> Dict[str, dict]:
+def fetch_pead_inputs(symbols, as_of: Optional[datetime] = None, details=None, held=()) -> Dict[str, dict]:
     """{symbol: {actual, estimate, estimate_std, days_since}} from latest earnings + estimates."""
     as_of = as_of or datetime.now(timezone.utc)
     details = _routed_details(details)
     out: Dict[str, dict] = {}
-    tally = _tally("PEAD inputs", symbols)
+    tally = _tally("PEAD inputs", symbols, held)
+    # Optional input: a name (held or not) without it keeps its rank, so only an outage matters here.
     estimates_tally = _tally("earnings estimates", symbols)
     for sym in symbols:
         try:
@@ -491,6 +495,8 @@ def fetch_pead_inputs(symbols, as_of: Optional[datetime] = None, details=None) -
                 ),
                 "days_since": days_since(report_date, as_of),
             }
+        except FMPOutage:
+            raise                        # the estimates tally's verdict: not one more symbol without an answer
         except FMPNoAnswer as e:
             logger.warning(f"FactorRanker: dropping {sym} from PEAD inputs (FMP did not answer): {e}")
             tally.no_answer(sym, e)

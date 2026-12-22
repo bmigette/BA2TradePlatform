@@ -163,3 +163,60 @@ def test_a_single_symbol_senate_analysis_without_an_answer_fails(monkeypatch):
     _mod, _asked, read = _senate(monkeypatch, {"AAPL"})
     with pytest.raises(FMPNoAnswer):
         read(["AAPL"])
+
+
+# ------------------------------------------------------------------------------ held names (2026-12-22)
+HELD_FETCHERS = {
+    "value": lambda d, held: fr.fetch_value_inputs(SYMS, as_of=AS_OF, details=d, ohlcv_provider=Prices(), held=held),
+    "quality": lambda d, held: fr.fetch_quality_inputs(SYMS, as_of=AS_OF, details=d, held=held),
+    "pead": lambda d, held: fr.fetch_pead_inputs(SYMS, as_of=AS_OF, details=d, held=held),
+}
+
+
+@pytest.mark.parametrize("name", sorted(HELD_FETCHERS))
+def test_a_held_symbol_without_an_answer_fails_the_ranking(name, warned):
+    """Dropped from the ranking it would leave the target book, i.e. be SOLD, because of one timeout."""
+    with pytest.raises(FMPNoAnswer, match="S07.*held"):
+        HELD_FETCHERS[name](Details(dead=["S07"]), {"S07", "S08"})
+    out = HELD_FETCHERS[name](Details(dead=["S07"]), {"S08"})
+    assert set(SYMS) - set(out) == {"S07"}                  # not held: dropped, as before
+
+
+@pytest.mark.parametrize("exc", [FMPNoAnswer, FMPError])
+def test_a_held_symbol_without_prices_fails_the_ranking(exc, warned):
+    class P(Prices):
+        def get_ohlcv_data(self, sym, **k):
+            if sym == "S07":
+                raise exc(sym)
+            return super().get_ohlcv_data(sym, **k)
+    with pytest.raises(FMPError):
+        fr.fetch_close_prices(SYMS, as_of=AS_OF, ohlcv_provider=P(), held={"S07"})
+    assert "S07" not in fr.fetch_close_prices(SYMS, as_of=AS_OF, ohlcv_provider=P(), held={"S08"})
+
+
+def test_a_held_symbol_keeps_its_rank_when_only_its_estimates_are_missing(warned):
+    out = HELD_FETCHERS["pead"](Details(dead=["S07"], on={"estimates"}), {"S07"})
+    assert out["S07"]["actual"] == 1.2 and out["S07"]["estimate_std"] is None
+
+
+def test_an_estimates_outage_is_raised_at_once(warned):
+    """The outer handler took the outage for one more symbol without an answer and went on for 40 symbols."""
+    d = Details(dead=SYMS, on={"estimates"})
+    with pytest.raises(FMPNoAnswer, match="earnings estimates: FMP outage"):
+        FETCHERS["pead"](d)
+    assert len(set(d.asked)) == 3
+
+
+def test_the_expert_hands_its_holdings_to_every_factor_fetch(monkeypatch):
+    mod = importlib.import_module("ba2_experts.FactorRanker")
+    seen = {}
+
+    def fetcher(universe, as_of=None, held=()):
+        seen["held"] = set(held)
+        return {}
+    monkeypatch.setattr(mod.data, "fetch_quality_inputs", fetcher)
+    e = mod.FactorRanker.__new__(mod.FactorRanker)
+    e._compute_factor("quality", "fetch_quality_inputs", lambda inputs: {}, SYMS, held=["S07"])
+    assert seen["held"] == {"S07"}
+    monkeypatch.setattr(mod.data, "fetch_quality_inputs", lambda universe, as_of=None: {})
+    e._compute_factor("quality", "fetch_quality_inputs", lambda inputs: {}, SYMS, held=["S07"])      # a mock without it
