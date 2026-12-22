@@ -976,8 +976,7 @@ class _CallClock:
                 return
             left = entry.until - self.start
             if left <= 0:
-                _FAIL_FAST_LEDGER.pop(self._key())
-                return
+                return            # on probation: this call asks; one more failure refuses it again, an answer clears it
         raise _no_answer(self.endpoint, f"FMP {self.endpoint} is not answering; not asked again for {left:.0f}s "
                                         f"(cool-off, {self.policy.name})", refused=True)
 

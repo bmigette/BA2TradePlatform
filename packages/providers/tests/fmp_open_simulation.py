@@ -51,9 +51,10 @@ LIVE_CALLS = [("http", "FAIL_FAST_PRICE", "quote"), ("http", "FAIL_FAST_PRICE", 
               ("list", "FAIL_FAST_EXIT", "historical_earning_calendar"), ("http", "FAIL_FAST_EXIT", "historical-chart"),
               ("http", "FAIL_FAST_AFTERMARKET", "batch-aftermarket-quote")]
 
-#: b51eacdc on this scenario: 670-880 rate-limit lines, attempt 3 of 4 reached by ~45 calls, 0-2 failures (seeds 0-3).
+#: Throttled for 22-24 minutes. 30 seeds, 367,050 calls: b51eacdc loses 29 of them (live prices and exit reads), at
+#: ~1,200 rate-limit lines an open; 89fa5991 (fail fast on rate limits) lost ~100 per OPEN; now 0, at ~820 lines.
 OPEN_2026_12_21 = Open(quota_per_minute=750, screens=13, chunks_per_screen=85, analysis_threads=14,
-                       analyses_per_thread=60, minutes=30, other_apps_per_minute=250)
+                       analyses_per_thread=130, minutes=30, other_apps_per_minute=250)
 #: Far worse than anything seen: b51eacdc loses ~39 calls here.
 HARSH_OPEN = Open(quota_per_minute=300, screens=13, chunks_per_screen=85, analysis_threads=16,
                   analyses_per_thread=60, minutes=30, other_apps_per_minute=40)
@@ -68,6 +69,7 @@ class Outcome:
     by_path: Dict[Tuple[str, str], int] = field(default_factory=Counter)
     longest: Dict[str, float] = field(default_factory=dict)
     minutes: float = 0.0
+    throttled_minutes: float = 0.0          # first to last rate-limited answer
 
 
 class _Baton:
@@ -123,6 +125,7 @@ def simulate_open(fc, scenario: Open, *, seed: int = 0) -> Outcome:
     baton, rng, out = _Baton(), random.Random(seed), Outcome()
     window = {"id": -1, "used": 0}
     lines: Counter = Counter()
+    throttle: List[float] = []
 
     def vendor(endpoint) -> bool:
         """One request; True when it is over the minute's quota. A served history chunk is slow (log: ~6 s)."""
@@ -133,6 +136,8 @@ def simulate_open(fc, scenario: Open, *, seed: int = 0) -> Outcome:
         window["used"] += 1
         limited = window["used"] > scenario.quota_per_minute
         out.rate_limited += limited
+        if limited:
+            throttle.append(baton.now)
         if not limited and endpoint == "historical-price-full":
             baton.sleep(rng.uniform(2, 8))
         return limited
@@ -203,6 +208,7 @@ def simulate_open(fc, scenario: Open, *, seed: int = 0) -> Outcome:
             baton.spawn(lambda n=n, spec=spec: live(n, spec), start + rng.uniform(0, 10))
         baton.run()
         out.minutes = (baton.now - start) / 60
+        out.throttled_minutes = (max(throttle) - min(throttle)) / 60 if throttle else 0.0
     finally:
         for k, v in saved.items():
             setattr(fc, k, v)

@@ -205,6 +205,17 @@ def test_one_slow_symbol_does_not_get_the_endpoint_refused_for_the_others(clock)
             _http_ok(clock, "FINE")
 
 
+def test_after_the_cool_off_one_more_failure_is_enough(clock):
+    with fc.fmp_fail_fast(fc.FAIL_FAST_EXIT):
+        _dead(clock, "A"), _dead(clock, "B")
+        clock.now += 31
+        _dead(clock, "C")                                               # asked again, still dead
+        with pytest.raises(fc.FMPNoAnswer, match="cool-off"):
+            _http_ok(clock, "D")
+        clock.now += 31
+        assert _http_ok(clock, "E") and fc._FAIL_FAST_LEDGER == {}      # an answer clears it
+
+
 def _http_ok(clock, symbol):
     return fc.fmp_http_get("u", endpoint="e", symbol=symbol, sleep=clock.sleep, getter=lambda *a, **k: _Resp([1]))
 
@@ -249,7 +260,7 @@ def test_prices_read_one_by_one_outside_a_pass_do_not_flood_either(clock, logs):
 def test_no_call_fails_during_a_throttled_open(seed):
     out = simulate_open(fc, OPEN_2026_12_21, seed=seed)
     assert out.failed == [] and out.calls == OPEN_2026_12_21.calls
-    assert out.rate_limited > 300 and out.minutes >= 15                 # it really was throttled
+    assert out.rate_limited > 300 and out.throttled_minutes >= 15                 # it really was throttled
     assert {p for p, _ in out.by_path} >= {"analysis", "price", "exit", "aftermarket"}
 
 
