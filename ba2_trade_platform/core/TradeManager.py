@@ -28,7 +28,7 @@ from ba2_common.core.washtrade import (
 # and _force_close_breached_stops below decides a stop was jumped by the same number. See
 # the constant's own comment in AlpacaAccount for why they can never be allowed to drift.
 from ..modules.accounts.AlpacaAccount import OCO_STOP_LIMIT_CUSHION
-from ..modules.accounts.alpaca_cover_protection import is_protection_suspended
+from ..modules.accounts.alpaca_cover_protection import is_protection_suspended, suspension_marker
 
 
 # Serializes account refreshes across all entry points (scheduled job, immediate job,
@@ -132,6 +132,14 @@ _STRANDED_ENTRY_GRACE_MINUTES = 5.0
 # submitted or just rejected is not hammered every refresh; short enough that a stranded
 # position is retried the same session. See _retry_stuck_closes.
 _STUCK_CLOSE_RETRY_MINUTES = 30.0
+
+# _reprotect_lost_exits: a transaction somebody traded or cancelled on this recently is left to them (a
+# replacement is being written); a stop the broker refused is tried again after the second one.
+_LOST_EXIT_GRACE_MINUTES = 5.0
+_LOST_EXIT_RETRY_MINUTES = 30.0
+
+# A staged full close that waited longer than this for its trigger is sent with a WARNING naming its age.
+_STAGED_CLOSE_OLD_HOURS = 24.0
 
 
 def classify_waiting_trigger(parent_status, trigger_status, parent_filled_qty=None):
@@ -816,6 +824,16 @@ class TradeManager:
                             exc_info=True,
                         )
 
+                    # An OPENED position whose stop / take-profit the BROKER ended (its ~90-day limit on
+                    # good-till-cancelled orders, a cancel in its own UI): nothing rests under it any more.
+                    try:
+                        self._reprotect_lost_exits(account)
+                    except Exception as e:
+                        self.logger.error(
+                            f"Error re-placing lost exits for {account_def.name}: {e}",
+                            exc_info=True,
+                        )
+
                     # A CLOSING transaction whose close died at the broker with nothing
                     # left working: no other pass revisits CLOSING, so retry it here.
                     try:
@@ -1188,6 +1206,91 @@ class TradeManager:
                     f"[Account {account.id}] partly-filled-exit check failed for transaction "
                     f"{txn.id} ({txn.symbol}): {e}", exc_info=True)
                 continue
+
+    def _reprotect_lost_exits(self, account):
+        """Put back the exit of an OPENED equity position when the broker has ended it and nothing replaced it.
+
+        WHY. Alpaca ends good-till-cancelled orders after about 90 days. Dev 8080, 2026-12-18: eleven FactorRanker stops sent on
+        2026-09-21 were cancelled that way in one evening. The refresh recorded them CANCELED, a normal status, and no pass
+        looks at an open position without an order.
+
+        THE RULE. A transaction that records a stop or a take-profit, had a resting exit at the broker that ended unfilled, and
+        has NO order left that is working, staged or waiting, gets its exit back at its own levels
+        (``_put_transaction_protection_back``: the size is the position's). Judged on the state, not on the event, so a restart
+        between the two loses nothing.
+
+        NO SECOND STOP. Any unfinished order of the transaction, a trade or a cancel of the last ``_LOST_EXIT_GRACE_MINUTES``,
+        and protection suspended for a covered call each leave it alone. The broker has the last word: unless it reports the
+        shares free (Alpaca subtracts those held for orders), nothing is sent.
+
+        PRICE ALREADY THROUGH THE STOP. More than the cushion, market open: ``_force_close_breached_stops`` ran just before and
+        is closing it at market. Within the cushion, a plain stop is refused by the broker and re-sent as a market order
+        (``AccountInterface._handle_order_submit_error``); an OCO is refused and tried again after ``_LOST_EXIT_RETRY_MINUTES``.
+        Out of hours nothing is sent then: that market order would act on an after-hours quote (operator rule of 2026-09-10).
+        """
+        from ba2_common.core.TransactionHelper import TransactionHelper
+        from ba2_common.core.trade_store import orders_where
+        from ba2_common.core.utils import as_utc_key
+        from .pending_cancel import get_pending_cancel_since
+        from .types import TransactionStatus
+
+        if not account.supports_protective_legs:
+            return
+        now = datetime.now(timezone.utc)
+        recent = now - timedelta(minutes=_LOST_EXIT_GRACE_MINUTES)
+        ended = OrderStatus.get_terminal_statuses()
+        for txn in self._equity_transactions_of(account, TransactionStatus.OPENED):
+            if (txn.stop_loss is None and txn.take_profit is None) or suspension_marker(txn) is not None:
+                continue
+            try:
+                orders = orders_where(transaction_id=txn.id)
+                if any(o.status not in ended and o.status != OrderStatus.FILLED for o in orders):
+                    continue
+                lost = [o for o in orders if o.side != txn.side and o.order_type != OrderType.MARKET
+                        and o.broker_order_id and o.status in ended]
+                if not lost:
+                    continue
+                newest = max(orders, key=lambda o: o.id)
+                if (any(as_utc_key(o.created_at, default=now) > recent
+                        or (get_pending_cancel_since(o.data) or recent) > recent for o in orders)
+                        or (newest.status == OrderStatus.ERROR and as_utc_key(newest.created_at, default=now)
+                            > now - timedelta(minutes=_LOST_EXIT_RETRY_MINUTES))):
+                    continue
+                held = TransactionHelper.post_fill_position_quantity(txn, txn.side, orders)
+                if held <= 1e-9:
+                    continue
+                last = max(lost, key=lambda o: o.id)
+                what = (f"exit order {last.id} ({txn.symbol}, transaction {txn.id}) ended {last.status.value} at the broker "
+                        f"and nothing replaced it")
+
+                if txn.stop_loss is not None and not account.is_market_open():
+                    price = account.get_instrument_current_price(txn.symbol)
+                    through = price is None or (price <= txn.stop_loss if txn.side == OrderDirection.BUY
+                                                else price >= txn.stop_loss)
+                    if through:
+                        self.logger.error(
+                            f"[Account {account.id}] {what}: the position is UNPROTECTED. The market is closed and the price "
+                            f"is {price} against a stop of {txn.stop_loss}: decided at the open")
+                        continue
+
+                free = account.get_available_position_quantity(txn.symbol)
+                if free + 1e-9 < held:
+                    self.logger.error(
+                        f"[Account {account.id}] {what}, but the broker reports only {free:g} of its {held:g} share(s) free "
+                        f"(held for an order this app does not know, or the position could not be read): no stop is sent; "
+                        f"checked again next refresh")
+                    continue
+
+                known = {o.id for o in orders}
+                if (self._put_transaction_protection_back(account, last, what)
+                        and get_instance(Transaction, txn.id).status == TransactionStatus.OPENED
+                        and not any(o.id not in known and o.status != OrderStatus.ERROR
+                                    for o in orders_where(transaction_id=txn.id))):
+                    self.logger.error(f"[Account {account.id}] {what}, and the account reported a replacement that does not "
+                                      f"exist: {txn.symbol} transaction {txn.id} is UNPROTECTED.")
+            except Exception as e:  # noqa: BLE001 -- one position must not cost the others their stop
+                self.logger.error(f"[Account {account.id}] lost-exit check failed for transaction {txn.id} ({txn.symbol}): {e}",
+                                  exc_info=True)
 
     def _retry_stuck_closes(self, account, *, now=None):
         """Retry the close of a CLOSING transaction that has nothing left working.
@@ -2419,22 +2522,23 @@ class TradeManager:
             f"waited on reducing order {parent_id}, which ended "
             f"{getattr(parent_status, 'value', parent_status)} without selling")
 
-    def _put_transaction_protection_back(self, account, order, what: str) -> None:
+    def _put_transaction_protection_back(self, account, order, what: str) -> bool:
         """Re-place an OPENED transaction's exit at its own recorded levels, or say loudly that
         it could not be done (the rule of ``_reprotect_after_refused_exit``). ``what`` names
-        the event for the log and the activity; ``account`` None = built here."""
+        the event for the log and the activity; ``account`` None = built here. True when the
+        account reports the exit placed."""
         from .types import TransactionStatus, ActivityLogSeverity, ActivityLogType
         from .db import log_activity
 
         try:
             txn = get_instance(Transaction, order.transaction_id)
             if txn.status != TransactionStatus.OPENED:
-                return
+                return False
             if is_protection_suspended(txn):
                 self.logger.info(
                     f"[Account {order.account_id}] {what}: not re-protected -- its shares are "
                     f"pledged to an open short call (protection suspended)")
-                return
+                return False
             if txn.stop_loss is None and txn.take_profit is None:
                 reason = "the transaction records no stop or take-profit to re-place"
             elif account is None and (account := self._account_of(order)) is None:
@@ -2443,9 +2547,12 @@ class TradeManager:
                 self.logger.warning(
                     f"[Account {order.account_id}] {what}: the position has no stop. "
                     f"Re-placing its exit at TP={txn.take_profit} SL={txn.stop_loss}.")
-                if account.adjust_tp_sl(txn, txn.take_profit, txn.stop_loss,
-                                        source="refused_exit_reprotect"):
-                    return
+                # On a side the user locked, an automatic PRICE is ignored and reported as done
+                # with nothing placed. No price at all = rebuild the exit at the stored levels.
+                locked = txn.tp_manual_override or txn.sl_manual_override
+                levels = (None, None) if locked else (txn.take_profit, txn.stop_loss)
+                if account.adjust_tp_sl(txn, *levels, source="refused_exit_reprotect"):
+                    return True
                 reason = "the account did not place the replacement"
         except Exception as e:  # noqa: BLE001 -- reported below; the pass must go on
             self.logger.error(
@@ -2462,6 +2569,7 @@ class TradeManager:
                          source_account_id=order.account_id)
         except Exception as e:  # noqa: BLE001 -- the ERROR above already said it
             self.logger.error(f"Could not record the unprotected-position activity: {e}")
+        return False
 
     def _size_staged_full_close(self, account, close_order):
         """How many shares a staged full close may sell NOW, measured at the broker.
@@ -3079,6 +3187,18 @@ class TradeManager:
                                 f"({detail}).")
                             dependent_order.quantity = close_qty
                             update_instance(dependent_order)
+                        # Still the decision of whoever closed it, however long the leg's cancel
+                        # took to be known here (dev SYRE, 2026-11-09: six weeks): it goes out.
+                        staged_at = current.created_at
+                        if staged_at is not None and is_staged_full_close(dependent_order):
+                            waited = datetime.now(timezone.utc) - (
+                                staged_at if staged_at.tzinfo else staged_at.replace(tzinfo=timezone.utc))
+                            if waited > timedelta(hours=_STAGED_CLOSE_OLD_HOURS):
+                                self.logger.warning(
+                                    f"Staged close order {dependent_order.id} for transaction "
+                                    f"{dependent_order.transaction_id} ({dependent_order.symbol}) was decided "
+                                    f"{waited / timedelta(days=1):.0f} days ago ({staged_at:%Y-%m-%d %H:%M} UTC) and is "
+                                    f"sent only now: its trigger order {parent_order_id} ended unnoticed")
 
                     # A staged PROTECTIVE exit is sized on the position that exists now, and
                     # dropped when its transaction holds nothing.
