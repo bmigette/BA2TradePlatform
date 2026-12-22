@@ -47,6 +47,8 @@ def _env(monkeypatch, tmp_path):
     monkeypatch.setattr(fc, "_HISTORY_MEM_CACHE", fc.TTLCache(86400.0))
     monkeypatch.setattr(fc.time, "sleep", lambda s: None)
     monkeypatch.setattr(fc, "_gate_arm", lambda d: None)
+    # test_hermetic_miss_policy reloads fmp_common: the provider would keep the old exception class
+    monkeypatch.setattr(mod, "FMPError", fc.FMPError)
     monkeypatch.setattr(mod, "_CAP_WARNED", set(), raising=False)
 
 
@@ -78,9 +80,11 @@ def _raise(exc):
     return _get
 
 
-@pytest.mark.parametrize("exc", [fc.FMPError("FMP insider-trading failed after 4 attempts (last: HTTP 429)"),
-                                 requests.exceptions.HTTPError("403 Client Error")])
-def test_a_failed_fetch_raises_it_is_not_an_error_string(provider, monkeypatch, exc):
+@pytest.mark.parametrize("make", [
+    lambda: fc.FMPError("FMP insider-trading failed after 4 attempts (last: HTTP 429)"),
+    lambda: requests.exceptions.HTTPError("403 Client Error")])
+def test_a_failed_fetch_raises_it_is_not_an_error_string(provider, monkeypatch, make):
+    exc = make()
     monkeypatch.setattr(mod, "fmp_http_get", _raise(exc))
     with pytest.raises(type(exc)):
         _read(provider)
