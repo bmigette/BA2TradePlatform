@@ -149,9 +149,9 @@ def test_an_option_opened_between_the_check_and_the_write_undoes_the_row(
     inst_id = make(**SLEEVE)
     real = tool.deploy_row
 
-    def opened_first(plan):
+    def opened_first(*a):
         _hold(inst_id, option=True)
-        return real(plan)
+        return real(*a)
     monkeypatch.setattr(tool, "deploy_row", opened_first)
     assert run(tool, tmp_path, monkeypatch, [row("new", inst_id)], "--reset-leftovers") == 1
     out = capsys.readouterr().out

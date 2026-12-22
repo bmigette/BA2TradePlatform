@@ -81,9 +81,11 @@ import contextlib
 import json
 import math
 import os
+import signal
 import sys
+import threading
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 REPO = os.environ.get("BA2_REPO", r"C:\Users\basti\Documents\dev\BA2TradePlatform")
 # This script's own directory, ABSOLUTE: deploy_option_lifecycle lives here.
@@ -333,7 +335,24 @@ class RowPlan:
 
 
 @contextlib.contextmanager
-def one_transaction():
+def _ctrl_c_held():
+    """Ctrl-C pressed inside the block is raised at its END: a commit and the note that it happened
+    must not be separated."""
+    if threading.current_thread() is not threading.main_thread():
+        yield
+        return
+    pressed = []
+    previous = signal.signal(signal.SIGINT, lambda *_: pressed.append(1))
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGINT, previous)
+    if pressed:
+        raise KeyboardInterrupt
+
+
+@contextlib.contextmanager
+def one_transaction(on_commit: Callable[[], None]):
     """Every DB write made in the block is ONE SQLite transaction: all of it, or none of it.
 
     The helpers a deploy goes through (``add_instance``, ``RulesImporter``, ``update_instance``,
@@ -350,6 +369,9 @@ def one_transaction():
     For this single-threaded command only. It swaps the module's engine rather than adding a
     parameter to four shared helpers: a change under ``packages/`` that a backtest imports raises
     the workers' minimum version, which cannot be pushed while a grid runs.
+
+    ``on_commit`` runs as soon as the row is in the database, before anything is printed and with
+    Ctrl-C held back: whatever happens next, the caller knows the row is live.
     """
     engine = _ba2_db.get_engine()
     with engine.connect() as conn:
@@ -362,11 +384,17 @@ def one_transaction():
                 yield
             finally:
                 _ba2_db._engine = engine
-            inner.commit()
-            outer.commit()
         except BaseException:
             outer.rollback()
             raise
+        with _ctrl_c_held():
+            try:
+                inner.commit()
+                outer.commit()
+            except BaseException:
+                outer.rollback()
+                raise
+            on_commit()
 
 
 def _state(plan: RowPlan) -> Dict[str, list]:
@@ -1141,12 +1169,13 @@ def _say_reload(deployed: List[tuple]) -> None:
           "set), or restart the app.", flush=True)
 
 
-def deploy_row(plan: RowPlan) -> Optional[int]:
-    """Write one row, all or nothing. Returns the instance id, or None when anything failed, after
-    printing why and the state the instance is in."""
-    before = None
+def deploy_row(plan: RowPlan, deployed: List[tuple]) -> bool:
+    """Write one row, all or nothing. ``deployed`` gets ``(plan, instance id)`` the moment the row is
+    committed. False when anything failed before that, after printing why and the state the instance is
+    in."""
+    before, done = None, len(deployed)
     try:
-        with one_transaction():
+        with one_transaction(lambda: deployed.append((plan, inst_id))):
             before = _state(plan)                    # inside: nobody else can write until the end
             if plan.instance_id is not None:         # opened since the check?
                 _refuse_option_management_change(
@@ -1155,6 +1184,10 @@ def deploy_row(plan: RowPlan) -> Optional[int]:
             inst_id = write_row(plan)
             checked = verify_row(plan, inst_id)      # still inside: a difference undoes the row
     except BaseException as e:
+        if len(deployed) > done:       # committed: whatever interrupts from here on, the row is live
+            print(f"INTERRUPTED ({type(e).__name__}), but {plan.label} (instance {deployed[-1][1]}) was "
+                  f"already committed: it is LIVE.", flush=True)
+            raise
         print(f"FATAL: {plan.label}: {type(e).__name__}: {e}")
         if before is None:
             print("The transaction did not start: nothing was written.")
@@ -1169,13 +1202,18 @@ def deploy_row(plan: RowPlan) -> Optional[int]:
                   "the write: somebody else changed it in the meantime. CHECK THE INSTANCE BY HAND.")
         if not isinstance(e, Exception):
             raise      # Ctrl-C / SystemExit: said, rolled back, still an interruption
-        return None
+        return False
     print(checked)
     print(f"instance {inst_id}: deployed")
-    return inst_id
+    return True
 
 
 def main() -> int:
+    # A character the console cannot show (cp1252 on Windows) is printed as its escape: ``print`` must
+    # not be able to stop a deploy half way through a file.
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(errors="backslashreplace")
     argv = [a for a in sys.argv[1:]]
     shift_daily_clock = _SHIFT_DAILY_FLAG in argv
     if shift_daily_clock:
@@ -1244,13 +1282,11 @@ def main() -> int:
         for n, plan in enumerate(plans):
             print(f"\n=== DEPLOY {plan.label}: backtest {plan.backtest_id} -> instance "
                   f"{'NEW' if plan.instance_id is None else plan.instance_id} ===")
-            inst_id = deploy_row(plan)
-            if inst_id is None:
+            if not deploy_row(plan, deployed):
                 print(f"\nrows deployed: {[p.label for p in plans[:n]]}; rolled back: {plan.label!r}; "
                       f"not attempted: {[p.label for p in plans[n + 1:]]}")
                 return 1
             # Right after the commit, and flushed: a killed run must still show what is live.
-            deployed.append((plan, inst_id))
             print(f"deployed so far: {len(deployed)} of {len(plans)} row(s): "
                   + ", ".join(f"{p.label} (instance {i})" for p, i in deployed), flush=True)
         print("\n=== deploy complete ===")

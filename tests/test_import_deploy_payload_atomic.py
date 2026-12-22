@@ -300,7 +300,7 @@ def test_a_database_that_cannot_be_locked_is_nothing_written(tool, tmp_path, mon
     before = dump(tool)
 
     @contextlib.contextmanager
-    def locked():
+    def locked(*_a):
         raise RuntimeError("database is locked")
         yield
     monkeypatch.setattr(tool, "one_transaction", locked)
@@ -623,6 +623,52 @@ def test_a_rule_part_the_converter_drops_is_named(tool, tmp_path, monkeypatch, c
     assert run(tool, tmp_path, monkeypatch, [r]) == 0
     out = _warnings(capsys)
     assert "frobnicate" in out and "gone" in out and "'off'" in out
+
+
+def test_a_ctrl_c_during_the_commit_does_not_hide_a_live_row(tool, tmp_path, monkeypatch, capsys):
+    """The commit finishes, the row is recorded, and only then is the run interrupted."""
+    import signal
+
+    from sqlalchemy import event
+    inst_id = seed(tool, tmp_path, monkeypatch, capsys)
+    event.listen(tool._ba2_db.get_engine(), "commit", lambda conn: signal.raise_signal(signal.SIGINT))
+    with pytest.raises(KeyboardInterrupt):
+        run(tool, tmp_path, monkeypatch, [row("new", inst_id), row("later", None)])
+    out = capsys.readouterr().out
+    assert instance(inst_id).alias == "new"
+    assert "ROLLED BACK" not in out
+    assert f"new (instance {inst_id}) was already committed: it is LIVE" in out
+    assert f'{{"expert_instance_id": {inst_id}}}' in out[out.index("RELOAD NEEDED"):]
+
+
+def test_a_console_that_cannot_print_a_character_stops_nothing(tool, tmp_path, monkeypatch, capsys):
+    """The Windows console is cp1252: a label or a setting outside it raised out of ``print``."""
+    import io
+    inst_id = seed(tool, tmp_path, monkeypatch, capsys)
+    raw = io.BytesIO()
+    monkeypatch.setattr(sys, "stdout", io.TextIOWrapper(raw, encoding="cp1252"))
+    label = "drift \u2192 \u0394"
+    assert run(tool, tmp_path, monkeypatch, [row(label, inst_id)]) == 0
+    sys.stdout.flush()
+    assert b"deployed so far: 1 of 1 row(s): drift \\u2192 \\u0394" in raw.getvalue()
+    assert instance(inst_id).alias == label
+
+
+def test_output_that_fails_after_the_commit_leaves_the_row_recorded(
+        tool, tmp_path, monkeypatch, capsys):
+    """A closed pipe (``| head``) raises in the first line printed after the commit."""
+    inst_id = seed(tool, tmp_path, monkeypatch, capsys)
+    monkeypatch.setattr(tool, "verify_row", lambda plan, i: _Unprintable())
+    with pytest.raises(OSError):
+        run(tool, tmp_path, monkeypatch, [row("new", inst_id)])
+    out = capsys.readouterr().out
+    assert instance(inst_id).alias == "new" and "ROLLED BACK" not in out
+    assert f'{{"expert_instance_id": {inst_id}}}' in out[out.index("RELOAD NEEDED"):]
+
+
+class _Unprintable:
+    def __str__(self):
+        raise OSError("the pipe is closed")
 
 
 # ============================================================== the running app must reload
