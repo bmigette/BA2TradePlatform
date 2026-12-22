@@ -115,6 +115,8 @@ from ba2_common.core.deploy_parity import (  # noqa: E402
     live_settings_from_universe,
     reportable_backtest_only, unmapped_screener_keys,
 )
+from ba2_common.core.assignment_hold import decide_live_assigned_stock  # noqa: E402
+from ba2_common.core.entry_order import transaction_entry_tag  # noqa: E402
 from ba2_common.core.interfaces.ExtendableSettingsInterface import coerce_bool  # noqa: E402
 from ba2_common.core.models import ExpertInstance, ExpertSetting, Transaction  # noqa: E402
 from ba2_common.core.rule_builders import tree_leaves, trigger_leaf_ids  # noqa: E402
@@ -330,8 +332,6 @@ class RowPlan:
     resets: Dict[str, Any]
     #: ... or left in force because the operator said so, as printed text.
     kept: List[str]
-    #: What this row changes about who manages a held option (refused if one is held).
-    management_changes: List[str]
 
 
 @contextlib.contextmanager
@@ -612,34 +612,56 @@ def _is_option(txn: Transaction) -> bool:
     return txn.asset_class == AssetClass.OPTION or txn.multiplier not in (None, 1)
 
 
-def _option_management_changes(expert_cls: type, stored: Dict[str, Any],
-                               written: Dict[str, Any]) -> List[str]:
-    """Every setting that decides who manages a held option and that ``written`` changes, as text.
-    ``deploy_setting_owners`` holds the list and the reasons."""
+def _option_management_changes(expert_cls: type, inst_id: int, written: Dict[str, Any],
+                               options: List[Transaction]) -> List[str]:
+    """What ``written`` changes about who manages the held ``options``, as text, one line each.
+
+    Reads the STORED settings now, every time it is called: the check phase and the write, minutes
+    apart at worst, must each judge what is there. ``deploy_setting_owners`` holds the list of
+    settings and the reasons."""
+    if not options:
+        return []
     definitions = expert_cls.get_merged_settings_definitions()
+    stored = expert_cls(inst_id).settings
+    after = {**stored, **written}
 
     def effective(settings, key):
         value = settings[key] if key in settings else None
-        # The assigned-stock policy is read as STORED: "never stored" is its own answer live.
-        if value is None and not key.startswith("hold_assigned_stock"):
-            value = definitions[key].get("default")
-        return value
+        return definitions[key].get("default") if value is None else value
 
-    after = {**stored, **written}
     modes = {effective(s, "risk_manager_mode") for s in (stored, after)}
-    keys = dict(OPTION_MANAGEMENT_SETTINGS)
+    keys = {k: why for k, why in OPTION_MANAGEMENT_SETTINGS.items() if k not in _ASSIGNMENT_KEYS}
     if RISK_MANAGER_MODE_CLASSIC_OPTIONS in modes:
         keys.update(OPTION_PASS_THRESHOLDS)
-    return [f"{key}: {effective(stored, key)!r} -> {effective(after, key)!r} ({why})"
-            for key, why in keys.items()
-            if not _same_value(_setting_kind(expert_cls, key), effective(after, key),
-                               effective(stored, key))]
+    changes = [f"{key}: {effective(stored, key)!r} -> {effective(after, key)!r} ({why})"
+               for key, why in keys.items()
+               if not _same_value(_setting_kind(expert_cls, key), effective(after, key),
+                                  effective(stored, key))]
+    for txn in options:
+        tag = transaction_entry_tag(txn.id)
+        was, will = (_keeps_assigned_stock(settings, tag, txn.id) for settings in (stored, after))
+        if was != will:
+            say = {True: "KEPT", False: "SOLD"}
+            changes.append(f"stock assigned to transaction {txn.id}: {say[was]} today, {say[will]} after "
+                           f"({' / '.join(_ASSIGNMENT_KEYS)})")
+    return changes
+
+
+_ASSIGNMENT_KEYS = ("hold_assigned_stock", "hold_assigned_stock_tags")
+
+
+def _keeps_assigned_stock(settings: Dict[str, Any], tag: Optional[int], txn_id: int) -> bool:
+    """The LIVE decision for one position, from settings as the app would read them."""
+    policy = {k: settings[k] if k in settings else None for k in _ASSIGNMENT_KEYS}
+    if policy["hold_assigned_stock"] is not None:
+        policy["hold_assigned_stock"] = coerce_bool(policy["hold_assigned_stock"])
+    return decide_live_assigned_stock(policy, tag, where=f"transaction {txn_id}").hold
 
 
 def _refuse_option_management_change(inst_id: int, options: List[Transaction], changes: List[str],
                                      *, hint: str = "") -> None:
     """No flag overrides this: a held option would change hands without anybody deciding it."""
-    if options and changes:
+    if changes:
         raise RowRefused(
             f"instance {inst_id} holds {len(options)} option position(s) "
             f"({', '.join(str(t.id) for t in options)}), and this deploy would change who manages them:"
@@ -1044,9 +1066,9 @@ def check_row(entry: Dict[str, Any], enabled: Dict[str, bool], *,
             print(f"      transaction {t.id}  {t.symbol}  "
                   + (f"option  {t.option_strategy or 'strategy not recorded'}" if _is_option(t) else "stock")
                   + f"  {t.status.value}")
-    changes_kept = _option_management_changes(expert_cls, stored, expert_params)
-    changes = _option_management_changes(expert_cls, stored, {
-        **expert_params, **{k: definitions[k].get("default") for k in left}})
+    changes_kept = _option_management_changes(expert_cls, inst_id, expert_params, options)
+    changes = _option_management_changes(expert_cls, inst_id, {
+        **expert_params, **{k: definitions[k].get("default") for k in left}}, options)
     _refuse_option_management_change(inst_id, options, changes_kept)     # whatever the flag
     if resets:
         _refuse_option_management_change(
@@ -1067,7 +1089,7 @@ def check_row(entry: Dict[str, Any], enabled: Dict[str, bool], *,
                 f"{_KEEP_FLAG} to leave them as they are."
                 + (f" {_RESET_FLAG} is refused while the instance holds option position(s) "
                    f"({', '.join(str(t.id) for t in options)}): it would change who manages them."
-                   if options and changes else ""))
+                   if changes else ""))
         print(f"      -> {'RESET to the default' if resets else 'KEPT as they are'} ({leftovers})")
     if held:
         exits = [action.get("action_type") for rs in live_export["rulesets"]
@@ -1086,8 +1108,7 @@ def check_row(entry: Dict[str, Any], enabled: Dict[str, bool], *,
         account_id=None if entry.get("account_id") is None else int(entry["account_id"]),
         virtual_equity_pct=float(entry.get("virtual_equity_pct") or 10.0),
         entry=entry, live_export=live_export, expert_params=expert_params,
-        resets=resets, kept=[] if resets else lines,
-        management_changes=changes if resets else changes_kept)
+        resets=resets, kept=[] if resets else lines)
 
 
 def _delete_settings(inst_id: int, keys: Optional[List[str]] = None) -> int:
@@ -1207,10 +1228,11 @@ def deploy_row(plan: RowPlan, deployed: List[tuple]) -> bool:
     try:
         with one_transaction(lambda: deployed.append((plan, inst_id))):
             before = _state(plan)                    # inside: nobody else can write until the end
-            if plan.instance_id is not None:         # opened since the check?
+            if plan.instance_id is not None:         # as it is NOW, not as the check phase saw it
+                options = [t for t in _held_positions(plan.instance_id) if _is_option(t)]
                 _refuse_option_management_change(
-                    plan.instance_id, [t for t in _held_positions(plan.instance_id) if _is_option(t)],
-                    plan.management_changes)
+                    plan.instance_id, options, _option_management_changes(
+                        plan.expert_cls, plan.instance_id, {**plan.expert_params, **plan.resets}, options))
             inst_id = write_row(plan)
             checked = verify_row(plan, inst_id)      # still inside: a difference undoes the row
     except BaseException as e:

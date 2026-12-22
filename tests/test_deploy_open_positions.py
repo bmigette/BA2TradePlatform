@@ -29,15 +29,21 @@ SLEEVE = dict(risk_manager_mode="classic_options", profit_capture_pct=1_000_000.
               undefined_risk_max_pct=0.0)
 
 
-def _hold(inst_id, symbol="ACN", status="OPENED", option=False, **kw):
+def _hold(inst_id, symbol="ACN", status="OPENED", option=False, tag=None, **kw):
+    """One position with its entry order; ``tag`` = the style member that opened it."""
     from ba2_common.core.db import add_instance
-    from ba2_common.core.models import Transaction
-    from ba2_common.core.types import AssetClass, OrderDirection, TransactionStatus
+    from ba2_common.core.models import TradingOrder, Transaction
+    from ba2_common.core.types import AssetClass, OrderDirection, OrderStatus, OrderType, TransactionStatus
     if option:
         kw = {"asset_class": AssetClass.OPTION, "multiplier": 100, "option_strategy": "bull_call_spread",
               **kw}
-    return add_instance(Transaction(symbol=symbol, quantity=1, side=OrderDirection.BUY, open_price=10.0,
-                                    status=TransactionStatus(status), expert_id=inst_id, **kw))
+    txn = add_instance(Transaction(symbol=symbol, quantity=1, side=OrderDirection.BUY, open_price=10.0,
+                                   status=TransactionStatus(status), expert_id=inst_id, **kw))
+    add_instance(TradingOrder(
+        account_id=1, symbol=symbol, quantity=1, side=OrderDirection.BUY, order_type=OrderType.MARKET,
+        status=OrderStatus.FILLED, transaction_id=txn, data=None if tag is None else {"entry_tag": tag},
+        asset_class=AssetClass.OPTION if option else AssetClass.EQUITY))
+    return txn
 
 
 @pytest.fixture
@@ -111,22 +117,61 @@ def test_a_payload_that_changes_who_manages_a_held_option_is_refused_whatever_th
     before = dump(tool)
     assert run(tool, tmp_path, monkeypatch, [row("new", inst_id, **new)], *flags) == 1
     fatal = capsys.readouterr().out.split("FATAL: new:")[1]
-    assert f"{named}: " in fatal and "Close them first" in fatal
+    assert f"{named}" in fatal and "Close them first" in fatal
     assert "--keep-leftovers" not in fatal          # it would not help here
     assert dump(tool) == before
 
 
-def test_the_stored_undecided_assignment_policy_counts_as_a_change(
-        tool, tmp_path, monkeypatch, capsys):
-    """No stored policy = live HOLDS assigned stock (and logs an error); False = it is sold."""
+@pytest.mark.parametrize("stored,payload,tag,change", [
+    # never stored = live KEEPS the stock (with an error at every assignment); False = it is sold
+    ({}, dict(hold_assigned_stock=False), None, "KEPT today, SOLD after"),
+    ({}, dict(hold_assigned_stock=True), None, None),
+    # an EMPTY tag list is not "no list" live: it is refused as malformed, and the stock is kept
+    (dict(hold_assigned_stock=False, hold_assigned_stock_tags=[]), dict(hold_assigned_stock=True),
+     None, None),
+    (dict(hold_assigned_stock_tags=[]), dict(hold_assigned_stock=True), None, None),
+    # the member list answers for the held position's OWN tag
+    (dict(hold_assigned_stock=False, hold_assigned_stock_tags=[2]),
+     dict(hold_assigned_stock=False, hold_assigned_stock_tags=[2, 3]), 2, None),
+    (dict(hold_assigned_stock=False, hold_assigned_stock_tags=[2]),
+     dict(hold_assigned_stock=False, hold_assigned_stock_tags=[2, 3]), 3, "SOLD today, KEPT after"),
+], ids=["unset-false", "unset-true", "empty-list-kept", "only-empty-list", "same-member",
+        "other-member"])
+def test_the_assignment_policy_is_compared_by_what_live_does_with_the_held_position(
+        tool, tmp_path, monkeypatch, capsys, stored, payload, tag, change):
     from ba2_common.core.db import add_instance
     from ba2_common.core.models import ExpertInstance
     inst_id = add_instance(ExpertInstance(account_id=1, expert="FMPRating", alias="x", enabled=True))
     tool._expert_class("FMPRating")(inst_id).save_settings(
-        {"allow_automated_trade_modification": (True, None)})
+        {k: (v, None) for k, v in {"allow_automated_trade_modification": True, **stored}.items()})
+    txn = _hold(inst_id, option=True, tag=tag)
+    r = row("new", inst_id)
+    params = r["settings"]["settings"]["expert_params"]
+    del params["hold_assigned_stock"]
+    params.update(payload)
+    rc = run(tool, tmp_path, monkeypatch, [r], "--keep-leftovers")
+    out = capsys.readouterr().out
+    assert rc == (1 if change else 0), out
+    if change:
+        assert f"stock assigned to transaction {txn}: {change}" in out
+
+
+def test_the_check_inside_the_transaction_reads_the_settings_again(
+        tool, make, tmp_path, monkeypatch, capsys):
+    """Somebody switches the instance to the option pass between the check and the write."""
+    inst_id = make()
     _hold(inst_id, option=True)
-    assert run(tool, tmp_path, monkeypatch, [row("new", inst_id)]) == 1
-    assert "hold_assigned_stock: None -> False" in capsys.readouterr().out
+    real = tool.deploy_row
+
+    def switched_first(*a):
+        tool._expert_class("FMPRating")(inst_id).save_settings(
+            {"risk_manager_mode": ("classic_options", None)})
+        return real(*a)
+    monkeypatch.setattr(tool, "deploy_row", switched_first)
+    assert run(tool, tmp_path, monkeypatch, [row("new", inst_id, risk_manager_mode="classic")]) == 1
+    out = capsys.readouterr().out
+    assert "risk_manager_mode: 'classic_options' -> 'classic'" in out and "ROLLED BACK" in out
+    assert instance(inst_id).alias == "old"
 
 
 @pytest.mark.parametrize("old,new", [

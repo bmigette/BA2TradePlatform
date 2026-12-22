@@ -155,9 +155,12 @@ OPTION_MANAGEMENT_SETTINGS: Dict[str, str] = {
                          "rules alone, 'smart' to a language model",
     "allow_automated_trade_modification": "off, no exit rule reaches the broker and the operator closes by "
                                           "hand; on, the rules do",
+    # Not compared as values: the tool asks the live decision (assignment_hold.decide_live_assigned_stock)
+    # what it does with each held position, before and after.
     "hold_assigned_stock": "whether the stock a held short option delivers at assignment is kept or sold; "
-                           "never stored = kept, with an error at every assignment",
-    "hold_assigned_stock_tags": "the same decision, per style member",
+                           "neither key stored = kept, with an error at every assignment",
+    "hold_assigned_stock_tags": "the same decision per style member; an empty list is not \"no list\": live "
+                                "refuses it as malformed and keeps the stock",
 }
 #: The thresholds by which the live option pass closes or rolls a held structure. They count only when
 #: the pass runs (``risk_manager_mode='classic_options'`` before or after); without one of the required
