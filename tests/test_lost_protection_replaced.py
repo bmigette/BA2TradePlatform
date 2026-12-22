@@ -45,6 +45,7 @@ def w(monkeypatch, log, calendar):  # noqa: F811
     world = types.SimpleNamespace(definition=definition, acct=acct, cancels=cancels, submits=submits, open=True, price=80.0,
                                   available=14.0, tm=TradeManager(), calendar=calendar, book=None, said=[])
     monkeypatch.setattr("ba2_trade_platform.core.TradeManager._UNPROTECTED_SAID", {})
+    monkeypatch.setattr("ba2_trade_platform.core.TradeManager._LOST_EXIT_BUSY", {}, raising=False)
     monkeypatch.setattr("ba2_trade_platform.core.db.log_activity", lambda *a, **k: world.said.append(k or a))
     acct.client = FakeAlpaca([LISTED])
     acct.get_positions = lambda: world.book
@@ -236,7 +237,7 @@ def test_the_transaction_lock_is_taken_and_a_busy_one_is_left_to_the_next_refres
     txn, leg = _position(w)
     with transaction_lock(txn.id):
         _sweep(w)
-        assert w.submits == []
+        assert w.submits == [] and w.tm.logger.at("error") == []
     held = []
     place = w.acct.submit_order
     w.acct.submit_order = lambda order, **k: (held.append(transaction_lock(txn.id).locked()), place(order, **k))[1]
@@ -244,16 +245,58 @@ def test_the_transaction_lock_is_taken_and_a_busy_one_is_left_to_the_next_refres
     assert held == [True] and not transaction_lock(txn.id).locked()
 
 
-def test_a_stop_the_owner_cancelled_in_the_app_stays_cancelled(w):
-    from ba2_common.core.protective_legs import mark_exit_cancelled_by_owner
+def test_a_lock_that_stays_busy_is_reported_and_a_free_one_starts_the_count_again(w, monkeypatch):
+    from ba2_trade_platform.services._locks import transaction_lock
+    monkeypatch.setattr("ba2_trade_platform.core.TradeManager._LOST_EXIT_LOCK_SECONDS", 0.01)
     txn, leg = _position(w)
+    w.available = 0.0                                           # nothing gets placed in between
+    lock = transaction_lock(txn.id)
+    busy = lambda: [m for m in w.tm.logger.at("error") if "UNPROTECTED" in m and "being changed" in m]  # noqa: E731
+    for _ in range(2):
+        with lock:
+            _sweep(w)
+    _sweep(w)
+    for n in range(4):
+        with lock:
+            _sweep(w)
+        assert len(busy()) == (1 if n >= 2 else 0)              # the third refresh in a row, said once
+    assert len(w.said) == 2                                     # that one, and "not free"
+
+
+def _cancelled_by_owner(txn, order):
+    from ba2_common.core.protective_legs import mark_exit_cancelled_by_owner
     row = get_instance(Transaction, txn.id)
-    mark_exit_cancelled_by_owner(row, leg.id)
+    mark_exit_cancelled_by_owner(row, order.id)
     update_instance(row)
+
+
+def test_a_stop_the_owner_cancelled_in_the_app_stays_cancelled(w):
+    txn, leg = _position(w)
+    _cancelled_by_owner(txn, leg)
     _sweep(w)
     assert w.submits == []
+    assert any("cancelled in the app" in m and str(leg.id) in m for m in w.tm.logger.at("info"))
     assert w.acct.adjust_sl(get_instance(Transaction, txn.id), 77.0, source="manual") is True     # set again: protected again
     assert len(w.submits) == 1
+
+
+def test_the_owners_cancel_covers_that_order_only(w):
+    """A later exit (a rule, the refused-replacement path) that the broker ends is not what the owner cancelled."""
+    txn, leg = _position(w)
+    _cancelled_by_owner(txn, leg)
+    _row(w, txn, "b-later", status=OrderStatus.EXPIRED, stop_price=78.16)
+    _sweep(w)
+    assert len(w.submits) == 1
+
+
+@pytest.mark.parametrize("named", ["container", "leg"])
+def test_cancelling_an_oco_or_its_leg_covers_both(w, named):
+    txn, leg = _position(w, take_profit=130.0)
+    oco = _row(w, txn, "b-oco", order_type=OrderType.OCO, status=OrderStatus.CANCELED, quantity=14.0)
+    oco_leg = _row(w, txn, "b-oco-leg", status=OrderStatus.CANCELED, quantity=14.0, parent_order_id=oco.id)
+    _cancelled_by_owner(txn, oco if named == "container" else oco_leg)
+    _sweep(w)
+    assert w.submits == []
 
 
 def test_a_stop_put_back_says_how_to_remove_it_for_good(w):
@@ -325,41 +368,75 @@ def test_a_price_far_through_the_stop_is_closed_at_market_by_the_breached_stop_s
     assert closed == [txn.id] and w.submits == []
 
 
-def test_a_refused_stop_is_loud_and_tried_again_after_a_while(w):
-    txn, leg = _position(w)
-    tries = []
+def _age(w, txn, minutes):
+    """Time passes: the transaction's orders and the note of the last attempt get older."""
+    for o in orders_where(transaction_id=txn.id):
+        o.created_at = o.created_at - timedelta(minutes=minutes)
+        update_instance(o)
+    row = get_instance(Transaction, txn.id)
+    tried = row.meta_data["exit_put_back"]
+    row.meta_data = {**row.meta_data, "exit_put_back": {
+        **tried, "at": (datetime.fromisoformat(tried["at"]) - timedelta(minutes=minutes)).isoformat()}}
+    update_instance(row)
 
-    def refuse(order, **kw):
+
+def _refused(w, tries):
+    def submit(order, **kw):
         tries.append(order.id)
         o = get_instance(TradingOrder, order.id)
         o.status = OrderStatus.ERROR
         update_instance(o)
-    w.acct.submit_order = refuse
-    _sweep(w)
-    _sweep(w)
-    assert len(tries) == 1 and any("UNPROTECTED" in m for m in w.tm.logger.at("error"))
+    return submit
 
-    def age(minutes):
-        for o in orders_where(transaction_id=txn.id):
-            if o.status == OrderStatus.ERROR:
-                o.created_at = o.created_at - timedelta(minutes=minutes)
-                update_instance(o)
-    age(31)
+
+def _accepted_then_ended(w, tries):
+    good = w.acct.submit_order
+
+    def submit(order, **kw):
+        tries.append(order.id)
+        placed = good(order, **kw)
+        o = get_instance(TradingOrder, order.id)
+        o.status = OrderStatus.CANCELED
+        update_instance(o)
+        return placed
+    return submit
+
+
+def _no_row(w, tries):
+    w.acct.adjust_tp_sl = lambda *a, **k: tries.append(1) or False
+    return w.acct.submit_order
+
+
+@pytest.mark.parametrize("failure", [_refused, _accepted_then_ended, _no_row])
+def test_a_stop_that_does_not_stay_is_tried_less_and_less_often(w, failure):
+    txn, leg = _position(w)
+    tries = []
+    w.acct.submit_order = failure(w, tries)
     _sweep(w)
-    assert len(tries) == 2
-    for expected in (3, 4, 5):                                  # then hourly ...
-        age(31)
+    _sweep(w)
+    assert len(tries) == 1
+    for expected, wait in enumerate((30, 60, 60, 60, 240, 240), start=2):
+        _age(w, txn, wait - 5)
         _sweep(w)
-        assert len(tries) == expected - 1
-        age(30)
+        assert len(tries) == expected - 1, f"attempt {expected} came before {wait} minutes"
+        _age(w, txn, 6)
         _sweep(w)
-        assert len(tries) == expected
-    age(12 * 60)                                                # ... then daily
+        assert len(tries) == expected, f"no attempt {expected} after {wait} minutes"
+    if failure is _refused:
+        assert any("UNPROTECTED" in m for m in w.tm.logger.at("error"))
+
+
+def test_a_stop_that_held_for_days_starts_the_count_again(w):
+    txn, leg = _position(w)
+    tries = []
+    w.acct.submit_order = _accepted_then_ended(w, tries)
+    for _ in range(3):
+        _sweep(w)
+        _age(w, txn, 25 * 60)
+    _sweep(w)
+    _age(w, txn, 31)                                            # the wait after a FIRST attempt, not after a fourth
     _sweep(w)
     assert len(tries) == 5
-    age(12 * 60 + 1)
-    _sweep(w)
-    assert len(tries) == 6
 
 
 def test_an_account_that_claims_success_without_placing_anything_is_caught(w):

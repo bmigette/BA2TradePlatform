@@ -134,11 +134,18 @@ _STRANDED_ENTRY_GRACE_MINUTES = 5.0
 _STUCK_CLOSE_RETRY_MINUTES = 30.0
 
 # _reprotect_lost_exits: a transaction somebody traded or cancelled on this recently is left to them (a
-# replacement is being written); the wait after the first, second, ... refusal of the broker (the last one repeats);
-# how long a busy transaction lock is waited for.
+# replacement is being written); the wait after the first, second, ... attempt to put an exit back that did not
+# last (the last wait repeats; the count starts again a day after the last attempt); how long a busy transaction
+# lock is waited for, and how many refreshes in a row it may be busy before that is reported.
 _LOST_EXIT_GRACE_MINUTES = 5.0
-_LOST_EXIT_RETRY_MINUTES = (30.0, 60.0, 60.0, 60.0, 24 * 60.0)
+_LOST_EXIT_RETRY_MINUTES = (30.0, 60.0, 60.0, 60.0, 240.0)
 _LOST_EXIT_LOCK_SECONDS = 0.5
+_LOST_EXIT_BUSY_REFRESHES = 3
+#: (account id, transaction id) -> refreshes in a row its lock was busy.
+_LOST_EXIT_BUSY: Dict[Tuple[int, int], int] = {}
+#: ``Transaction.meta_data``: ``{"n": attempts, "at": iso}`` of ``_reprotect_lost_exits``. On the transaction, not
+#: counted from order rows: a refused order, one the broker took and ended, and a failure without a row all count.
+_EXIT_PUT_BACK_KEY = "exit_put_back"
 #: (account id, transaction id, reason) -> the New York day it was last said (``_report_unprotected``).
 _UNPROTECTED_SAID: Dict[Tuple[int, int, str], Any] = {}
 
@@ -1266,7 +1273,6 @@ class TradeManager:
     def _lost_exit(txn, now):
         """``(ended exit order, shares held)`` when ``txn`` has an exit the broker ended, nothing in its place and nobody
         working on it; None otherwise. The rule of ``_reprotect_lost_exits``."""
-        from ba2_common.core.protective_legs import exit_cancelled_by_owner
         from ba2_common.core.TransactionHelper import TransactionHelper
         from ba2_common.core.trade_store import orders_where
         from ba2_common.core.utils import as_utc_key
@@ -1274,7 +1280,7 @@ class TradeManager:
         from .types import TransactionStatus
 
         if (txn.status != TransactionStatus.OPENED or (txn.stop_loss is None and txn.take_profit is None)
-                or suspension_marker(txn) is not None or exit_cancelled_by_owner(txn) is not None):
+                or suspension_marker(txn) is not None):
             return None
         ended = OrderStatus.get_terminal_statuses()
         orders = orders_where(transaction_id=txn.id)
@@ -1289,13 +1295,30 @@ class TradeManager:
                or (get_pending_cancel_since(o.data) or recent) > recent for o in orders):
             return None
         last = max(lost, key=lambda o: o.id)
-        refused = [o for o in orders if o.id > last.id and o.status == OrderStatus.ERROR]
-        if refused:
-            wait = _LOST_EXIT_RETRY_MINUTES[min(len(refused), len(_LOST_EXIT_RETRY_MINUTES)) - 1]
-            if max(as_utc_key(o.created_at, default=now) for o in refused) > now - timedelta(minutes=wait):
+        tried = (txn.meta_data or {}).get(_EXIT_PUT_BACK_KEY)
+        if tried:
+            wait = _LOST_EXIT_RETRY_MINUTES[min(tried["n"], len(_LOST_EXIT_RETRY_MINUTES)) - 1]
+            if now - datetime.fromisoformat(tried["at"]) < timedelta(minutes=wait):
                 return None
         held = TransactionHelper.post_fill_position_quantity(txn, txn.side, orders)
         return (last, held) if held > 1e-9 else None
+
+    @staticmethod
+    def _owner_cancelled(txn, last) -> bool:
+        """The owner cancelled ``last`` in this app (or a newer exit, which ``last`` came before) and kept the level. An OCO and
+        its leg are one exit. A cancel says nothing about an exit placed after it."""
+        from ba2_common.core.protective_legs import exit_cancelled_by_owner
+        from ba2_common.core.trade_store import orders_where
+        mark = exit_cancelled_by_owner(txn)
+        if mark is None:
+            return False
+        orders = {o.id: o for o in orders_where(transaction_id=txn.id)}
+
+        def exit_id(order_id: int) -> int:
+            order = orders.get(order_id)
+            parent = orders.get(order.parent_order_id) if order is not None else None
+            return parent.id if parent is not None and parent.side != txn.side else order_id
+        return exit_id(last.id) <= exit_id(mark["order_id"])
 
     def _reprotect_lost_exits(self, account):
         """Put back the exit of an OPENED equity position when the broker has ended it and nothing replaced it.
@@ -1308,10 +1331,11 @@ class TradeManager:
         ended unfilled, and has NO order left that is working, staged or waiting, gets its exit back at its own levels
         (``_put_transaction_protection_back``: the size is the position's). Judged on the state, not on the event, so a restart
         between the two loses nothing. Checked and placed under the transaction's lock, the one of the TP/SL and close paths; a
-        busy one is left to the next refresh. A broker refusal is tried again after 30 minutes, three times hourly, then daily.
+        busy one is left to the next refresh, and reported after ``_LOST_EXIT_BUSY_REFRESHES`` in a row. An exit that does not
+        last (refused, taken and ended, not placed at all) is tried again after 30 minutes, three times hourly, then every 4 h.
 
         NEVER A SECOND STOP, NEVER THE SHARES OF ANOTHER POSITION. A trade or a cancel of the last few minutes, protection
-        suspended for a covered call, and a cancel the owner made in this app each leave the transaction alone. Before sending,
+        suspended for a covered call, and the owner's own cancel of that exit in this app each leave it alone. Before sending,
         the broker must show no open exit order on the symbol that this app does not track, and enough shares free for this
         position AND every other open one in the symbol that has no working exit. An account that cannot say what is held for
         orders (``reports_shares_held_for_orders``) gets no order, only the message.
@@ -1335,15 +1359,27 @@ class TradeManager:
         for txn in self._equity_transactions_of(account, TransactionStatus.OPENED):
             try:
                 if self._lost_exit(txn, now) is None:
+                    _LOST_EXIT_BUSY.pop((account.id, txn.id), None)
                     continue
                 with transaction_write_lock(txn.id, with_expert=False, timeout=_LOST_EXIT_LOCK_SECONDS):
+                    _LOST_EXIT_BUSY.pop((account.id, txn.id), None)
                     fresh = get_instance(Transaction, txn.id)
                     found = self._lost_exit(fresh, now)
-                    if found is not None:
-                        self._replace_lost_exit(account, fresh, *found, seen)
+                    if found is None:
+                        continue
+                    if self._owner_cancelled(fresh, found[0]):
+                        self.logger.info(f"[Account {account.id}] {txn.symbol} transaction {txn.id} has no exit order and gets none: "
+                                         f"order {found[0].id} was cancelled in the app. Save its TP/SL to protect it again")
+                        continue
+                    self._replace_lost_exit(account, fresh, *found, seen)
             except Conflict:
-                self.logger.info(f"[Account {account.id}] {txn.symbol} transaction {txn.id} lost its exit and is being changed "
-                                 f"by someone else right now; looked at again at the next refresh")
+                busy = _LOST_EXIT_BUSY[(account.id, txn.id)] = _LOST_EXIT_BUSY.get((account.id, txn.id), 0) + 1
+                message = f"its exit is gone and it is being changed by someone else ({busy} refresh(es) in a row)"
+                if busy >= _LOST_EXIT_BUSY_REFRESHES:
+                    self._report_unprotected(account, txn, "busy", f"{message}: the position is UNPROTECTED")
+                else:
+                    self.logger.info(f"[Account {account.id}] {txn.symbol} transaction {txn.id}: {message}; looked at again at "
+                                     f"the next refresh")
             except Exception as e:  # noqa: BLE001 -- one position must not cost the others their stop
                 self.logger.error(f"[Account {account.id}] lost-exit check failed for transaction {txn.id} ({txn.symbol}): {e}",
                                   exc_info=True)
@@ -1404,6 +1440,11 @@ class TradeManager:
             return self._report_unprotected(account, txn, "not-free", (
                 f"{bare}. The broker reports {free:g} {txn.symbol} free; this position needs {held:g} and other open positions "
                 f"without a working exit {others:g}: no stop is sent, it could sell their shares"))
+
+        now, tried = datetime.now(timezone.utc), (txn.meta_data or {}).get(_EXIT_PUT_BACK_KEY)
+        again = tried is not None and now - datetime.fromisoformat(tried["at"]) < timedelta(days=1)
+        txn.meta_data = {**(txn.meta_data or {}), _EXIT_PUT_BACK_KEY: {"n": tried["n"] + 1 if again else 1, "at": now.isoformat()}}
+        update_instance(txn)                                 # before the send: an attempt that raises counts too
 
         known = {o.id for o in orders[txn.id]}
         if not self._put_transaction_protection_back(account, last, what, positions=book):
