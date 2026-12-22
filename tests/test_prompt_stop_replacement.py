@@ -18,7 +18,13 @@ from ba2_trade_platform.core.types import OrderDirection
 
 
 @pytest.fixture
-def world(monkeypatch):
+def world(tmp_path, patch_db_engine, monkeypatch):
+    # a file-backed DB: the in-memory one is private to each thread
+    import ba2_common.core.db as pkg_db
+    from sqlmodel import SQLModel, create_engine
+    engine = create_engine(f"sqlite:///{tmp_path / 't.sqlite'}", connect_args={"check_same_thread": False, "timeout": 30})
+    SQLModel.metadata.create_all(engine)
+    monkeypatch.setattr(pkg_db, "_engine", engine)
     import ba2_trade_platform.modules.accounts as accounts_mod
     definition = create_account_definition(provider="AlpacaAccount")
     acct, cancels, submits = _account(monkeypatch, definition)
@@ -161,3 +167,105 @@ def test_start_runs_one_worker_per_order(monkeypatch):
     gate.set()
     pr.join(5)
     assert ran == [7]
+
+
+def test_a_second_change_while_the_first_replacement_is_being_sent_waits_for_it(world):
+    """A rule pass moves the TP, then the SL: the second change used to mark the first replacement CANCELED while the watcher
+    was already submitting it, so the OLD level went live and held the shares the new one needed."""
+    import threading
+    first = _replace(world)
+    world.broker["b-old"] = OrderStatus.CANCELED
+    done, seen = threading.Event(), {}
+
+    def second_change():
+        seen["ok"] = world.acct.adjust_sl(get_instance(Transaction, world.txn.id), 80.0, source="ruleset")
+        done.set()
+    real = world.acct.get_available_position_quantity
+    thread = threading.Thread(target=second_change)
+
+    def while_submitting(symbol):               # after the submitter's own re-read, before the order is sent
+        if not thread.ident:
+            thread.start()
+            seen["blocked"] = not done.wait(0.5)
+        return real(symbol)
+    world.acct.get_available_position_quantity = while_submitting
+    _run(world, first)
+    thread.join(10)
+
+    assert seen == {"blocked": True, "ok": True}
+    assert world.submits == [first]                                          # it was already on its way: sent once
+    assert get_instance(TradingOrder, first).status == OrderStatus.PENDING_CANCEL     # ... and then replaced like any live stop
+    second = world.started[-1][1]
+    row = get_instance(TradingOrder, second)
+    assert (second != first, row.stop_price, row.status, row.depends_on_order) == (True, 80.0, OrderStatus.WAITING_TRIGGER, first)
+
+
+def test_a_replacement_withdrawn_before_the_send_is_not_sent(world):
+    order_id = _replace(world)
+    world.broker["b-old"] = OrderStatus.CANCELED
+
+    def withdrawn_meanwhile(symbol):            # any other path (a close) that cancels the staged row
+        row = get_instance(TradingOrder, order_id)
+        row.status = OrderStatus.CANCELED
+        update_instance(row)
+        return 10.0
+    world.acct.get_available_position_quantity = withdrawn_meanwhile
+    _run(world, order_id)
+    assert world.submits == []
+
+
+def test_two_quick_changes_send_only_the_last_level(world):
+    first = _replace(world)
+    assert world.acct.adjust_sl(get_instance(Transaction, world.txn.id), 80.0, source="ruleset") is True
+    second = world.started[-1][1]
+    world.broker["b-old"] = OrderStatus.CANCELED
+    _run(world, second)
+    assert world.submits == [second] and get_instance(TradingOrder, second).stop_price == 80.0
+    assert get_instance(TradingOrder, first).status == OrderStatus.CANCELED
+
+
+def test_the_broker_is_asked_less_and_less_often(world):
+    order_id = _replace(world)
+    asked = []
+    real = world.acct._get_broker_order_or_absent
+    world.acct._get_broker_order_or_absent = lambda bid: (asked.append(bid), real(bid))[1]
+    _run(world, order_id)
+    assert len(asked) <= 11                     # was 31: twenty stops moved at once hit Alpaca's 200 requests a minute
+
+
+def test_an_order_the_broker_does_not_know_is_left_to_the_refresh_at_once(world):
+    order_id = _replace(world)
+    asked = []
+    world.acct._get_broker_order_or_absent = lambda bid: (asked.append(bid), (None, True))[1]
+    sent, waited = _run(world, order_id)
+    assert sent is False and len(asked) == 1 and waited == 0
+    assert get_instance(TradingOrder, order_id).status == OrderStatus.WAITING_TRIGGER
+
+
+def test_a_stop_that_sold_shares_during_its_cancel_is_left_to_the_refresh(world):
+    """The refresh reconciles a partial fill into the transaction; two threads doing it could count it twice."""
+    order_id = _replace(world)
+    world.acct._get_broker_order_or_absent = lambda bid: (
+        types.SimpleNamespace(status=OrderStatus.CANCELED, filled_qty=3.0, open_price=78.1), False)
+    sent, waited = _run(world, order_id)
+    assert sent is False and waited == 0 and world.submits == []
+    assert get_instance(TradingOrder, world.old.id).status == OrderStatus.PENDING_CANCEL
+
+
+def test_only_a_few_watchers_talk_to_the_broker_at_once(monkeypatch):
+    import threading
+    monkeypatch.setattr(pr, "ENABLED", True)
+    running, peak, gate, guard = [0], [0], threading.Event(), threading.Lock()
+
+    def slow(account, order_id, parents, **kw):
+        with guard:
+            running[0] += 1
+            peak[0] = max(peak[0], running[0])
+        gate.wait(0.05)
+        with guard:
+            running[0] -= 1
+    monkeypatch.setattr(pr, "run", slow)
+    for i in range(12):
+        pr.start(None, 100 + i, [1])
+    pr.join(10)
+    assert peak[0] <= pr.MAX_WATCHERS

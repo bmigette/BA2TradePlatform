@@ -9,6 +9,7 @@ from typing import Dict, List, Optional, Any
 from datetime import datetime, timedelta, timezone
 import math
 import threading
+import time
 from ..logger import logger
 from .models import ExpertRecommendation, ExpertInstance, TradingOrder, Ruleset, Transaction
 from .types import OrderRecommendation, OrderStatus, OrderDirection, OrderOpenType, OrderType
@@ -61,6 +62,19 @@ def _claim_dependent_submit(order_id: int) -> bool:
             return False
         _DEPENDENT_SUBMIT_CLAIMS.add(order_id)
         return True
+
+
+def claim_staged_for_withdrawal(order_id: int, wait_seconds: float = 20.0) -> bool:
+    """The claim for a caller that wants to WITHDRAW a staged order: waits for a submission of it already under way.
+
+    Without it the row was marked CANCELED while the submitter, past its own check, wrote it back and sent it. The caller must
+    re-read the row once it holds the claim (it may be live by now) and release it with ``_release_dependent_submit``."""
+    deadline = time.monotonic() + wait_seconds
+    while not _claim_dependent_submit(order_id):
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.05)
+    return True
 
 
 def _release_dependent_submit(order_id: int) -> None:
@@ -3118,6 +3132,13 @@ class TradeManager:
                     # blocks a close just because the position grew past the entry cap
                     # (the position is shrinking, not growing).
                     is_closing = self._is_closing_order(dependent_order)
+                    # The checks above asked the broker, which takes time: another path (a close) may have withdrawn the row.
+                    latest = row_or_none(TradingOrder, dependent_order.id)
+                    if latest is None or latest.status != OrderStatus.WAITING_TRIGGER:
+                        self.logger.info(
+                            f"Dependent order {dependent_order.id} was withdrawn meanwhile "
+                            f"(now {getattr(latest, 'status', 'deleted')}); not sent")
+                        continue
                     self.logger.info(
                         f"Submitting dependent order {dependent_order.id}: {dependent_order.side.value} "
                         f"{dependent_order.quantity} {dependent_order.symbol} @ {dependent_order.order_type.value} "
