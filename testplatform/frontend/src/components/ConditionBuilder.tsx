@@ -477,9 +477,10 @@ const ConditionBuilder: React.FC<ConditionBuilderProps> = ({
       </div>
 
       {/* Comparison Operator - hidden for vocabulary flag leaves (a flag is a
-          bare {field} test with no operator). Legacy boolean entry fields keep
-          their is_true/is_false select. */}
-      {!isVocabFlag && (
+          bare {field} test with no operator), unless the leaf says is_false: that
+          must be visible. Legacy boolean entry fields keep their
+          is_true/is_false select. */}
+      {(!isVocabFlag || condition.comparison === 'is_false') && (
         <div className="flex-shrink-0">
           <select
             value={condition.comparison}

@@ -41,6 +41,11 @@ def test_a_flag_condition_renders_as_just_its_name():
     stray ``0`` beside one would invent a threshold the engine never evaluates."""
     assert format_condition({'event_type': 'bullish'}) == 'bullish'
     assert format_condition({'event_type': 'has_no_position', 'value': 0}) == 'has_no_position'
+    assert format_condition({'event_type': 'has_position', 'operator': 'is_true'}) == 'has_position'
+
+
+def test_a_negated_flag_is_not_shown_as_the_flag_itself():
+    assert format_condition({'event_type': 'has_position', 'operator': 'is_false'}) == 'NOT has_position'
 
 
 def test_a_threshold_condition_renders_field_operator_value():

@@ -31,7 +31,7 @@ from typing import Any, Dict, List, Mapping, Optional, Union
 
 from pydantic import AliasChoices, BaseModel, ConfigDict, Field, model_validator
 
-from ba2_common.core.rule_builders import FIELD_EVENT, FLAG_FIELD_EVENT
+from ba2_common.core.rule_builders import FIELD_EVENT, FLAG_FIELD_EVENT, IS_FALSE
 
 # ---------------------------------------------------------------------------
 # Comparison vocabulary: builder word-forms <-> engine symbols. The engine
@@ -285,10 +285,12 @@ class ConditionLeaf(BaseModel):
     def to_canonical_dict(self) -> Dict[str, Any]:
         ftype = infer_field_type(self.field, self.field_type)
         is_flag = ftype == "flag"
-        # Flags carry the 'is_true' sentinel (operator/value hidden in the UI); numeric leaves
-        # carry the engine symbol. Default numeric op to '>=' when none was supplied.
+        # Flags carry the 'is_true' sentinel (operator/value hidden in the UI), whatever stray
+        # comparison is stored on them, EXCEPT 'is_false': that one is kept, or the rule would come
+        # out saying the opposite (rule_builders.negated_flag_event gives it its live meaning).
+        # Numeric leaves carry the engine symbol; default to '>=' when none was supplied.
         if is_flag:
-            comp = "is_true"
+            comp = IS_FALSE if normalize_comparison(self.comparison) == IS_FALSE else "is_true"
         else:
             comp = normalize_comparison(self.comparison) or ">="
         out: Dict[str, Any] = {

@@ -705,9 +705,10 @@ def test_an_ungated_payload_is_unaffected_by_the_refusal():
 
 
 def test_the_import_tool_runs_that_refusal_before_it_writes_anything():
-    """Read from the script's source: the guard must precede EVERY call in ``main`` that writes.
+    """Read from the script's source: the guard sits in ``check_row``, which contains NO call that
+    writes, and ``main`` calls ``check_row`` for every row before the first ``deploy_row``.
 
-    The minimum over all of them, not one named write. The first version of this test asserted
+    EVERY writing call is looked for, not one named write. The first version of this test asserted
     only ``guard < body.index("save_settings")`` and PASSED while the guard actually sat after
     ``add_instance``, ``import_multiple_rulesets`` AND ``update_instance`` -- each of which
     commits synchronously, so a refusal left a live instance enabled and pointed at a freshly
@@ -716,23 +717,17 @@ def test_the_import_tool_runs_that_refusal_before_it_writes_anything():
     """
     tools = os.path.normpath(os.path.join(_ROOT, "..", "..", "tools"))
     importer = open(os.path.join(tools, "import_deploy_payload.py"), encoding="utf-8").read()
-    body = importer[importer.index("def main("):]
+    check = importer[importer.index("def check_row("):importer.index("def write_row(")]
+    write = importer[importer.index("def write_row("):importer.index("def deploy_row(")]
+    main = importer[importer.index("def main("):]
 
-    assert "parse_profile_setting(expert_params.get(PROFILE_SETTING))" in body
-    assert "assert_market_fields_served(entry_rules, mc_profiles" in body
-    guard = body.index("assert_market_fields_served(entry_rules")
-    after = body[guard:]
-    assert "FATAL" in after[:600] and "return 1" in after[:600]
-
-    writes = {call: body.index(call) for call in (
-        "add_instance(inst)",                       # creates a new ExpertInstance (enabled=True)
-        "import_multiple_rulesets(live_export)",    # creates Ruleset + EventAction rows
-        "update_instance(inst)",                    # commits the new ruleset FKs
-        "save_settings(",                           # writes the profile setting itself, LAST
-    )}
-    earliest = min(writes, key=writes.get)
-    assert guard < writes[earliest], (
-        f"the market-condition guard runs AFTER {earliest}, which has already committed")
+    assert "parse_profile_setting(expert_params.get(PROFILE_SETTING))" in check
+    assert "assert_market_fields_served(entry_rules, mc_profiles" in check
+    for call in ("add_instance(", "import_multiple_rulesets(", "update_instance(", "save_settings("):
+        assert call not in check, f"check_row writes: {call}"
+        assert call in write, f"{call} is no longer in write_row: this test looks for a dead name"
+    refused = main[main.index("check_row("):main.index("deploy_row(")]
+    assert "FATAL" in refused and "return 1" in refused
 
 
 # ------------------------------------------------- the refusal, exercised against a real DB
@@ -885,27 +880,24 @@ def test_an_undecoded_pullback_template_payload_is_refused_and_writes_nothing(li
 
 def test_the_writes_really_do_happen_once_the_gate_is_served(live_db, tmp_path, monkeypatch):
     """The control, so "nothing was written" above cannot be an artefact of a harness that never
-    writes: the SAME payload with a serving profile setting gets past the guard and creates the
-    rulesets. Stopped at the live expert-registry lookup, which is the first step after the
-    writes and the only one needing the live platform installed.
+    writes: the SAME payload with a serving profile setting is deployed, its gated ruleset AND the
+    setting that serves it together. The expert class comes from the package, because the live
+    registry needs the whole live platform installed.
     """
     from ba2_common.core.db import get_instance
     from ba2_common.core.models import ExpertInstance
+    from ba2_experts.FMPRating import FMPRating
 
     inst_id = _seed_instance()
     before = _db_counts()
     path = _payload(tmp_path, target=inst_id,
                     expert_params={"market_condition_profile": "ohlcv-v1"})
-
-    def _stop(name):
-        raise RuntimeError("reached the expert registry")
-
-    monkeypatch.setattr(live_db, "_expert_class", _stop)
-    with pytest.raises(RuntimeError, match="reached the expert registry"):
-        _run(live_db, path, monkeypatch)
+    monkeypatch.setattr(live_db, "_expert_class", lambda name: FMPRating)
+    assert _run(live_db, path, monkeypatch) == 0
 
     after_counts = _db_counts()
     assert after_counts["Ruleset"] > before["Ruleset"]
     assert after_counts["EventAction"] > before["EventAction"]
     after = get_instance(ExpertInstance, inst_id)
     assert after.enter_market_ruleset_id is not None
+    assert FMPRating(inst_id).settings["market_condition_profile"] == "ohlcv-v1"

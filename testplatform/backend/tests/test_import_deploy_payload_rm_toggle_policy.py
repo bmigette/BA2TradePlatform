@@ -4,8 +4,12 @@
 That is correct for every payload on record (``use_atr_stop`` always False there), and wrong for
 a policy row whose backtest genuinely ran with ``use_atr_stop=True``: deploying it without
 ``--use-atr`` would silently reset it to False on the live instance -- a DIFFERENT strategy from
-the one that was scored. This pins the refusal, the reworded banner, and that every existing
-(all-False) payload is unaffected.
+the one that was scored. This pins the refusal and that every existing (all-False) payload is
+unaffected.
+
+THE FLAG CONFIRMS, IT DOES NOT SWITCH ON (2026-12-22). It used to apply to every row of the file, so
+deploying one ATR winner beside one that ran without ATR put the ATR stop on both. A row now gets
+what its OWN backtest ran with; the flag only lets the rows that ran with the feature through.
 """
 from __future__ import annotations
 
@@ -63,13 +67,28 @@ class TestExistingAllFalsePayloadsAreUnaffected:
                                label="x")
         assert expert_params == {"use_atr_stop": False, "regime_overlay_enabled": False}
 
-    def test_flags_can_still_force_it_on_deliberately(self, tool):
-        """The escape hatch (--use-atr on a payload that did NOT exercise it) must keep working
-        -- it is how a deliberate ATR/regime experiment starts."""
+    def test_a_flag_never_switches_on_a_row_whose_backtest_ran_without_it(self, tool, capsys):
         expert_params = {"use_atr_stop": False, "regime_overlay_enabled": False}
+        tool._apply_rm_toggles(expert_params, {"use_atr_stop": True, "regime_overlay_enabled": True},
+                               label="x")
+        assert expert_params == {"use_atr_stop": False, "regime_overlay_enabled": False}
+        assert "ran without it" in capsys.readouterr().out
+
+    def test_a_payload_that_does_not_state_the_toggle_is_off_and_says_so(self, tool, capsys):
+        """The live default of ``use_atr_stop`` is True: it must be WRITTEN off, not left out."""
+        expert_params = {}
         tool._apply_rm_toggles(expert_params, {"use_atr_stop": True, "regime_overlay_enabled": False},
                                label="x")
-        assert expert_params["use_atr_stop"] is True
+        assert expert_params == {"use_atr_stop": False, "regime_overlay_enabled": False}
+        assert "does not state it" in capsys.readouterr().out
+
+    @pytest.mark.parametrize("off", [0, "0", "false", '"0"'])
+    def test_an_off_value_in_any_stored_spelling_is_off(self, tool, off):
+        """``bool("0")`` is True: such a row would have been refused, or switched on."""
+        expert_params = {"use_atr_stop": off, "regime_overlay_enabled": False}
+        tool._apply_rm_toggles(expert_params, {"use_atr_stop": False, "regime_overlay_enabled": False},
+                               label="x")
+        assert expert_params["use_atr_stop"] is False
 
 
 class TestAPolicyRowThatExercisedIt:
@@ -119,17 +138,13 @@ class TestAPolicyRowThatExercisedIt:
         assert "--use-atr" in out
 
 
-def test_the_banner_names_a_policy_row_differently_from_a_deliberate_override(tool, capsys):
-    """A policy row's ON banner must say the backtest EXERCISED it; the historical (deliberate
-    override) banner must say it did NOT -- the two are not the same claim."""
+def test_one_line_says_what_the_row_gets_and_why(tool, capsys):
     tool._apply_rm_toggles(
         {"use_atr_stop": True, "regime_overlay_enabled": False},
-        {"use_atr_stop": True, "regime_overlay_enabled": False}, label="policy-row")
-    out = capsys.readouterr().out
-    assert "ACTUALLY EXERCISED" in out
-
-    tool._apply_rm_toggles(
-        {"use_atr_stop": False, "regime_overlay_enabled": False},
-        {"use_atr_stop": True, "regime_overlay_enabled": False}, label="deliberate-override")
-    out2 = capsys.readouterr().out
-    assert "did NOT exercise" in out2 or "NOT reproduce" in out2
+        {"use_atr_stop": True, "regime_overlay_enabled": True}, label="policy-row")
+    out = capsys.readouterr().out.strip()
+    assert out.count("\n") == 0
+    assert "use_atr_stop ON (its backtest ran with it, confirmed by --use-atr)" in out
+    assert "regime_overlay_enabled off (its backtest ran without it" in out
+    # nobody may read the genome's inert numbers as live tuning
+    assert "regime_risk_scale / regime_stop_scale / regime_tp_scale" in out

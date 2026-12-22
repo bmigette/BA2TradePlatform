@@ -538,7 +538,8 @@ function fmtConditionLeaf(c: any): string {
   // A leaf with no comparison operator is a flag/event trigger (has_position, rating_positive_to_
   // negative, ...): render JUST the field and ignore any stray value. Numeric thresholds always
   // carry an operator, so this also suppresses bogus values that older runs leaked onto flags.
-  const isFlag = rawOp === 'is_true' || rawOp === 'is_false' || rawOp == null;
+  if (rawOp === 'is_false') return `NOT ${field}`;
+  const isFlag = rawOp === 'is_true' || rawOp == null;
   if (isFlag) return String(field);
   const op = rawOp != null ? (WORD_TO_SYMBOL[String(rawOp).toLowerCase()] ?? String(rawOp)) : '';
   return [field, op, val].filter(x => x !== '' && x != null).join(' ');
@@ -691,9 +692,10 @@ const normalizeLeaf = (raw: Record<string, unknown>): ConditionTree => {
     field: (pick('field', 'event_type') as string) ?? '',
     fieldType,
     // Flag triggers (e.g. has_position / bullish) carry NO operator; give them the sentinel
-    // comparison ('is_true'). Numeric leaves map any word-form (gte) to the canonical symbol (>=);
+    // comparison ('is_true'), but an explicit 'is_false' is kept: dropping it inverts the rule.
+    // Numeric leaves map any word-form (gte) to the canonical symbol (>=);
     // default '>'.
-    comparison: isFlag ? 'is_true' : (rawComp != null ? (WORD_TO_SYMBOL[String(rawComp).toLowerCase()] ?? rawComp) : '>'),
+    comparison: isFlag ? (rawComp === 'is_false' ? 'is_false' : 'is_true') : (rawComp != null ? (WORD_TO_SYMBOL[String(rawComp).toLowerCase()] ?? rawComp) : '>'),
     value: (raw.value as ConditionNode['value']) ?? (isFlag ? 1 : 0),
     optimizeEnabled: (pick('optimizeEnabled', 'optimize') as boolean) ?? false,
     toggleOptimize: pick('toggleOptimize', 'toggle_optimize') as boolean | undefined,

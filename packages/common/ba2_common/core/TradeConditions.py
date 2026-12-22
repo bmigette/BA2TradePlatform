@@ -39,6 +39,7 @@ from ba2_common.core.earnings_stamp import (
 # The style-group member tag (plan 2026-09-25 option-stage2-build): stamped on the entry order
 # row by TradeActions, read back by EntryTagCondition below.
 from ba2_common.core.entry_tag import order_entry_tag, validate_entry_tag_comparison
+from ba2_common.core.rule_builders import IS_FALSE, negated_flag_event
 # Market-condition entry gates (design 2026-09-15 option-market-condition-genes): the profile
 # registry the condition classes are GENERATED from, and the evaluation-scoped context type.
 from ba2_common.core.market_conditions import (
@@ -5054,13 +5055,23 @@ UnderlyingAdxCondition = market_condition_condition_class(ExpertEventType.N_UNDE
 UnderlyingRealizedVolRatioCondition = market_condition_condition_class(ExpertEventType.N_UNDERLYING_RV_RATIO.value)
 
 
+_COMPARE_SYMBOLS = frozenset(('>', '<', '>=', '<=', '==', '!='))
+
+
 def create_condition(event_type: ExpertEventType, account: AccountInterface,
                     instrument_name: str, expert_recommendation: ExpertRecommendation,
                     existing_order: Optional[TradingOrder] = None,
                     operator_str: Optional[str] = None, value: Optional[float] = None) -> TradeCondition:
     """
     Factory function to create appropriate condition based on event type.
+
+    A stored flag trigger may say ``operator: "is_false"``: it is built as the flag's exact opposite,
+    or refused (ValueError -> the rule does not fire) when there is none. Any other operator on a
+    flag is ignored, as always.
     """
+    if (operator_str is not None and operator_str not in _COMPARE_SYMBOLS   # one lookup per bar
+            and str(operator_str).strip().lower() == IS_FALSE):
+        event_type = negated_flag_event(event_type, "live trigger")
     if event_type in RATING_CHANGE_CONDITIONS:
         from_rating, to_rating = RATING_CHANGE_CONDITIONS[event_type]
         return RatingChangeCondition(account, instrument_name, expert_recommendation,
