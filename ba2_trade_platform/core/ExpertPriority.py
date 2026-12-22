@@ -19,9 +19,6 @@ class ExpertRun:
     account_id: int
     priority: int
     self_trading: bool
-    #: The batch that must be finished before this one orders anything (an expert's own exits, JobManager
-    #: ``EXITS_AHEAD_EXPERTS``). None: only a higher priority is waited for.
-    after: str | None = None
     submitting: bool = True
     tasks: set = field(default_factory=set)
     all_tasks: set = field(default_factory=set)
@@ -57,8 +54,6 @@ class ExpertPriority:
                     if (run.ready or run.held) and self._blocked(run)}
 
     def _blocked(self, run):
-        if run.after is not None and run.after in self._runs:
-            return True
         return any(other.cohort == run.cohort and other.account_id == run.account_id
                    and other.priority > run.priority for other in self._runs.values())
 
@@ -89,7 +84,7 @@ class ExpertPriority:
             run.ready[use_case] = callback
             if self._blocked(run):
                 logger.info("Expert %s batch %s: analysis ready; waiting for higher-priority "
-                            "experts (or its own exits) on account %s", run.expert_id, batch_id, run.account_id)
+                            "experts on account %s", run.expert_id, batch_id, run.account_id)
         self._drain()
 
     def finished(self, batch_id, task_id):

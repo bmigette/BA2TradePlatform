@@ -19,8 +19,6 @@ from types import SimpleNamespace
 
 import pytest
 
-import ba2_trade_platform.core.TradeManager  # noqa: F401 -- imported before get_instance is patched, or the fake stays in it
-
 from ba2_trade_platform.core.WorkerQueue import WorkerQueue
 from ba2_trade_platform.core.types import AnalysisUseCase
 
