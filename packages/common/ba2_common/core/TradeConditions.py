@@ -3423,13 +3423,10 @@ class DaysToEarningsCondition(CompareCondition):
             # "no scheduled report". The annual analyst-estimate period is a fiscal-year end,
             # not a report date, and is not readable at a historical as_of.
             return self._next_scheduled_report(provider, symbol, as_of)
-        except VendorUnavailable as e:
-            # Named, not left to absorb_if_benign (which re-raises it): propagated, it skipped every
-            # rule AFTER this one for the position -- its stop, take-profit and close rules included.
-            # Unknown is never a value here: this rule does not fire, the others go on. A hermetic
-            # backtest cannot reach this (a cache miss / network refusal is another class).
-            logger.warning(f"days_to_earnings of {symbol} is UNKNOWN, the data vendor did not answer: {e}")
-            return None
+        except VendorUnavailable:
+            # "No date" and "the vendor did not say" are different facts: the evaluator decides, per rule,
+            # what an unreadable condition means (TradeActionEvaluator._evaluate). Never None here.
+            raise
         except Exception as e:
             absorb_if_benign(e)
             logger.error(f"Error fetching next earnings date for {symbol}: {e}", exc_info=True)
@@ -3462,6 +3459,9 @@ class DaysToEarningsCondition(CompareCondition):
 
             return self.operator_func(days, self.value)
 
+        except VendorUnavailable:
+            self.calculated_value = None
+            raise
         except Exception as e:
             absorb_if_benign(e)
             logger.error(f"Error evaluating days to earnings condition: {e}", exc_info=True)

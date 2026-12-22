@@ -254,7 +254,7 @@ def test_every_penny_phase_that_handles_open_positions_runs_under_the_exit_polic
 
 # ------------------------------------------------------------------------------ backtest identity
 def test_the_condition_still_raises_what_a_hermetic_backtest_raises(monkeypatch):
-    """Only a vendor failure is absorbed. A cache miss / a network refusal of a backtest is another class."""
+    """A cache miss / a network refusal of a backtest is another class than a vendor failure."""
     from datetime import date
     from types import SimpleNamespace
     from ba2_common.core.types import ExpertEventType
@@ -277,5 +277,5 @@ def test_the_condition_still_raises_what_a_hermetic_backtest_raises(monkeypatch)
         with pytest.raises(type(exc)):
             cond(exc).evaluate()
     for exc in (fc.FMPNoAnswer("x"), fc.FMPError("Limit Reach")):
-        c = cond(exc)
-        assert c.evaluate() is False and c.calculated_value is None
+        with pytest.raises(type(exc)):                      # the evaluator decides, per rule
+            cond(exc).evaluate()
