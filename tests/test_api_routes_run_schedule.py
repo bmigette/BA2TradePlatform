@@ -161,3 +161,13 @@ def test_run_schedule_dry_run_lists_every_symbol_and_submits_nothing(monkeypatch
     _static_jobs(monkeypatch, 6, ["AAPL", "V"], AnalysisUseCase.ENTER_MARKET, submit)
     out = api_routes.run_schedule(6, "enter_market", dry_run=True)
     assert out["symbols"] == ["AAPL", "V"] and out["symbol"] == "AAPL" and out["would_submit"] is True
+
+
+def test_run_schedule_honours_dry_run_over_http(monkeypatch):
+    """The function had a dry run; the route never passed the parameter on, so a preview fired the analyses."""
+    def submit(*a, **k):
+        raise AssertionError("a dry run must not submit")
+
+    _static_jobs(monkeypatch, 6, ["AAPL", "V"], AnalysisUseCase.ENTER_MARKET, submit)
+    r = _client().post("/api/run-schedule?dry_run=true", json={"expert_instance_id": 6, "subtype": "enter_market"})
+    assert r.status_code == 200 and r.json()["status"] == "dry_run" and r.json()["symbols"] == ["AAPL", "V"]
