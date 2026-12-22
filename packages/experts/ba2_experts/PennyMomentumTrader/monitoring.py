@@ -16,6 +16,7 @@ from ba2_common.core.models import AnalysisOutput, ExpertInstance, MarketAnalysi
 from ba2_common.core.db import add_instance, get_db, get_instance
 from ba2_common.core.types import MarketAnalysisStatus
 from ba2_common.core.interfaces.LLMServiceInterface import get_llm_service
+from ba2_providers.fmp_common import FAIL_FAST_EXIT, fmp_fail_fast
 
 from ba2_experts.PennyMomentumTrader.conditions import (
     DEF_MAX_UNKNOWN_EXIT_TICKS, ConditionEvaluator, ExitEvaluation,
@@ -64,6 +65,7 @@ class MonitoringPhasesMixin:
                 f"{symbol}: stop loss NOT EVALUABLE this tick — {out.detail}")
         return out
 
+    @fmp_fail_fast(FAIL_FAST_EXIT)      # handles open positions: never waits out a dead FMP
     def _phase_0_review(self, market_analysis: MarketAnalysis):
         """Review existing open positions and record current state."""
         self.logger.info("Phase 0: Reviewing existing positions")
@@ -205,6 +207,7 @@ class MonitoringPhasesMixin:
         except Exception:
             pass
 
+    @fmp_fail_fast(FAIL_FAST_EXIT)      # handles open positions: never waits out a dead FMP
     def _phase_5_monitor(self, market_analysis: MarketAnalysis):
         """Monitor conditions and execute trades until market close."""
         self.logger.info("Phase 5: Monitoring conditions")
@@ -900,6 +903,7 @@ class MonitoringPhasesMixin:
             if self._stop_event.wait(timeout=interval):
                 break
 
+    @fmp_fail_fast(FAIL_FAST_EXIT)      # handles open positions: never waits out a dead FMP
     def _phase_6_eod(self, market_analysis: MarketAnalysis):
         """End-of-day wrap-up: mark analysis complete, update state."""
         self.logger.info("Phase 6: EOD wrap-up")
@@ -943,6 +947,7 @@ class MonitoringPhasesMixin:
 
         self.logger.info("Pipeline completed")
 
+    @fmp_fail_fast(FAIL_FAST_EXIT)      # handles open positions: never waits out a dead FMP
     def _eod_flat_close_all(self, market_analysis: MarketAnalysis):
         """Market-close every open position of this expert (eod_flat mode)."""
         trade_mgr = self._trade_mgr
@@ -1236,6 +1241,7 @@ class MonitoringPhasesMixin:
         except Exception:
             return None
 
+    @fmp_fail_fast(FAIL_FAST_EXIT)      # handles open positions: never waits out a dead FMP
     def evaluate_conditions_now(self) -> str:
         """
         Manually evaluate entry conditions for all watched/triggered symbols and

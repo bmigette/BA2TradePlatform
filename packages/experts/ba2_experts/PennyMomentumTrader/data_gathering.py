@@ -13,6 +13,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
 
 from ba2_common.core.interfaces.LLMServiceInterface import get_llm_service
+from ba2_providers.fmp_common import FAIL_FAST_AFTERMARKET, FAIL_FAST_PRICE, fmp_fail_fast
 
 
 class DataGatheringMixin:
@@ -129,6 +130,9 @@ class DataGatheringMixin:
           1. /stable/batch-aftermarket-quote  (one call, Premium+ plans)
           2. /stable/aftermarket-quote         (per-symbol, Starter+ plans)
           3. fmpsdk.quote()                    (final fallback)
+
+        Called from the loop that watches the stops: each step gives up within seconds
+        (``FAIL_FAST_AFTERMARKET`` / ``FAIL_FAST_PRICE``), a symbol is then unpriced for this tick.
         """
         import fmpsdk
         from ba2_common.config import get_app_setting
@@ -144,7 +148,8 @@ class DataGatheringMixin:
 
         try:
             if not self._is_regular_session():
-                result = self._get_fmp_aftermarket_quotes(symbols, api_key)
+                with fmp_fail_fast(FAIL_FAST_AFTERMARKET):
+                    result = self._get_fmp_aftermarket_quotes(symbols, api_key)
                 if any(v is not None for v in result.values()):
                     return result
                 self.logger.warning(
@@ -156,10 +161,11 @@ class DataGatheringMixin:
             # through the GLOBAL FMP rate-limit gate (bare fmpsdk storms the limit
             # under the parallel grid).
             from ba2_providers.fmp_common import fmp_list_call
-            data = fmp_list_call(
-                lambda: fmpsdk.quote(apikey=api_key, symbol=symbols),
-                endpoint="quote",
-            )
+            with fmp_fail_fast(FAIL_FAST_PRICE):
+                data = fmp_list_call(
+                    lambda: fmpsdk.quote(apikey=api_key, symbol=symbols),
+                    endpoint="quote",
+                )
             if isinstance(data, list):
                 for item in data:
                     sym = item.get("symbol", "").upper()

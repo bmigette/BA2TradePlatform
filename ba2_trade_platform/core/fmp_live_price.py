@@ -31,8 +31,8 @@ from typing import Callable, Dict, Iterable, List, Optional
 
 from ba2_common.config import get_app_setting
 from ba2_common.core.market_calendar import NY_TZ, nyse_regular_sessions
-from ba2_providers.fmp_common import (FMPError, FMPHermeticViolation, _fmp_error_message,
-                                      fmp_http_get, redact)
+from ba2_providers.fmp_common import (FAIL_FAST_PRICE, FMPError, FMPHermeticViolation, _fmp_error_message,
+                                      fmp_fail_fast, fmp_http_get, redact)
 
 from ..logger import logger
 
@@ -168,7 +168,9 @@ def fetch_fmp_last_prices(symbols: Iterable[str], *, api_key: Optional[str] = No
     for i in range(0, len(fmp_syms), FMP_QUOTE_BATCH):
         chunk = fmp_syms[i:i + FMP_QUOTE_BATCH]
         try:
-            rows = _quote_rows(call(key, chunk))
+            # Seconds, not minutes: the callers watch stops, size orders or render a page, and ask again.
+            with fmp_fail_fast(FAIL_FAST_PRICE):
+                rows = _quote_rows(call(key, chunk))
         except FMPHermeticViolation:
             raise
         except Exception as e:  # noqa: BLE001 -- the chunk symbols are reported unpriced

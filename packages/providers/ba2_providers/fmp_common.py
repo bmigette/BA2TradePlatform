@@ -791,7 +791,10 @@ class FailFastPolicy:
 
 
 #: A live quote: the caller asks again within seconds anyway.
-FAIL_FAST_PRICE = FailFastPolicy("price", per_call_s=6, total_failed_s=6, gate_wait_s=2, cool_off_s=10)
+FAIL_FAST_PRICE = FailFastPolicy("price", per_call_s=5, total_failed_s=5, gate_wait_s=2, cool_off_s=10)
+#: The extended-hours quote endpoints: an optional better source tried BEFORE the plain quote.
+FAIL_FAST_AFTERMARKET = FailFastPolicy("aftermarket", per_call_s=3, total_failed_s=3, gate_wait_s=1,
+                                       cool_off_s=10, retry_pause_s=0.5)
 #: Anything else read while exits are being decided (earnings date, daily history).
 FAIL_FAST_EXIT = FailFastPolicy("exit", per_call_s=10, total_failed_s=10, gate_wait_s=3, cool_off_s=30)
 #: One card of a page somebody is looking at.
