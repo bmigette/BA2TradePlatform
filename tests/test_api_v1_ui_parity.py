@@ -47,7 +47,7 @@ def _both_callers(monkeypatch, page, *, ui_prices, api_kwargs, **txn_kw):
     ui_acct, api_acct = RecordingAccount(), RecordingAccount()
     t_ui, t_api = _txn(**txn_kw), _txn(**txn_kw)
     install_account(monkeypatch, ui_acct)
-    page._update_position(t_ui.id, t_ui.quantity, ui_prices[0], ui_prices[1], _Dialog())
+    page._update_position(t_ui.id, t_ui.quantity, ui_prices[0], ui_prices[1], _Dialog(), svc.position_snapshot(t_ui))
     install_account(monkeypatch, api_acct)
     result = svc.set_tp_sl(t_api.id, dry_run=False, **api_kwargs)
     norm = lambda calls, tid: [(c[0], "TXN" if c[1] == tid else c[1]) + c[2:] for c in calls]
@@ -78,7 +78,7 @@ def test_the_page_still_refuses_a_swapped_pair_before_any_call(monkeypatch, page
     acct = RecordingAccount()
     install_account(monkeypatch, acct)
     t = _txn()
-    page._update_position(t.id, t.quantity, 90.0, 120.0, _Dialog())
+    page._update_position(t.id, t.quantity, 90.0, 120.0, _Dialog(), svc.position_snapshot(t))
     assert acct.calls == [] and page.notes[-1][1] == "negative" and "swapped" in page.notes[-1][0]
 
 
@@ -89,7 +89,7 @@ def test_the_page_removal_path_cancels_legs_like_the_service(monkeypatch, page):
     a = create_account_definition()
     leg = create_trading_order(a.id, transaction_id=t.id, order_type=OrderType.OCO, status=OrderStatus.OPEN,
                                broker_order_id="b-1")
-    page._update_position(t.id, t.quantity, None, None, _Dialog())
+    page._update_position(t.id, t.quantity, None, None, _Dialog(), svc.position_snapshot(t))
     assert acct.calls == [("cancel_order", leg.id)] and page.notes[-1] == ("TP/SL removed", "positive")
     stored = get_instance(Transaction, t.id)
     assert stored.take_profit is None and stored.stop_loss is None

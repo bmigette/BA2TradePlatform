@@ -6,7 +6,7 @@ import math
 from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from sqlalchemy import func
 from sqlmodel import select
@@ -552,6 +552,117 @@ def _reconcile_transaction_quantity_locked(transaction_id: int, target: float) -
             f"{_shares_text(net)}, stored {stored}, now {_shares_text(target)}"
             + (f"; recorded as external {side.value} order {order_id}" if order_id else ""))
     return QuantityReconciliation(symbol, net, target, side, order_id, changed)
+
+
+# ------------------------------------------------------------------------------------------------------
+# The Live Trades "Adjust Position" dialog and the batch buttons
+# ------------------------------------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class PositionSnapshot:
+    """What an "Adjust Position" dialog was built from; compared with the row when it is submitted."""
+    status: TransactionStatus
+    quantity: float
+    take_profit: Optional[float]
+    stop_loss: Optional[float]
+
+
+def position_snapshot(txn: Transaction) -> PositionSnapshot:
+    return PositionSnapshot(txn.status, txn.quantity, txn.take_profit, txn.stop_loss)
+
+
+def _value_text(value) -> str:
+    if value is None:
+        return "none"
+    return value.value if isinstance(value, TransactionStatus) else f"{value:g}"
+
+
+def _refuse_if_moved(txn: Transaction, opened: PositionSnapshot) -> None:
+    """``Conflict`` (``detail["stale"]``) when the transaction is not the one the user was looking at."""
+    if txn.status in _NOT_ADJUSTABLE:
+        raise Conflict(f"{txn.symbol} transaction {txn.id} is {txn.status.value}, no longer open: nothing was sent",
+                       {"id": txn.id, "stale": True})
+    now = position_snapshot(txn)
+    changes = "; ".join(
+        f"{name.replace('_', ' ')} {_value_text(getattr(opened, name))} -> {_value_text(getattr(now, name))}"
+        for name in ("status", "quantity", "take_profit", "stop_loss")
+        if getattr(opened, name) != getattr(now, name))
+    if changes:
+        raise Conflict(f"{txn.symbol} transaction {txn.id} changed while the dialog was open ({changes}): nothing "
+                       f"was sent. Open the dialog again to work from the current values",
+                       {"id": txn.id, "stale": True})
+
+
+@dataclass
+class PositionUpdate:
+    success: bool
+    message: str                 # empty when nothing had to change
+
+
+def update_position(transaction_id: int, opened: PositionSnapshot, *, quantity: Optional[float],
+                    take_profit: Optional[float], stop_loss: Optional[float]) -> PositionUpdate:
+    """Submit of the "Adjust Position" dialog. ``quantity`` / ``take_profit`` / ``stop_loss`` are the field values.
+
+    Shares are traded ONLY when the user edited the quantity field, i.e. when it differs from what the dialog was
+    built with -- never because the position itself moved. The transaction is re-read under its lock (the one the
+    API writes take) and the whole edit is refused when it changed since the dialog opened, or is not open."""
+    # the field shows two decimals, so the rounded opening quantity coming back is not an edit
+    edited = quantity is None or quantity not in (opened.quantity, float(f"{opened.quantity:.2f}"))
+    if edited and (quantity is None or quantity <= 0):
+        raise Invalid("Quantity must be greater than 0", {"id": transaction_id})
+    expert_id = _fresh_transaction(transaction_id).expert_id
+    with transaction_write_lock(transaction_id, expert_id, with_expert=edited):
+        txn, account = tp_sl_context(transaction_id)
+        _refuse_if_moved(txn, opened)
+        validate_tp_sl(account, txn, take_profit, stop_loss)
+        if not edited:
+            outcome = _apply_tp_sl_locked(account, txn, take_profit, stop_loss, source="manual")
+            return PositionUpdate(outcome.success, outcome.message)
+        result = TransactionHelper.adjust_quantity_with_tpsl(
+            account=account, transaction=txn, qty_change=quantity - opened.quantity,
+            tp_price=take_profit or None, sl_price=stop_loss or None)
+    if not result["success"]:
+        return PositionUpdate(False, f"Failed to adjust position: {result['message']}")
+    return PositionUpdate(True, f"Position adjusted from {opened.quantity:.2f} to {quantity:.2f}"
+                          + (" with TP/SL" if take_profit or stop_loss else ""))
+
+
+async def batch_close(transaction_id: int) -> Tuple[bool, str]:
+    """One row of "Batch Close": ``(success, message)``, never raising. The same guards, lock and account (the one
+    its ORDERS are on) as the single "Close Position"; a row that is closed or already closing is skipped."""
+    prepared = None
+    try:
+        prepared = await asyncio.to_thread(prepare_close, transaction_id, api=True)
+        result = await run_close(prepared)
+        return bool(result["success"]), result["message"]
+    except ServiceError as e:
+        return False, e.message
+    except Exception as e:
+        logger.error(f"Batch close of transaction {transaction_id} failed: {e}", exc_info=True)
+        return False, f"error: {e}"
+    finally:
+        if prepared is not None:
+            prepared.release()
+
+
+def batch_adjust_tp(transaction_id: int, tp_percent: float) -> Tuple[bool, str]:
+    """One row of "Batch Adjust TP": ``(success, message)``, never raising. Re-read under the transaction's lock,
+    OPENED rows only, sent to the account its orders are on, applied exactly like the single-row dialog."""
+    try:
+        with transaction_write_lock(transaction_id, with_expert=False):
+            txn, account = tp_sl_context(transaction_id)
+            if txn.status != TransactionStatus.OPENED:
+                return False, f"not open ({txn.status.value})"
+            plan = plan_batch_tp(account, txn, tp_percent)
+            if plan.price is None:
+                return False, plan.reason
+            outcome = _apply_tp_sl_locked(account, txn, plan.price, txn.stop_loss, source="manual")
+            return outcome.success, outcome.message or f"Take Profit already ${plan.price:.2f}"
+    except ServiceError as e:
+        return False, e.message
+    except Exception as e:
+        logger.error(f"Batch TP of transaction {transaction_id} failed: {e}", exc_info=True)
+        return False, f"error: {e}"
 
 
 # ------------------------------------------------------------------------------------------------------

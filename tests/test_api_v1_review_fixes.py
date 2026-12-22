@@ -142,7 +142,7 @@ def test_unreadable_price_refuses_and_writes_nothing(acct, failure, error):
 def test_page_shows_the_unreadable_price_as_an_error(page, acct):
     t = _txn()
     acct.price = None
-    page._update_position(t.id, t.quantity, 130.0, 90.0, _Dialog())
+    page._update_position(t.id, t.quantity, 130.0, 90.0, _Dialog(), svc.position_snapshot(t))
     assert page.notes[-1][1] == "negative" and acct.calls == []
 
 

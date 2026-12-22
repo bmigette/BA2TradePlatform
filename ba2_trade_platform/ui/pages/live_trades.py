@@ -15,6 +15,7 @@ from ...modules.accounts import providers
 from ...logger import logger
 from ..components import LiveTradesTable, LiveTradesTableConfig
 from ..utils.position_prices import held_position_prices
+from ..utils.submit_once import SubmitOnce
 from ..utils.close_dialog import render_close_summary
 from ..components.secret_display import masked_json_view
 from ..components.LiveTradesTable import bracket_level_cell, related_order_rows, transaction_status_color
@@ -1157,6 +1158,9 @@ class LiveTradesTab:
             ui.notify('Transaction not found', type='negative')
             return
 
+        from ...services.trades import position_snapshot
+        opened = position_snapshot(txn)     # what the user sees; submit refuses if the row moved since
+
         with ui.dialog() as dialog, ui.card().classes('w-96'):
             ui.label(f'Adjust Position for {txn.symbol}').classes('text-h6 mb-4')
 
@@ -1202,9 +1206,10 @@ class LiveTradesTab:
                     ).props('flat color=warning')
                     with ui.row().classes('gap-2 w-full sm:w-auto'):
                         ui.button('Cancel', on_click=dialog.close).props('flat')
-                        ui.button('Update', on_click=lambda: self._update_position(
-                            transaction_id, qty_input.value, tp_input.value, sl_input.value, dialog
-                        )).props('color=primary').classes(PRIMARY_ACTION_CLASS)
+                        submit = SubmitOnce()
+                        submit.button = ui.button('Update', on_click=lambda: submit(lambda: self._update_position(
+                            transaction_id, qty_input.value, tp_input.value, sl_input.value, dialog, opened
+                        ))).props('color=primary').classes(PRIMARY_ACTION_CLASS)
 
         dialog.open()
 
@@ -1234,74 +1239,34 @@ class LiveTradesTab:
             ui.notify(f'Error reverting overrides: {str(e)}', type='negative')
             logger.error(f"Error reverting overrides for transaction {transaction_id}: {e}", exc_info=True)
 
-    def _update_position(self, transaction_id, new_quantity, tp_price, sl_price, dialog):
-        """Update position quantity and/or TP/SL for a transaction.
+    def _update_position(self, transaction_id, new_quantity, tp_price, sl_price, dialog, opened):
+        """Submit of the "Adjust Position" dialog: quantity and/or TP/SL.
 
-        The TP/SL half (lookup, direction check, the branch matrix, the account calls) lives in
-        services.trades and is shared with the management API; this method keeps the quantity edit,
-        the notifications and the dialog."""
+        ``opened`` is the snapshot the dialog was built from. Every decision and broker call is in
+        ``services.trades.update_position``; this only notifies. Returns True when nothing was sent and
+        the user may correct the form and press again (see ``SubmitOnce``)."""
         from ...services import trades as trade_service
         from ...services.errors import ServiceError
 
         try:
-            try:
-                txn, account = trade_service.tp_sl_context(transaction_id)
-            except ServiceError as e:
-                ui.notify(e.message, type='negative')
-                return
-
-            # Direction-aware TP/SL sanity check BEFORE touching anything.
-            try:
-                trade_service.validate_tp_sl(account, txn, tp_price, sl_price)
-            except ServiceError as e:
-                ui.notify(e.message, type='negative', timeout=10000)
-                return
-
-            # Check for quantity change
-            old_quantity = txn.quantity
-            qty_changed = new_quantity != old_quantity
-
-            if qty_changed:
-                # Validate new quantity
-                if new_quantity <= 0:
-                    ui.notify('Quantity must be greater than 0', type='negative')
-                    return
-
-                # Calculate quantity change
-                qty_change = new_quantity - old_quantity
-
-                # Use TransactionHelper to adjust quantity with TP/SL handling
-                result = TransactionHelper.adjust_quantity_with_tpsl(
-                    account=account,
-                    transaction=txn,
-                    qty_change=qty_change,
-                    tp_price=tp_price if tp_price else None,
-                    sl_price=sl_price if sl_price else None
-                )
-
-                if result["success"]:
-                    msg = f'Position adjusted from {old_quantity:.2f} to {new_quantity:.2f}'
-                    if tp_price or sl_price:
-                        msg += f' with TP/SL'
-                    ui.notify(msg, type='positive')
-                    dialog.close()
-                    self._refresh_transactions()
-                    return
-                else:
-                    ui.notify(f'Failed to adjust position: {result["message"]}', type='negative')
-                    return
-
-            # No quantity change - just handle TP/SL updates (deletions included).
-            outcome = trade_service.apply_tp_sl(account, txn, tp_price, sl_price, source="manual")
-            if outcome.step is not None:
-                ui.notify(outcome.message, type='positive' if outcome.success else 'negative')
-
-            dialog.close()
-            self._refresh_transactions()
-
+            outcome = trade_service.update_position(transaction_id, opened, quantity=new_quantity,
+                                                    take_profit=tp_price, stop_loss=sl_price)
+        except ServiceError as e:
+            ui.notify(e.message, type='negative', timeout=10000)
+            if 'stale' in e.detail:         # the form shows values that are no longer true
+                dialog.close()
+                self._refresh_transactions()
+                return False
+            return True
         except Exception as e:
             ui.notify(f'Error: {str(e)}', type='negative')
-            logger.error(f"Error updating TP/SL: {e}", exc_info=True)
+            logger.error(f"Error updating position: {e}", exc_info=True)
+            return False
+        if outcome.message:
+            ui.notify(outcome.message, type='positive' if outcome.success else 'negative')
+        dialog.close()
+        self._refresh_transactions()
+        return False
 
     def _show_retry_close_dialog(self, event_data):
         """Show dialog to retry closing a transaction stuck in CLOSING status."""
@@ -2337,50 +2302,30 @@ class LiveTradesTab:
         client = context.client
 
         async def batch_close_async():
-            """Async batch close operation."""
+            """Async batch close operation: each row goes through the single-row close service."""
             try:
-                from ...core.db import get_instance
-                from ...core.models import Transaction, ExpertInstance
-                from ...core.utils import get_account_instance_from_id
+                from ...services.trades import batch_close
 
                 success_count = 0
-                failed = []
+                failed = []  # (transaction id, reason)
 
                 for txn_id in transaction_ids:
-                    try:
-                        txn = get_instance(Transaction, txn_id)
-                        if not txn:
-                            failed.append(txn_id)
-                            continue
-
-                        # Get account from expert instance
-                        account = None
-                        if txn.expert_id:
-                            expert_instance = get_instance(ExpertInstance, txn.expert_id)
-                            if expert_instance and expert_instance.account_id:
-                                account = get_account_instance_from_id(expert_instance.account_id)
-
-                        if account and hasattr(account, 'close_transaction_async'):
-                            result = await account.close_transaction_async(txn_id)
-                            if result.get('success'):
-                                success_count += 1
-                                logger.info(f"Batch close transaction {txn_id}: {result.get('message')}")
-                            else:
-                                failed.append(txn_id)
-                                logger.warning(f"Batch close transaction {txn_id} failed: {result.get('message')}")
-                        else:
-                            failed.append(txn_id)
-                            logger.warning(f"Cannot close transaction {txn_id}: no account found")
-                    except Exception as e:
-                        logger.error(f"Error closing transaction {txn_id}: {e}", exc_info=True)
-                        failed.append(txn_id)
+                    ok, message = await batch_close(txn_id)
+                    if ok:
+                        success_count += 1
+                        logger.info(f"Batch close transaction {txn_id}: {message}")
+                    else:
+                        failed.append((txn_id, message))
+                        logger.warning(f"Batch close transaction {txn_id} skipped/failed: {message}")
 
                 # Schedule UI update
                 def show_result():
                     if failed:
                         ui.notify(
-                            f'Closed {success_count}/{len(transaction_ids)} transactions. {len(failed)} failed.',
-                            type='warning'
+                            f'Closed {success_count}/{len(transaction_ids)} transactions. '
+                            f'{len(failed)} skipped/failed.'
+                            + ''.join(f'\n#{fid}: {reason}' for fid, reason in failed),
+                            type='warning', multi_line=True, timeout=15000, close_button=True
                         )
                     else:
                         ui.notify(
@@ -2457,101 +2402,24 @@ class LiveTradesTab:
         async def batch_adjust_tp_async():
             """Async batch TP adjustment."""
             try:
-                from ...core.db import get_instance, update_instance, get_db
-                from ...core.models import Transaction, TradingOrder, ExpertInstance
-                from ...core.types import OrderType, OrderDirection
-                from ...core.utils import get_account_instance_from_id
-                from sqlmodel import Session, select
                 from nicegui import run
-                from ...services.trades import plan_batch_tp
+                from ...services.trades import batch_adjust_tp
 
                 success_count = 0
                 failed = []  # (transaction id, reason)
-                existing_tp_modified = []
-                new_tp_created = []
 
                 for txn_id in transaction_ids:
-                    try:
-                        logger.info(f"[Batch TP] Processing transaction {txn_id}")
-                        txn = get_instance(Transaction, txn_id)
-                        if not txn:
-                            logger.error(f"[Batch TP] Transaction {txn_id} not found")
-                            failed.append((txn_id, "transaction not found"))
-                            continue
-
-                        if not txn.open_price or txn.open_price <= 0:
-                            logger.error(f"[Batch TP] Transaction {txn_id} has invalid open_price: {txn.open_price}")
-                            failed.append((txn_id, "invalid open price"))
-                            continue
-
-                        logger.info(f"[Batch TP] Transaction {txn_id}: symbol={txn.symbol}, open_price={txn.open_price}")
-
-                        # Get current open qty early (while txn is in session context)
-                        try:
-                            current_open_qty = txn.get_current_open_qty()
-                            logger.info(f"[Batch TP] Transaction {txn_id}: current_open_qty={current_open_qty}")
-                        except Exception as e:
-                            logger.error(f"[Batch TP] Could not get current open qty for transaction {txn_id}: {e}", exc_info=True)
-                            current_open_qty = 0
-
-                        # Get account for order operations
-                        # Transaction has expert_id, get account from expert instance
-                        account = None
-                        if txn.expert_id:
-                            try:
-                                expert_instance = get_instance(ExpertInstance, txn.expert_id)
-                                if expert_instance and expert_instance.account_id:
-                                    logger.info(f"[Batch TP] Transaction {txn_id}: found expert_id={txn.expert_id}, account_id={expert_instance.account_id}")
-                                    account = get_account_instance_from_id(expert_instance.account_id)
-                                else:
-                                    logger.warning(f"[Batch TP] Transaction {txn_id}: expert {txn.expert_id} not found or has no account")
-                            except Exception as e:
-                                logger.error(f"[Batch TP] Transaction {txn_id}: error getting expert instance: {e}", exc_info=True)
-                        else:
-                            logger.warning(f"[Batch TP] Transaction {txn_id}: no expert_id")
-
-                        if not account:
-                            logger.error(f"[Batch TP] Cannot adjust TP for transaction {txn_id}: no account found")
-                            failed.append((txn_id, "no account found"))
-                            continue
-
-                        logger.info(f"[Batch TP] Transaction {txn_id}: found account")
-
-                        # Side-aware target, validated against the CURRENT price; a refused row is skipped with its reason
-                        plan = await run.io_bound(plan_batch_tp, account, txn, tp_percent)
-                        if plan.price is None:
-                            logger.warning(f"[Batch TP] Transaction {txn_id}: skipped: {plan.reason}")
-                            failed.append((txn_id, plan.reason))
-                            continue
-                        new_tp_price = plan.price
-                        # Use adjust_tp() to handle TP adjustment properly (creates OCO/OTO orders)
-                        logger.info(f"[Batch TP] Transaction {txn_id}: calling adjust_tp with price ${new_tp_price:.2f}")
-                        try:
-                            success = await run.io_bound(account.adjust_tp, txn, new_tp_price, source="manual")
-                            if success:
-                                success_count += 1
-                                existing_tp_modified.append(txn_id)
-                                logger.info(f"[Batch TP] Transaction {txn_id}: ✓ Successfully adjusted TP to ${new_tp_price:.2f}")
-                            else:
-                                failed.append((txn_id, "adjust_tp returned False"))
-                                logger.error(f"[Batch TP] Transaction {txn_id}: ✗ Failed to adjust TP (adjust_tp returned False)")
-                        except Exception as e:
-                            logger.error(f"[Batch TP] Transaction {txn_id}: ✗ Error adjusting TP: {e}", exc_info=True)
-                            failed.append((txn_id, f"error adjusting TP: {e}"))
-
-                    except Exception as e:
-                        logger.error(f"Error processing transaction {txn_id}: {e}", exc_info=True)
-                        failed.append((txn_id, f"error: {e}"))
+                    ok, message = await run.io_bound(batch_adjust_tp, txn_id, tp_percent)
+                    if ok:
+                        success_count += 1
+                        logger.info(f"[Batch TP] Transaction {txn_id}: {message}")
+                    else:
+                        failed.append((txn_id, message))
+                        logger.warning(f"[Batch TP] Transaction {txn_id} skipped/failed: {message}")
 
                 # Schedule UI update with detailed results
                 def show_result():
-                    msg_parts = [f'Updated {success_count}/{len(transaction_ids)} transactions']
-                    if existing_tp_modified:
-                        msg_parts.append(f'{len(existing_tp_modified)} modified existing orders')
-                    if new_tp_created:
-                        msg_parts.append(f'{len(new_tp_created)} created new TPs')
-
-                    message = ' • '.join(msg_parts)
+                    message = f'Updated {success_count}/{len(transaction_ids)} transactions'
 
                     if failed:
                         message += f' • {len(failed)} skipped/failed'
