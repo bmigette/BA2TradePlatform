@@ -286,8 +286,25 @@ def test_a_killed_process_leaves_the_previous_state(tool, tmp_path, monkeypatch,
     """No handler runs when the process dies: only a real transaction survives this."""
     inst_id = seed(tool, tmp_path, monkeypatch, capsys)
     before = dump(tool)
+    proc = _killed_at_setting(tool, tmp_path, [row("new", inst_id, day="friday")], 5)
+    assert "rulesets repointed" in proc.stdout
+    assert dump(tool) == before
+
+
+def test_a_killed_run_has_already_said_what_is_live(tool, tmp_path, monkeypatch, capsys):
+    """Output to a pipe or a file is buffered: without a flush the line would die with the process."""
+    a, b = (seed(tool, tmp_path, monkeypatch, capsys, f"old-{x}") for x in "ab")
+    first = row("new-a", a)
+    proc = _killed_at_setting(tool, tmp_path, [first, row("new-b", b)], 26, flush=False)
+    assert [instance(i).alias for i in (a, b)] == ["new-a", "old-b"], "the kill missed the second row"
+    line = [ln for ln in proc.stdout.splitlines() if ln.startswith("deployed so far")]
+    assert line == [f"deployed so far: 1 of 2 row(s): new-a (instance {a})"]
+
+
+def _killed_at_setting(tool, tmp_path, rows, n, flush=True):
+    """Run the tool in its own process and end it (no handler, no flush) after the n-th setting."""
     payload = tmp_path / "kill.json"
-    payload.write_text(json.dumps([row("new", inst_id, day="friday")]), encoding="utf-8")
+    payload.write_text(json.dumps(rows), encoding="utf-8")
     script = tmp_path / "kill.py"
     script.write_text(
         "import os, runpy, sys\n"
@@ -296,8 +313,8 @@ def test_a_killed_process_leaves_the_previous_state(tool, tmp_path, monkeypatch,
         "def die(self, session, key, value, setting_type=None):\n"
         "    real(self, session, key, value, setting_type)\n"
         "    seen.append(key)\n"
-        "    if len(seen) == 5:\n"
-        "        sys.stdout.flush(); os._exit(77)\n"
+        f"    if len(seen) == {n}:\n"
+        f"        {'sys.stdout.flush(); ' if flush else ''}os._exit(77)\n"
         "E._save_single_setting = die\n"
         f"sys.argv = ['import_deploy_payload.py', {str(payload)!r}]\n"
         f"runpy.run_path({_TOOL!r}, run_name='__main__')\n", encoding="utf-8")
@@ -306,8 +323,7 @@ def test_a_killed_process_leaves_the_previous_state(tool, tmp_path, monkeypatch,
     proc = subprocess.run([sys.executable, str(script)], env=env, capture_output=True, text=True,
                           timeout=300, cwd=str(tmp_path))
     assert proc.returncode == 77, proc.stdout + proc.stderr
-    assert "rulesets repointed" in proc.stdout
-    assert dump(tool) == before
+    return proc
 
 
 # ================================================= the ATR / regime flags are read per row
@@ -546,6 +562,48 @@ def test_a_rule_part_the_converter_drops_is_named(tool, tmp_path, monkeypatch, c
     assert run(tool, tmp_path, monkeypatch, [r]) == 0
     out = _warnings(capsys)
     assert "frobnicate" in out and "gone" in out and "'off'" in out
+
+
+# ============================================================== the running app must reload
+def test_a_deploy_ends_by_asking_for_the_reload_and_says_what_happens_until_then(
+        tool, tmp_path, monkeypatch, capsys):
+    inst_id = seed(tool, tmp_path, monkeypatch, capsys)
+    assert run(tool, tmp_path, monkeypatch, [row("new", inst_id), row("fresh", None)]) == 0
+    out = capsys.readouterr().out
+    end = out[out.index("RELOAD NEEDED"):]
+    assert "/api/reload" in end and "restart" in end and "Authorization: Bearer" in end
+    assert f'{{"expert_instance_id": {inst_id}}}' in end
+    assert f'{{"expert_instance_id": {inst_id + 1}}}' in end
+    assert "NEW rules with the OLD settings" in end and "not scheduled" in end
+
+
+@pytest.mark.parametrize("error", [RuntimeError, KeyboardInterrupt])
+def test_the_reload_is_asked_for_when_only_some_rows_were_deployed(
+        tool, tmp_path, monkeypatch, capsys, error):
+    a, b = (seed(tool, tmp_path, monkeypatch, capsys, f"old-{x}") for x in "ab")
+    real, calls = tool.update_instance, []
+
+    def second_fails(inst):
+        real(inst)
+        calls.append(1)
+        if len(calls) == 2:
+            raise error("injected")
+    monkeypatch.setattr(tool, "update_instance", second_fails)
+    if error is KeyboardInterrupt:
+        with pytest.raises(KeyboardInterrupt):
+            run(tool, tmp_path, monkeypatch, [row("new-a", a), row("new-b", b)])
+    else:
+        assert run(tool, tmp_path, monkeypatch, [row("new-a", a), row("new-b", b)]) == 1
+    end = capsys.readouterr().out.split("RELOAD NEEDED")[1]
+    assert f'{{"expert_instance_id": {a}}}' in end and f'{{"expert_instance_id": {b}}}' not in end
+
+
+def test_no_reload_is_asked_for_when_nothing_was_written(tool, tmp_path, monkeypatch, capsys):
+    inst_id = seed(tool, tmp_path, monkeypatch, capsys)
+    assert run(tool, tmp_path, monkeypatch, [row("new", inst_id, atr=True)]) == 1
+    _fail_after(monkeypatch, tool, "update_instance")
+    assert run(tool, tmp_path, monkeypatch, [row("new", inst_id)]) == 1
+    assert "RELOAD NEEDED" not in capsys.readouterr().out
 
 
 # ==================================================================================== success

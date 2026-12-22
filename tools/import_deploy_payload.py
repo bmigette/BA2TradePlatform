@@ -1020,9 +1020,27 @@ def write_row(plan: RowPlan) -> int:
     return inst_id
 
 
-def deploy_row(plan: RowPlan) -> bool:
-    """Write one row, all or nothing. False when anything failed, after printing why and the state
-    the instance is in."""
+def _say_reload(deployed: List[tuple]) -> None:
+    """What the operator must do next. This tool writes the database only: it does not know which
+    platform process, port or token serves it, and does not call it."""
+    if not deployed:
+        return
+    ids = [inst_id for _plan, inst_id in deployed]
+    print(f"\nRELOAD NEEDED: the running app has not seen this deploy yet (instance(s) {ids}).")
+    print("  Until it reloads, an instance that existed before keeps its cached settings and its "
+          "scheduled times,\n  but reads its rules from the database at every run: it trades the NEW rules "
+          "with the OLD settings.\n  A new instance is not scheduled at all.")
+    print("  Before the next scheduled run, on the port of the app that uses this database "
+          "(8080 dev, 8081 prod, 8082 options):")
+    for inst_id in ids:
+        print(f'    POST http://localhost:<port>/api/reload   {{"expert_instance_id": {inst_id}}}')
+    print("  with the header 'Authorization: Bearer <the app's API token>' (403 = that app has no token "
+          "set), or restart the app.", flush=True)
+
+
+def deploy_row(plan: RowPlan) -> Optional[int]:
+    """Write one row, all or nothing. Returns the instance id, or None when anything failed, after
+    printing why and the state the instance is in."""
     before = _state(plan.instance_id)
     try:
         with one_transaction():
@@ -1041,10 +1059,10 @@ def deploy_row(plan: RowPlan) -> bool:
                   "something else is writing to this database. CHECK THE INSTANCE BY HAND.")
         if not isinstance(e, Exception):
             raise      # Ctrl-C / SystemExit: said, rolled back, still an interruption
-        return False
+        return None
     print(checked)
     print(f"instance {inst_id}: deployed")
-    return True
+    return inst_id
 
 
 def main() -> int:
@@ -1111,16 +1129,24 @@ def main() -> int:
         return 1
 
     # PHASE 2: one transaction per row; the first failure stops the file.
-    for n, plan in enumerate(plans):
-        print(f"\n=== DEPLOY {plan.label}: backtest {plan.backtest_id} -> instance "
-              f"{'NEW' if plan.instance_id is None else plan.instance_id} ===")
-        if not deploy_row(plan):
-            print(f"\nrows deployed: {[p.label for p in plans[:n]]}; rolled back: {plan.label!r}; "
-                  f"not attempted: {[p.label for p in plans[n + 1:]]}")
-            return 1
-
-    print("\n=== deploy complete ===")
-    return 0
+    deployed = []
+    try:
+        for n, plan in enumerate(plans):
+            print(f"\n=== DEPLOY {plan.label}: backtest {plan.backtest_id} -> instance "
+                  f"{'NEW' if plan.instance_id is None else plan.instance_id} ===")
+            inst_id = deploy_row(plan)
+            if inst_id is None:
+                print(f"\nrows deployed: {[p.label for p in plans[:n]]}; rolled back: {plan.label!r}; "
+                      f"not attempted: {[p.label for p in plans[n + 1:]]}")
+                return 1
+            # Right after the commit, and flushed: a killed run must still show what is live.
+            deployed.append((plan, inst_id))
+            print(f"deployed so far: {len(deployed)} of {len(plans)} row(s): "
+                  + ", ".join(f"{p.label} (instance {i})" for p, i in deployed), flush=True)
+        print("\n=== deploy complete ===")
+        return 0
+    finally:
+        _say_reload(deployed)      # after a failure or Ctrl-C too: the rows before it are live
 
 
 if __name__ == "__main__":
