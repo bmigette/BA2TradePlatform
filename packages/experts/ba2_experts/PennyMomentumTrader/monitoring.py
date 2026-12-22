@@ -16,7 +16,7 @@ from ba2_common.core.models import AnalysisOutput, ExpertInstance, MarketAnalysi
 from ba2_common.core.db import add_instance, get_db, get_instance
 from ba2_common.core.types import MarketAnalysisStatus
 from ba2_common.core.interfaces.LLMServiceInterface import get_llm_service
-from ba2_providers.fmp_common import FAIL_FAST_EXIT, fmp_fail_fast
+from ba2_providers.fmp_common import FAIL_FAST_EXIT, begin_fail_fast_pass, fmp_fail_fast
 
 from ba2_experts.PennyMomentumTrader.conditions import (
     DEF_MAX_UNKNOWN_EXIT_TICKS, ConditionEvaluator, ExitEvaluation,
@@ -312,6 +312,7 @@ class MonitoringPhasesMixin:
                     self._update_state(market_analysis, {"monitored_symbols": current_monitored_init})
 
         while not self._stop_event.is_set():
+            begin_fail_fast_pass()                # one tick = one pass: a dead FMP is reported once per tick
             # Check if market is still open
             if not self._is_market_open():
                 self.logger.info("Market closed, exiting monitor loop")
@@ -355,6 +356,7 @@ class MonitoringPhasesMixin:
                     continue
 
                 evaluator.clear_cache()
+                evaluator.set_live_price(symbol, live_prices.get(symbol))
 
                 try:
                     # Use batch-fetched price
@@ -1295,6 +1297,7 @@ class MonitoringPhasesMixin:
             for symbol in active_symbols:
                 info = monitored[symbol]
                 evaluator.clear_cache()
+                evaluator.set_live_price(symbol, live_prices.get(symbol))
                 try:
                     price = live_prices.get(symbol)
                     if price is not None:
