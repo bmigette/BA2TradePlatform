@@ -9,6 +9,7 @@ from typing import Dict, List, Optional, Any
 from datetime import datetime, timedelta, timezone
 import math
 import threading
+import time
 from ..logger import logger
 from .models import ExpertRecommendation, ExpertInstance, TradingOrder, Ruleset, Transaction
 from .types import OrderRecommendation, OrderStatus, OrderDirection, OrderOpenType, OrderType
@@ -61,6 +62,19 @@ def _claim_dependent_submit(order_id: int) -> bool:
             return False
         _DEPENDENT_SUBMIT_CLAIMS.add(order_id)
         return True
+
+
+def claim_staged_for_withdrawal(order_id: int, wait_seconds: float = 20.0) -> bool:
+    """The claim for a caller that wants to WITHDRAW a staged order: waits for a submission of it already under way.
+
+    Without it the row was marked CANCELED while the submitter, past its own check, wrote it back and sent it. The caller must
+    re-read the row once it holds the claim (it may be live by now) and release it with ``_release_dependent_submit``."""
+    deadline = time.monotonic() + wait_seconds
+    while not _claim_dependent_submit(order_id):
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.05)
+    return True
 
 
 def _release_dependent_submit(order_id: int) -> None:
@@ -2367,6 +2381,22 @@ class TradeManager:
             f"{order.transaction_id}) was refused after protective order "
             f"{order.depends_on_order} was cancelled for it")
 
+    def _reprotect_after_refused_replacement(self, account, order) -> None:
+        """Put the stop back when a cancel-and-replace PROTECTIVE exit was refused at submission.
+
+        Its predecessor is already cancelled, so the position has no resting exit and nothing else revisits it before the
+        next rule pass. The transaction's own levels are re-placed ONCE through ``adjust_tp_sl``: with no live leg left that
+        path submits directly, so a second refusal cannot loop, it ends as an ERROR naming the position UNPROTECTED."""
+        from ba2_common.core.TransactionHelper import TransactionHelper
+        if (not order.transaction_id or is_marked_staged_exit(order)
+                or _as_order_status(order.depends_order_status_trigger) != OrderStatus.CANCELED
+                or not TransactionHelper.is_resting_protection(order)):
+            return
+        self._put_transaction_protection_back(
+            account, order,
+            f"replacement exit order {order.id} ({order.symbol}, transaction {order.transaction_id}) was refused "
+            f"after protective order {order.depends_on_order} was cancelled for it")
+
     def _reprotect_after_dead_reduce(self, order, parent_id, parent_status) -> None:
         """Put the stop back when the REDUCING order a protective leg waited on died unsold.
 
@@ -2530,12 +2560,15 @@ class TradeManager:
             return "flat", 0.0, detail
         return "submit", min(float(close_order.quantity), held), detail
 
-    def _check_all_waiting_trigger_orders(self):
+    def _check_all_waiting_trigger_orders(self, only_order_ids=None):
         """
         Check all orders in WAITING_TRIGGER status to see if their parent orders have reached the trigger status.
         
         This method is called periodically to ensure no orders get stuck waiting for triggers,
         catching cases where status change detection may have missed an update.
+
+        ``only_order_ids``: act on those orders only (``prompt_replacement``: one replaced stop, right after its
+        predecessor's cancel is confirmed). None = every waiting order, the periodic pass.
         """
         try:
             from sqlmodel import select
@@ -2573,6 +2606,8 @@ class TradeManager:
                     TradingOrder.depends_order_status_trigger.isnot(None)
                 )
                 waiting_orders = session.exec(statement).all()
+                if only_order_ids is not None:
+                    waiting_orders = [o for o in waiting_orders if o.id in only_order_ids]
                 
                 if not waiting_orders:
                     self.logger.debug("No orders in WAITING_TRIGGER status")
@@ -3097,6 +3132,13 @@ class TradeManager:
                     # blocks a close just because the position grew past the entry cap
                     # (the position is shrinking, not growing).
                     is_closing = self._is_closing_order(dependent_order)
+                    # The checks above asked the broker, which takes time: another path (a close) may have withdrawn the row.
+                    latest = row_or_none(TradingOrder, dependent_order.id)
+                    if latest is None or latest.status != OrderStatus.WAITING_TRIGGER:
+                        self.logger.info(
+                            f"Dependent order {dependent_order.id} was withdrawn meanwhile "
+                            f"(now {getattr(latest, 'status', 'deleted')}); not sent")
+                        continue
                     self.logger.info(
                         f"Submitting dependent order {dependent_order.id}: {dependent_order.side.value} "
                         f"{dependent_order.quantity} {dependent_order.symbol} @ {dependent_order.order_type.value} "
@@ -3128,6 +3170,7 @@ class TradeManager:
                             (fresh or dependent_order).status = OrderStatus.ERROR
                             update_instance(fresh or dependent_order)
                         self._reprotect_after_refused_exit(account, dependent_order)
+                        self._reprotect_after_refused_replacement(account, dependent_order)
 
                 except Exception as submit_error:
                     self.logger.error(
@@ -3147,6 +3190,7 @@ class TradeManager:
                     except Exception as update_error:
                         self.logger.error(f"Could not update order {dependent_order.id} to ERROR status: {update_error}")
                     self._reprotect_after_refused_exit(account, dependent_order)
+                    self._reprotect_after_refused_replacement(account, dependent_order)
                 finally:
                     _release_dependent_submit(dependent_order.id)
 

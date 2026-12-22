@@ -252,7 +252,9 @@ def initialize_system():
     except Exception as e:
         logger.warning(f"Failed to log application startup activity: {e}")
 
-if __name__ in {"__main__", "__mp_main__"}:
+# "__main__" only: a child process spawned by multiprocessing re-imports this file as "__mp_main__" and must never start a second
+# platform (scheduler, worker queue) on the live DB. NiceGUI needs "__mp_main__" for reload=True, which this app never uses.
+if __name__ == "__main__":
     # Parse command-line arguments FIRST, before any imports that trigger initialization
     args = parse_arguments()
     

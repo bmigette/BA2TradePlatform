@@ -306,6 +306,13 @@ def patch_db_engine(test_engine):
 
 
 @pytest.fixture(autouse=True)
+def no_prompt_replacement_threads(monkeypatch):
+    """A replaced stop starts a watcher thread that talks to the DB; tests drive ``prompt_replacement.run`` directly."""
+    from ba2_trade_platform.core import prompt_replacement
+    monkeypatch.setattr(prompt_replacement, "ENABLED", False)
+
+
+@pytest.fixture(autouse=True)
 def join_stored_copy_refresh_threads(patch_db_engine):
     """Two background daemon threads write stored copies to the DB: the dividend forecast's refresh of stale FMP
     histories (``services.growth_snapshot``) and the allocator page's dividends top-up (``services.portfolio``).

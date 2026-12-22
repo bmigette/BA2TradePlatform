@@ -189,3 +189,21 @@ def test_an_empty_history_is_never_remembered(empty):
         return empty if len(calls) == 1 else ['real']
     assert c.get('AAPL', fetch, cal, fresh_today=False) == empty
     assert c.get('AAPL', fetch, cal, fresh_today=False) == ['real']
+
+
+def test_a_failing_calendar_is_not_asked_again_for_every_symbol():
+    """The calendar read carries its own 105 s of retries: asked once per symbol, a failing one stalled a 600-symbol analysis."""
+    clock, calls, asked = Clock(), [], []
+    c = _cache(clock)
+
+    def broken(a, b):
+        asked.append(1)
+        raise RuntimeError('down')
+    for sym in ('A', 'B', 'C'):
+        c.get(sym, _fetcher(calls), broken, fresh_today=False)
+    for sym in ('A', 'B', 'C'):
+        c.get(sym, _fetcher(calls), broken, fresh_today=False)
+    assert len(asked) == 1 and len(calls) == 6          # nothing reused, nothing stalled
+    clock.t += cache_mod.CALENDAR_RETRY_SECONDS + 1
+    c.get('A', _fetcher(calls), QUIET, fresh_today=False)
+    assert len(calls) == 6                              # healthy again: reused

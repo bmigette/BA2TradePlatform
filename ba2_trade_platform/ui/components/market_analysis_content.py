@@ -139,7 +139,8 @@ async def export_to_pdf(analysis_id: int) -> None:
         notification = ui.notification('Generating PDF...', type='ongoing', timeout=None)
 
         try:
-            pdf_path = await run.cpu_bound(export_market_analysis_pdf, analysis_id)
+            # A thread, not a process: on Windows a spawned child re-imports main.py and used to start a second platform.
+            pdf_path = await run.io_bound(export_market_analysis_pdf, analysis_id)
             notification.dismiss()
             ui.notification(f'PDF generated successfully!', type='positive')
             ui.download(pdf_path)

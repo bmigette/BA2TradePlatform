@@ -415,6 +415,10 @@ def fetch_quality_inputs(symbols, as_of: Optional[datetime] = None, details=None
     return out
 
 
+#: Rows read to find the last reported quarter (the newest one can be a report still due).
+PEAD_LOOKBACK_ROWS = 4
+
+
 def fetch_pead_inputs(symbols, as_of: Optional[datetime] = None, details=None) -> Dict[str, dict]:
     """{symbol: {actual, estimate, estimate_std, days_since}} from latest earnings + estimates."""
     as_of = as_of or datetime.now(timezone.utc)
@@ -423,10 +427,13 @@ def fetch_pead_inputs(symbols, as_of: Optional[datetime] = None, details=None) -
     for sym in symbols:
         try:
             # Earnings are the critical PEAD input — drop the symbol if missing/error.
-            earnings = _require_statement(
-                details.get_past_earnings(sym, "quarterly", as_of, lookback_periods=1, format_type="dict"),
-                "earnings", "past earnings",
-            )
+            history = details.get_past_earnings(sym, "quarterly", as_of, lookback_periods=PEAD_LOOKBACK_ROWS,
+                                                format_type="dict")
+            _require_statement(history, "earnings", "past earnings")
+            # The last REPORTED quarter: a row due today carries no actual yet, and its 0 scored as a total miss.
+            earnings = next((e for e in history["earnings"] if e.get("reported", True)), None)
+            if earnings is None:
+                raise ValueError(f"no reported quarter in the last {PEAD_LOOKBACK_ROWS} earnings rows")
             # Estimates only feed the (optional) dispersion std; if they are
             # missing/error we keep the symbol with estimate_std=None rather than
             # dropping it, since SUE still needs only actual vs estimate.

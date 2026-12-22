@@ -53,10 +53,6 @@ _ANALYST_GRADES_CACHE = TTLCache(_FMP_CACHE_TTL_SECONDS)
 # trailing day-window for the rating-recency filter (the gene steps in 3-month units).
 _DAYS_PER_MONTH = 30
 
-# FMP's price-target CONSENSUS endpoint windows to ~the last quarter, so the count
-# of price targets behind a live consensus is measured over this trailing window.
-_QUARTER_DAYS = 90
-
 # Module logger for the standalone cached fetchers (used when there is no expert
 # instance, e.g. the optimization pre-warm). The instance methods keep using their
 # per-instance expert logger.
@@ -252,15 +248,15 @@ class FMPRating(ExpertDataExportInterface, AnalysisStatusRenderMixin, FMPApiKeyM
                 "type": "int",
                 "required": True,
                 "default": 90,
-                "description": "Backtest-only: trailing window (days) for the reconstructed consensus price target",
-                "tooltip": "Used ONLY on the backtest (as_of) path. FMP exposes only the CURRENT consensus, so for a past as_of date the consensus price target is reconstructed as the rolling average of individual analyst price-target rows whose publishedDate is within this many days on/before the as_of date. Has no effect on the live (as_of=None) path, which keeps using FMP's current consensus endpoint. Default 90 days."
+                "description": "Trailing window (days) of the analyst price targets behind the consensus (live and backtest)",
+                "tooltip": "The consensus price target is the average of the individual analyst price targets published within this many days on or before the analysis date, live and in a backtest alike. Default 90 days."
             },
             "min_price_targets_per_quarter": {
                 "type": "int",
                 "required": True,
                 "default": 3,
                 "description": "Minimum analyst price targets behind the consensus (0 = no check)",
-                "tooltip": "FMP's price-target CONSENSUS is windowed to ~the last quarter, so a thinly-targeted name (e.g. a single recent analyst) yields a DEGENERATE consensus where high==low==median==consensus. This requires at least N price targets behind the consensus before acting; below it the analysis is skipped. This is DISTINCT from min_analysts, which counts RATINGS (Strong Buy..Strong Sell — a much larger pool that can be plentiful even when only 1 analyst set a price target). Live: counts targets in the trailing ~quarter (matching FMP's consensus window); backtest: counts the targets behind the reconstructed consensus (the price_target_window_days window). Default 3. Set 0 to disable the check."
+                "tooltip": "FMP's price-target CONSENSUS is windowed to ~the last quarter, so a thinly-targeted name (e.g. a single recent analyst) yields a DEGENERATE consensus where high==low==median==consensus. This requires at least N price targets behind the consensus before acting; below it the analysis is skipped. This is DISTINCT from min_analysts, which counts RATINGS (Strong Buy..Strong Sell — a much larger pool that can be plentiful even when only 1 analyst set a price target). Counts the targets inside the price_target_window_days window, live and in a backtest. Default 3. Set 0 to disable the check."
             },
             "max_analyst_age_months": {
                 "type": "int",
@@ -423,9 +419,9 @@ class FMPRating(ExpertDataExportInterface, AnalysisStatusRenderMixin, FMPApiKeyM
                 # SPLIT BASIS (live): FMP's consensus endpoint is a vendor snapshot that can mix
                 # pre- and post-split targets after a recent split, so the targets are rebuilt
                 # from the dated rows by the SAME function the backtest uses (split-adjusted
-                # per row, trailing quarter). The endpoint remains the coverage gate.
+                # per row, the configured price_target_window_days). The endpoint remains the coverage gate.
                 consensus_data = self._consensus_target_as_of(
-                    pt_history, replay_now(as_of), _QUARTER_DAYS)
+                    pt_history, replay_now(as_of), int(getattr(self, "_gather_window_days", 90)))
             current_price = self._get_current_price(symbol)
         else:
             # BACKTEST path — no-lookahead reconstruction from dated history.
@@ -1352,8 +1348,8 @@ Final Confidence = Base Confidence + Directional Boost ({signal.value}) = {base_
             # Gather (consensus + upgrade snapshots + as_of close) then process
             # (pure decision logic). Runs the EXACT same _gather/_process the
             # backtest engine drives via analyze_as_of. The live (as_of=None) path
-            # uses the current consensus snapshots; the window setting only affects
-            # the backtest reconstruction path, but is threaded for consistency.
+            # uses the current consensus snapshot as the coverage gate and rebuilds the
+            # figure over the same price_target_window_days window as the backtest.
             self._gather_symbol = symbol
             self._gather_window_days = int(settings.get("price_target_window_days", 90))
             self._gather_max_analyst_age = int(settings.get("max_analyst_age_months", 0) or 0)

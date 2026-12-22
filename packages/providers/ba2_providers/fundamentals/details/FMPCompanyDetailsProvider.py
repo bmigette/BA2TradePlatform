@@ -260,6 +260,9 @@ def _parse_past_earnings_rows(symbol: str, frequency: str, earnings_data: list) 
             # Passed through raw (never defaulted) so a consumer can tell an unknown
             # slot apart from a real one. Every other consumer just sees one more key.
             "time": earning.get("time"),
+            # ADDITIVE (2026-12-22): False while FMP has no actual EPS for the row (a report due today, or one it never
+            # filled in). ``reported_eps`` spells both that and a real 0.00 as 0.
+            "reported": earning.get("eps") is not None,
         }
 
         # Calculate surprise

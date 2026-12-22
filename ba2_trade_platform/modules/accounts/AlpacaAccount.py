@@ -5537,6 +5537,29 @@ class AlpacaAccount(CoverProtectionMixin, AccountInterface, OptionsAccountInterf
         logger.info(f"[Exit] Adjusting broker exit order for filled entry {entry_order.id} "
                     f"(transaction {transaction.id}): target {spec_desc}")
 
+        # A staged replacement may be on its way to the broker right now (prompt_replacement, the refresh): take its claim
+        # first, then judge the row as it is, so it is either withdrawn before the send or cancelled as a live order.
+        from ...core.TradeManager import _release_dependent_submit, claim_staged_for_withdrawal
+        claimed = []
+        try:
+            for order in all_orders:
+                if (order is entry_order or order.status != OrderStatus.WAITING_TRIGGER or order.broker_order_id):
+                    continue
+                if not claim_staged_for_withdrawal(order.id):
+                    logger.error(
+                        f"TP/SL change of transaction {transaction.id} not applied at the broker: staged exit order "
+                        f"{order.id} has been in submission for too long; the next adjustment retries")
+                    return False
+                claimed.append(order.id)
+                session.refresh(order)
+            return self._replace_exit_orders(session, transaction, entry_order, spec, all_orders, order_quantity)
+        finally:
+            for order_id in claimed:
+                _release_dependent_submit(order_id)
+
+    def _replace_exit_orders(self, session: Session, transaction: Transaction, entry_order: TradingOrder,
+                             spec: tuple | None, all_orders: list, order_quantity: float) -> bool:
+        """The body of ``_handle_filled_entry_exit``, run with the claim of every staged exit held."""
         # Split existing exit orders into "live at broker" vs "DB-only / already terminal"
         terminal_statuses = OrderStatus.get_terminal_statuses()
         existing_set = [o for o in all_orders if o is not entry_order]
@@ -5674,6 +5697,9 @@ class AlpacaAccount(CoverProtectionMixin, AccountInterface, OptionsAccountInterf
                 + (f"; staged order {waiting_exit.id} withdrawn" if withdrawn else ""))
             return False
 
+        # Do not leave the position without a resting exit until the next 5-minute refresh.
+        from ...core import prompt_replacement
+        prompt_replacement.start(self, waiting_exit.id, [o.id for o in live_broker_orders])
         return True
 
     # ==================== END EXIT-ORDER HANDLERS ====================

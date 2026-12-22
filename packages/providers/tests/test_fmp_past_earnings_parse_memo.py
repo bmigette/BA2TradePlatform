@@ -150,7 +150,7 @@ def test_surprise_fields_and_key_order_are_unchanged():
     newest, older = got[0], got[1]
     assert list(newest.keys()) == [
         "fiscal_date_ending", "report_date", "reported_eps", "estimated_eps",
-        "time", "surprise", "surprise_percent"]
+        "time", "reported", "surprise", "surprise_percent"]
     assert newest["surprise"] is None, "no estimate -> no surprise, never a zero"
     assert older["surprise"] == pytest.approx(1.88 - 1.94)
     assert older["surprise_percent"] == pytest.approx((1.88 - 1.94) / 1.94 * 100)
