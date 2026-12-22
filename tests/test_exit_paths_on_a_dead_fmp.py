@@ -36,7 +36,8 @@ def _tighten(monkeypatch, module, name, seconds):
     """The same policy shape with a short clock, so that a test does not wait out the real one."""
     p = getattr(fc, name)
     monkeypatch.setattr(module, name, fc.FailFastPolicy(
-        p.name, per_call_s=seconds, total_failed_s=seconds, gate_wait_s=seconds / 4, cool_off_s=30, retry_pause_s=0.01))
+        p.name, per_call_s=seconds, total_failed_s=seconds, gate_wait_s=seconds / 4, cool_off_s=30, retry_pause_s=0.01,
+        is_pass=p.is_pass))
 
 
 class _Expert:
@@ -139,6 +140,47 @@ def test_the_account_refresh_reads_fmp_under_the_exit_policy(monkeypatch):
     assert seen == [tm_mod.FAIL_FAST_EXIT] and fc.current_fail_fast() is None
 
 
+def test_a_dead_fmp_is_one_error_per_endpoint_in_an_exit_pass(exits, monkeypatch, tmp_path):
+    """Not one per position: 50 identical ERROR lines per pass hide the one that matters."""
+    import logging
+    from ba2_providers import get_provider
+    expert_id, fired = exits
+    _tighten(monkeypatch, tm_mod, "FAIL_FAST_EXIT", 0.2)
+    _tighten(monkeypatch, flp, "FAIL_FAST_PRICE", 0.2)
+    monkeypatch.setattr("ba2_common.config.CACHE_FOLDER", str(tmp_path))
+    monkeypatch.setattr("ba2_common.config.get_app_setting", lambda k, *a: "k")
+    monkeypatch.setattr("ba2_providers.ohlcv.FMPOHLCVProvider.get_app_setting", lambda k, *a: "k", raising=False)
+
+    def refuse(*a, **k):
+        raise fc.requests.exceptions.ConnectionError("dead")
+    monkeypatch.setattr(fc.requests, "get", refuse)
+    _wire(monkeypatch, lambda: None)
+    real = TC.DaysToEarningsCondition.evaluate
+
+    def evaluate(self):                                     # each position also reads its price and its daily bars
+        flp.fetch_fmp_last_prices([self.instrument_name], api_key="k")
+        try:
+            fc.fmp_http_get("https://example.invalid", endpoint="historical-price-full", symbol=self.instrument_name)
+        except fc.FMPError:
+            pass
+        return real(self)
+    monkeypatch.setattr(TC.DaysToEarningsCondition, "evaluate", evaluate)
+    seen = []
+
+    class H(logging.Handler):
+        def emit(self, r):
+            if r.levelno >= logging.ERROR and "FMP" in r.getMessage() and "API key" not in r.getMessage():
+                seen.append(r.getMessage())
+    h, loggers = H(), [logging.getLogger("ba2_common"), logging.getLogger("ba2_trade_platform")]
+    [lg.addHandler(h) for lg in loggers]
+    try:
+        tm_mod.TradeManager().process_open_positions_recommendations(expert_id)
+    finally:
+        [lg.removeHandler(h) for lg in loggers]
+    assert len(fired) == len(SYMBOLS)
+    assert len(seen) == 3, seen                             # quote, earnings calendar, daily bars
+
+
 # ------------------------------------------------------------------------------ live prices
 def test_live_prices_give_up_within_the_price_policy(monkeypatch):
     _tighten(monkeypatch, flp, "FAIL_FAST_PRICE", 0.5)
@@ -153,7 +195,7 @@ def test_live_prices_give_up_within_the_price_policy(monkeypatch):
         assert flp.fetch_fmp_last_prices([sym], api_key="k") == {}
     took = time.monotonic() - t0
     release.set()
-    assert took < 2 and len(asked) == 1 and asked[0] <= 0.5
+    assert took < 2.5 and len(asked) == 2 and max(asked) <= 0.5      # two timeouts, then the endpoint is refused
 
 
 def test_the_price_policy_is_a_few_seconds():
