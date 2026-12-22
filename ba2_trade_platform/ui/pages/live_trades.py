@@ -9,7 +9,7 @@ from ...core.models import AccountDefinition, MarketAnalysis, ExpertRecommendati
 from ...core.option_positions import opening_legs
 from ...core.types import MarketAnalysisStatus, OrderRecommendation, OrderStatus, OrderOpenType, OrderType, OrderDirection
 from ...core.types import AssetClass
-from ...core.utils import get_expert_instance_from_id, get_market_analysis_id_from_order_id, get_account_instance_from_id, get_order_status_color, get_expert_options_for_ui
+from ...core.utils import calculate_transaction_pnl, get_expert_instance_from_id, get_market_analysis_id_from_order_id, get_account_instance_from_id, get_order_status_color, get_expert_options_for_ui
 from ...core.TransactionHelper import TransactionHelper
 from ...modules.accounts import providers
 from ...logger import logger
@@ -672,13 +672,9 @@ class LiveTradesTab:
             # Closed P/L
             closed_pnl = ''
             closed_pnl_numeric = 0
-            if txn.close_price and txn.open_price and txn.quantity:
-                # Use side field: BUY=LONG, SELL=SHORT
-                if txn.side == OrderDirection.BUY:
-                    pnl_closed = (txn.close_price - txn.open_price) * txn.quantity
-                else:
-                    pnl_closed = (txn.open_price - txn.close_price) * txn.quantity
-                cost_basis = txn.open_price * abs(txn.quantity)
+            pnl_closed = calculate_transaction_pnl(txn)    # the platform's one realised-P&L formula
+            if pnl_closed is not None:
+                cost_basis = txn.open_price * abs(txn.quantity) * (1 if txn.multiplier is None else txn.multiplier)
                 pnl_closed_pct = (pnl_closed / cost_basis * 100) if cost_basis > 0 else 0
                 closed_pnl = f"${pnl_closed:+.2f} ({pnl_closed_pct:+.1f}%)"
                 closed_pnl_numeric = pnl_closed_pct
