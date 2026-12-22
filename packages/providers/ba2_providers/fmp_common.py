@@ -1043,6 +1043,18 @@ def _is_rate_limit(message: Any) -> bool:
     return message is not None and _RATE_LIMIT_RE.search(str(message)) is not None
 
 
+#: The longest pause a rate-limited ``fmp_list_call`` imposes on EVERYONE: the longest one
+#: ``fmp_http_get`` imposes for a 429. Its own next try still waits its full delay (up to 60 s).
+_SHARED_PAUSE_MAX_S = 30.0
+
+
+def _pause_everyone(message: Any, delays: tuple, attempt: int) -> None:
+    """Arm the shared gate when ``message`` says FMP is rate limiting us (nothing otherwise: a
+    timeout or a wrong plan is this call's problem, not a reason to stop live prices)."""
+    if delays and _is_rate_limit(message):
+        _gate_arm(min(delays[min(attempt, len(delays) - 1)], _SHARED_PAUSE_MAX_S))
+
+
 def fmp_json_call(
     get: Callable[[], Any],
     *,
@@ -1091,6 +1103,7 @@ def fmp_json_call(
             reason = f"error body: {redact(err)}"
             if not _is_rate_limit(err):
                 raise FMPError(f"{what} failed: {reason}")
+            _pause_everyone(err, delays, attempt)   # ``get`` waits on the gate
         logger.warning(f"{what} (attempt {attempt + 1}/{total_attempts}): {reason}")
     raise FMPError(f"{what} failed after {total_attempts} attempts (last: {reason})")
 
@@ -1104,6 +1117,10 @@ def fmp_list_call(
     sleep: Optional[Callable[[float], None]] = None,
 ) -> List[Any]:
     """Call ``fn`` (a 0-arg wrapper around an FMP request) and normalize to a list.
+
+    Shares the rate-limit gate of ``fmp_http_get`` (one process, one quota): every attempt waits
+    out a pause someone else armed, and a rate-limit answer here arms it for the others. The gate
+    only ADDS waiting: the backoff between this call's own attempts is ``delays``, as before.
 
     Args:
         fn: Zero-arg callable that performs the FMP call (e.g. an fmpsdk call).
@@ -1129,6 +1146,7 @@ def fmp_list_call(
     for attempt in range(total_attempts):
         if attempt > 0:
             sleep(delays[attempt - 1])
+        _gate_wait(sleep)
 
         # COUNTED HERE TOO, not only in fmp_http_get. This wrapper carries the DOMINANT
         # warm traffic -- the three statement histories and the earnings calendar all come
@@ -1158,10 +1176,12 @@ def fmp_list_call(
             )
             continue
 
-        if isinstance(result, dict):
-            err = _fmp_error_message(result)
+        if isinstance(result, dict) or (isinstance(result, str) and _is_rate_limit(result)):
+            # The bulk earnings calendar words a rate limit as a bare string.
+            err = result if isinstance(result, str) else _fmp_error_message(result)
             if err is not None:
                 # FMP error dict (e.g. rate limit) -> warn and retry with backoff.
+                _pause_everyone(err, delays, attempt)
                 logger.warning(
                     f"FMP {endpoint or 'call'} error for {symbol or '?'} "
                     f"(attempt {attempt + 1}/{total_attempts}): {err}"

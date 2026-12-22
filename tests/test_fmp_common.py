@@ -202,12 +202,10 @@ def test_empty_list_returns_empty_list():
     assert fmp_list_call(lambda: [], sleep=lambda s: None) == []
 
 
-def test_error_dict_retried_then_raises():
+def test_error_dict_retried_then_raises(gate_clock):
     delays = (15, 30, 60)
     calls = {"sleeps": []}
-
-    def _sleep(s):
-        calls["sleeps"].append(s)
+    _sleep = gate_clock(calls["sleeps"])
 
     def _fn():
         return {"Error Message": "Limit Reach."}
@@ -243,11 +241,11 @@ def test_unexpected_dict_raises_immediately_without_retry():
     assert calls["sleeps"] == []
 
 
-def test_recovers_when_retry_returns_list():
+def test_recovers_when_retry_returns_list(gate_clock):
     """If a later attempt returns a valid list, it is returned (no raise)."""
     seq = iter([{"Error Message": "Limit Reach."}, [{"ok": True}]])
     calls = {"sleeps": []}
     out = fmp_list_call(lambda: next(seq), delays=(15, 30, 60),
-                        sleep=lambda s: calls["sleeps"].append(s))
+                        sleep=gate_clock(calls["sleeps"]))
     assert out == [{"ok": True}]
     assert calls["sleeps"] == [15]  # slept once before the successful retry
