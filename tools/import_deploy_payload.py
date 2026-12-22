@@ -37,6 +37,15 @@ SQLite transaction (``one_transaction``): if anything fails in it, a killed proc
 instance keeps exactly its previous rulesets, settings, alias, priority and schedule, and the tool
 says so. The first failed row stops the file; the rows before it stay deployed and are named.
 
+THE ROUND TRIP. Before that transaction is committed, ``verify_row`` reads the instance back through
+the expert's own settings reader and the rules exporter and compares every setting and every rule
+with the payload. A difference is an error like any other: the row is undone.
+
+WHAT IS NOT APPLIED IS SAID. A payload field this tool does not know, a rule part the converter
+drops, a setting left on the instance by a previous strategy: each is printed in the check phase
+(``_say_what_is_not_applied``). Silence is how the universe block, the schedule and the manage time
+were each lost for weeks.
+
 A ``classic_options`` payload is REFUSED (whole file, before any write) unless it states every
 setting the live platform requires of such a sleeve -- ``option_lifecycle_service.REQUIRED_SETTINGS``
 plus ``OptionRiskManagement.REQUIRED_RAIL_SETTINGS``, read from the live code -- with the lifecycle
@@ -60,10 +69,11 @@ Usage: python tools/import_deploy_payload.py <payload.json> [--use-atr] [--use-r
 """
 import contextlib
 import json
+import math
 import os
 import sys
 from dataclasses import dataclass
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 
 REPO = os.environ.get("BA2_REPO", r"C:\Users\basti\Documents\dev\BA2TradePlatform")
 # This script's own directory, ABSOLUTE: deploy_option_lifecycle lives here.
@@ -88,14 +98,17 @@ from ba2_common.core.market_condition_rules import (  # noqa: E402
     assert_market_rule_actions, parse_profile_setting,
 )
 from ba2_common.core.deploy_parity import (  # noqa: E402
-    SCREENER_UNIVERSE_SETTING, explicit_default_settings, legacy_hold_settings,
+    BACKTEST_FORCED_SETTINGS, SCREENER_UNIVERSE_SETTING, explicit_default_settings, legacy_hold_settings,
     live_settings_from_universe,
     reportable_backtest_only, unmapped_screener_keys,
 )
 from ba2_common.core.interfaces.ExtendableSettingsInterface import coerce_bool  # noqa: E402
 from ba2_common.core.models import ExpertInstance  # noqa: E402
-from ba2_common.core.rules_convert import trade_rules_to_live_export  # noqa: E402
-from ba2_common.core.rules_export_import import RulesImporter  # noqa: E402
+from ba2_common.core.rule_builders import tree_leaves, trigger_leaf_ids  # noqa: E402
+from ba2_common.core.rules_convert import (  # noqa: E402
+    live_actions_from_trade_rule, trade_rules_to_live_export,
+)
+from ba2_common.core.rules_export_import import RulesExporter, RulesImporter  # noqa: E402
 from ba2_common.core.OptionRiskManagement import REQUIRED_RAIL_SETTINGS  # noqa: E402
 from ba2_trade_platform.core.ExpertPriority import priority_from_settings  # noqa: E402
 from ba2_trade_platform.core.option_lifecycle_service import (  # noqa: E402
@@ -354,6 +367,236 @@ def _state(instance_id: Optional[int]) -> Dict[str, list]:
     return out
 
 
+class RoundTripMismatch(RuntimeError):
+    """What was read back after writing a row is not what the payload says."""
+
+
+def _setting_kind(expert_cls: type, key: str) -> Optional[str]:
+    """The declared type of a setting, or None for a key the expert class does not declare."""
+    definitions = expert_cls.get_merged_settings_definitions()
+    return definitions[key]["type"] if key in definitions else None
+
+
+def _refuse_unstorable(expert_cls: type, expert_params: Dict[str, Any]) -> None:
+    """Refuse a value the settings table cannot give back as it was scored, BEFORE any write:
+    ``14.5`` in an int setting comes back 14, None in a numeric one cannot be written, and a bool
+    under a name the class does not declare comes back as the text "false" (which reads as true)."""
+    bad = []
+    for key, value in expert_params.items():
+        kind = _setting_kind(expert_cls, key)
+        try:
+            if kind == "bool":
+                coerce_bool(value)
+            elif kind in ("int", "float"):
+                number = float(value)
+                if not math.isfinite(number) or (kind == "int" and int(number) != number):
+                    raise ValueError
+            elif kind in ("json", "list"):
+                if not isinstance(value, (dict, list) if kind == "json" else list):
+                    raise ValueError
+            elif kind is None and isinstance(value, bool):
+                raise ValueError
+        except (TypeError, ValueError):
+            bad.append(f"{key}={value!r} ({f'declared {kind}' if kind else 'not declared'})")
+    if bad:
+        raise RowRefused(f"setting value(s) {expert_cls.__name__} cannot store as they were scored: "
+                         f"{'; '.join(bad)}")
+
+
+def _same_value(kind: Optional[str], want: Any, got: Any) -> bool:
+    """Is ``got`` (read back, typed) the payload's ``want``, whatever spelling it came in?"""
+    if want is None or got is None:
+        return want is got
+    if kind == "bool":
+        return isinstance(got, bool) and coerce_bool(want) == got
+    if isinstance(got, (int, float)) and not isinstance(got, bool):
+        return math.isclose(float(want), float(got), rel_tol=1e-12, abs_tol=1e-12)
+    if isinstance(want, (dict, list)):
+        return json.loads(json.dumps(want)) == got
+    return str(want) == got
+
+
+def verify_row(plan: RowPlan, inst_id: int) -> str:
+    """Read the instance back and compare it with the plan: every setting (typed, through a FRESH
+    expert object, with the class default standing in for an absent one, i.e. what live will act on),
+    every rule of both rulesets in order, and the instance's own fields. Raises
+    ``RoundTripMismatch`` naming every difference; returns a one-line summary."""
+    wrong = []
+    inst = get_instance(ExpertInstance, inst_id)
+    fields = {"alias": plan.label, "expert": plan.expert_name,
+              "priority": priority_from_settings(plan.entry, current=inst.priority)}
+    if plan.instance_id is None:
+        fields.update(account_id=plan.account_id, virtual_equity_pct=plan.virtual_equity_pct,
+                      enabled=True)
+    for name, want in fields.items():
+        if getattr(inst, name) != want:
+            wrong.append(f"{name}: payload {want!r}, stored {getattr(inst, name)!r}")
+
+    definitions = plan.expert_cls.get_merged_settings_definitions()
+    settings = plan.expert_cls(inst_id).settings
+    for key, want in plan.expert_params.items():
+        got = settings[key] if key in settings else None
+        if got is None and key in definitions:
+            got = definitions[key].get("default")
+        if not _same_value(_setting_kind(plan.expert_cls, key), want, got):
+            wrong.append(f"setting {key}: payload {want!r}, stored {got!r}")
+
+    n_rules = 0
+    expected = {rs["subtype"]: rs for rs in plan.live_export["rulesets"]}
+    compared = ("type", "subtype", "triggers", "actions", "continue_processing", "extra_parameters",
+                "order_index")
+    for subtype, ruleset_id in (("enter_market", inst.enter_market_ruleset_id),
+                                ("open_positions", inst.open_positions_ruleset_id)):
+        if subtype not in expected or ruleset_id is None:
+            if subtype in expected or ruleset_id is not None:
+                wrong.append(f"{subtype} ruleset: payload "
+                             f"{'has one' if subtype in expected else 'has none'}, instance points "
+                             f"at {ruleset_id}")
+            continue
+        body = RulesExporter.export_ruleset(ruleset_id)["ruleset"]
+        if body["subtype"] != subtype:
+            wrong.append(f"{subtype} ruleset: {ruleset_id} is an {body['subtype']} ruleset")
+        want, got = ([{k: r[k] for k in compared} for r in rules]
+                     for rules in (json.loads(json.dumps(expected[subtype]["rules"])), body["rules"]))
+        n_rules += len(want)
+        if len(want) != len(got):
+            wrong.append(f"{subtype} rules: payload {len(want)}, stored {len(got)}")
+        for i, (w, g) in enumerate(zip(want, got)):
+            for k in compared:
+                if w[k] != g[k]:
+                    name = expected[subtype]["rules"][i]["name"]
+                    wrong.append(f"{subtype} rule {name!r} {k}: payload {w[k]!r}, stored {g[k]!r}")
+    if wrong:
+        raise RoundTripMismatch("ROUND TRIP: what was stored is not what the payload says -- "
+                                + "; ".join(wrong))
+    return (f"round trip: {n_rules} rule(s) and {len(plan.expert_params)} setting(s) read back, "
+            f"identical to the payload")
+
+
+#: Every field of a payload row this tool knows, by place: applied, or named below as not applied.
+#: Anything else is reported by ``_say_what_is_not_applied``. Adding a name here is a statement that
+#: the code reads it (or that it states nothing a live instance could use).
+_KNOWN_FIELDS = {
+    "": {"backtest_id", "target_instance_id", "account_id", "virtual_equity_pct", "expert_name",
+         "label", "priority", "ruleset", "settings"},
+    "ruleset": {"entry_rules", "exit_rules", "backtest_id", "name", "optimized_genes"},
+    "settings": {"settings", "universe", "execution", "execution_interval", "backtest_only",
+                 "benchmark_regime", "expert",
+                 # what the run was, not how it trades:
+                 "backtest_id", "name", "engine_type", "start_date", "end_date", "initial_capital",
+                 "fr_top_n_repaired"},
+    "settings.settings": {"expert_params"},
+    "settings.universe": {"mode", "symbols", "screener_settings", "screener_store",
+                          "screener_cadence_days"},
+    "settings.execution": {"run_schedule_override", "manage_times", "enable_short", "seed",
+                           "fill_model", "warmup_days", "commission", "slippage"},
+    "settings.execution.run_schedule_override": {"days", "times"},
+}
+#: Known, and meaningless live: how the SIMULATION ran.
+_SIMULATION_ONLY = ("seed", "fill_model", "warmup_days", "commission", "slippage")
+_SECRET_NAMES = ("key", "token", "secret", "password")
+
+
+def _show(key: str, value: Any) -> str:
+    """``key=value`` for the console: never a credential, and nothing long."""
+    if any(s in key.lower() for s in _SECRET_NAMES):
+        return f"{key}=<not shown>"
+    text_ = repr(value)
+    return f"{key}={text_ if len(text_) <= 80 else text_[:77] + '...'}"
+
+
+def _say_what_is_not_applied(entry: Dict[str, Any], inst: Optional[ExpertInstance],
+                             stored: Dict[str, Any], expert_cls: type,
+                             expert_params: Dict[str, Any]) -> None:
+    """Print everything the row states that will NOT reach the instance, and everything the instance
+    keeps that the row's backtest did not have. Refuses nothing: each line is for the operator."""
+    label = entry["label"]
+    for place, known in _KNOWN_FIELDS.items():
+        node = entry
+        for part in filter(None, place.split(".")):
+            node = (node or {}).get(part)
+        for key in sorted(set(node or {}) - known):
+            print(f"  WARNING: {label}: the payload carries {place + '.' if place else ''}"
+                  f"{_show(key, node[key])}, which this tool does not know: NOT applied")
+
+    # RULES. The converter is the one the backtest engine seeds its rules with, so what it drops
+    # here the backtest ran without too -- but the payload shows it, so it is named.
+    for side in ("entry_rules", "exit_rules"):
+        for i, rule in enumerate(entry["ruleset"][side] or []):
+            name = f"{side} {(rule.get('name') or rule.get('id') or i)!r}"
+            if rule.get("enabled") is False:
+                print(f"  NOTE: {label}: {name} is disabled in the genome: not deployed")
+                continue
+            for action in rule.get("actions") or []:
+                if live_actions_from_trade_rule({"actions": [action]}) is None:
+                    print(f"  WARNING: {label}: {name}: action "
+                          f"{action.get('action_type') or action.get('action')!r} has no live form: "
+                          f"NOT applied (the backtest ran without it too)")
+            leaves = list(tree_leaves(rule.get("conditions")))
+            kept = trigger_leaf_ids(rule.get("conditions"))
+            for n, leaf in enumerate(leaves):
+                if f"cond_{n}" not in kept:
+                    print(f"  WARNING: {label}: {name}: condition {leaf.get('id') or n!r} "
+                          f"({leaf.get('field')}) has no live form: NOT applied (the backtest ran "
+                          f"without it too)")
+
+    execution = entry["settings"].get("execution") or {}
+    universe = entry["settings"].get("universe") or {}
+    simulated = [_show(k, execution[k]) for k in _SIMULATION_ONLY if execution.get(k) is not None]
+    if universe.get("screener_cadence_days") is not None:
+        simulated.append(f"screener_cadence_days={universe['screener_cadence_days']!r} (live screens "
+                         f"at each scheduled entry run)")
+    if simulated:
+        print(f"  not applied (how the simulation ran): {', '.join(simulated)}")
+    if (execution.get("enable_short") is not None and "enable_sell" in expert_params
+            and bool(execution["enable_short"]) != coerce_bool(expert_params["enable_sell"])):
+        print(f"  WARNING: {label}: execution.enable_short={execution['enable_short']!r} but "
+              f"enable_sell={expert_params['enable_sell']!r}: enable_sell is what gets applied")
+
+    if universe.get("mode") == "static":
+        method = "instrument_selection_method"
+        now = expert_params.get(method) or stored.get(method) or "static"
+        print(f"  {'NOTE' if now != 'screener' else 'WARNING'}: {label}: static universe of "
+              f"{len(universe.get('symbols') or [])} symbol(s): NOT applied; the instance selects its "
+              f"instruments by {method}={now!r}")
+
+    for row in BACKTEST_FORCED_SETTINGS:
+        key = row.live_setting
+        if key is None or not row.applied_in_backtest or key in expert_params:
+            continue
+        value = stored.get(key)
+        print(f"  WARNING: {label}: the payload does not state {key}, which every backtest is run "
+              f"with explicitly; the instance keeps "
+              + (f"its stored {value!r}" if value is not None else
+                 f"the default {expert_cls.get_merged_settings_definitions()[key]['default']!r}")
+              + ". Re-export the backtest.")
+
+    undeclared = sorted(k for k in expert_params if _setting_kind(expert_cls, k) is None)
+    if undeclared:
+        print(f"  WARNING: {label}: {undeclared} are not settings {expert_cls.__name__} declares: "
+              f"stored, but probably read by nothing")
+    if inst is None:
+        return
+    if entry.get("virtual_equity_pct") is not None and entry["virtual_equity_pct"] != inst.virtual_equity_pct:
+        print(f"  NOTE: {label}: virtual_equity_pct stays {inst.virtual_equity_pct:g} (the payload's "
+              f"{entry['virtual_equity_pct']:g} is for a new instance)")
+    if entry.get("account_id") is not None and int(entry["account_id"]) != inst.account_id:
+        print(f"  WARNING: {label}: the payload names account {entry['account_id']}, instance "
+              f"{inst.id} is on account {inst.account_id} and stays there")
+    # ``save_settings`` deletes nothing, so a gene of the PREVIOUS strategy that this payload does
+    # not state stays in force, while this backtest ran on the class default.
+    definitions = expert_cls.get_merged_settings_definitions()
+    kept = [f"{_show(k, v)} (default {definitions[k].get('default')!r})" if k in definitions
+            else _show(k, v)
+            for k, v in sorted(stored.items())
+            if v is not None and k not in expert_params
+            and not (k in definitions and v == definitions[k].get("default"))]
+    if kept:
+        print(f"  WARNING: {label}: {len(kept)} setting(s) already on the instance are not in the "
+              f"payload and are KEPT: {'; '.join(kept)}. The backtest did not state them; reset any "
+              f"that belong to the previous strategy.")
+
+
 def _live_schedules(entry: Dict[str, Any], *, shift_daily_clock: bool) -> Optional[Dict[str, dict]]:
     """The two live schedule settings of a row, or None when its payload states no cadence.
 
@@ -486,6 +729,7 @@ def check_row(entry: Dict[str, Any], enabled: Dict[str, bool], *,
     schedules = _live_schedules(entry, shift_daily_clock=shift_daily_clock)
 
     # THE TARGET.
+    inst = None
     if inst_id is None:
         if entry.get("account_id") is None:
             raise RowRefused("target_instance_id is null but no account_id in payload")
@@ -501,6 +745,9 @@ def check_row(entry: Dict[str, Any], enabled: Dict[str, bool], *,
         priority_from_settings(entry, current=inst.priority)
         print(f"current rulesets: enter={inst.enter_market_ruleset_id} "
               f"open={inst.open_positions_ruleset_id}")
+    if entry["settings"].get("expert") not in (None, expert_name):
+        raise RowRefused(f"the settings were exported for expert {entry['settings']['expert']!r}, "
+                         f"the row says {expert_name!r}")
     expert_cls = _expert_class(expert_name)
     #: What the instance stores today, typed ({} for a new one).
     stored = dict(expert_cls(inst_id).settings) if inst_id is not None else {}
@@ -644,6 +891,8 @@ def check_row(entry: Dict[str, Any], enabled: Dict[str, bool], *,
     # hold_assigned_stock_tags on every deployable run) and is omitted.
     for k, v in reportable_backtest_only(entry["settings"].get("backtest_only")).items():
         print(f"  BACKTEST-ONLY, not applied: {k}={v!r}")
+    _refuse_unstorable(expert_cls, expert_params)
+    _say_what_is_not_applied(entry, inst, stored, expert_cls, expert_params)
 
     return RowPlan(
         label=label, backtest_id=entry["backtest_id"], expert_name=expert_name,
@@ -700,6 +949,7 @@ def deploy_row(plan: RowPlan) -> bool:
     try:
         with one_transaction():
             inst_id = write_row(plan)
+            checked = verify_row(plan, inst_id)      # still inside: a difference undoes the row
     except BaseException as e:
         print(f"FATAL: {plan.label}: {type(e).__name__}: {e}")
         if _state(plan.instance_id) == before:
@@ -714,6 +964,7 @@ def deploy_row(plan: RowPlan) -> bool:
         if not isinstance(e, Exception):
             raise      # Ctrl-C / SystemExit: said, rolled back, still an interruption
         return False
+    print(checked)
     print(f"instance {inst_id}: deployed")
     return True
 

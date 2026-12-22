@@ -347,6 +347,183 @@ def test_a_flag_no_row_needs_says_it_did_nothing(tool, tmp_path, monkeypatch, ca
     assert _toggles(tool, inst_id) == (False, False)
 
 
+# ========================================================== the round trip, before the commit
+def _alter_setting(monkeypatch, key, change):
+    """A storage layer that silently stores something else (what a bool written as "1" once was)."""
+    from ba2_common.core.interfaces.ExtendableSettingsInterface import ExtendableSettingsInterface as E
+
+    real = E._save_single_setting
+
+    def wrapped(self, session, k, value, setting_type=None):
+        return change(real, self, session, k, value) if k == key else real(self, session, k, value)
+    monkeypatch.setattr(E, "_save_single_setting", wrapped)
+
+
+def _edit_db(sql):
+    """Change the rows of the instance being written, inside its transaction, after ``update_instance``."""
+    def arrange(tool, monkeypatch, inst_id):
+        real = tool.update_instance
+
+        def wrapped(inst):
+            real(inst)
+            from sqlalchemy import text
+            from sqlmodel import Session
+            with Session(tool._ba2_db.get_engine()) as s:
+                s.execute(text(sql), {"i": inst.id})
+                s.commit()
+        monkeypatch.setattr(tool, "update_instance", wrapped)
+    return arrange
+
+
+_RULE_OF = ("(SELECT eventaction_id FROM ruleset_eventaction_link WHERE ruleset_id="
+            "(SELECT {} FROM expertinstance WHERE id=:i))")
+MISMATCHES = {
+    "setting-changed": ("risk_per_trade_pct", lambda t, mp, i: _alter_setting(
+        mp, "risk_per_trade_pct", lambda real, e, s, k, v: real(e, s, k, v + 1))),
+    "setting-lost": ("atr_period", lambda t, mp, i: _alter_setting(
+        mp, "atr_period", lambda real, e, s, k, v: None)),
+    "bool-flipped": ("allow_automated_trade_modification", lambda t, mp, i: _alter_setting(
+        mp, "allow_automated_trade_modification", lambda real, e, s, k, v: real(e, s, k, not v))),
+    "schedule-day": ("execution_schedule_enter_market", lambda t, mp, i: _alter_setting(
+        mp, "execution_schedule_enter_market",
+        lambda real, e, s, k, v: real(e, s, k, {**v, "days": {**v["days"], "tuesday": True}}))),
+    "entry-threshold": ("enter_market", _edit_db(
+        "UPDATE eventaction SET triggers=replace(triggers,'80.0','70.0') WHERE id="
+        + _RULE_OF.format("enter_market_ruleset_id"))),
+    "exit-action": ("open_positions", _edit_db(
+        "UPDATE eventaction SET actions='{}' WHERE id=" + _RULE_OF.format("open_positions_ruleset_id"))),
+    "exit-rule-lost": ("open_positions", _edit_db(
+        "DELETE FROM ruleset_eventaction_link WHERE ruleset_id=(SELECT open_positions_ruleset_id "
+        "FROM expertinstance WHERE id=:i)")),
+    "slots-swapped": ("enter_market", _edit_db(
+        "UPDATE expertinstance SET enter_market_ruleset_id=open_positions_ruleset_id, "
+        "open_positions_ruleset_id=enter_market_ruleset_id WHERE id=:i")),
+    "alias": ("alias", _edit_db("UPDATE expertinstance SET alias='other' WHERE id=:i")),
+}
+
+
+@pytest.mark.parametrize("case", MISMATCHES)
+def test_a_difference_between_the_payload_and_what_was_stored_undoes_the_row(
+        tool, tmp_path, monkeypatch, capsys, case):
+    inst_id = seed(tool, tmp_path, monkeypatch, capsys)
+    before = dump(tool)
+    named, arrange = MISMATCHES[case]
+    arrange(tool, monkeypatch, inst_id)
+    rc = run(tool, tmp_path, monkeypatch,
+             [row("new", inst_id, day="friday", confidence=80.0, atr_period=21)])
+    out = capsys.readouterr().out
+    assert dump(tool) == before
+    assert rc == 1 and "ROUND TRIP" in out and named in out and "ROLLED BACK" in out
+
+
+def test_a_working_deploy_says_what_it_compared(tool, tmp_path, monkeypatch, capsys):
+    inst_id = seed(tool, tmp_path, monkeypatch, capsys)
+    assert run(tool, tmp_path, monkeypatch, [row("new", inst_id)]) == 0
+    assert "round trip: 2 rule(s) and" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("key,value", [
+    ("atr_period", 14.5), ("atr_period", None), ("use_atr_stop", "maybe"),
+    ("max_virtual_equity_per_instrument_percent", "ten"), ("some_undeclared_switch", False)])
+def test_a_value_the_settings_table_cannot_hold_is_refused_before_any_write(
+        tool, tmp_path, monkeypatch, capsys, key, value):
+    """14.5 in an int setting is stored as 14; an undeclared bool reads back as the TEXT "false"."""
+    inst_id = seed(tool, tmp_path, monkeypatch, capsys)
+    before = dump(tool)
+    assert run(tool, tmp_path, monkeypatch, [row("new", inst_id, **{key: value})]) == 1
+    out = capsys.readouterr().out
+    assert "FATAL: new:" in out and "NOTHING was written" in out
+    assert dump(tool) == before
+
+
+# ======================================================= what a payload carries and is not applied
+def _warnings(capsys):
+    return "\n".join(ln for ln in capsys.readouterr().out.splitlines()
+                     if "WARNING" in ln or "NOTE" in ln or "not applied" in ln)
+
+
+@pytest.mark.parametrize("where", [
+    lambda r: r, lambda r: r["settings"], lambda r: r["settings"]["settings"],
+    lambda r: r["settings"]["execution"], lambda r: r["ruleset"],
+    lambda r: r["settings"]["execution"]["run_schedule_override"]],
+    ids=["row", "settings", "settings.settings", "execution", "ruleset", "schedule"])
+def test_a_payload_field_this_tool_does_not_know_is_named(tool, tmp_path, monkeypatch, capsys, where):
+    """How ``universe``, ``manage_times`` and the schedule were lost before: carried, never read."""
+    inst_id = seed(tool, tmp_path, monkeypatch, capsys)
+    r = row("new", inst_id)
+    where(r)["brand_new_field"] = 3
+    assert run(tool, tmp_path, monkeypatch, [r]) == 0
+    out = _warnings(capsys)
+    assert "brand_new_field" in out and "does not know" in out
+
+
+def test_an_ordinary_payload_names_no_unknown_field(tool, tmp_path, monkeypatch, capsys):
+    inst_id = seed(tool, tmp_path, monkeypatch, capsys)
+    assert run(tool, tmp_path, monkeypatch, [row("new", inst_id)]) == 0
+    assert "does not know" not in capsys.readouterr().out
+
+
+def test_a_setting_left_from_the_previous_strategy_is_named(tool, tmp_path, monkeypatch, capsys):
+    """``save_settings`` deletes nothing: a gene of the OLD genome that the new payload does not state
+    stays in force, while the new backtest ran on the default."""
+    from ba2_common.core.db import add_instance
+    from ba2_common.core.models import ExpertInstance
+    inst_id = add_instance(ExpertInstance(account_id=1, expert="FMPRating", alias="x", enabled=True))
+    assert run(tool, tmp_path, monkeypatch, [row("old", inst_id, min_stop_loss_pct=17.5)]) == 0
+    capsys.readouterr()
+    assert run(tool, tmp_path, monkeypatch, [row("new", inst_id)]) == 0
+    out = _warnings(capsys)
+    assert "min_stop_loss_pct=17.5" in out and "KEPT" in out
+    assert "risk_per_trade_pct" not in out          # stated by the payload
+
+
+def test_a_static_universe_on_an_instance_that_screens_is_named(tool, tmp_path, monkeypatch, capsys):
+    from ba2_common.core.db import add_instance
+    from ba2_common.core.models import ExpertInstance
+    inst_id = add_instance(ExpertInstance(account_id=1, expert="FMPRating", alias="x", enabled=True))
+    assert run(tool, tmp_path, monkeypatch,
+               [row("old", inst_id, instrument_selection_method="screener")]) == 0
+    capsys.readouterr()
+    r = row("new", inst_id)
+    r["settings"]["universe"] = {"mode": "static", "symbols": ["AAA", "BBB"]}
+    assert run(tool, tmp_path, monkeypatch, [r]) == 0
+    out = _warnings(capsys)
+    assert "static universe of 2 symbol(s)" in out and "'screener'" in out
+
+
+def test_the_equity_share_and_account_of_an_existing_instance_are_kept_and_said(
+        tool, tmp_path, monkeypatch, capsys):
+    inst_id = seed(tool, tmp_path, monkeypatch, capsys)       # account 1, 12 %
+    r = row("new", inst_id)
+    r["account_id"] = 3
+    assert run(tool, tmp_path, monkeypatch, [r]) == 0
+    out = _warnings(capsys)
+    assert "virtual_equity_pct" in out and "12" in out and "account 3" in out
+    assert (instance(inst_id).account_id, instance(inst_id).virtual_equity_pct) == (1, 12.0)
+
+
+def test_a_payload_without_a_forced_permission_is_named(tool, tmp_path, monkeypatch, capsys):
+    """Every backtest runs with it True; the live default is False = exits never submitted."""
+    inst_id = seed(tool, tmp_path, monkeypatch, capsys)
+    r = row("new", inst_id)
+    del r["settings"]["settings"]["expert_params"]["allow_automated_trade_modification"]
+    assert run(tool, tmp_path, monkeypatch, [r]) == 0
+    assert "allow_automated_trade_modification" in _warnings(capsys)
+
+
+def test_a_rule_part_the_converter_drops_is_named(tool, tmp_path, monkeypatch, capsys):
+    inst_id = seed(tool, tmp_path, monkeypatch, capsys)
+    r = row("new", inst_id)
+    r["ruleset"]["entry_rules"][0]["actions"].append({"action_type": "frobnicate"})
+    r["ruleset"]["exit_rules"][0]["conditions"]["conditions"].append(
+        {"id": "gone", "field": "no_such_field", "comparison": ">", "value": 1})
+    r["ruleset"]["exit_rules"].append({"id": "off", "name": "off", "enabled": False, "conditions": None,
+                                       "actions": [{"action_type": "close"}]})
+    assert run(tool, tmp_path, monkeypatch, [r]) == 0
+    out = _warnings(capsys)
+    assert "frobnicate" in out and "gone" in out and "'off'" in out
+
+
 # ==================================================================================== success
 def test_nobody_else_sees_a_half_written_instance(tool, tmp_path, monkeypatch, capsys):
     """The live platform is another process reading the same file while the tool writes."""
