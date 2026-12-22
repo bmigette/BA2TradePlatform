@@ -29,9 +29,13 @@ The market-condition profile is an EXPERT SETTING and travels in ``settings.expe
 transport needs nothing special -- but it is CHECKED here against the receiving server's profile
 registry, and against the payload's own entry rules: a gated ruleset whose leaf no listed profile
 serves would deploy a strategy that can never enter, which is indistinguishable from one that
-found no setup. The check runs FIRST for each entry -- before the instance is created or looked
-up and before any ruleset is imported -- because every write below commits synchronously, so a
-refusal raised after them would itself produce the half-deployed state it exists to prevent.
+found no setup.
+
+ALL OR NOTHING (2026-12-22). ``check_row`` holds every check that can refuse and runs for EVERY row
+of the file before the first write of the first one. ``write_row`` then writes one row inside ONE
+SQLite transaction (``one_transaction``): if anything fails in it, a killed process included, the
+instance keeps exactly its previous rulesets, settings, alias, priority and schedule, and the tool
+says so. The first failed row stops the file; the rows before it stay deployed and are named.
 
 A ``classic_options`` payload is REFUSED (whole file, before any write) unless it states every
 setting the live platform requires of such a sleeve -- ``option_lifecycle_service.REQUIRED_SETTINGS``
@@ -39,8 +43,8 @@ plus ``OptionRiskManagement.REQUIRED_RAIL_SETTINGS``, read from the live code --
 thresholds in the form that reproduces the backtest (``deploy_option_lifecycle``; written by the
 exporter since 2026-11-13, so an older payload must be re-exported).
 
-For each entry: converts entry/exit TradeRule lists to a live ruleset export via
-``trade_rules_to_live_export``, imports it as NEW Ruleset+EventAction rows via
+For each row: converts entry/exit TradeRule lists to a live ruleset export via
+``trade_rules_to_live_export`` (in the check phase), imports it as NEW Ruleset+EventAction rows via
 ``RulesImporter.import_multiple_rulesets`` (never touches the existing rulesets -- old ones are
 left orphaned, not deleted, so this is reversible), repoints the target ExpertInstance's
 enter_market_ruleset_id/open_positions_ruleset_id at the new rulesets, and writes the expert_params
@@ -55,9 +59,12 @@ showing ``atr_multiplier = 5.0`` is never mistaken for a tuned value -- see _PIN
 
 Usage: python tools/import_deploy_payload.py <payload.json> [--use-atr] [--use-regime-overlay]
 """
+import contextlib
 import json
 import os
 import sys
+from dataclasses import dataclass
+from typing import Any, Dict, Optional
 
 REPO = os.environ.get("BA2_REPO", r"C:\Users\basti\Documents\dev\BA2TradePlatform")
 # This script's own directory, ABSOLUTE: deploy_option_lifecycle lives here.
@@ -71,7 +78,11 @@ LIVE_DB = os.environ.get("BA2_LIVE_DB", os.path.expanduser(r"~\Documents\ba2\tra
 from ba2_common.core import db as _ba2_db  # noqa: E402
 _ba2_db.configure_db(LIVE_DB)
 
-from ba2_common.core.db import add_instance, get_instance, update_instance  # noqa: E402
+from sqlalchemy import text  # noqa: E402
+
+from ba2_common.core.db import (  # noqa: E402
+    InstanceNotFound, add_instance, get_instance, update_instance,
+)
 from ba2_common.core.market_condition_rules import (  # noqa: E402
     PROFILE_SETTING, assert_market_conditions_resolved, assert_market_fields_live_servable,
     assert_market_fields_served, drop_unread_chain_profiles, OPTION_SOURCE_SETTING,
@@ -86,6 +97,7 @@ from ba2_common.core.models import ExpertInstance  # noqa: E402
 from ba2_common.core.rules_convert import trade_rules_to_live_export  # noqa: E402
 from ba2_common.core.rules_export_import import RulesImporter  # noqa: E402
 from ba2_common.core.OptionRiskManagement import REQUIRED_RAIL_SETTINGS  # noqa: E402
+from ba2_trade_platform.core.ExpertPriority import priority_from_settings  # noqa: E402
 from ba2_trade_platform.core.option_lifecycle_service import (  # noqa: E402
     REQUIRED_SETTINGS as LIFECYCLE_REQUIRED_SETTINGS,
 )
@@ -275,6 +287,454 @@ def live_decision_times(times, execution_interval) -> tuple[list, str]:
         f"{DAILY_CLOCK_LIVE_TIME} (DAILY_CLOCK_LIVE_TIME, after the opening minutes)")
 
 
+class RowRefused(ValueError):
+    """A payload row this tool must not deploy. Raised by ``check_row`` only: before any write."""
+
+
+@dataclass
+class RowPlan:
+    """One checked row: everything ``write_row`` needs, so that writing decides nothing."""
+    label: str
+    backtest_id: Any
+    expert_name: str
+    expert_cls: type
+    #: None = create the instance.
+    instance_id: Optional[int]
+    account_id: Optional[int]
+    #: Used for a NEW instance only.
+    virtual_equity_pct: float
+    #: The payload row itself (``priority`` is read from it at write time).
+    entry: Dict[str, Any]
+    live_export: Dict[str, Any]
+    expert_params: Dict[str, Any]
+
+
+@contextlib.contextmanager
+def one_transaction():
+    """Every DB write made in the block is ONE SQLite transaction: all of it, or none of it.
+
+    The helpers a deploy goes through (``add_instance``, ``RulesImporter``, ``update_instance``,
+    ``save_settings`` -- one commit per KEY) each open their own ``Session(get_engine())`` and
+    commit it. Here ``get_engine()`` answers with one CONNECTION whose transaction is already open,
+    inside a savepoint: SQLAlchemy then turns each session's commit into the release of its own
+    savepoint, and only the ``outer.commit()`` below reaches the file. So an exception at any step
+    -- or a killed process -- leaves the database exactly as it was, and the running platform
+    (another process, WAL) never sees a half-written instance.
+
+    ``BEGIN IMMEDIATE`` is sent by hand: pysqlite opens a transaction only before the first
+    INSERT/UPDATE, and a savepoint released outside one would commit.
+
+    For this single-threaded command only. It swaps the module's engine rather than adding a
+    parameter to four shared helpers: a change under ``packages/`` that a backtest imports raises
+    the workers' minimum version, which cannot be pushed while a grid runs.
+    """
+    engine = _ba2_db.get_engine()
+    with engine.connect() as conn:
+        outer = conn.begin()
+        try:
+            conn.exec_driver_sql("BEGIN IMMEDIATE")
+            inner = conn.begin_nested()
+            _ba2_db._engine = conn
+            try:
+                yield
+            finally:
+                _ba2_db._engine = engine
+            inner.commit()
+            outer.commit()
+        except BaseException:
+            outer.rollback()
+            raise
+
+
+def _state(instance_id: Optional[int]) -> Dict[str, list]:
+    """The rows a deploy of ``instance_id`` can touch, raw: the instance, its settings, the rules of
+    both its rulesets, and how many instances / rulesets / rules exist. Compared before and after a
+    rollback, so "back to its previous state" is something the tool READ, not something it hopes."""
+    with _ba2_db.get_engine().connect() as conn:
+        def rows(sql, **kw):
+            return [tuple(r) for r in conn.execute(text(sql), kw)]
+
+        out = {"counts": rows("SELECT (SELECT COUNT(*) FROM expertinstance), "
+                              "(SELECT COUNT(*) FROM ruleset), (SELECT COUNT(*) FROM eventaction), "
+                              "(SELECT COUNT(*) FROM ruleset_eventaction_link)")}
+        if instance_id is not None:
+            out["instance"] = rows("SELECT * FROM expertinstance WHERE id=:i", i=instance_id)
+            out["settings"] = rows("SELECT * FROM expertsetting WHERE instance_id=:i ORDER BY id",
+                                   i=instance_id)
+            out["rules"] = rows(
+                "SELECT l.*, e.* FROM expertinstance x JOIN ruleset_eventaction_link l ON "
+                "l.ruleset_id IN (x.enter_market_ruleset_id, x.open_positions_ruleset_id) "
+                "JOIN eventaction e ON e.id = l.eventaction_id WHERE x.id=:i "
+                "ORDER BY l.ruleset_id, l.order_index, e.id", i=instance_id)
+    return out
+
+
+def _live_schedules(entry: Dict[str, Any], *, shift_daily_clock: bool) -> Optional[Dict[str, dict]]:
+    """The two live schedule settings of a row, or None when its payload states no cadence.
+
+    THE ENTRY WEEKDAYS MEAN SOMETHING DIFFERENT PER CLOCK: see ``live_entry_days``. Refused: a
+    schedule with days and no time, an empty manage time list, a time whose pass cannot finish
+    before the close, and a clock whose live equivalent is not defined."""
+    execution = entry["settings"].get("execution") or {}
+    sched = execution.get("run_schedule_override") or {}
+    if not sched.get("days"):
+        return None
+    if not sched.get("times"):
+        raise RowRefused("the stored schedule carries days but NO decision time; refusing to guess "
+                         "one (live must fire at the time the backtest decided at)")
+    from ba2_common.core.schedule_genes import live_deploy_time_refusal, normalise_hhmm
+    entry_times = [normalise_hhmm(t) for t in sched["times"]]   # '9:30' -> '09:30'
+    # goal2027 2.4: a split-gene payload carries the MANAGE time(s) separately (execution.manage_times);
+    # absent -> the manage schedule uses the entry times, as before. BOTH lists face the same refusal.
+    manage_times = execution.get("manage_times")
+    if manage_times is not None:
+        if not manage_times:
+            raise RowRefused("execution.manage_times is present but empty; refusing to guess "
+                             "the open-positions time")
+        manage_times = [normalise_hhmm(t) for t in manage_times]
+    for t in entry_times + list(manage_times or []):
+        late = live_deploy_time_refusal(t)
+        if late:
+            raise RowRefused(late)
+    interval = entry["settings"].get("execution_interval")
+    days, clock_note = live_entry_days({d: bool(v) for d, v in sched["days"].items()}, interval,
+                                       shift_daily_clock=shift_daily_clock)
+    print(f"entry weekday clock: {clock_note}")
+    # The deployment fires at the backtest's OWN decision time (a strategy optimized at
+    # 09:40 is deployed at 09:40): copied from the stored schedule, never defaulted. A
+    # DAILY-clock backtest has no intraday time, so it fires at DAILY_CLOCK_LIVE_TIME.
+    times, time_note = live_decision_times(entry_times, interval)
+    print(f"decision time: {time_note}")
+    live_manage = times if manage_times is None else live_decision_times(manage_times, interval)[0]
+    return {
+        "execution_schedule_enter_market": {
+            "days": days, "times": list(times), "time_basis": "market"},
+        # EXITS RUN EVERY WEEKDAY, not on the entry cadence. Entry is typically one or two
+        # days a week (that is when the screener re-ranks), but an open position's stop and
+        # target have to be evaluated daily -- inheriting the entry schedule here would
+        # leave live positions unmanaged for the rest of the week.
+        "execution_schedule_open_positions": {
+            "days": {d: d not in ("saturday", "sunday") for d in days},
+            "times": list(live_manage), "time_basis": "market"},
+    }
+
+
+def check_row(entry: Dict[str, Any], enabled: Dict[str, bool], *,
+              shift_daily_clock: bool) -> RowPlan:
+    """Everything that can REFUSE one row, and the plan of what will be written for it.
+
+    READS ONLY. ``main`` calls this for every row of the file before the first write of the first
+    one, so a refusal can never leave an instance half deployed (found 2026-12-21: the ATR/regime
+    refusal ran after the instance was already pointed at the new rulesets). A new check belongs
+    HERE; raise ``RowRefused`` or another ``ValueError`` with the reason.
+    """
+    inst_id = entry["target_instance_id"]
+    label = entry["label"]
+    expert_name = entry["expert_name"]   # payload is authoritative; no silent default
+    entry_rules = entry["ruleset"]["entry_rules"]
+    exit_rules = entry["ruleset"]["exit_rules"]
+    expert_params = dict(entry["settings"]["settings"]["expert_params"])
+
+    # THE CLASSIC_OPTIONS REQUIREMENTS. Found live 2026-11-13: four instances deployed without the
+    # lifecycle thresholds came up enabled, and the first option they held stopped the live option
+    # pass for good -- no premium management, no breaker update, no cover check. A payload that would
+    # do that is refused here by setting name (deploy_option_lifecycle.assert_deployable_lifecycle).
+    verified = assert_deployable_lifecycle(expert_params, entry_rules, exit_rules,
+                                           LIVE_CLASSIC_OPTIONS_REQUIRED, where=label)
+    if verified is not None:
+        print(f"{label}: classic_options -- states every setting the live option pass "
+              f"requires ({', '.join(LIVE_CLASSIC_OPTIONS_REQUIRED)}); lifecycle thresholds in "
+              f"the backtest's form: {verified}")
+
+    # MARKET-CONDITION GATES. The ruleset carries the leaves and the SETTING says which profile
+    # feeds them, and the two travel in different halves of the payload. Refused here:
+    #
+    #   * an unregistered profile name -- a payload built against a newer ba2_common -- would
+    #     leave the live resolver unable to build a reader at all;
+    #   * a gated ruleset whose leaf field no listed profile serves (the empty setting being
+    #     the common case) deploys a strategy that CANNOT ENTER: every gated entry is refused
+    #     for ever, and the instance looks exactly like one whose strategy found no setup.
+    #
+    # ``expert_params`` is the payload's own dict and nothing below adds or removes the
+    # profile key (the universe block, the RM toggles, the forced instrument-selection method
+    # and the schedule all write other names), so checking it here checks what gets saved.
+    #
+    # The EXIT rules too (plan 2026-09-24 Task B2), for the same reason and in the same place:
+    #   * an unserved exit leaf reads unknown for ever -- the exit it guards never happens;
+    #   * a market leaf on an exit rule that does more than close or adjust TP/SL, or that
+    #     sits under OR/NOT, is refused (``assert_market_rule_actions``);
+    #   * an unresolved optimizer template on EITHER side is refused.
+    mc_profiles = parse_profile_setting(expert_params.get(PROFILE_SETTING))
+    # A profile with no live source that NO leaf reads (an all-off iv genome) is dropped from the
+    # setting: it decides nothing, and live would report "NO live data source" every pass.
+    mc_profiles, _unread = drop_unread_chain_profiles(mc_profiles, entry_rules, exit_rules)
+    if _unread:
+        expert_params[PROFILE_SETTING] = ",".join(mc_profiles)
+        print(f"NOTE: {label}: dropped market-condition profile(s) {list(_unread)} from "
+              f"{PROFILE_SETTING}: no rule leaf reads them")
+    # an iv-v1 gate is deployable only if trained on an option source live reads (alphavantage).
+    _osrc = expert_params.get(OPTION_SOURCE_SETTING)
+    assert_market_fields_live_servable(entry_rules, f"{label}: entry rules", _osrc)
+    assert_market_fields_live_servable(exit_rules, f"{label}: exit rules", _osrc)
+    assert_market_fields_served(entry_rules, mc_profiles, where=f"{label}: entry rules")
+    assert_market_fields_served(exit_rules, mc_profiles, where=f"{label}: exit rules")
+    assert_market_rule_actions(exit_rules, f"{label}: exit rules")
+    assert_market_conditions_resolved(entry_rules, f"{label}: entry rules")
+    assert_market_conditions_resolved(exit_rules, f"{label}: exit rules")
+    # THE CONVERTER refuses the rest (pure, writes nothing): a NOT group, a condition tree too wide
+    # to expand into AND-rules, a rule that would convert always-true, or a market field this
+    # installation has no event type for (importing would drop the gate and trade the strategy
+    # ungated). Its result IS what gets imported.
+    live_export = trade_rules_to_live_export(entry_rules, exit_rules, name=label)
+    print(f"live_export: {len(live_export['rulesets'])} ruleset(s) "
+          f"({[r['subtype'] for r in live_export['rulesets']]})")
+    # SPY regime gates: live reads SPY from FMP. A backtest on another source is a WARNING, not
+    # a refusal (the gate itself is served by the host, no profile needed).
+    from ba2_common.core.benchmark_regime import benchmark_import_warnings
+    for _w in benchmark_import_warnings(entry["settings"].get("benchmark_regime"),
+                                        entry_rules, exit_rules):
+        print(f"WARNING: {label}: {_w}")
+    if mc_profiles:
+        print(f"market-condition profile(s): {list(mc_profiles)} (every market gate in the "
+              f"entry and exit rules is served)")
+
+    schedules = _live_schedules(entry, shift_daily_clock=shift_daily_clock)
+
+    # THE TARGET.
+    if inst_id is None:
+        if entry.get("account_id") is None:
+            raise RowRefused("target_instance_id is null but no account_id in payload")
+        priority_from_settings(entry)
+    else:
+        try:
+            inst = get_instance(ExpertInstance, inst_id)
+        except InstanceNotFound:
+            raise RowRefused(f"ExpertInstance {inst_id} not found in {LIVE_DB}") from None
+        if inst.expert != expert_name:
+            raise RowRefused(f"instance {inst_id} is expert={inst.expert!r}, "
+                             f"expected {expert_name!r}")
+        priority_from_settings(entry, current=inst.priority)
+        print(f"current rulesets: enter={inst.enter_market_ruleset_id} "
+              f"open={inst.open_positions_ruleset_id}")
+    expert_cls = _expert_class(expert_name)
+    #: What the instance stores today, typed ({} for a new one).
+    stored = dict(expert_cls(inst_id).settings) if inst_id is not None else {}
+
+    def _prior(key):
+        value = stored[key] if key in stored else None
+        if value is not None:
+            return value
+        return expert_cls.get_merged_settings_definitions()[key].get("default")
+
+    # THE UNIVERSE BLOCK, which this tool used to DROP -- the common root of review
+    # findings V1 (the six screener:* genes) and V2 (the $100 underlying-price cap every
+    # option grid screened on). The exporter has always built it; consuming only
+    # ``settings.expert_params`` meant a genome selected on cheap names was deployed onto
+    # whatever universe the live instance happened to have. The live settings mostly exist
+    # under the same names -- but NOT all of them: the run-level base settings use the metric
+    # store's unprefixed vocabulary, so live_settings_from_universe canonicalises them onto
+    # the screener_* names StockScreener reads (2026-09-07; see its docstring).
+    universe_params = live_settings_from_universe(entry["settings"].get("universe"))
+    # A screener key that reaches live under a name nothing reads is inert, and silence is
+    # how `market_cap_max` survived six deploys with the whole upper bound of the cap band
+    # missing (parity review 2026-09-07). live_settings_from_universe now canonicalises the
+    # known ones; anything left over gets said out loud rather than written and forgotten.
+    stray = unmapped_screener_keys(entry["settings"].get("universe"))
+    if stray:
+        print(f"  WARNING: screener key(s) with no live setting of that name: {stray} -- "
+              f"they will be stored but NOTHING READS THEM")
+    if universe_params:
+        # The universe is part of WHAT WAS SCORED, so it wins over the run's base settings
+        # for the same reason the forced gates do.
+        expert_params = {**expert_params, **universe_params}
+        # NOTHING is left to StockScreener's defaults (price_min 20, volume_min 500,000, float_min 10M ...):
+        # every selection key is written explicitly (the "off" value for a bound the backtest never stated)
+        from ba2_common.core.deploy_parity import complete_screener_settings
+        expert_params = {**expert_params, **complete_screener_settings(expert_params)}   # None resolved to the table value, never written
+        print(f"universe: {len(universe_params)} screener setting(s) carried into "
+              f"expert_params ({SCREENER_UNIVERSE_SETTING}="
+              f"{universe_params[SCREENER_UNIVERSE_SETTING]!r})")
+    # The pinned RM toggles, applied EXPLICITLY rather than inherited from the payload, so a
+    # deploy always states its ATR/regime posture instead of silently carrying whatever the
+    # exporting run happened to embed. Off by default = parity with the backtest.
+    _apply_rm_toggles(expert_params, enabled, label=label)
+    # Settings a payload omits when the backtest ran on the default, written EXPLICITLY:
+    # save_settings never deletes, so an omitted key would keep whatever a PRIOR deploy put
+    # there (e.g. macro_short_side="mirror" from an option genome under a new equity one).
+    for key, value in explicit_default_settings(expert_cls, expert_params).items():
+        expert_params[key] = value
+        print(f"  {key}={value!r} (absent from the payload = the expert default; written "
+              f"explicitly so a prior deploy's value cannot survive)")
+
+    # INSTRUMENT SELECTION, forced when the expert class declares one. Same failure mode as
+    # the two settings below, found live 2026-09-13 on the first Senate deploy (instance 13).
+    #
+    # A basket expert -- FMPSenateTraderWeight, FMPSenateTraderCopy -- picks its own symbols
+    # and declares required_instrument_selection_method="expert". JobManager only creates the
+    # single placeholder EXPERT job when the INSTANCE's instrument_selection_method says
+    # "expert"; the setting defaults to "static", and a static instance with no instrument
+    # rows yields an empty list, so `_get_enabled_instruments` returns [] and NO enter_market
+    # job is ever created. The instance comes up enabled, correctly configured, schedule
+    # attached, visible in the UI -- and never trades. Indistinguishable from a strategy that
+    # found no setup, which is exactly the trap the two lines below already exist to close.
+    #
+    # ASSIGNED, not setdefault: this is a hard requirement of the expert class, not a
+    # default. A payload (or an operator) disagreeing with it is wrong by construction, and
+    # silently honouring that disagreement is what cost instance 13 its first trading day.
+    # Applied for an EXISTING instance too -- a re-deploy onto a wrongly-configured row must
+    # repair it, not inherit the fault.
+    required_ism = (expert_cls.get_expert_properties() or {}).get(
+        "required_instrument_selection_method")
+    if required_ism:
+        prior = _prior("instrument_selection_method")
+        expert_params["instrument_selection_method"] = required_ism
+        if prior != required_ism:
+            print(f"instrument_selection_method: {prior!r} -> {required_ism!r} "
+                  f"(REQUIRED by {expert_cls.__name__}; without it JobManager creates "
+                  f"no enter_market job and the instance never trades)")
+
+    if inst_id is None:
+        # Defaults to False; without it the instance analyses and never trades. The export
+        # now carries it explicitly (deploy_parity), so this is a floor for an OLD payload.
+        expert_params.setdefault("allow_automated_trade_opening", True)
+
+    # THE SCHEDULE -- applied on EVERY deploy, not only on creation.
+    #
+    # The payload carries the backtest's own cadence as execution.run_schedule_override.
+    # Originally nothing wrote it at all, so a freshly deployed instance came up enabled,
+    # correctly configured, and with NO schedule -- it loaded, showed in the UI and never
+    # fired (found 2026-09-06 on five instances with an empty Scheduled Jobs table). That was
+    # fixed for NEW instances only, which left the mirror-image bug:
+    #
+    # RE-DEPLOYING a DIFFERENT strategy onto an EXISTING instance kept the OLD cadence. The
+    # GA optimizes the entry WEEKDAY (see reference-ga-schedule-genes), so the instance then
+    # runs the new genome on the previous strategy's calendar -- a silent parity break, with
+    # every other setting correct. Hit live 2026-09-14 swapping prod instance 13 from
+    # sen-S5 (mon/wed/fri) to sen-S6 (mon/tue/fri): the rules and settings changed, the
+    # schedule did not, and only a post-deploy read caught it.
+    #
+    # ASSIGNED, not setdefault, for the same reason: the payload's cadence IS the strategy's,
+    # and silently keeping a stale one is the failure being closed here.
+    if schedules is not None:
+        prior = (_prior("execution_schedule_enter_market") or {}).get("days") or {}
+        expert_params.update(schedules)
+        on = sorted(d for d, v in schedules["execution_schedule_enter_market"]["days"].items() if v)
+        was = sorted(d for d, v in prior.items() if v)
+        if was and was != on:
+            print(f"  entry schedule: {was} -> {on}  (the new strategy's OWN cadence; the GA "
+                  f"optimizes the entry weekday, so keeping the old one would run this "
+                  f"genome on the previous strategy's calendar)")
+        else:
+            print(f"  entry schedule: {on} (exits every weekday)")
+    else:
+        print("  WARNING: payload carries no run_schedule_override -- the instance will "
+              "have NO schedule and will never fire. Set one before enabling it.")
+    # ASSIGNED-STOCK POLICY (hold_assigned_stock / hold_assigned_stock_tags): live decides
+    # per instance exactly as the backtest did. A payload exported before live carried them
+    # holds the facts under backtest_only; apply those so the instance is not left UNDECIDED
+    # (undecided = stock held + an ERROR at every assignment).
+    for k, v in legacy_hold_settings(entry["settings"].get("backtest_only")).items():
+        if expert_params.get(k) is None:
+            expert_params[k] = v
+            print(f"  assigned-stock policy: {k}={v!r} taken from the legacy backtest_only block")
+    _hold_keys = ("hold_assigned_stock", "hold_assigned_stock_tags")
+    for k in _hold_keys:
+        if k not in expert_params:
+            print(f"  WARNING: the payload states no {k}; stored value is "
+                  f"{stored[k] if k in stored else None!r}"
+                  + ("  -- an instance with NEITHER key stored is UNDECIDED (stock held, "
+                     "ERROR logged at every assignment)" if all(
+                         (stored[x] if x in stored else None) is None
+                         and x not in expert_params for x in _hold_keys) else ""))
+    if (expert_params.get("hold_assigned_stock_tags") is None
+            and (stored["hold_assigned_stock_tags"] if "hold_assigned_stock_tags" in stored
+                 else None) is not None):
+        print("  WARNING: the instance still stores hold_assigned_stock_tags from an earlier "
+              "deploy and this payload has none -- clear it by hand or the policy resolver "
+              "refuses the combination with hold_assigned_stock=True (stock held, ERROR)")
+    print(f"  assigned-stock policy: hold_assigned_stock="
+          f"{expert_params.get('hold_assigned_stock')!r} "
+          f"hold_assigned_stock_tags={expert_params.get('hold_assigned_stock_tags')!r}")
+    # Behaviours the backtest derived that live has no analogue for. NOT applied -- a
+    # deploy that differs from its backtest must SAY so (review V4/V5).
+    # A None row the table marks silent_when_none states nothing (e.g.
+    # hold_assigned_stock_tags on every deployable run) and is omitted.
+    for k, v in reportable_backtest_only(entry["settings"].get("backtest_only")).items():
+        print(f"  BACKTEST-ONLY, not applied: {k}={v!r}")
+
+    return RowPlan(
+        label=label, backtest_id=entry["backtest_id"], expert_name=expert_name,
+        expert_cls=expert_cls, instance_id=inst_id,
+        account_id=None if entry.get("account_id") is None else int(entry["account_id"]),
+        virtual_equity_pct=float(entry.get("virtual_equity_pct") or 10.0),
+        entry=entry, live_export=live_export, expert_params=expert_params)
+
+
+def write_row(plan: RowPlan) -> int:
+    """Write one checked row; returns the instance id. MUST run inside ``one_transaction``: outside
+    it, each call below commits on its own."""
+    if plan.instance_id is None:
+        inst = ExpertInstance(
+            account_id=plan.account_id, expert=plan.expert_name, alias=plan.label,
+            virtual_equity_pct=plan.virtual_equity_pct, enabled=True)
+        inst_id = add_instance(inst)
+        print(f"CREATED ExpertInstance {inst_id} ({plan.expert_name}, account {plan.account_id}, "
+              f"{plan.virtual_equity_pct:g}% virtual equity)")
+    else:
+        inst_id = plan.instance_id
+    inst = get_instance(ExpertInstance, inst_id)
+    old_enter, old_open = inst.enter_market_ruleset_id, inst.open_positions_ruleset_id
+
+    live_export = plan.live_export
+    ruleset_ids, warnings = RulesImporter.import_multiple_rulesets(live_export)
+    for w in warnings:
+        print(f"  warning: {w}")
+    by_subtype = dict(zip((r["subtype"] for r in live_export["rulesets"]), ruleset_ids))
+    inst.enter_market_ruleset_id = by_subtype.get("enter_market")
+    inst.open_positions_ruleset_id = by_subtype.get("open_positions")
+    print(f"created rulesets: enter={inst.enter_market_ruleset_id} "
+          f"open={inst.open_positions_ruleset_id}")
+    inst.user_description = (
+        f"Deployed from {plan.label} (backtest {plan.backtest_id}). "
+        + ("Created by import_deploy_payload." if plan.instance_id is None
+           else f"Old rulesets {old_enter}/{old_open} left orphaned (not deleted).")
+    )
+    inst.alias = plan.label
+    inst.priority = priority_from_settings(plan.entry, current=inst.priority)
+    update_instance(inst)
+    print(f"expertinstance {inst_id}: rulesets repointed, alias/description updated")
+
+    plan.expert_cls(inst_id).save_settings({k: (v, None) for k, v in plan.expert_params.items()})
+    print(f"expertsetting: saved {len(plan.expert_params)} keys for instance {inst_id}"
+          + ("  (incl. allow_automated_trade_opening)" if plan.instance_id is None else ""))
+    return inst_id
+
+
+def deploy_row(plan: RowPlan) -> bool:
+    """Write one row, all or nothing. False when anything failed, after printing why and the state
+    the instance is in."""
+    before = _state(plan.instance_id)
+    try:
+        with one_transaction():
+            inst_id = write_row(plan)
+    except BaseException as e:
+        print(f"FATAL: {plan.label}: {type(e).__name__}: {e}")
+        if _state(plan.instance_id) == before:
+            print("ROLLED BACK: " + (
+                "no instance was created" if plan.instance_id is None else
+                f"instance {plan.instance_id} is back to exactly its previous state (rulesets, "
+                f"rules, settings, schedule, alias, priority)")
+                + "; re-read from the database and compared.")
+        else:
+            print("ROLLED BACK, but the target now differs from what was read before the write: "
+                  "something else is writing to this database. CHECK THE INSTANCE BY HAND.")
+        if not isinstance(e, Exception):
+            raise      # Ctrl-C / SystemExit: said, rolled back, still an interruption
+        return False
+    print(f"instance {inst_id}: deployed")
+    return True
+
+
 def main() -> int:
     argv = [a for a in sys.argv[1:]]
     shift_daily_clock = _SHIFT_DAILY_FLAG in argv
@@ -294,366 +754,35 @@ def main() -> int:
         payloads = json.load(f)
 
     print(f"LIVE_DB = {LIVE_DB}")
-    # THE CLASSIC_OPTIONS REQUIREMENTS, checked for EVERY entry before ANY entry is written (each
-    # write below commits on its own, so a refusal on entry 3 after entries 1-2 were deployed would
-    # leave a half-applied plan). Found live 2026-11-13: four instances deployed without the
-    # lifecycle thresholds came up enabled, and the first option they held stopped the live option
-    # pass for good -- no premium management, no breaker update, no cover check. A payload that would
-    # do that is refused here by setting name (deploy_option_lifecycle.assert_deployable_lifecycle).
+
+    # PHASE 1: every row is checked, and every refusal printed, before anything is written.
+    plans, refused, targets = [], [], {}
     for entry in payloads:
+        label, inst_id = entry["label"], entry["target_instance_id"]
+        print(f"\n=== CHECK {label}: backtest {entry['backtest_id']} -> instance "
+              f"{'NEW' if inst_id is None else inst_id} ===")
         try:
-            verified = assert_deployable_lifecycle(
-                entry["settings"]["settings"]["expert_params"],
-                entry["ruleset"]["entry_rules"], entry["ruleset"]["exit_rules"],
-                LIVE_CLASSIC_OPTIONS_REQUIRED, where=entry["label"])
-        except ValueError as e:
-            print(f"FATAL: {e}")
-            print("NOTHING was written (every entry is checked before the first write).")
-            return 1
-        if verified is not None:
-            print(f"{entry['label']}: classic_options -- states every setting the live option pass "
-                  f"requires ({', '.join(LIVE_CLASSIC_OPTIONS_REQUIRED)}); lifecycle thresholds in "
-                  f"the backtest's form: {verified}")
-    for entry in payloads:
-        inst_id = entry["target_instance_id"]
-        label = entry["label"]
-        bt_id = entry["backtest_id"]
-        print(f"\n=== {label}: backtest {bt_id} -> instance {inst_id} ===")
-
-        expert_name = entry["expert_name"]   # payload is authoritative; no silent default
-        entry_rules = entry["ruleset"]["entry_rules"]
-        exit_rules = entry["ruleset"]["exit_rules"]
-        expert_params = dict(entry["settings"]["settings"]["expert_params"])
-
-        # MARKET-CONDITION GATES, CHECKED FIRST -- before the instance is created or looked up,
-        # before the rulesets are converted, and before anything at all is written.
-        #
-        # The ruleset carries the leaves and the SETTING says which profile feeds them, and the
-        # two travel in different halves of the payload. Refused here:
-        #
-        #   * an unregistered profile name -- a payload built against a newer ba2_common -- would
-        #     leave the live resolver unable to build a reader at all;
-        #   * a gated ruleset whose leaf field no listed profile serves (the empty setting being
-        #     the common case) deploys a strategy that CANNOT ENTER: every gated entry is refused
-        #     for ever, and the instance looks exactly like one whose strategy found no setup.
-        #
-        # THE ORDER IS THE POINT, not a style choice. ``add_instance`` / ``import_multiple_rulesets``
-        # / ``update_instance`` each COMMIT synchronously, so a refusal raised after them would
-        # leave the live instance enabled and pointed at a freshly created GATED ruleset with its
-        # profile setting never written (save_settings is the last step) -- manufacturing, from
-        # inside the guarded path, exactly the state this check exists to prevent.
-        #
-        # ``expert_params`` is the payload's own dict and nothing below adds or removes the
-        # profile key (the universe block, the RM toggles, the forced instrument-selection method
-        # and the schedule all write other names), so checking it here checks what gets saved.
-        #
-        # The EXIT rules too (plan 2026-09-24 Task B2), for the same reason and in the same place:
-        #   * an unserved exit leaf reads unknown for ever -- the exit it guards never happens;
-        #   * a market leaf on an exit rule that does more than close or adjust TP/SL, or that
-        #     sits under OR/NOT, is refused (``assert_market_rule_actions``);
-        #   * an unresolved optimizer template on EITHER side is refused.
-        # ``trade_rules_to_live_export`` below runs the last two again, but only AFTER a new
-        # instance has been created -- a refusal there would leave that instance behind. So it
-        # also runs here as a DRY RUN (pure, writes nothing): a NOT group, a condition tree too
-        # wide to expand into AND-rules, or a rule that would convert always-true is refused
-        # before anything is written.
-        try:
-            mc_profiles = parse_profile_setting(expert_params.get(PROFILE_SETTING))
-            # A profile with no live source that NO leaf reads (an all-off iv genome) is dropped from the
-            # setting: it decides nothing, and live would report "NO live data source" every pass.
-            mc_profiles, _unread = drop_unread_chain_profiles(mc_profiles, entry_rules, exit_rules)
-            if _unread:
-                expert_params[PROFILE_SETTING] = ",".join(mc_profiles)
-                print(f"NOTE: {label}: dropped market-condition profile(s) {list(_unread)} from "
-                      f"{PROFILE_SETTING}: no rule leaf reads them")
-            # an iv-v1 gate is deployable only if trained on an option source live reads (alphavantage).
-            _osrc = expert_params.get(OPTION_SOURCE_SETTING)
-            assert_market_fields_live_servable(entry_rules, f"{label}: entry rules", _osrc)
-            assert_market_fields_live_servable(exit_rules, f"{label}: exit rules", _osrc)
-            assert_market_fields_served(entry_rules, mc_profiles, where=f"{label}: entry rules")
-            assert_market_fields_served(exit_rules, mc_profiles, where=f"{label}: exit rules")
-            assert_market_rule_actions(exit_rules, f"{label}: exit rules")
-            assert_market_conditions_resolved(entry_rules, f"{label}: entry rules")
-            assert_market_conditions_resolved(exit_rules, f"{label}: exit rules")
-            trade_rules_to_live_export(entry_rules, exit_rules, name=label)
+            if inst_id is not None and inst_id in targets:
+                raise RowRefused(f"instance {inst_id} is also the target of {targets[inst_id]!r} in "
+                                 f"this file; the second deploy would replace the first")
+            targets[inst_id] = label
+            plans.append(check_row(entry, enabled, shift_daily_clock=shift_daily_clock))
         except ValueError as e:
             print(f"FATAL: {label}: {e}")
+            refused.append(label)
+    if refused:
+        print(f"\n{len(refused)} of {len(payloads)} row(s) refused: {refused}. NOTHING was written "
+              f"(every row is checked before the first write).")
+        return 1
+
+    # PHASE 2: one transaction per row; the first failure stops the file.
+    for n, plan in enumerate(plans):
+        print(f"\n=== DEPLOY {plan.label}: backtest {plan.backtest_id} -> instance "
+              f"{'NEW' if plan.instance_id is None else plan.instance_id} ===")
+        if not deploy_row(plan):
+            print(f"\nrows deployed: {[p.label for p in plans[:n]]}; rolled back: {plan.label!r}; "
+                  f"not attempted: {[p.label for p in plans[n + 1:]]}")
             return 1
-        # SPY regime gates: live reads SPY from FMP. A backtest on another source is a WARNING, not
-        # a refusal (the gate itself is served by the host, no profile needed).
-        from ba2_common.core.benchmark_regime import benchmark_import_warnings
-        for _w in benchmark_import_warnings(entry["settings"].get("benchmark_regime"),
-                                            entry_rules, exit_rules):
-            print(f"WARNING: {label}: {_w}")
-        if mc_profiles:
-            print(f"market-condition profile(s): {list(mc_profiles)} (every market gate in the "
-                  f"entry and exit rules is served)")
-
-        # THE ENTRY WEEKDAYS MEAN SOMETHING DIFFERENT PER CLOCK -- resolved HERE, before any write,
-        # for the same reason as the market-condition check above. See ``live_entry_days``.
-        sched_pre = ((entry["settings"].get("execution") or {}).get("run_schedule_override") or {})
-        live_days = None
-        if sched_pre.get("days"):
-            if not sched_pre.get("times"):
-                print(f"FATAL: {label}: the stored schedule carries days but NO decision time; "
-                      f"refusing to guess one (live must fire at the time the backtest decided at)")
-                return 1
-            from ba2_common.core.schedule_genes import live_deploy_time_refusal, normalise_hhmm
-            sched_pre["times"][:] = [normalise_hhmm(t) for t in sched_pre["times"]]   # '9:30' -> '09:30'
-            # goal2027 2.4: a split-gene payload carries the MANAGE time(s) separately (execution.manage_times);
-            # absent -> the manage schedule uses the entry times, as before. BOTH lists face the same refusal.
-            _manage_pre = (entry["settings"].get("execution") or {}).get("manage_times")
-            if _manage_pre is not None:
-                if not _manage_pre:
-                    print(f"FATAL: {label}: execution.manage_times is present but empty; refusing to guess "
-                          f"the open-positions time")
-                    return 1
-                _manage_pre[:] = [normalise_hhmm(t) for t in _manage_pre]
-            _late = [m for m in (live_deploy_time_refusal(t)
-                                 for t in list(sched_pre["times"]) + list(_manage_pre or [])) if m]
-            if _late:
-                print(f"FATAL: {label}: {_late[0]}")
-                return 1
-            try:
-                live_days, clock_note = live_entry_days(
-                    {d: bool(v) for d, v in sched_pre["days"].items()},
-                    entry["settings"].get("execution_interval"),
-                    shift_daily_clock=shift_daily_clock)
-            except ValueError as e:
-                print(f"FATAL: {label}: {e}")
-                return 1
-            print(f"entry weekday clock: {clock_note}")
-            _interval = entry["settings"].get("execution_interval")
-            live_times, time_note = live_decision_times(sched_pre["times"], _interval)
-            live_manage_times = (None if _manage_pre is None
-                                 else live_decision_times(_manage_pre, _interval)[0])
-            print(f"decision time: {time_note}")
-
-        created = False
-        if inst_id is None:
-            acct = entry.get("account_id")
-            if acct is None:
-                print("FATAL: target_instance_id is null but no account_id in payload")
-                return 1
-            inst = ExpertInstance(
-                account_id=int(acct), expert=expert_name, alias=label,
-                virtual_equity_pct=float(entry.get("virtual_equity_pct") or 10.0),
-                enabled=True,
-            )
-            inst_id = add_instance(inst)
-            inst = get_instance(ExpertInstance, inst_id)
-            created = True
-            print(f"CREATED ExpertInstance {inst_id} ({expert_name}, account {acct}, "
-                  f"{inst.virtual_equity_pct:g}% virtual equity)")
-        else:
-            inst = get_instance(ExpertInstance, inst_id)
-            if inst is None:
-                print(f"FATAL: ExpertInstance {inst_id} not found in {LIVE_DB}")
-                return 1
-            if inst.expert != expert_name:
-                print(f"FATAL: instance {inst_id} is expert={inst.expert!r}, expected {expert_name!r}")
-                return 1
-        old_enter, old_open = inst.enter_market_ruleset_id, inst.open_positions_ruleset_id
-        print(f"current rulesets: enter={old_enter} open={old_open}")
-
-        # The converter REFUSES a payload this platform must not run: an unresolved optimizer
-        # mode gene, a market-condition gate on an exit rule that does more than close or adjust
-        # TP/SL (both already refused above, before anything was written), or a market field
-        # this installation has no event type for (older than the payload -- importing would drop
-        # the gate and trade the strategy ungated). No RULESET is written for this entry; an
-        # instance created above for it (``target_instance_id`` null) is not rolled back.
-        try:
-            live_export = trade_rules_to_live_export(entry_rules, exit_rules, name=label)
-        except ValueError as e:
-            print(f"FATAL: {label}: {e}")
-            return 1
-        n_rulesets = len(live_export["rulesets"])
-        print(f"live_export: {n_rulesets} ruleset(s) "
-              f"({[r['subtype'] for r in live_export['rulesets']]})")
-
-        ruleset_ids, warnings = RulesImporter.import_multiple_rulesets(live_export)
-        for w in warnings:
-            print(f"  warning: {w}")
-        by_subtype = dict(zip((r["subtype"] for r in live_export["rulesets"]), ruleset_ids))
-        new_enter = by_subtype.get("enter_market")
-        new_open = by_subtype.get("open_positions")
-        print(f"created rulesets: enter={new_enter} open={new_open}")
-
-        inst.enter_market_ruleset_id = new_enter
-        inst.open_positions_ruleset_id = new_open
-        inst.user_description = (
-            f"Deployed from {label} (backtest {bt_id}). "
-            + ("Created by import_deploy_payload." if created
-               else f"Old rulesets {old_enter}/{old_open} left orphaned (not deleted).")
-        )
-        inst.alias = label
-        from ba2_trade_platform.core.ExpertPriority import priority_from_settings
-        inst.priority = priority_from_settings(entry, current=inst.priority)
-        update_instance(inst)
-        print(f"expertinstance {inst_id}: rulesets repointed, alias/description updated")
-
-        expert = _expert_class(expert_name)(inst_id)
-        # THE UNIVERSE BLOCK, which this tool used to DROP -- the common root of review
-        # findings V1 (the six screener:* genes) and V2 (the $100 underlying-price cap every
-        # option grid screened on). The exporter has always built it; consuming only
-        # ``settings.expert_params`` meant a genome selected on cheap names was deployed onto
-        # whatever universe the live instance happened to have. The live settings mostly exist
-        # under the same names -- but NOT all of them: the run-level base settings use the metric
-        # store's unprefixed vocabulary, so live_settings_from_universe canonicalises them onto
-        # the screener_* names StockScreener reads (2026-09-07; see its docstring).
-        universe_params = live_settings_from_universe(entry["settings"].get("universe"))
-        # A screener key that reaches live under a name nothing reads is inert, and silence is
-        # how `market_cap_max` survived six deploys with the whole upper bound of the cap band
-        # missing (parity review 2026-09-07). live_settings_from_universe now canonicalises the
-        # known ones; anything left over gets said out loud rather than written and forgotten.
-        stray = unmapped_screener_keys(entry["settings"].get("universe"))
-        if stray:
-            print(f"  WARNING: screener key(s) with no live setting of that name: {stray} -- "
-                  f"they will be stored but NOTHING READS THEM")
-        if universe_params:
-            # The universe is part of WHAT WAS SCORED, so it wins over the run's base settings
-            # for the same reason the forced gates do.
-            expert_params = {**expert_params, **universe_params}
-            # NOTHING is left to StockScreener's defaults (price_min 20, volume_min 500,000, float_min 10M ...):
-            # every selection key is written explicitly (the "off" value for a bound the backtest never stated)
-            from ba2_common.core.deploy_parity import complete_screener_settings
-            expert_params = {**expert_params, **complete_screener_settings(expert_params)}   # None resolved to the table value, never written
-            print(f"universe: {len(universe_params)} screener setting(s) carried into "
-                  f"expert_params ({SCREENER_UNIVERSE_SETTING}="
-                  f"{universe_params[SCREENER_UNIVERSE_SETTING]!r})")
-        # INSTRUMENT SELECTION, forced when the expert class declares one. Same failure mode as
-        # the two settings below, found live 2026-09-13 on the first Senate deploy (instance 13).
-        #
-        # A basket expert -- FMPSenateTraderWeight, FMPSenateTraderCopy -- picks its own symbols
-        # and declares required_instrument_selection_method="expert". JobManager only creates the
-        # single placeholder EXPERT job when the INSTANCE's instrument_selection_method says
-        # "expert"; the setting defaults to "static", and a static instance with no instrument
-        # rows yields an empty list, so `_get_enabled_instruments` returns [] and NO enter_market
-        # job is ever created. The instance comes up enabled, correctly configured, schedule
-        # attached, visible in the UI -- and never trades. Indistinguishable from a strategy that
-        # found no setup, which is exactly the trap the two lines below already exist to close.
-        #
-        # ASSIGNED, not setdefault: this is a hard requirement of the expert class, not a
-        # default. A payload (or an operator) disagreeing with it is wrong by construction, and
-        # silently honouring that disagreement is what cost instance 13 its first trading day.
-        # Applied for an EXISTING instance too -- a re-deploy onto a wrongly-configured row must
-        # repair it, not inherit the fault.
-        # The pinned RM toggles, applied EXPLICITLY rather than inherited from the payload, so a
-        # deploy always states its ATR/regime posture instead of silently carrying whatever the
-        # exporting run happened to embed. Off by default = parity with the backtest.
-        try:
-            _apply_rm_toggles(expert_params, enabled, label=label)
-        except ValueError as e:
-            print(f"FATAL: {label}: {e}")
-            return 1
-        # Settings a payload omits when the backtest ran on the default, written EXPLICITLY:
-        # save_settings never deletes, so an omitted key would keep whatever a PRIOR deploy put
-        # there (e.g. macro_short_side="mirror" from an option genome under a new equity one).
-        for key, value in explicit_default_settings(expert.__class__, expert_params).items():
-            expert_params[key] = value
-            print(f"  {key}={value!r} (absent from the payload = the expert default; written "
-                  f"explicitly so a prior deploy's value cannot survive)")
-
-        required_ism = (expert.__class__.get_expert_properties() or {}).get(
-            "required_instrument_selection_method")
-        if required_ism:
-            prior = expert.get_setting_with_interface_default(
-                "instrument_selection_method", log_warning=False)
-            expert_params["instrument_selection_method"] = required_ism
-            if prior != required_ism:
-                print(f"instrument_selection_method: {prior!r} -> {required_ism!r} "
-                      f"(REQUIRED by {expert.__class__.__name__}; without it JobManager creates "
-                      f"no enter_market job and the instance never trades)")
-
-        if created:
-            # Defaults to False; without it the instance analyses and never trades. The export
-            # now carries it explicitly (deploy_parity), so this is a floor for an OLD payload.
-            expert_params.setdefault("allow_automated_trade_opening", True)
-
-        # THE SCHEDULE -- applied on EVERY deploy, not only on creation.
-        #
-        # The payload carries the backtest's own cadence as execution.run_schedule_override.
-        # Originally nothing wrote it at all, so a freshly deployed instance came up enabled,
-        # correctly configured, and with NO schedule -- it loaded, showed in the UI and never
-        # fired (found 2026-09-06 on five instances with an empty Scheduled Jobs table). That was
-        # fixed for NEW instances only, which left the mirror-image bug:
-        #
-        # RE-DEPLOYING a DIFFERENT strategy onto an EXISTING instance kept the OLD cadence. The
-        # GA optimizes the entry WEEKDAY (see reference-ga-schedule-genes), so the instance then
-        # runs the new genome on the previous strategy's calendar -- a silent parity break, with
-        # every other setting correct. Hit live 2026-09-14 swapping prod instance 13 from
-        # sen-S5 (mon/wed/fri) to sen-S6 (mon/tue/fri): the rules and settings changed, the
-        # schedule did not, and only a post-deploy read caught it.
-        #
-        # ASSIGNED, not setdefault, for the same reason: the payload's cadence IS the strategy's,
-        # and silently keeping a stale one is the failure being closed here.
-        sched = ((entry["settings"].get("execution") or {}).get("run_schedule_override") or {})
-        if sched.get("days"):
-            days = dict(live_days)   # clock-resolved above (identity on the intraday clock)
-            # The deployment fires at the backtest's OWN decision time (a strategy optimized at
-            # 09:40 is deployed at 09:40): copied from the stored schedule, never defaulted. A
-            # DAILY-clock backtest has no intraday time, so it fires at DAILY_CLOCK_LIVE_TIME
-            # (``live_decision_times``). Resolved before any write (the entry-weekday block above).
-            times = list(live_times)
-            manage_times = list(live_manage_times or times)
-            prior = (expert.get_setting_with_interface_default(
-                "execution_schedule_enter_market", log_warning=False) or {}).get("days") or {}
-            expert_params["execution_schedule_enter_market"] = {
-                "days": days, "times": times, "time_basis": "market"}
-            # EXITS RUN EVERY WEEKDAY, not on the entry cadence. Entry is typically one or two
-            # days a week (that is when the screener re-ranks), but an open position's stop and
-            # target have to be evaluated daily -- inheriting the entry schedule here would
-            # leave live positions unmanaged for the rest of the week.
-            expert_params["execution_schedule_open_positions"] = {
-                "days": {d: d not in ("saturday", "sunday") for d in days},
-                "times": manage_times, "time_basis": "market"}
-            on = sorted(d for d, v in days.items() if v)
-            was = sorted(d for d, v in prior.items() if v)
-            if was and was != on:
-                print(f"  entry schedule: {was} -> {on}  (the new strategy's OWN cadence; the GA "
-                      f"optimizes the entry weekday, so keeping the old one would run this "
-                      f"genome on the previous strategy's calendar)")
-            else:
-                print(f"  entry schedule: {on} (exits every weekday)")
-        else:
-            print("  WARNING: payload carries no run_schedule_override -- the instance will "
-                  "have NO schedule and will never fire. Set one before enabling it.")
-        # ASSIGNED-STOCK POLICY (hold_assigned_stock / hold_assigned_stock_tags): live decides
-        # per instance exactly as the backtest did. A payload exported before live carried them
-        # holds the facts under backtest_only; apply those so the instance is not left UNDECIDED
-        # (undecided = stock held + an ERROR at every assignment).
-        for k, v in legacy_hold_settings(entry["settings"].get("backtest_only")).items():
-            if expert_params.get(k) is None:
-                expert_params[k] = v
-                print(f"  assigned-stock policy: {k}={v!r} taken from the legacy backtest_only block")
-        _hold_keys = ("hold_assigned_stock", "hold_assigned_stock_tags")
-        _stored = expert.settings
-        for k in _hold_keys:
-            if k not in expert_params:
-                print(f"  WARNING: the payload states no {k}; stored value is "
-                      f"{_stored[k] if k in _stored else None!r}"
-                      + ("  -- an instance with NEITHER key stored is UNDECIDED (stock held, "
-                         "ERROR logged at every assignment)" if all(
-                             (_stored[x] if x in _stored else None) is None
-                             and x not in expert_params for x in _hold_keys) else ""))
-        if (expert_params.get("hold_assigned_stock_tags") is None
-                and (_stored["hold_assigned_stock_tags"] if "hold_assigned_stock_tags" in _stored
-                     else None) is not None):
-            print("  WARNING: the instance still stores hold_assigned_stock_tags from an earlier "
-                  "deploy and this payload has none -- clear it by hand or the policy resolver "
-                  "refuses the combination with hold_assigned_stock=True (stock held, ERROR)")
-        print(f"  assigned-stock policy: hold_assigned_stock="
-              f"{expert_params.get('hold_assigned_stock')!r} "
-              f"hold_assigned_stock_tags={expert_params.get('hold_assigned_stock_tags')!r}")
-        expert.save_settings({k: (v, None) for k, v in expert_params.items()})
-        print(f"expertsetting: saved {len(expert_params)} keys for instance {inst_id}"
-              + ("  (incl. allow_automated_trade_opening)" if created else ""))
-        # Behaviours the backtest derived that live has no analogue for. NOT applied -- a
-        # deploy that differs from its backtest must SAY so (review V4/V5).
-        # A None row the table marks silent_when_none states nothing (e.g.
-        # hold_assigned_stock_tags on every deployable run) and is omitted.
-        for k, v in reportable_backtest_only(entry["settings"].get("backtest_only")).items():
-            print(f"  BACKTEST-ONLY, not applied: {k}={v!r}")
 
     print("\n=== deploy complete ===")
     return 0
