@@ -83,7 +83,7 @@ class DbBreakerStore:
 
         The broker is asked once per New York day, and when ``decisive`` (the breaker is about to trip, or to lift a
         stand-down); otherwise this is one row read. ``doubt`` is why a drawdown may still be a withdrawal: the
-        transfers could not be read, or one is listed that the equity has not shown. Empty otherwise.
+        transfers could not be read, or a withdrawal is listed that the equity has not shown. Empty otherwise.
         """
         row = _row(expert_instance_id)
         stored = row.value_json if row is not None else {}
@@ -113,10 +113,14 @@ class DbBreakerStore:
             logger.warning(f"Option breaker of expert {expert_instance_id}: peak equity moved from {peak:,.2f} to "
                            f"{result.peak:,.2f} for cash moved in or out of the account: {'; '.join(result.applied)}")
         if result.unseen:
-            logger.warning(f"Option breaker of expert {expert_instance_id}: listed by the broker and never seen in the "
-                           f"equity, so the peak was NOT moved: {'; '.join(result.unseen)}")
-        if result.waiting:
-            doubts.append(f"listed but not in the equity yet: {'; '.join(result.waiting)}")
+            logger.warning(f"Option breaker of expert {expert_instance_id}: listed by the broker more than "
+                           f"{flows.SETTLE_DAYS} days ago and never seen in the equity, so the peak was NOT moved: "
+                           f"{'; '.join(map(flows.describe, result.unseen))}. If the money did move, stop the app and run "
+                           f"tools/option_breaker.py --db-file <db> --expert-id {expert_instance_id} --forget")
+        # Only a withdrawal can explain a fall.
+        missing = [flows.describe(t) for t in result.waiting + result.unseen if t.amount < 0]
+        if missing:
+            doubts.append(f"listed but not seen in the equity: {'; '.join(missing)}")
         if new_day:
             flows.checkpoint(result, equity=equity, today=today)
         if new_day or result.counted != counted:

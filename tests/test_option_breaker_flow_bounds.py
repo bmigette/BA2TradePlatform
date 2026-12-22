@@ -11,7 +11,6 @@ import pytest
 from ba2_trade_platform.core import option_breaker_flows as flows
 
 D0 = date(2026, 1, 1)
-WINDOW = flows.BEFORE_DAYS + flows.SETTLE_DAYS
 EPS = 1e-6
 
 
@@ -37,7 +36,7 @@ def simulate(moves, transfers):
 
 def random_transfer(rng, dated, size):
     amount = rng.choice([-1, 1]) * rng.uniform(*size)
-    settles = dated + rng.randint(-4, 4)
+    settles = dated + rng.randint(-4, 12)
     return amount, dated, settles, dated + rng.randint(0, 3)
 
 
@@ -67,11 +66,11 @@ def test_the_error_stays_within_the_stated_bounds(seed):
         for n, d, s, l in transfers:
             if day < min(s, d):
                 continue
-            if day <= max(d, s, l) + WINDOW:
+            if day <= max(d, s, l) + flows.SETTLE_DAYS:
                 total += abs(n)
             else:
-                window = own[max(0, d - WINDOW): d + WINDOW + 1]
-                total += min(abs(n), max(window) - min(window))
+                window = own[max(0, d - flows.BEFORE_DAYS - 1): d + flows.KEEP_DAYS + 1]
+                total += min(abs(n), 2 * (max(window) - min(window)))
         return total
     for day, peak, true, _equity in simulate(moves, transfers):
         assert true - peak <= low_allowance(day) + EPS, ("hidden", day, transfers)
@@ -102,10 +101,25 @@ def test_a_deposit_dated_days_after_the_equity_rose_is_not_added_twice():
         assert peak == 120_000.0
 
 
-def test_a_deposit_offset_by_a_loss_the_same_day_still_shows_the_loss():
-    moves = [0.0] * 15 + [-45_000.0] + [0.0] * 12
-    _day, peak, true, equity = last(moves, [(50_000.0, 15, 15, 15)])
-    assert (peak, true, equity) == (150_000.0, 150_000.0, 105_000.0)
+@pytest.mark.parametrize("lands", [6, 8, 10, 13])
+def test_a_deposit_credited_late_never_raises_the_peak_before_it_lands(lands):
+    """ACH over a weekend and a holiday: listed on day 12, in the equity much later, small moves meanwhile."""
+    rng = random.Random(lands)
+    moves = [0.0] * 12 + [rng.uniform(-900, 900) for _ in range(30)]
+    for day, peak, true, _equity in simulate(moves, [(30_000.0, 12, 12 + lands, 12)]):
+        assert abs(peak - true) < EPS, day
+
+
+def test_a_deposit_hidden_by_a_loss_of_the_same_day_leaves_the_peak_alone():
+    """The price of never raising the peak on a guess: a loss of more than half the deposit, on the very day it
+    lands, is not seen (true peak 150,000)."""
+    moves = [0.0] * 15 + [-45_000.0] + [0.0] * 25
+    assert last(moves, [(50_000.0, 15, 15, 15)])[1:] == (105_000.0, 150_000.0, 105_000.0)
+
+
+def test_a_withdrawal_debited_late_is_matched_when_it_leaves():
+    _day, peak, true, _equity = last([0.0] * 40, [(-30_000.0, 12, 22, 12)])
+    assert peak == true == 70_000.0
 
 
 def test_opposite_transfers_of_one_day_cancel_out():

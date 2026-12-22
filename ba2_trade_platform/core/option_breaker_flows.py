@@ -5,25 +5,26 @@ the equity over an old peak and hides a real drawdown.
 
 ``days`` are the daily checkpoints ``[{"day", "equity", "peak"}]`` (New York dates, oldest first). The broker's date of
 a transfer and the day the equity moves differ by some days either way, so a transfer is placed at the STEP of the
-equity that shows it (``_closest``: from ``BEFORE_DAYS`` before its date to ``SETTLE_DAYS`` after): every checkpoint
-before that step, equity and peak, moves by the amount, and the peak is rebuilt from there.
+equity that shows it (``_closest``: from ``BEFORE_DAYS`` before its date to today): every checkpoint before that step,
+equity and peak, moves by the amount, and the peak is rebuilt from there.
 
-A peak that is too LOW hides a real loss, one that is too HIGH trips for nothing: the first is worse, so lowering the
-peak needs better evidence than raising it.
+NO STEP, NO SHIFT. A peak that is too LOW hides a real loss, one that is too HIGH trips for nothing, so nothing moves
+it on a guess; lowering it needs the better evidence:
 
-    a withdrawal   at once on a step of 0.9 to 1.1 times its size; after SETTLE_DAYS on one of 0.8 to 1.25 times;
-                   otherwise it never lowers the peak
-    a deposit      at once on a step of 0.5 to 1.5 times its size; after SETTLE_DAYS at the closest step, whatever
-                   its size (its money may already be in the first checkpoint: then only on such a step)
+    a withdrawal   a step of 0.9 to 1.1 times its size; once SETTLE_DAYS have passed, one of 0.8 to 1.25 times
+    a deposit      a step of 0.5 to 1.5 times its size
 
-Transfers of one date are also tried together. Each is counted once, by the broker's id.
+Until then a transfer is ``waiting``, and after SETTLE_DAYS ``unseen``; it is still matched when the money moves, as
+long as the checkpoints reach back to its date (KEEP_DAYS). Transfers of one date are also tried together. Each is
+counted once, by the broker's id.
 
 WHAT THIS GUARANTEES (``tests/test_option_breaker_flow_bounds.py``, random transfers, delays and moves). Peak error,
 in dollars, against the peak computed from the true settlement days:
 
 * none, once a transfer is listed and settled, when the market's daily moves are small beside it;
-* too low by at most: the transfers of the last window (nobody can tell a loss of their size from them yet), plus, for
-  each older one, the smaller of its size and what the account really moved within its window;
+* too low by at most: the transfers dated, listed or settled in the last SETTLE_DAYS (nobody can tell a loss of their
+  size from them yet), plus, for each older one, the smaller of its size and TWICE what the account really moved
+  around it (a deposit is missed only when a loss of the same day took more than half of it);
 * too high by at most the sum of the transfers.
 """
 from __future__ import annotations
@@ -36,11 +37,11 @@ from ba2_common.core.account_types import CASH_TRANSFER_DEPOSIT, CASH_TRANSFER_W
 
 BEFORE_DAYS = 7
 SETTLE_DAYS = 5
-#: Checkpoints kept: more than BEFORE_DAYS + SETTLE_DAYS.
+#: Checkpoints kept: a transfer can be matched this long.
 KEEP_DAYS = 14
 
 _AT_ONCE = {"withdrawal": (0.9, 1.1), "deposit": (0.5, 1.5)}
-_AT_LAST = {"withdrawal": (0.8, 1.25), "deposit": (0.5, 1.5)}
+_LATE = {"withdrawal": (0.8, 1.25), "deposit": (0.5, 1.5)}
 
 
 @dataclass
@@ -49,10 +50,9 @@ class FlowResult:
     days: List[Dict[str, Any]]
     counted: Dict[str, str]
     applied: List[str] = field(default_factory=list)
-    #: Listed, not in the equity yet
-    waiting: List[str] = field(default_factory=list)
-    #: Given up on: the equity never showed them, the peak was left as it was
-    unseen: List[str] = field(default_factory=list)
+    #: Listed, not in the equity yet: ``waiting`` up to SETTLE_DAYS, ``unseen`` after
+    waiting: List[Any] = field(default_factory=list)
+    unseen: List[Any] = field(default_factory=list)
 
 
 def _day(point: Dict[str, Any]) -> date:
@@ -62,7 +62,7 @@ def _day(point: Dict[str, Any]) -> date:
 def _closest(points: List[Dict[str, Any]], when: date, amount: float) -> Optional[int]:
     """The step in the window of a transfer dated ``when`` whose size is nearest to ``amount``."""
     window = [k for k in range(1, len(points))
-              if when - timedelta(days=BEFORE_DAYS) <= _day(points[k]) <= when + timedelta(days=SETTLE_DAYS)]
+              if _day(points[k]) >= when - timedelta(days=BEFORE_DAYS)]
     return min(window, key=lambda k: abs(points[k]["equity"] - points[k - 1]["equity"] - amount), default=None)
 
 
@@ -96,42 +96,39 @@ def apply_transfers(*, days: List[Dict[str, Any]], counted: Dict[str, str], tran
                    and t.amount and str(t.external_id) not in counted and t.event_date >= first),
                   key=lambda t: (t.event_date, str(t.external_id)))
 
-    def settle(group, at: Optional[int], log: List[str]) -> None:
-        amount = sum(float(t.amount) for t in group)
-        if at is not None:
-            _shift(points, at, amount)
+    def settle(group) -> None:
         for t in group:
             result.counted[str(t.external_id)] = t.event_date.isoformat()
             left.remove(t)
-            log.append(_text(t))
+            result.applied.append(describe(t))
 
     def by_date():
         dates = sorted({t.event_date for t in left})
         return [[t for t in left if t.event_date == d] for d in dates]
 
+    def late(t) -> bool:
+        return (today - t.event_date).days > SETTLE_DAYS
+
     for group in [[t] for t in left] + by_date():
         group = [t for t in group if t in left]
         amount = sum(float(t.amount) for t in group)
-        if group and amount:
-            at = _closest(points, group[0].event_date, amount)
-            if _shows(points, at, amount, _AT_ONCE):
-                settle(group, at, result.applied)
-    for group in by_date():
-        when, amount = group[0].event_date, sum(float(t.amount) for t in group)
-        if (today - when).days <= SETTLE_DAYS:
-            result.waiting += [_text(t) for t in group]
+        if not group:
             continue
-        at = _closest(points, when, amount) if amount else None
-        if amount and (_shows(points, at, amount, _AT_LAST)
-                       or (amount > 0 and at is not None and first <= when - timedelta(days=BEFORE_DAYS))):
-            settle(group, at, result.applied)
-        else:
-            settle(group, None, result.unseen if amount else result.applied)
+        if not amount:
+            if late(group[0]):
+                settle(group)                        # opposite transfers of one date: nothing to shift
+            continue
+        at = _closest(points, group[0].event_date, amount)
+        if _shows(points, at, amount, _LATE if late(group[0]) else _AT_ONCE):
+            _shift(points, at, amount)
+            settle(group)
+    for t in left:
+        (result.unseen if late(t) else result.waiting).append(t)
     result.peak, result.days = points[-1]["peak"], points[:-1]
     return result
 
 
-def _text(t: Any) -> str:
+def describe(t: Any) -> str:
     return f"{'deposit' if t.amount > 0 else 'withdrawal'} {abs(float(t.amount)):,.2f} of {t.event_date}"
 
 
