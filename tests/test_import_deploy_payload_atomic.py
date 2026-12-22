@@ -310,6 +310,43 @@ def test_a_killed_process_leaves_the_previous_state(tool, tmp_path, monkeypatch,
     assert dump(tool) == before
 
 
+# ================================================= the ATR / regime flags are read per row
+def _toggles(tool, inst_id):
+    settings = tool._expert_class("FMPRating")(inst_id).settings
+    return settings["use_atr_stop"], settings["regime_overlay_enabled"]
+
+
+def test_the_flags_reach_only_the_rows_whose_backtest_used_the_feature(
+        tool, tmp_path, monkeypatch, capsys):
+    a, b, c = (seed(tool, tmp_path, monkeypatch, capsys, f"old-{x}") for x in "abc")
+    rows = [row("atr", a, atr=True), row("plain", b), row("both", c, atr=True, regime=True)]
+    assert run(tool, tmp_path, monkeypatch, rows, "--use-atr", "--use-regime-overlay") == 0
+    assert [_toggles(tool, i) for i in (a, b, c)] == [(True, False), (False, False), (True, True)]
+    lines = [ln for ln in capsys.readouterr().out.splitlines() if "risk toggles" in ln]
+    assert len(lines) == 3
+    assert "of atr:" in lines[0] and "use_atr_stop ON" in lines[0]
+    assert "of plain:" in lines[1] and "use_atr_stop off" in lines[1]
+
+
+def test_a_mixed_file_without_the_flag_is_refused_naming_each_row_that_needs_it(
+        tool, tmp_path, monkeypatch, capsys):
+    a, b, c = (seed(tool, tmp_path, monkeypatch, capsys, f"old-{x}") for x in "abc")
+    before = dump(tool)
+    rows = [row("atr", a, atr=True), row("plain", b), row("regime", c, regime=True)]
+    assert run(tool, tmp_path, monkeypatch, rows) == 1
+    out = capsys.readouterr().out
+    assert "FATAL: atr:" in out and "FATAL: regime:" in out and "FATAL: plain:" not in out
+    assert "--use-regime-overlay" in out
+    assert dump(tool) == before
+
+
+def test_a_flag_no_row_needs_says_it_did_nothing(tool, tmp_path, monkeypatch, capsys):
+    inst_id = seed(tool, tmp_path, monkeypatch, capsys)
+    assert run(tool, tmp_path, monkeypatch, [row("plain", inst_id)], "--use-atr") == 0
+    assert "--use-atr changed nothing" in capsys.readouterr().out
+    assert _toggles(tool, inst_id) == (False, False)
+
+
 # ==================================================================================== success
 def test_nobody_else_sees_a_half_written_instance(tool, tmp_path, monkeypatch, capsys):
     """The live platform is another process reading the same file while the tool writes."""

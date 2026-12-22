@@ -51,11 +51,10 @@ enter_market_ruleset_id/open_positions_ruleset_id at the new rulesets, and write
 via the expert's own ``save_settings`` (so value typing follows get_settings_definitions exactly,
 same as any other settings save through the app).
 
-The pinned risk-manager toggles (use_atr_stop, regime_overlay_enabled) are written EXPLICITLY on
-every deploy and reported either way. Off by default, which is parity with every backtest on
-record; ``--use-atr`` / ``--use-regime-overlay`` turn them on and print a loud block saying the
-instance will no longer reproduce its backtest. The OFF notice exists so that a live settings page
-showing ``atr_multiplier = 5.0`` is never mistaken for a tuned value -- see _PINNED_RM_TOGGLES.
+The risk-manager toggles (use_atr_stop, regime_overlay_enabled) are written EXPLICITLY on every
+deploy: each row gets what ITS OWN backtest ran with, and one line per row says so. ``--use-atr`` /
+``--use-regime-overlay`` switch nothing on by themselves: they are the owner's confirmation, without
+which a row that ran with the feature is refused (see ``_apply_rm_toggles``).
 
 Usage: python tools/import_deploy_payload.py <payload.json> [--use-atr] [--use-regime-overlay]
 """
@@ -93,6 +92,7 @@ from ba2_common.core.deploy_parity import (  # noqa: E402
     live_settings_from_universe,
     reportable_backtest_only, unmapped_screener_keys,
 )
+from ba2_common.core.interfaces.ExtendableSettingsInterface import coerce_bool  # noqa: E402
 from ba2_common.core.models import ExpertInstance  # noqa: E402
 from ba2_common.core.rules_convert import trade_rules_to_live_export  # noqa: E402
 from ba2_common.core.rules_export_import import RulesImporter  # noqa: E402
@@ -120,78 +120,63 @@ def _expert_class(name: str):
     raise SystemExit(f"expert {name!r} not found in the live registry")
 
 
-#: The risk-manager toggles that are currently pinned OFF everywhere -- search space, trial
-#: config and deploy -- mapped to the flag that turns each one ON for a deployed instance.
+#: The risk-manager toggles most backtests ran WITHOUT, mapped to the flag that CONFIRMS deploying a
+#: row that ran WITH one.
 #:
-#: They are NOT dead code and NOT a permanent state. ``use_atr_stop`` and
-#: ``regime_overlay_enabled`` never took effect in any run on record (a bool was stored as the
-#: JSON string "1" and read as False); ``coerce_bool`` fixed the encoding, and
-#: ``strategy_param_space.INERT_RM_TOGGLES`` then pinned them OFF deliberately so that enabling
-#: them could not silently make new results incomparable with the whole archive. Turning them on
-#: is planned, as its own re-optimization and its own baseline.
+#: Every run before the 2027 grids had both pinned off (a bool was stored as the JSON string "1" and
+#: read as False; ``coerce_bool`` fixed the encoding and ``strategy_param_space.INERT_RM_TOGGLES``
+#: then pinned them off so results stay comparable). A run launched with ``--rm-toggle-policy``
+#: searches them, so one grid holds winners with and without the feature.
 #:
-#: Until that happens the genome's ``atr_multiplier`` / ``atr_period`` / ``regime_*_scale`` values
-#: are INERT -- carried, never read. A deploy therefore has to say so out loud, because a settings
-#: page showing ``atr_multiplier = 5.0`` on a live instance reads exactly like a tuned parameter.
+#: On a row that ran without it, the genome's ``atr_multiplier`` / ``atr_period`` / ``regime_*_scale``
+#: values are INERT -- carried, never read. The deploy says so, because a settings page showing
+#: ``atr_multiplier = 5.0`` on a live instance reads exactly like a tuned parameter.
 _PINNED_RM_TOGGLES = {
     "use_atr_stop": "--use-atr",
     "regime_overlay_enabled": "--use-regime-overlay",
 }
+_TOGGLE_GENES = {
+    "use_atr_stop": "atr_multiplier / atr_period",
+    "regime_overlay_enabled": "regime_risk_scale / regime_stop_scale / regime_tp_scale",
+}
 
 
 def _apply_rm_toggles(expert_params: dict, enabled: dict, *, label: str) -> None:
-    """Set the currently-pinned RM toggles and SAY what was done, either way.
+    """Give one row the RM toggles ITS OWN backtest ran with, and print one line saying which.
 
-    OFF (the default, and what every backtest on record ran): a one-line notice per toggle naming
-    the genes it renders inert, so nobody reads those numbers as live tuning.
+    ``expert_params`` carries what the backtest ACTUALLY ran with for each toggle (the ONE TABLE in
+    ba2_common.core.deploy_parity, fed from the row's own model:* gene). That value is what gets
+    written. ``enabled`` (the command-line flags) never switches a feature on: it is the owner's
+    confirmation that a row which NEEDS the feature may be deployed with it. Without the
+    confirmation such a row is refused (ValueError; the caller names the row and writes nothing),
+    because deploying it switched off is a different strategy from the one that was scored.
 
-    ON: a loud block, because it is the dangerous direction -- the backtest that justified this
-    deploy did NOT exercise the feature, so live stops matching it the moment the flag is passed.
-    That is a legitimate thing to do on purpose (it is how the planned ATR baseline starts) and an
-    expensive thing to do by accident.
-
-    ``expert_params`` already carries what the backtest this payload came from ACTUALLY ran with
-    for each toggle (the ONE TABLE in ba2_common.core.deploy_parity -- forced_expert_settings,
-    fed from the row's own model:* gene via app.api.backtests._executed_toggle). That EXERCISED
-    value is read BEFORE this function overwrites the dict with the CLI flag. A row that
-    exercised ``use_atr_stop=True`` (an atr-searched policy run whose winner searched the gene
-    ON) but is deployed without ``--use-atr`` would otherwise silently become
-    ``use_atr_stop=False`` on the live instance -- a DIFFERENT strategy from the one that was
-    scored. Refuse rather than guess (raises ValueError; the caller names the row and exits).
+    A payload that does not state a toggle was exported before the table existed, and every such run
+    had it off. It is written False explicitly: the live default of ``use_atr_stop`` is True.
     """
+    said, missing = [], []
     for setting, flag in _PINNED_RM_TOGGLES.items():
-        exercised = bool(expert_params.get(setting))
-        on = bool(enabled.get(setting))
-        if exercised and not on:
-            raise ValueError(
-                f"the backtest this payload came from ran with {setting}=True (its genome "
-                f"exercised the gene) but {flag} was not passed. Deploying now would silently "
-                f"reset it to False on the live instance, which the backtest never scored -- "
-                f"pass {flag} to deploy it as-scored, or investigate why a payload disagrees "
-                f"with the pin.")
+        stated = setting in expert_params
+        on = coerce_bool(expert_params[setting]) if stated else False
+        if on and not enabled[setting]:
+            missing.append((setting, flag))
+            continue
         expert_params[setting] = on
-        if not on:
-            genes = ("atr_multiplier / atr_period" if setting == "use_atr_stop"
-                     else "regime_risk_scale / regime_stop_scale / regime_tp_scale")
-            print(f"  {setting}=False (pinned; pass {flag} to enable) "
-                  f"-- {genes} in this genome are INERT, not tuned values")
-        elif exercised:
-            # POLICY ROW: the backtest genuinely ran with this ON (atr_grid_2027 §3.2) -- the
-            # banner below (for the historical "pinned off in every run on record" case) would
-            # be a lie here, so it is reworded to say what actually happened.
-            print("  " + "!" * 74)
-            print(f"  !! {setting}=True -- ENABLED BY {flag}, and the backtest this payload")
-            print("  !! came from ACTUALLY EXERCISED it (an atr-searched policy run). This")
-            print("  !! deploy reproduces the backtest's stop behaviour as-scored.")
-            print("  " + "!" * 74)
+        if on:
+            said.append(f"{setting} ON (its backtest ran with it, confirmed by {flag})")
         else:
-            print("  " + "!" * 74)
-            print(f"  !! {setting}=True -- ENABLED BY {flag}")
-            print("  !! Every backtest on record, INCLUDING the one this deploy is derived from,")
-            print("  !! ran with this OFF (strategy_param_space.INERT_RM_TOGGLES). This live")
-            print("  !! instance will NOT reproduce its backtest. Only do this deliberately, as")
-            print("  !! part of a re-optimized ATR/regime baseline.")
-            print("  " + "!" * 74)
+            why = ("its backtest ran without it" if stated else
+                   "the payload does not state it: exported before it was carried, when every run "
+                   "had it off")
+            said.append(f"{setting} off ({why}; {_TOGGLE_GENES[setting]} in its genome are inert, "
+                        f"not tuned values)")
+    if missing:
+        raise ValueError(
+            f"the backtest this row came from ran with {' and '.join(m[0] for m in missing)} on, and "
+            f"{' '.join(m[1] for m in missing)} was not passed. Deploying it switched off would be a "
+            f"strategy the backtest never scored. Pass {' '.join(m[1] for m in missing)} to confirm; "
+            f"rows whose backtest ran without the feature keep it off.")
+    print(f"  risk toggles of {label}: " + "; ".join(said))
 
 
 _SHIFT_DAILY_FLAG = "--shift-daily-clock-weekdays"
@@ -554,9 +539,7 @@ def check_row(entry: Dict[str, Any], enabled: Dict[str, bool], *,
         print(f"universe: {len(universe_params)} screener setting(s) carried into "
               f"expert_params ({SCREENER_UNIVERSE_SETTING}="
               f"{universe_params[SCREENER_UNIVERSE_SETTING]!r})")
-    # The pinned RM toggles, applied EXPLICITLY rather than inherited from the payload, so a
-    # deploy always states its ATR/regime posture instead of silently carrying whatever the
-    # exporting run happened to embed. Off by default = parity with the backtest.
+    # The RM toggles: what THIS row's backtest ran with; refused without the owner's confirmation.
     _apply_rm_toggles(expert_params, enabled, label=label)
     # Settings a payload omits when the backtest ran on the default, written EXPLICITLY:
     # save_settings never deletes, so an omitted key would keep whatever a PRIOR deploy put
@@ -774,6 +757,10 @@ def main() -> int:
         print(f"\n{len(refused)} of {len(payloads)} row(s) refused: {refused}. NOTHING was written "
               f"(every row is checked before the first write).")
         return 1
+
+    for setting, flag in _PINNED_RM_TOGGLES.items():
+        if enabled[setting] and not any(p.expert_params[setting] for p in plans):
+            print(f"\nNOTE: {flag} changed nothing: no row's backtest ran with {setting}.")
 
     # PHASE 2: one transaction per row; the first failure stops the file.
     for n, plan in enumerate(plans):
