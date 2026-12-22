@@ -425,7 +425,9 @@ def _fmt_condition_leaf(c: Any) -> str:
         return ""
     raw_op = _first(c, "comparison", "op", "operator")
     val = _first(c, "value", "threshold")
-    if raw_op in ("is_true", "is_false") or raw_op is None:
+    if raw_op == "is_false":
+        return f"NOT {field}"
+    if raw_op == "is_true" or raw_op is None:
         return str(field)
     op = _WORD_TO_SYMBOL.get(str(raw_op).lower(), str(raw_op))
     return " ".join(str(x) for x in (field, op, val) if x not in ("", None))

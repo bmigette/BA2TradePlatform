@@ -31,10 +31,13 @@ from ba2_common.core.entry_tag import ORDER_ENTRY_TAG_KEY
 from ba2_common.core.rule_builders import (
     FIELD_EVENT,
     FLAG_FIELD_EVENT,
+    IS_FALSE,
     action_from_rule,
     assert_market_fields_mappable,
     checked_entry_tag,
     condition_group_operator,
+    flag_is_negated,
+    negated_flag_event,
     rule_trigger_sets_from_tree,
     rule_triggers_from_tree,
     trigger_sets_from_condition_tree,
@@ -155,7 +158,11 @@ def trigger_to_leaf(idx: int, trig: dict, where: str = "trigger") -> dict:
     et = trig.get("event_type")
     leaf_id = f"c{idx}"
     if et in FLAG_EVENT_VALUES:
-        return {"id": leaf_id, "field": et, "field_type": "flag"}
+        leaf = {"id": leaf_id, "field": et, "field_type": "flag"}
+        if flag_is_negated(trig, where):
+            negated_flag_event(ExpertEventType(et), where)   # refuses a flag live cannot negate
+            leaf["comparison"] = IS_FALSE
+        return leaf
     if et in NUMERIC_EVENT_VALUES:
         value = trig.get("value")
         vmin, vmax, vstep = opt_range(value)

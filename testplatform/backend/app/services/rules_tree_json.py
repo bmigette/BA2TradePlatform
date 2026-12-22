@@ -9,7 +9,9 @@ import uuid
 from typing import Any, Dict, List
 
 # Single source of truth: the canonical field/flag maps live in ba2_common.core.rule_builders.
-from ba2_common.core.rule_builders import FIELD_EVENT as _FIELD_EVENT, FLAG_FIELD_EVENT
+from ba2_common.core.rule_builders import (
+    FIELD_EVENT as _FIELD_EVENT, FLAG_FIELD_EVENT, IS_FALSE, flag_is_negated, negated_flag_event,
+)
 
 # event_type value -> strategy field (reverse of _FIELD_EVENT, by enum .value)
 _EVENT_FIELD = {et.value: field for field, et in _FIELD_EVENT.items()}
@@ -25,8 +27,12 @@ def _new_id() -> str:
 def _trigger_to_leaf(key: str, trig: Dict[str, Any]) -> Dict[str, Any]:
     et = trig.get("event_type")
     if et in _FLAG_EVENTS:
-        return {"id": _new_id(), "field": et, "is_flag": True,
+        leaf = {"id": _new_id(), "field": et, "is_flag": True,
                 "enabled": trig.get("enabled", True)}
+        if flag_is_negated(trig, f"trigger {key!r}"):
+            negated_flag_event(FLAG_FIELD_EVENT[et], f"trigger {key!r}")  # refuses what live cannot say
+            leaf["comparison"] = IS_FALSE
+        return leaf
     field = _EVENT_FIELD.get(et)
     if field is None:
         raise ValueError(f"unknown event_type {et!r} (no field mapping)")
@@ -57,7 +63,10 @@ def ruleset_json_to_tree(payload: Dict[str, Any], which: str) -> Dict[str, Any]:
 
 def _leaf_to_trigger(idx: int, leaf: Dict[str, Any]) -> Dict[str, Any]:
     if leaf.get("is_flag") or leaf.get("field") in _FLAG_EVENTS:
-        return {"event_type": leaf["field"], "enabled": leaf.get("enabled", True)}
+        field = leaf["field"]
+        if flag_is_negated(leaf, f"condition {field!r}"):
+            field = negated_flag_event(FLAG_FIELD_EVENT[field], f"condition {field!r}").value
+        return {"event_type": field, "enabled": leaf.get("enabled", True)}
     et = _FIELD_EVENT[leaf["field"]].value  # KeyError if not mappable (caller guards UI fields)
     trig: Dict[str, Any] = {"event_type": et, "operator": leaf.get("op", ">"),
                             "value": leaf.get("value"), "enabled": leaf.get("enabled", True)}

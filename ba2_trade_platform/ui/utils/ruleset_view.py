@@ -38,7 +38,7 @@ COMPARISON_SYMBOLS = {
 
 #: Operators that are not comparisons at all: the leaf is a flag (``has_position``,
 #: ``bullish``), and any ``value`` stored beside it is a leftover the engine ignores.
-_FLAG_OPERATORS = (None, '', 'is_true', 'is_false')
+_FLAG_OPERATORS = (None, '', 'is_true')
 
 _ACTION_PHRASES = {
     'buy': 'Buy',
@@ -109,6 +109,8 @@ def format_condition(condition: Optional[Dict[str, Any]]) -> str:
     if not field:
         return ''
     raw_op = condition.get('operator', condition.get('comparison'))
+    if raw_op == 'is_false':
+        return f'NOT {field}'
     if raw_op in _FLAG_OPERATORS:
         # A FLAG, and any stored ``value`` is ignored exactly as the engine ignores
         # it. Older rows leaked a 0 onto these; printing it would invent a threshold.
