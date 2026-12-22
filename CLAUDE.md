@@ -257,6 +257,11 @@ class MyExpert(MarketExpertInterface):
 - Main routes defined in `ba2_trade_platform/ui/main.py`
 - Access at http://localhost:8080
 - Settings configuration at http://localhost:8080/settings
+- Login: one password per instance DB (`core/ui_login.py`), enforced by one ASGI middleware around the whole app,
+  WebSocket included (`ui/login.py`). Every route is closed without the cookie unless `PUBLIC_PATHS` or the API gate
+  lists there name it; `tests/test_ui_login_real_app.py` audits all registered routes. A new endpoint under `/api`
+  that scripts must reach without the cookie needs `require_access` AND an entry in `API_PATHS`.
+  Forgotten password: `ba2-trade --db-file <db> --reset-ui-password`.
 
 ## Environment Variables
 

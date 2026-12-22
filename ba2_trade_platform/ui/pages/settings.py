@@ -1041,6 +1041,8 @@ class AppSettingsTab:
                      'A read-only token is enough; may stay empty.').classes('text-xs text-gray-500')
         
         from .api_token_card import render_api_token_card
+        from .ui_login_card import render_ui_login_card
+        render_ui_login_card()
         render_api_token_card()
 
         # =================================================================

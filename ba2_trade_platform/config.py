@@ -23,10 +23,6 @@ ALPACA_HISTORY_FOLDER = os.getenv("ALPACA_HISTORY_FOLDER", os.path.join(_COMMON_
 # Default HTTP port for the web interface
 HTTP_PORT = 8080
 
-# Storage secret for NiceGUI session storage (app.storage.user)
-# Used for persisting user preferences like account filter selection
-STORAGE_SECRET = 'ba2_trade_platform_default_secret'
-
 #https://alpaca.markets/learn/connect-to-alpaca-api
 
 STDOUT_LOGGING = True

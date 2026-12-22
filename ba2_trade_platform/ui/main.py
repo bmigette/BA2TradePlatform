@@ -152,8 +152,13 @@ STATICPATH = Path(__file__).parent / 'static'
 FAVICO = (STATICPATH / 'favicon.ico')
 
 # Get HTTP port from config
-from ..config import HTTP_PORT, STORAGE_SECRET
+from ..config import HTTP_PORT
+from .login import install_login
 from .resilient_loop import UVICORN_LOOP
+
+# The login: one ASGI middleware around the whole app, WebSocket included. Everything registered above, below or
+# later is closed without the login cookie unless ui/login.py lists it as public.
+login = install_login(app, HTTP_PORT)
 
 # Register shutdown handler to log application stop
 def on_shutdown():
@@ -193,8 +198,11 @@ ui.run(
     reconnect_timeout=5.0,
     # Increase binding refresh interval to reduce pressure
     binding_refresh_interval=0.5,
-    # Storage secret for app.storage.user (account filter persistence)
-    storage_secret=STORAGE_SECRET,
+    # Signs the session cookie behind app.storage.user (account filter persistence). Random, one per DB; since
+    # the instances therefore differ, the cookie is named after the port: browsers share cookies between the
+    # ports of a host, and each instance would otherwise discard and replace the others' session.
+    storage_secret=login.storage_secret(),
+    session_middleware_kwargs={'session_cookie': f'ba2_session_{HTTP_PORT}'},
     # Enable dark mode by default
     dark=True,
     # Keep listening when accepting one connection fails (see resilient_loop: prod 8081 lost its UI 2026-12-21)
