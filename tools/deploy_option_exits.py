@@ -10,7 +10,8 @@ FROM THE CODE, not from the names (``tests/test_deploy_option_exits.py`` runs th
   an option transaction, and the two others only ever net the expert's EQUITY transactions.
 * ``close_option`` closes the option of the EVALUATED order. The pass evaluates a symbol once, against its
   oldest open transaction, so while an older STOCK position is open on the symbol a plain
-  ``close_option`` finds no option at all.
+  ``close_option`` finds no option at all. It would the day that stock is sold or called away, which is
+  counted apart (``LATER``).
 * ``close_option`` with ``close_target: covered_call`` looks the written call up by itself, whatever is
   evaluated, and closes nothing else.
 * ``roll_pmcc_short`` closes no position but replaces the short leg of a two-expiry structure; losing it
@@ -18,7 +19,8 @@ FROM THE CODE, not from the names (``tests/test_deploy_option_exits.py`` runs th
 * Every other option action opens one.
 
 A rule scoped to a style member (an ``entry_tag`` trigger) acts only on a position with that tag. The
-other triggers are about the market or the position and are taken as satisfiable.
+other triggers are about the market or the position and are taken as satisfiable, and so is a
+``stop_processing`` rule placed before.
 """
 from __future__ import annotations
 
@@ -37,7 +39,7 @@ from ba2_common.core.types import (
 
 #: The option actions that act on a position that already exists.
 OPTION_EXIT_ACTIONS = frozenset(get_option_action_values()) - frozenset(get_option_entry_action_values())
-CLOSE, ROLL = "close", "roll"
+CLOSE, LATER, ROLL = "close", "close_later", "roll"
 _TAG_OPERATORS = {"==": operator.eq, "!=": operator.ne}
 
 
@@ -56,7 +58,8 @@ def _tag_allows(triggers: Optional[Dict[str, Any]], tag: Optional[int]) -> bool:
 
 
 def exits_for(txn: Any, held: Iterable[Any], rules: Iterable[Tuple[str, dict, dict]]) -> Dict[str, List[str]]:
-    """``{"close": [rule names], "roll": [rule names]}`` that can act on the option ``txn``.
+    """``{"close": [rule names], "close_later": [...], "roll": [...]}`` that can act on the option
+    ``txn``: now, once the older stock position on its symbol is gone, and to roll its short leg.
 
     ``held``: every position of the instance. ``rules``: ``(name, triggers, actions)`` of its
     open-positions ruleset."""
@@ -66,7 +69,7 @@ def exits_for(txn: Any, held: Iterable[Any], rules: Iterable[Tuple[str, dict, di
     behind_stock = any(not is_option(t) for t in book[:[t.id for t in book].index(txn.id)])
     own_tag, evaluated_tag = transaction_entry_tag(txn.id), transaction_entry_tag(book[0].id)
     strategy = (txn.option_strategy or "").strip().lower()
-    out: Dict[str, List[str]] = {CLOSE: [], ROLL: []}
+    out: Dict[str, List[str]] = {CLOSE: [], LATER: [], ROLL: []}
     for name, triggers, actions in rules:
         for config in (actions or {}).values():
             action = action_type_of(config)
@@ -75,8 +78,8 @@ def exits_for(txn: Any, held: Iterable[Any], rules: Iterable[Tuple[str, dict, di
                 if target == COVERED_CALL_STRATEGY:
                     if strategy == COVERED_CALL_STRATEGY and _tag_allows(triggers, evaluated_tag):
                         out[CLOSE].append(name)
-                elif not behind_stock and _tag_allows(triggers, own_tag):
-                    out[CLOSE].append(name)
+                elif _tag_allows(triggers, own_tag):
+                    out[LATER if behind_stock else CLOSE].append(name)
             elif action == ExpertActionType.ROLL_PMCC_SHORT.value:
                 if is_multi_expiry_strategy(txn.option_strategy) and not behind_stock \
                         and _tag_allows(triggers, own_tag):
@@ -90,9 +93,13 @@ def lost_exits(options: Iterable[Any], held: List[Any], current: List[Tuple[str,
     lines = []
     for txn in options:
         now, then = exits_for(txn, held, current), exits_for(txn, held, new)
-        for what in (CLOSE, ROLL):
-            if now[what] and not then[what]:
+        for what, verb, when, enough in (
+                (CLOSE, "close", "", then[CLOSE]),
+                (LATER, "close", " once the older stock position on the symbol is gone",
+                 then[LATER] or then[CLOSE]),
+                (ROLL, "roll", "", then[ROLL])):
+            if now[what] and not enough:
                 lines.append(f"exit rules: today {', '.join(repr(n) for n in dict.fromkeys(now[what]))} can "
-                             f"{what} transaction {txn.id} ({txn.symbol} {txn.option_strategy or 'option'}), "
-                             f"no new rule can")
+                             f"{verb} transaction {txn.id} ({txn.symbol} {txn.option_strategy or 'option'})"
+                             f"{when}, no new rule can")
     return lines

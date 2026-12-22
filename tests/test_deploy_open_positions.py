@@ -251,6 +251,24 @@ def test_covered_calls_whose_only_closing_rule_disappears_are_refused(
     assert dump(tool) == before
 
 
+@pytest.mark.parametrize("new,refused", [
+    ([], True), ([_exit("close")], True), ([_exit("close_option", name="again")], False)],
+    ids=["none", "stock-only", "same-kind"])
+def test_a_rule_that_would_close_the_call_once_the_stock_is_gone_counts_too(
+        tool, trading, tmp_path, monkeypatch, capsys, new, refused):
+    """8082 instance 5 as it really is: a wheel with plain ``close_option`` rules and no ``cc_dte``. No
+    rule reaches its calls while the stock is open, but these would the day it is sold or called away."""
+    inst_id = trading(_exit("close_option", name="plain"))
+    _hold(inst_id, "NFLX")
+    call = _hold(inst_id, "NFLX", option=True, option_strategy="covered_call")
+    r = _with_exits(row("new", inst_id), *new)
+    assert run(tool, tmp_path, monkeypatch, [r], "--keep-leftovers") == (1 if refused else 0)
+    out = capsys.readouterr().out
+    if refused:
+        assert (f"today 'plain' can close transaction {call} (NFLX covered_call) once the older stock "
+                f"position on the symbol is gone, no new rule can") in out
+
+
 def test_new_rules_that_still_close_the_call_are_deployed(
         tool, trading, tmp_path, monkeypatch, capsys):
     inst_id = trading(_exit("close_option", "covered_call", name="cc_dte"))
