@@ -34,6 +34,20 @@ from ba2_common.core.washtrade import stamp_complex_submit
 PLEDGED_COVER_REFUSAL = "PLEDGED COVER"
 
 
+#: LIVE seam: ``(claim, release)`` of the one submitter that sends staged (WAITING_TRIGGER) orders. ``claim(order_id)``
+#: waits for a submission of that order already under way and answers whether the caller now holds it. Set by the app
+#: (``core.seam_wiring``: ``TradeManager.claim_staged_for_withdrawal``); (None, None) everywhere else, a backtest
+#: included, where nothing sends staged orders from another thread.
+_STAGED_ORDER_CLAIM: tuple = (None, None)
+
+
+def set_staged_order_claim(claim, release) -> tuple:
+    """Install the live claim functions (None, None to remove them); returns the previous pair."""
+    global _STAGED_ORDER_CLAIM
+    previous, _STAGED_ORDER_CLAIM = _STAGED_ORDER_CLAIM, (claim, release)
+    return previous
+
+
 class AccountInterface(ReadOnlyAccountInterface):
     """
     Abstract base class for trading account interfaces.
@@ -2389,6 +2403,25 @@ class AccountInterface(ReadOnlyAccountInterface):
         if order.status == OrderStatus.ERROR:
             order.status = OrderStatus.CANCELED
 
+    @staticmethod
+    def _claim_staged_orders(claim, orders, session, claimed: list) -> None:
+        """Take the submitter's claim on every staged order about to be withdrawn (appended to ``claimed``) and
+        re-read its row: it may have gone live while we waited, and is then cancelled at the broker like any
+        other. A claim that cannot be had is logged and skipped: it never stops a close."""
+        for order in orders:
+            if order.status != OrderStatus.WAITING_TRIGGER or order.broker_order_id:
+                continue
+            order_id = order.id
+            try:
+                if not claim(order_id):
+                    logger.error(f"close: staged order {order_id} is still being submitted; closing anyway. If it "
+                                 f"goes live it holds the shares until the stuck-close retry cancels it")
+                    continue
+                claimed.append(order_id)
+                session.refresh(order)
+            except Exception as e:  # noqa: BLE001 -- the close must go on whatever the claim does
+                logger.error(f"close: claiming staged order {order_id} failed: {e}; closing anyway", exc_info=True)
+
     def close_transaction(self, transaction_id: int) -> dict:
         """
         Close a transaction by:
@@ -2476,6 +2509,8 @@ class AccountInterface(ReadOnlyAccountInterface):
         # BT sql-less store (flag-on): read/persist orders+txn through the in-memory store, no SQLite
         # session for them. LIVE (flag-off) keeps the exact session + query + batched-commit path.
         inmem = _ts.inmem_trades_active()
+        claim_staged, release_staged = (None, None) if inmem else _STAGED_ORDER_CLAIM
+        claimed: list = []
 
         result = {
             'success': False,
@@ -2557,6 +2592,11 @@ class AccountInterface(ReadOnlyAccountInterface):
                 if not all_orders:
                     result['message'] = 'No orders found for this transaction'
                     return result
+
+                # Before ANY row of this session is touched: waiting with a pending write would hold SQLite's
+                # write lock against the very submitter we wait for.
+                if claim_staged is not None:
+                    self._claim_staged_orders(claim_staged, all_orders, session, claimed)
                 
                 # Process orders
                 unfilled_statuses = OrderStatus.get_unfilled_statuses()
@@ -2814,3 +2854,6 @@ class AccountInterface(ReadOnlyAccountInterface):
                 logger.warning(f"Failed to log transaction close failure activity: {log_error}")
             
             return result
+        finally:
+            for order_id in claimed:
+                release_staged(order_id)

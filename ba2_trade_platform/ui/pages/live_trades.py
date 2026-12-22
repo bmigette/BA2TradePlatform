@@ -1037,12 +1037,21 @@ class LiveTradesTab:
         asyncio.create_task(_render_in_context())
 
     def _recreate_tpsl_orders(self, event_data):
-        """Recreate TP/SL orders for a transaction that has TP/SL defined but no valid orders."""
-        from ...core.models import Transaction, TradingOrder
-        from ...core.types import OrderStatus
+        """Recreate TP/SL orders for a transaction that has TP/SL defined but no valid orders, under the
+        transaction's lock like every other button (a close under way must not get a stop added to it)."""
+        from ...services._locks import transaction_write_lock
+        from ...services.errors import Conflict
 
         # Extract transaction_id from event_data
         transaction_id = event_data.args if hasattr(event_data, 'args') else event_data
+        try:
+            with transaction_write_lock(transaction_id, with_expert=False):
+                self._recreate_tpsl_orders_locked(transaction_id)
+        except Conflict as e:
+            ui.notify(e.message, type='negative')
+
+    def _recreate_tpsl_orders_locked(self, transaction_id: int):
+        from ...core.models import Transaction
 
         try:
             txn = get_instance(Transaction, transaction_id)
