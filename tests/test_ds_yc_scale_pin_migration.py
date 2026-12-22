@@ -128,8 +128,9 @@ def test_the_revision_chains_onto_the_previous_head_and_keeps_a_single_head():
     from alembic.script import ScriptDirectory
     script = ScriptDirectory.from_config(Config(str(ROOT / "alembic.ini")))
     # d5a1f93e2c70 (allocator_frozen) chains onto it, then e3b7c5a91f20 (rebalance reminder), then f4c2a8d61b39
-    # (growth snapshots); still exactly one head
-    assert script.get_heads() == ["f4c2a8d61b39"]
+    # (growth snapshots), then b61e0d7f4a92 (allocator_protection_basis); still exactly one head
+    assert script.get_heads() == ["b61e0d7f4a92"]
+    assert script.get_revision("b61e0d7f4a92").down_revision == "f4c2a8d61b39"
     assert script.get_revision("f4c2a8d61b39").down_revision == "e3b7c5a91f20"
     assert script.get_revision("d5a1f93e2c70").down_revision == "c4e7a9d2f1b8"
     assert script.get_revision("c4e7a9d2f1b8").down_revision == "b8d1f4a29c63"
