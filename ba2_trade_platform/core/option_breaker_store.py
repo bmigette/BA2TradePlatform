@@ -1,7 +1,9 @@
 """Where the LIVE app keeps the option circuit breaker (peak equity + stand-down) of each expert instance.
 
 One ``AppSetting`` row per expert, ``option_breaker_state:<expert id>``, ``value_json`` = ``{"peak_equity",
-"halted", "detail", "updated_at"}``. NOT an ``ExpertSetting``: those are configuration, copied by the
+"halted", "detail", "updated_at"}`` plus, for the cash flows (``option_breaker_flows``), ``"days"`` (the last daily
+checkpoints) and ``"counted"`` (the transfers already in the peak). A shifted peak and the transfers it counts are ONE
+write, which is what counts each of them once. NOT an ``ExpertSetting``: those are configuration, copied by the
 export / deploy tools, and one sleeve's stand-down must never arrive on another expert.
 
 Installed as the package's seam (``OptionRiskManagement.set_breaker_store``) by ``core.seam_wiring``. The
@@ -11,14 +13,20 @@ an expert is deleted (SQLite reuses the highest id) and by ``tools/option_breake
 from __future__ import annotations
 
 import math
-from datetime import datetime, timezone
-from typing import Optional
+from datetime import date, datetime, timedelta, timezone
+from typing import Optional, Tuple
+from zoneinfo import ZoneInfo
 
 from sqlmodel import select
 
 from ba2_common.core.db import add_instance, delete_instance, get_db, update_instance
 from ba2_common.core.models import AppSetting
 from ba2_common.core.option_book import BreakerState
+from ba2_common.logger import logger
+
+from . import option_breaker_flows as flows
+
+_NEW_YORK = ZoneInfo("America/New_York")
 
 
 def state_key(expert_instance_id: int) -> str:
@@ -32,6 +40,10 @@ def _row(expert_instance_id: int) -> Optional[AppSetting]:
         if row is not None:
             session.expunge(row)
         return row
+
+
+def _today() -> date:
+    return datetime.now(_NEW_YORK).date()
 
 
 class DbBreakerStore:
@@ -53,14 +65,58 @@ class DbBreakerStore:
                             detail=str(stored.get("detail") or ""))
 
     def save(self, expert_instance_id: int, state: BreakerState) -> None:
-        value = {"peak_equity": state.peak_equity, "halted": state.halted, "detail": state.detail,
+        self._write(expert_instance_id, _row(expert_instance_id), state)
+
+    def _write(self, expert_instance_id: int, row: Optional[AppSetting], state: BreakerState, **more) -> None:
+        value = {**(dict(row.value_json) if row is not None else {}), **more,
+                 "peak_equity": state.peak_equity, "halted": state.halted, "detail": state.detail,
                  "updated_at": datetime.now(timezone.utc).isoformat()}
-        row = _row(expert_instance_id)
         if row is None:
             add_instance(AppSetting(key=state_key(expert_instance_id), value_json=value))
         else:
             row.value_json = value
             update_instance(row)
+
+    def adjust_for_cash_flows(self, expert_instance_id: int, account, state: BreakerState, equity: float, *,
+                              decisive: bool) -> Tuple[Optional[float], str]:
+        """``(peak, note)``: the peak shifted by the deposits and withdrawals since the last checkpoint.
+
+        The broker is asked once per New York day, and when ``decisive`` (the breaker is about to trip, or to lift a
+        stand-down); otherwise this is one row read. ``note`` says what the transfers explain, for the trip message.
+        ``get_cash_transfers`` cannot tell a failed read from an empty list, so neither can the note.
+        """
+        row = _row(expert_instance_id)
+        stored = row.value_json if row is not None else {}
+        days, counted = list(stored.get("days") or []), dict(stored.get("counted") or {})
+        today = _today()
+        new_day = not days or date.fromisoformat(days[-1]["day"]) < today
+        if state.peak_equity is None:
+            days, counted, new_day = [], {}, True        # nothing measured yet: this pass is the first checkpoint
+        if not new_day and not decisive:
+            return state.peak_equity, ""
+        transfers, note = [], ""
+        if days:
+            since = date.fromisoformat(days[0]["day"])
+            try:
+                transfers = account.get_cash_transfers(start_date=since - timedelta(days=1), end_date=None)
+                note = f"the broker lists no unexplained withdrawal since {since} (a failed read looks the same)"
+            except Exception as e:  # noqa: BLE001 -- the breaker still decides, on the unshifted peak
+                note = f"the cash transfers could not be read ({type(e).__name__}: {e})"
+                logger.warning(f"Option breaker of expert {expert_instance_id}: {note}", exc_info=True)
+        peak = float(equity if state.peak_equity is None else state.peak_equity)
+        result = flows.apply_transfers(days=days, counted=counted, transfers=transfers, peak=peak, equity=equity,
+                                       today=today)
+        if result.applied:
+            logger.warning(f"Option breaker of expert {expert_instance_id}: peak equity moved from {peak:,.2f} to "
+                           f"{result.peak:,.2f} for cash moved in or out of the account: {'; '.join(result.applied)}")
+        if result.waiting:
+            note += f"; listed but not visible in the equity yet: {'; '.join(result.waiting)}"
+        if new_day:
+            flows.checkpoint(result, equity=equity, today=today)
+        if new_day or result.applied or result.counted != counted:
+            shifted = BreakerState(peak_equity=result.peak, halted=state.halted, detail=state.detail)
+            self._write(expert_instance_id, row, shifted, days=result.days, counted=result.counted)
+        return result.peak, note
 
     def delete(self, expert_instance_id: int) -> bool:
         """Forget this expert's breaker entirely. True when there was a row."""
