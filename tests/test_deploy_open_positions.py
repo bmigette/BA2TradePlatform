@@ -1,0 +1,211 @@
+"""Deploying onto an instance that still HOLDS positions (owner 2026-12-22).
+
+The deploy replaces the instance's exit rules and settings; the positions of the previous strategy stay.
+A stock position is then managed by the new exit rules, which the tool says. An OPTION position is also
+managed through settings: ``risk_manager_mode`` decides whether the live option pass owns its exits, and
+that pass refuses a sleeve missing one of its thresholds. A deploy (or a leftover reset) that changes
+those under a held option is refused before any write, and no flag overrides it.
+"""
+from __future__ import annotations
+
+import os
+import re
+import sys
+
+import pytest
+
+from tests.test_import_deploy_payload_atomic import (  # noqa: F401  (``tool`` is a fixture)
+    dump, instance, row, run, tool,
+)
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "tools"))
+import deploy_setting_owners as owners  # noqa: E402
+
+#: A complete ``classic_options`` sleeve, as the exporter writes it.
+SLEEVE = dict(risk_manager_mode="classic_options", profit_capture_pct=1_000_000.0,
+              strangle_capture_pct=1_000_000.0, roll_dte=0, tested_delta_enabled=False,
+              dr_stop_enabled=False, ur_stop_enabled=False, circuit_breaker_pct=30.0,
+              max_concurrent_structures=20, max_deployment_pct=80.0, max_notional_leverage=10.0,
+              undefined_risk_max_pct=0.0)
+
+
+def _hold(inst_id, symbol="ACN", status="OPENED", option=False, **kw):
+    from ba2_common.core.db import add_instance
+    from ba2_common.core.models import Transaction
+    from ba2_common.core.types import AssetClass, OrderDirection, TransactionStatus
+    if option:
+        kw = {"asset_class": AssetClass.OPTION, "multiplier": 100, "option_strategy": "bull_call_spread",
+              **kw}
+    return add_instance(Transaction(symbol=symbol, quantity=1, side=OrderDirection.BUY, open_price=10.0,
+                                    status=TransactionStatus(status), expert_id=inst_id, **kw))
+
+
+@pytest.fixture
+def make(tool, tmp_path, monkeypatch, capsys):
+    """``make(**settings)``: an instance already trading a strategy with those settings."""
+    def _make(**settings):
+        from ba2_common.core.db import add_instance
+        from ba2_common.core.models import ExpertInstance
+        inst_id = add_instance(ExpertInstance(account_id=1, expert="FMPRating", alias="x", enabled=True))
+        assert run(tool, tmp_path, monkeypatch, [row("old", inst_id, **settings)]) == 0, \
+            capsys.readouterr().out
+        capsys.readouterr()
+        return inst_id
+    return _make
+
+
+# ------------------------------------------------------------------- an option position, refused
+@pytest.mark.parametrize("status", ["WAITING", "OPENED", "CLOSING"])
+def test_a_reset_that_takes_a_held_option_out_of_the_option_pass_is_refused(
+        tool, make, tmp_path, monkeypatch, capsys, status):
+    inst_id = make(**SLEEVE)
+    txn = _hold(inst_id, status=status, option=True)
+    before = dump(tool)
+    assert run(tool, tmp_path, monkeypatch, [row("new", inst_id)], "--reset-leftovers") == 1
+    out = capsys.readouterr().out
+    assert dump(tool) == before and "NOTHING was written" in out
+    assert f"transaction {txn}  ACN  option  bull_call_spread  {status}" in out
+    fatal = out[out.index("FATAL: new:"):]
+    assert f"holds 1 option position(s) ({txn})" in fatal
+    assert "risk_manager_mode: 'classic_options' -> 'classic'" in fatal
+    assert "profit_capture_pct: 1000000.0 -> None" in fatal
+    assert "Close them first" in fatal and "--keep-leftovers" in fatal
+
+
+def test_keeping_the_leftovers_keeps_the_management_and_deploys_with_a_warning(
+        tool, make, tmp_path, monkeypatch, capsys):
+    inst_id = make(**SLEEVE)
+    _hold(inst_id, option=True)
+    assert run(tool, tmp_path, monkeypatch, [row("new", inst_id)], "--keep-leftovers") == 0
+    out = capsys.readouterr().out
+    assert "WARNING: new: the new exit rules will manage" in out
+    assert tool._expert_class("FMPRating")(inst_id).settings["risk_manager_mode"] == "classic_options"
+
+
+def test_the_leftover_refusal_does_not_send_the_operator_to_a_flag_that_is_refused(
+        tool, make, tmp_path, monkeypatch, capsys):
+    inst_id = make(**SLEEVE)
+    _hold(inst_id, option=True)
+    assert run(tool, tmp_path, monkeypatch, [row("new", inst_id)]) == 1
+    fatal = capsys.readouterr().out.split("FATAL: new:")[1]
+    assert "--reset-leftovers is refused while the instance holds option position(s)" in fatal
+
+
+CHANGES = {
+    "into-the-option-pass": ({}, SLEEVE, "risk_manager_mode"),
+    "to-the-llm": ({}, dict(risk_manager_mode="smart"), "risk_manager_mode"),
+    "breaker": (SLEEVE, {**SLEEVE, "circuit_breaker_pct": 50.0}, "circuit_breaker_pct"),
+    "exits-switched-on": (dict(allow_automated_trade_modification=False), {},
+                          "allow_automated_trade_modification"),
+    "assignment-policy": ({}, dict(hold_assigned_stock=True), "hold_assigned_stock"),
+}
+
+
+@pytest.mark.parametrize("flags", [(), ("--keep-leftovers",), ("--reset-leftovers",)])
+@pytest.mark.parametrize("case", CHANGES)
+def test_a_payload_that_changes_who_manages_a_held_option_is_refused_whatever_the_flag(
+        tool, make, tmp_path, monkeypatch, capsys, case, flags):
+    old, new, named = CHANGES[case]
+    inst_id = make(**old)
+    _hold(inst_id, option=True)
+    before = dump(tool)
+    assert run(tool, tmp_path, monkeypatch, [row("new", inst_id, **new)], *flags) == 1
+    fatal = capsys.readouterr().out.split("FATAL: new:")[1]
+    assert f"{named}: " in fatal and "Close them first" in fatal
+    assert "--keep-leftovers" not in fatal          # it would not help here
+    assert dump(tool) == before
+
+
+def test_the_stored_undecided_assignment_policy_counts_as_a_change(
+        tool, tmp_path, monkeypatch, capsys):
+    """No stored policy = live HOLDS assigned stock (and logs an error); False = it is sold."""
+    from ba2_common.core.db import add_instance
+    from ba2_common.core.models import ExpertInstance
+    inst_id = add_instance(ExpertInstance(account_id=1, expert="FMPRating", alias="x", enabled=True))
+    tool._expert_class("FMPRating")(inst_id).save_settings(
+        {"allow_automated_trade_modification": (True, None)})
+    _hold(inst_id, option=True)
+    assert run(tool, tmp_path, monkeypatch, [row("new", inst_id)]) == 1
+    assert "hold_assigned_stock: None -> False" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("old,new", [
+    (SLEEVE, SLEEVE), ({}, {}),
+    # thresholds of a pass that is not running manage nothing
+    ({}, dict(circuit_breaker_pct=25.0, roll_dte=7)),
+    # an ENTRY rail does not touch a held position
+    (SLEEVE, {**SLEEVE, "max_deployment_pct": 40.0}),
+], ids=["same-sleeve", "classic", "inert", "rail"])
+def test_an_option_position_whose_management_does_not_change_is_no_refusal(
+        tool, make, tmp_path, monkeypatch, capsys, old, new):
+    inst_id = make(**old)
+    _hold(inst_id, option=True)
+    assert run(tool, tmp_path, monkeypatch, [row("new", inst_id, **new)]) == 0
+    assert "WARNING: new: the new exit rules will manage" in capsys.readouterr().out
+
+
+def test_an_option_opened_between_the_check_and_the_write_undoes_the_row(
+        tool, make, tmp_path, monkeypatch, capsys):
+    inst_id = make(**SLEEVE)
+    real = tool.deploy_row
+
+    def opened_first(plan):
+        _hold(inst_id, option=True)
+        return real(plan)
+    monkeypatch.setattr(tool, "deploy_row", opened_first)
+    assert run(tool, tmp_path, monkeypatch, [row("new", inst_id)], "--reset-leftovers") == 1
+    out = capsys.readouterr().out
+    assert "holds 1 option position(s)" in out and "ROLLED BACK" in out
+    assert instance(inst_id).alias == "old"
+
+
+# ------------------------------------------------------------------- other positions, a warning
+def test_stock_positions_are_listed_and_the_deploy_goes_on(
+        tool, make, tmp_path, monkeypatch, capsys):
+    inst_id, other = make(**SLEEVE), make()
+    a, b = _hold(inst_id, "MSFT"), _hold(inst_id, "KO", status="CLOSING")
+    _hold(inst_id, "GONE", status="CLOSED")
+    _hold(inst_id, "NEVER", status="FAILED")
+    _hold(other, "ELSE")
+    assert run(tool, tmp_path, monkeypatch, [row("new", inst_id)], "--reset-leftovers") == 0
+    out = capsys.readouterr().out
+    assert "2 open position(s) on instance" in out and "(2 stock, 0 option)" in out
+    assert re.search(rf"transaction {a}  MSFT  stock  OPENED", out)
+    assert re.search(rf"transaction {b}  KO  stock  CLOSING", out)
+    assert not {"GONE", "NEVER", "ELSE"} & set(re.findall(r"\b[A-Z]{4,5}\b", out))
+    warning, = [ln for ln in out.splitlines() if "the new exit rules will manage" in ln]
+    assert "from the next exit pass on" in warning
+
+
+def test_new_exit_rules_that_can_close_nothing_are_said(tool, make, tmp_path, monkeypatch, capsys):
+    inst_id = make()
+    _hold(inst_id)
+    r = row("new", inst_id)
+    r["ruleset"]["exit_rules"][0]["actions"] = [
+        {"action_type": "adjust_stop_loss", "reference_value": "order_open_price", "action_value": -5.0}]
+    assert run(tool, tmp_path, monkeypatch, [r]) == 0
+    assert "none of them closes a position" in capsys.readouterr().out
+
+
+def test_an_instance_without_positions_says_nothing_about_them(
+        tool, make, tmp_path, monkeypatch, capsys):
+    inst_id = make(**SLEEVE)
+    assert run(tool, tmp_path, monkeypatch, [row("new", inst_id), row("fresh", None)],
+               "--reset-leftovers") == 0
+    out = capsys.readouterr().out
+    assert "open position(s)" not in out and "exit rules will manage" not in out
+
+
+# ------------------------------------------------------------------------------- the list itself
+def test_every_threshold_the_live_option_pass_reads_is_counted_except_the_entry_rails():
+    """From the live constants: a threshold added upstream fails here until it is listed."""
+    from ba2_trade_platform.core.option_lifecycle_service import OPTIONAL_SETTINGS, REQUIRED_SETTINGS
+    entry_rails = {"max_deployment_pct", "undefined_risk_max_pct", "max_notional_leverage",
+                   "max_concurrent_structures"}
+    assert set(owners.OPTION_PASS_THRESHOLDS) == (
+        set(REQUIRED_SETTINGS) | set(OPTIONAL_SETTINGS)) - entry_rails
+    assert set(owners.OPTION_MANAGEMENT_SETTINGS) == {
+        "risk_manager_mode", "allow_automated_trade_modification", "hold_assigned_stock",
+        "hold_assigned_stock_tags"}
+    assert all(len(r) > 10 for group in (owners.OPTION_PASS_THRESHOLDS, owners.OPTION_MANAGEMENT_SETTINGS)
+               for r in group.values())

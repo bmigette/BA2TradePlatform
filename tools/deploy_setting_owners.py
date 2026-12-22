@@ -147,6 +147,36 @@ STRATEGY_SETTINGS: Dict[str, FrozenSet[str]] = {
 }
 
 
+#: WHO MANAGES A HELD OPTION POSITION. A deploy that changes one of these while the instance holds an
+#: option is refused (``import_deploy_payload.py``): the position was opened under the old answer.
+OPTION_MANAGEMENT_SETTINGS: Dict[str, str] = {
+    "risk_manager_mode": "'classic_options' puts the live option pass (breaker, premium exits, rolls, "
+                         "covered-call cover check) on every held option; 'classic' leaves it to the exit "
+                         "rules alone, 'smart' to a language model",
+    "allow_automated_trade_modification": "off, no exit rule reaches the broker and the operator closes by "
+                                          "hand; on, the rules do",
+    "hold_assigned_stock": "whether the stock a held short option delivers at assignment is kept or sold; "
+                           "never stored = kept, with an error at every assignment",
+    "hold_assigned_stock_tags": "the same decision, per style member",
+}
+#: The thresholds by which the live option pass closes or rolls a held structure. They count only when
+#: the pass runs (``risk_manager_mode='classic_options'`` before or after); without one of the required
+#: ones it manages NOTHING. The sleeve's other limits (deployment, notional, undefined risk, number of
+#: structures) are read at ENTRY only, so they are not here.
+OPTION_PASS_THRESHOLDS: Dict[str, str] = {
+    "circuit_breaker_pct": "the drawdown at which every structure is flattened",
+    "profit_capture_pct": "the premium gain at which a structure is closed",
+    "strangle_capture_pct": "the same for a short strangle",
+    "roll_dte": "when the short leg of a two-expiry structure is rolled",
+    "tested_delta_enabled": "whether a tested short leg is closed",
+    "tested_delta": "the delta at which it counts as tested",
+    "dr_stop_enabled": "whether a defined-risk structure has a premium stop",
+    "dr_stop_credit_mult": "where that stop is",
+    "ur_stop_enabled": "whether an undefined-risk structure has a premium stop",
+    "ur_stop_credit_mult": "where that stop is",
+}
+
+
 def is_operator_setting(expert_name: str, key: str) -> bool:
     """True when no backtest decides ``key`` for this expert: never reset, never counted."""
     return any(key in OPERATOR_SETTINGS.get(scope, {}) for scope in (expert_name, "*"))

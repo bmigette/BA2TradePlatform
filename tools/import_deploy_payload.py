@@ -51,6 +51,10 @@ until the operator chooses: ``--reset-leftovers`` puts them on the default (same
 back), ``--keep-leftovers`` leaves them. Settings the operator owns are never touched nor counted:
 ``deploy_setting_owners.py`` says which, and why.
 
+OPEN POSITIONS stay on the instance and pass to the new exit rules; the check phase lists them and warns.
+A row that changes who manages a held OPTION (``OPTION_MANAGEMENT_SETTINGS`` / ``OPTION_PASS_THRESHOLDS``
+in the same file) is refused, by the payload or by a reset, and no flag overrides it.
+
 A ``classic_options`` payload is REFUSED (whole file, before any write) unless it states every
 setting the live platform requires of such a sleeve -- ``option_lifecycle_service.REQUIRED_SETTINGS``
 plus ``OptionRiskManagement.REQUIRED_RAIL_SETTINGS``, read from the live code -- with the lifecycle
@@ -94,7 +98,7 @@ from ba2_common.core import db as _ba2_db  # noqa: E402
 _ba2_db.configure_db(LIVE_DB)
 
 from sqlalchemy import text  # noqa: E402
-from sqlmodel import Session, col, delete  # noqa: E402
+from sqlmodel import Session, col, delete, select  # noqa: E402
 
 from ba2_common.core.db import (  # noqa: E402
     InstanceNotFound, add_instance, get_instance, update_instance,
@@ -110,19 +114,26 @@ from ba2_common.core.deploy_parity import (  # noqa: E402
     reportable_backtest_only, unmapped_screener_keys,
 )
 from ba2_common.core.interfaces.ExtendableSettingsInterface import coerce_bool  # noqa: E402
-from ba2_common.core.models import ExpertInstance, ExpertSetting  # noqa: E402
+from ba2_common.core.models import ExpertInstance, ExpertSetting, Transaction  # noqa: E402
 from ba2_common.core.rule_builders import tree_leaves, trigger_leaf_ids  # noqa: E402
 from ba2_common.core.rules_convert import (  # noqa: E402
     live_actions_from_trade_rule, trade_rules_to_live_export,
 )
 from ba2_common.core.rules_export_import import RulesExporter, RulesImporter  # noqa: E402
-from ba2_common.core.OptionRiskManagement import REQUIRED_RAIL_SETTINGS  # noqa: E402
+from ba2_common.core.OptionRiskManagement import (  # noqa: E402
+    REQUIRED_RAIL_SETTINGS, RISK_MANAGER_MODE_CLASSIC_OPTIONS,
+)
+from ba2_common.core.types import (  # noqa: E402
+    AssetClass, CAPITAL_HOLDING_TRANSACTION_STATUSES,
+)
 from ba2_trade_platform.core.ExpertPriority import priority_from_settings  # noqa: E402
 from ba2_trade_platform.core.option_lifecycle_service import (  # noqa: E402
     REQUIRED_SETTINGS as LIFECYCLE_REQUIRED_SETTINGS,
 )
 from deploy_option_lifecycle import assert_deployable_lifecycle  # noqa: E402
-from deploy_setting_owners import is_operator_setting  # noqa: E402
+from deploy_setting_owners import (  # noqa: E402
+    OPTION_MANAGEMENT_SETTINGS, OPTION_PASS_THRESHOLDS, is_operator_setting,
+)
 
 #: What the live platform requires BY NAME of a ``classic_options`` sleeve: the lifecycle pass's
 #: thresholds (it refuses to manage a sleeve without them, breaker and cover checks included) and
@@ -317,6 +328,8 @@ class RowPlan:
     resets: Dict[str, Any]
     #: ... or left in force because the operator said so, as printed text.
     kept: List[str]
+    #: What this row changes about who manages a held option (refused if one is held).
+    management_changes: List[str]
 
 
 @contextlib.contextmanager
@@ -555,6 +568,54 @@ def _leftovers(expert_cls: type, stored: Dict[str, Any], expert_params: Dict[str
             if v is not None and k in definitions and k not in expert_params
             and v != definitions[k].get("default")
             and not is_operator_setting(expert_cls.__name__, k)}
+
+
+def _held_positions(inst_id: int) -> List[Transaction]:
+    """The instance's transactions that are waiting, open or closing."""
+    with Session(_ba2_db.get_engine()) as session:
+        return list(session.exec(
+            select(Transaction).where(Transaction.expert_id == inst_id)
+            .where(col(Transaction.status).in_(CAPITAL_HOLDING_TRANSACTION_STATUSES))
+            .order_by(col(Transaction.id))).all())
+
+
+def _is_option(txn: Transaction) -> bool:
+    """The asset class says so or, for a row older than that column, the contract multiplier does."""
+    return txn.asset_class == AssetClass.OPTION or txn.multiplier not in (None, 1)
+
+
+def _option_management_changes(expert_cls: type, stored: Dict[str, Any],
+                               written: Dict[str, Any]) -> List[str]:
+    """Every setting that decides who manages a held option and that ``written`` changes, as text.
+    ``deploy_setting_owners`` holds the list and the reasons."""
+    definitions = expert_cls.get_merged_settings_definitions()
+
+    def effective(settings, key):
+        value = settings[key] if key in settings else None
+        # The assigned-stock policy is read as STORED: "never stored" is its own answer live.
+        if value is None and not key.startswith("hold_assigned_stock"):
+            value = definitions[key].get("default")
+        return value
+
+    after = {**stored, **written}
+    modes = {effective(s, "risk_manager_mode") for s in (stored, after)}
+    keys = dict(OPTION_MANAGEMENT_SETTINGS)
+    if RISK_MANAGER_MODE_CLASSIC_OPTIONS in modes:
+        keys.update(OPTION_PASS_THRESHOLDS)
+    return [f"{key}: {effective(stored, key)!r} -> {effective(after, key)!r} ({why})"
+            for key, why in keys.items()
+            if not _same_value(_setting_kind(expert_cls, key), effective(after, key),
+                               effective(stored, key))]
+
+
+def _refuse_option_management_change(inst_id: int, options: List[Transaction], changes: List[str],
+                                     *, hint: str = "") -> None:
+    """No flag overrides this: a held option would change hands without anybody deciding it."""
+    if options and changes:
+        raise RowRefused(
+            f"instance {inst_id} holds {len(options)} option position(s) "
+            f"({', '.join(str(t.id) for t in options)}), and this deploy would change who manages them:"
+            + "".join(f"\n      {change}" for change in changes) + f"\n  Close them first{hint}.")
 
 
 def _say_what_is_not_applied(entry: Dict[str, Any], inst: Optional[ExpertInstance],
@@ -945,6 +1006,24 @@ def check_row(entry: Dict[str, Any], enabled: Dict[str, bool], *,
     resets = {k: definitions[k].get("default") for k in left} if leftovers == _RESET_FLAG else {}
     lines = [f"{_show(k, v).replace('=', ' = ', 1)} (default {definitions[k].get('default')!r})"
              for k, v in left.items()]
+    # POSITIONS THE PREVIOUS STRATEGY LEFT OPEN. The new exit rules and settings take them over.
+    held = _held_positions(inst_id) if inst_id is not None else []
+    options = [t for t in held if _is_option(t)]
+    if held:
+        print(f"  {label}: {len(held)} open position(s) on instance {inst_id} "
+              f"({len(held) - len(options)} stock, {len(options)} option):")
+        for t in held:
+            print(f"      transaction {t.id}  {t.symbol}  "
+                  + (f"option  {t.option_strategy or 'strategy not recorded'}" if _is_option(t) else "stock")
+                  + f"  {t.status.value}")
+    changes_kept = _option_management_changes(expert_cls, stored, expert_params)
+    changes = _option_management_changes(expert_cls, stored, {
+        **expert_params, **{k: definitions[k].get("default") for k in left}})
+    _refuse_option_management_change(inst_id, options, changes_kept)     # whatever the flag
+    if resets:
+        _refuse_option_management_change(
+            inst_id, options, changes,
+            hint=f", or pass {_KEEP_FLAG}, which leaves their management unchanged")
     if left:
         print(f"  {label}: {len(left)} setting(s) of the previous strategy are on the instance and not in "
               f"the payload; this row's backtest ran with the default:")
@@ -957,8 +1036,20 @@ def check_row(entry: Dict[str, Any], enabled: Dict[str, bool], *,
             raise RowRefused(
                 f"{len(left)} setting(s) of the previous strategy would stay in force: {', '.join(left)}. "
                 f"Pass {_RESET_FLAG} to put them on the default this row's backtest ran with, or "
-                f"{_KEEP_FLAG} to leave them as they are.")
+                f"{_KEEP_FLAG} to leave them as they are."
+                + (f" {_RESET_FLAG} is refused while the instance holds option position(s) "
+                   f"({', '.join(str(t.id) for t in options)}): it would change who manages them."
+                   if options and changes else ""))
         print(f"      -> {'RESET to the default' if resets else 'KEPT as they are'} ({leftovers})")
+    if held:
+        exits = [action.get("action_type") for rs in live_export["rulesets"]
+                 if rs["subtype"] == "open_positions" for r in rs["rules"] for action in r["actions"].values()]
+        print(f"  WARNING: {label}: the new exit rules will manage these {len(held)} position(s) from the "
+              f"next exit pass on, not the rules they were opened with. Their stop and target orders already "
+              f"at the broker are not touched by this tool."
+              + ("" if set(exits) & {"close", "close_option", "sell", "buy"} else
+                 " The new strategy has exit rules, but none of them closes a position." if exits else
+                 " The new strategy has NO exit rules: nothing but those orders will close them."))
     _say_what_is_not_applied(entry, inst, {**stored, **resets}, expert_cls, expert_params)
 
     return RowPlan(
@@ -967,7 +1058,8 @@ def check_row(entry: Dict[str, Any], enabled: Dict[str, bool], *,
         account_id=None if entry.get("account_id") is None else int(entry["account_id"]),
         virtual_equity_pct=float(entry.get("virtual_equity_pct") or 10.0),
         entry=entry, live_export=live_export, expert_params=expert_params,
-        resets=resets, kept=[] if resets else lines)
+        resets=resets, kept=[] if resets else lines,
+        management_changes=changes if resets else changes_kept)
 
 
 def _delete_settings(inst_id: int, keys: Optional[List[str]] = None) -> int:
@@ -1056,6 +1148,10 @@ def deploy_row(plan: RowPlan) -> Optional[int]:
     try:
         with one_transaction():
             before = _state(plan)                    # inside: nobody else can write until the end
+            if plan.instance_id is not None:         # opened since the check?
+                _refuse_option_management_change(
+                    plan.instance_id, [t for t in _held_positions(plan.instance_id) if _is_option(t)],
+                    plan.management_changes)
             inst_id = write_row(plan)
             checked = verify_row(plan, inst_id)      # still inside: a difference undoes the row
     except BaseException as e:
