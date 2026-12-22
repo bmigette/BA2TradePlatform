@@ -1,7 +1,8 @@
 """No sale and no stop order because of a stock split.
 
 Dev 8080, SNDK transaction 465, 2026-11-20: bought at 1119.99 with a stop at 632.98, 8-for-1 split, 89.67 at the open -- above
-the same stop on the new basis (79.12). The share was sold. Nothing in the live app rescales a transaction for a split.
+the same stop on the new basis (79.12). The stop resting at the broker sold the share; the refresh sweeps would have done the
+same a moment later, since nothing in the live app rescales a transaction for a split.
 """
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace

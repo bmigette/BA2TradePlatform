@@ -2,8 +2,11 @@
 
 WHY. Nothing in the live app rescales a ``Transaction`` for a split: quantity, entry price, stop and take-profit stay as they
 were. The daily corporate-actions job rebases price HISTORY, ``allocator_split_basis`` the allocator's own prices. After an
-8-for-1 split a stop at 633 lies far above a market at 90, and every sweep that compares the two would sell. Dev 8080, SNDK
-transaction 465, 2026-11-20: sold that way at the open.
+8-for-1 split a stop at 633 lies far above a market at 90, and every sweep that compares the two would sell.
+
+NOT COVERED HERE: the order already resting at the broker. Alpaca neither cancelled nor adjusted it on dev 8080, 2026-11-20 (SNDK
+transaction 465, order 1552): the stop at 632.98 fired at the open and sold the share at 89.67. Only rescaling the order before
+the split's first session prevents that.
 
 ``hold_reason`` answers for the refresh sweeps of ``TradeManager``. It does not rescale anything: the owner checks the position
 and saves the TP/SL again, which dates the levels (``ba2_common.core.protective_legs.note_exit_levels``) and ends the hold.
@@ -108,8 +111,8 @@ def hold_reason(account, txn: Transaction, *, price: Optional[float],
     if listed:
         last = max(d for d, _ in listed)
         factor = math.prod(r for _, r in listed) if all(r and r > 0 for _, r in listed) else None
-        if (factor and held is not None and abs(held - ledger) < 1.0 and split_basis.never_applied(
-                split_day=last, factor=factor, price_before=cost, prices_now=[avg], now=now)):
+        if (factor and held is not None and abs(held - ledger) < 1.0 and split_basis.old_enough(last, now)
+                and split_basis.never_applied(factor=factor, price_before=cost, prices_now=[avg])):
             logger.info(f"{symbol}: the split listed for {last} (x{factor:g}) did not happen at the broker")
         else:
             named = ", ".join(f"{d} ({'ratio unknown' if not r else f'x{r:g}'})" for d, r in listed)

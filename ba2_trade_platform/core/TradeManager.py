@@ -1034,8 +1034,8 @@ class TradeManager:
                 if not breached:
                     continue
 
-                # Through the stop because of a STOCK SPLIT, not of the market? Dev SNDK, 2026-11-20:
-                # 8-for-1, a stop at 633 against a price of 90. Costs no FMP request on an ordinary breach.
+                # Through the stop because of a STOCK SPLIT, not of the market? (SNDK, 2026-11-20: 8-for-1,
+                # a stored stop at 633 against a price of 90.) Costs no FMP request on an ordinary breach.
                 # If the check itself breaks, the sale goes out as it always did: an emergency close
                 # is not held up by an error in a guard.
                 txn = get_instance(Transaction, txn_id)
