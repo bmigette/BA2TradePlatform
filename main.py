@@ -46,6 +46,13 @@ def parse_arguments():
         default=config.HTTP_PORT,
         help='HTTP port for the web interface'
     )
+
+    parser.add_argument(
+        '--reset-ui-password',
+        action='store_true',
+        help='Clear the web UI password stored in --db-file and exit without starting the platform; '
+             'the next visit shows the setup page'
+    )
     
     return parser.parse_args()
 
@@ -255,6 +262,12 @@ def initialize_system():
 if __name__ in {"__main__", "__mp_main__"}:
     # Parse command-line arguments FIRST, before any imports that trigger initialization
     args = parse_arguments()
+
+    # A forgotten UI password: edit that one row and stop, before anything is configured or started.
+    if args.reset_ui_password:
+        import sys
+        from ba2_trade_platform.core.ui_login import reset_ui_password
+        sys.exit(reset_ui_password(args.db_file))
     
     # Import config module and update with command-line arguments
     import ba2_trade_platform.config as config
