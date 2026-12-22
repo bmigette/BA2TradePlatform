@@ -1038,113 +1038,12 @@ class LiveTradesTab:
 
     def _recreate_tpsl_orders(self, event_data):
         """Recreate TP/SL orders for a transaction that has TP/SL defined but no valid orders."""
-        from ...core.models import Transaction, TradingOrder
-        from ...core.types import OrderStatus
-
-        # Extract transaction_id from event_data
+        from ...services.trades import recreate_tp_sl
         transaction_id = event_data.args if hasattr(event_data, 'args') else event_data
-
-        try:
-            txn = get_instance(Transaction, transaction_id)
-            if not txn:
-                ui.notify('Transaction not found', type='negative')
-                return
-
-            # Verify transaction is open
-            from ...core.types import TransactionStatus
-            if txn.status != TransactionStatus.OPENED:
-                ui.notify('Transaction is not open', type='negative')
-                return
-
-            # Verify TP or SL is defined
-            if not ((txn.take_profit and txn.take_profit > 0) or (txn.stop_loss and txn.stop_loss > 0)):
-                ui.notify('No TP/SL defined for this transaction', type='negative')
-                return
-
-            # Get the entry order to find account_id using TransactionHelper
-            entry_order = TransactionHelper.get_entry_order(txn)
-            if not entry_order:
-                ui.notify('Could not find entry order', type='negative')
-                return
-
-            account_id = entry_order.account_id
-
-            # Get account instance
-            account_inst = get_account_instance_from_id(account_id)
-            if not account_inst:
-                ui.notify('Could not load account instance', type='negative')
-                return
-
-            # Cancel any existing TP/SL orders that are still active using TransactionHelper
-            existing_tpsl_orders = TransactionHelper.get_active_tpsl_orders(txn)
-
-            for order in existing_tpsl_orders:
-                try:
-                    account_inst.cancel_order(order.id)
-                    logger.info(f"Canceled existing TP/SL order {order.id} for transaction {transaction_id}")
-                except Exception as e:
-                    logger.warning(f"Failed to cancel order {order.id}: {e}")
-
-            # Recreate TP/SL orders using the new adjust methods (creates OCO/OTO orders)
-            orders_created = []
-
-            # Check if both TP and SL are defined - if so, use adjust_tp_sl for OCO order
-            has_tp = txn.take_profit and txn.take_profit > 0
-            has_sl = txn.stop_loss and txn.stop_loss > 0
-
-            if has_tp and has_sl:
-                # Both TP and SL defined - create as OCO order
-                try:
-                    success = account_inst.adjust_tp_sl(txn, txn.take_profit, txn.stop_loss, source="manual")
-                    if success:
-                        orders_created.extend(['TP', 'SL'])
-                        logger.info(
-                            f"Created OCO order with TP at ${txn.take_profit:.2f} "
-                            f"and SL at ${txn.stop_loss:.2f} "
-                            f"for transaction {transaction_id}"
-                        )
-                    else:
-                        logger.warning(f"Failed to create OCO order for transaction {transaction_id}")
-                except Exception as e:
-                    logger.error(f"Failed to create TP/SL OCO order: {e}", exc_info=True)
-            else:
-                # Only one of TP or SL defined - create separately
-                if has_tp:
-                    try:
-                        success = account_inst.adjust_tp(txn, txn.take_profit, source="manual")
-                        if success:
-                            orders_created.append('TP')
-                            logger.info(f"Created TP order at ${txn.take_profit:.2f} for transaction {transaction_id}")
-                        else:
-                            logger.warning(f"Failed to create TP order for transaction {transaction_id}")
-                    except Exception as e:
-                        logger.error(f"Failed to create TP order: {e}", exc_info=True)
-
-                if has_sl:
-                    try:
-                        success = account_inst.adjust_sl(txn, txn.stop_loss, source="manual")
-                        if success:
-                            orders_created.append('SL')
-                            logger.info(f"Created SL order at ${txn.stop_loss:.2f} for transaction {transaction_id}")
-                        else:
-                            logger.warning(f"Failed to create SL order for transaction {transaction_id}")
-                    except Exception as e:
-                        logger.error(f"Failed to create SL order: {e}", exc_info=True)
-
-            if orders_created:
-                orders_str = ' and '.join(orders_created)
-                ui.notify(f'✓ {orders_str} order(s) recreated for {txn.symbol}', type='positive')
-                logger.info(f"Successfully recreated {orders_str} orders for transaction {transaction_id}")
-            else:
-                ui.notify('No TP/SL orders were created', type='warning')
-                logger.warning(f"No TP/SL orders were created for transaction {transaction_id}")
-
-            # Refresh the table
-            self._refresh_transactions()
-
-        except Exception as e:
-            logger.error(f"Error recreating TP/SL orders for transaction {transaction_id}: {e}", exc_info=True)
-            ui.notify(f'Error: {str(e)}', type='negative')
+        done, message = recreate_tp_sl(transaction_id)
+        ui.notify(f'✓ {message}' if done else message, type='positive' if done else 'negative',
+                  timeout=5000 if done else 15000)
+        self._refresh_transactions()
 
     def _show_edit_dialog(self, event_data):
         """Show dialog to edit TP/SL for a transaction."""

@@ -895,7 +895,7 @@ class _PassReplay:
         outcome: Dict[str, Any] = {}
 
         def body(frame):
-            existing = open_or_waiting_position(expert.id, symbol)
+            existing = open_or_waiting_position(expert.id, symbol, include_closing=True)  # as live
             verdicts.append({"name": "open_or_waiting_position", "passed": existing is None,
                              "detail": None if existing is None else f"transaction {existing.id} {existing.status}"})
             if existing:

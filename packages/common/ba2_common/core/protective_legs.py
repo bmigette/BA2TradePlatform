@@ -44,6 +44,52 @@ from ba2_common.logger import logger
 #: values equal, so they cannot drift apart unnoticed.
 OCO_STOP_LIMIT_CUSHION = 0.005
 
+#: ``Transaction.meta_data`` keys. When the OWNER last stated a stop / take-profit level (``{"sl": iso, "tp": iso}``): the
+#: price is then on that day's share basis, which ends a hold for a stock split. Only a save of the TP/SL dialog dates one
+#: (``date_stated_levels``): a rule still computes from the old entry price, and "recreate" sends the stored level again.
+EXIT_LEVELS_SET_AT_KEY = "exit_levels_set_at"
+#: The owner cancelled the protective order through this app and kept the level: nothing may put the order back by itself.
+EXIT_CANCELLED_BY_OWNER_KEY = "exit_cancelled_by_owner"
+
+
+def _meta(transaction: Transaction) -> dict:
+    return dict(transaction.meta_data) if isinstance(transaction.meta_data, dict) else {}
+
+
+def exit_levels_set_at(transaction: Transaction) -> dict:
+    return dict(_meta(transaction).get(EXIT_LEVELS_SET_AT_KEY) or {})
+
+
+def exit_cancelled_by_owner(transaction: Transaction) -> Optional[dict]:
+    return _meta(transaction).get(EXIT_CANCELLED_BY_OWNER_KEY)
+
+
+def mark_exit_cancelled_by_owner(transaction: Transaction, order_id: int) -> None:
+    """The caller persists the row."""
+    transaction.meta_data = {**_meta(transaction), EXIT_CANCELLED_BY_OWNER_KEY: {
+        "order_id": order_id, "at": datetime.now(timezone.utc).isoformat()}}
+
+
+def forget_owner_cancel(transaction: Transaction) -> None:
+    """An exit is being set: the owner's earlier cancel no longer stands. The caller persists the row."""
+    meta = _meta(transaction)
+    if meta.pop(EXIT_CANCELLED_BY_OWNER_KEY, None) is not None:
+        transaction.meta_data = meta
+
+
+def date_stated_levels(transaction: Transaction, tp_price: Optional[float], sl_price: Optional[float]) -> None:
+    """The owner saved the TP/SL dialog with these prices (None = not stated): date the ones that differ from the stored
+    levels or, when none does, all of them (saved again as they are = confirmed). Call it BEFORE the prices are written onto
+    ``transaction``; the caller persists the row."""
+    stated = {side: price != stored for side, price, stored in (
+        ("tp", tp_price, transaction.take_profit), ("sl", sl_price, transaction.stop_loss)) if price}
+    sides = [side for side, differs in stated.items() if differs] or list(stated)
+    if sides:
+        now = datetime.now(timezone.utc).isoformat()
+        meta = _meta(transaction)
+        meta[EXIT_LEVELS_SET_AT_KEY] = {**(meta.get(EXIT_LEVELS_SET_AT_KEY) or {}), **{side: now for side in sides}}
+        transaction.meta_data = meta
+
 
 class ProtectiveLegsMixin:
     """``adjust_tp`` / ``adjust_sl`` / ``adjust_tp_sl`` and the exit-order rows behind them."""
@@ -210,6 +256,7 @@ class ProtectiveLegsMixin:
                     # Commit the lock NOW: it is the operator's intent and must survive whatever
                     # happens later in this call (and a nested session opened below must not be
                     # able to discard it).
+                    forget_owner_cancel(txn)
                     session.add(txn)
                     session.commit()
                 else:
@@ -273,8 +320,9 @@ class ProtectiveLegsMixin:
                             TradingOrder.order_type.in_([
                                 CoreOrderType.OCO, CoreOrderType.SELL_LIMIT, CoreOrderType.BUY_LIMIT,
                                 CoreOrderType.SELL_STOP, CoreOrderType.BUY_STOP]),
-                            TradingOrder.status.notin_([OrderStatus.CANCELED, OrderStatus.EXPIRED,
-                                                        OrderStatus.ERROR, OrderStatus.REJECTED])
+                            # an ended exit is not one, and one being cancelled is about to be none
+                            TradingOrder.status.notin_([*OrderStatus.get_terminal_statuses(),
+                                                        OrderStatus.PENDING_CANCEL])
                         )
                     ).all()
                     valid = [o for o in valid if TransactionHelper.is_resting_protection(o)]
@@ -307,6 +355,7 @@ class ProtectiveLegsMixin:
                                         f"exist with correct structure and prices")
                             return True
 
+                forget_owner_cancel(txn)
                 if new_tp_price is not None:
                     txn.take_profit = new_tp_price
                 if new_sl_price is not None:

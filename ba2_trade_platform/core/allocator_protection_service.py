@@ -17,7 +17,7 @@ Nothing here is ever called with a real broker by a test: tests use a faithful f
 """
 import threading
 import uuid
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime as DateTime, timezone
 from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 
@@ -35,10 +35,11 @@ from .allocator_protection import (
     PENDING_REPLACE_STALE_SECONDS, PLACING_STALE_SECONDS, PlacementOutcomeUnknown, ProtectionRefused,
     ProtectionStatus, SliceObservation, TpTarget, WARNING_CODES, classify_complex_order,
     protection_status, targets_from_dicts, validate_protection, whole_shares, plan_slices,
-    fractional_remainder,
+    fractional_remainder, CODE_SPLIT_RESCALED, CODE_SPLIT_UNCONFIRMED, STATUS_PROTECTED, STATUS_UNPROTECTED,
 )
+from . import allocator_split_basis as split_basis
 from .allocator_protection_models import (
-    AllocatorProtection, AllocatorProtectionOrder, ORDER_KIND_OCO, ORDER_KIND_STOP,
+    AllocatorProtection, AllocatorProtectionBasis, AllocatorProtectionOrder, ORDER_KIND_OCO, ORDER_KIND_STOP,
     SLICE_ALARM_STATES, SLICE_CANCELLED_BY_US, SLICE_CANCELLING, SLICE_FILLED_SL,
     SLICE_FILLED_TP, SLICE_LIVE, SLICE_LOST_CANCELLED, SLICE_LOST_EXPIRED, SLICE_LOST_REJECTED,
     SLICE_PLACING, SLICE_RESTING_STATES, SLICE_UNKNOWN, WEIGHT_REASON_PINNED, WEIGHT_REASON_SL_FILL,
@@ -274,6 +275,180 @@ def _tick_sizes(account, symbol: str):
 
 
 # =========================================================================================
+# the share basis of the stored prices (stock splits)
+# =========================================================================================
+
+def get_basis(protection_id: int) -> Optional[AllocatorProtectionBasis]:
+    with get_db() as session:
+        return session.get(AllocatorProtectionBasis, int(protection_id))
+
+
+def _prices_entered(p: AllocatorProtection) -> None:
+    """The operator just stated every price of ``p``: they are on today's share basis."""
+    with get_db() as session:
+        session.merge(AllocatorProtectionBasis(protection_id=p.id, basis_at=_now(), split_at=None, note=None))
+        session.commit()
+
+
+def _basis_moment(p: AllocatorProtection, row: Optional[AllocatorProtectionBasis]) -> DateTime:
+    """When the stored prices were last known to be on the current share basis. Without a row (saved before the
+    table existed): the newest order placed from them, else the protection's creation."""
+    if row is not None:
+        return row.basis_at
+    placed = [_naive(s.placed_at) for s in get_slices(p.id) if s.placed_at is not None]
+    return max(placed) if placed else _naive(p.created_at)
+
+
+def _shares_before(p: AllocatorProtection) -> Optional[float]:
+    """The whole shares this protection covers, or covered until its orders were lost or cancelled for a trade."""
+    slices = get_slices(p.id)
+    open_ = [s for s in slices if _is_resting(s) or (s.state in SLICE_ALARM_STATES and s.closed_at is None)]
+    if open_:
+        return sum(_remaining_qty(s) for s in open_)
+    if p.pending_replace:
+        if p.expected_qty is not None:
+            return float(whole_shares(p.expected_qty))
+        since = _naive(p.pending_replace_since)
+        if since is not None:
+            return float(sum(_snapshot_qty(s) for s in _cancelled_snapshot(p, since - timedelta_seconds(5)))) or None
+    return None
+
+
+def _on_old_basis(row: Optional[AllocatorProtectionBasis], slices: Iterable[AllocatorProtectionOrder]) -> bool:
+    """An order placed BEFORE the last automatic rescale still rests: it is at the old prices."""
+    return row is not None and row.split_at is not None and any(
+        _is_resting(s) and _naive(s.placed_at) < row.split_at for s in slices)
+
+
+def _rescale(p: AllocatorProtection, verdict) -> AllocatorProtection:
+    """Apply a CONFIRMED split to the stored prices, ONCE: prices and basis are one commit, so a crash leaves
+    either both or neither."""
+    factor, now = verdict.factor, _now()
+    was = _describe_config(p)
+    with get_db() as session:
+        fresh = session.get(AllocatorProtection, p.id)
+        fresh.sl_price = round(float(fresh.sl_price) / factor, 6)
+        targets = []
+        for raw in (fresh.tp_targets or []):
+            t = dict(raw)
+            t["price"] = round(float(t["price"]) / factor, 6)
+            for shares in ("planned", "sold"):          # share counts, on the other side of the split
+                if t.get(shares) is not None:
+                    t[shares] = float(t[shares]) * factor
+            targets.append(t)
+        fresh.tp_targets = targets
+        if fresh.expected_qty is not None:
+            fresh.expected_qty = float(fresh.expected_qty) * factor
+        fresh.updated_at = now
+        becomes = _describe_config(fresh)
+        row = session.get(AllocatorProtectionBasis, p.id) or AllocatorProtectionBasis(protection_id=p.id, basis_at=now)
+        row.basis_at = row.split_at = now
+        row.watch_day = row.watch_price = row.ignored_day = None
+        row.note = f"x{factor:g} on {now:%Y-%m-%d}: {was} -> {becomes}"
+        session.add(fresh)
+        session.add(row)
+        session.commit()
+    p = _reload(p.id)
+    message = f"{verdict.detail}; TP/SL rescaled from {was} to {becomes}"
+    _log(p.account_id, ActivityLogSeverity.WARNING, f"{p.symbol}: {message}", code=CODE_SPLIT_RESCALED,
+         symbol=p.symbol, factor=factor)
+    logger.warning(f"allocator TP/SL: {p.symbol} (account {p.account_id}): {message}")
+    if p.alert_code is None or p.alert_code == CODE_SPLIT_UNCONFIRMED or p.alert_code in WARNING_CODES:
+        p = _alert(p, CODE_SPLIT_RESCALED, f"{message}. The orders at the old prices are being re-placed.",
+                   severity=ActivityLogSeverity.WARNING)
+    return p
+
+
+def _ensure_basis(account, p: AllocatorProtection, held: Optional[float] = None, *, order_moved: bool = False,
+                  watch_quantity: bool = False, prices: Optional[Tuple[Optional[float], Optional[float]]] = None
+                  ) -> Tuple[AllocatorProtection, Optional[str]]:
+    """Asked before ANYTHING is placed from the stored prices, and by every reconcile: are they still on the
+    share basis the market trades on?
+
+    ``(p, None)``: yes -- as they were, or just rescaled for a confirmed split. ``(p, reason)``: a split may have
+    happened and cannot be confirmed; the row carries CODE_SPLIT_UNCONFIRMED and the caller must place nothing.
+    ``watch_quantity`` (the reconcile): a large unexplained change of the shares held is a reason to read the
+    calendar. ``prices``: the broker's price now and its last session's close, from the position the reconcile already
+    read. Cancelling and selling never ask.
+    """
+    row = get_basis(p.id)
+    basis_day = split_basis.trading_day(_basis_moment(p, row))
+    today = split_basis.trading_day(_now())
+    before = _shares_before(p)
+    suspicious = watch_quantity and held is not None and split_basis.quantity_suspicious(before, whole_shares(held))
+    calendar = split_basis.read_calendar(p.symbol, basis_day, today, suspicious=suspicious or order_moved)
+    if held is None and calendar and any(basis_day < d <= today for d, _ in calendar):
+        held = _read_position(account, p.symbol)[0]
+    ignored = DateTime.fromisoformat(row.ignored_day).date() if row and row.ignored_day else None
+    ratio = None
+    if ignored is not None and calendar and held is not None and before and abs(held - before) >= 1.0:
+        try:                                         # only to recognise an ignored split that is applied late
+            ratio = float((prices[0] if prices else None) or _read_price(account, p.symbol)) / float(row.watch_price)
+        except Exception as e:  # noqa: BLE001 -- unknown: ``decide`` says UNCONFIRMED if the shares match it
+            logger.warning(f"allocator TP/SL: {p.symbol}: the price could not be compared with the one noted: {e}")
+    verdict = split_basis.decide(basis_day=basis_day, today=today, calendar=calendar, shares_before=before,
+                                 shares_held=held if held is not None else 0.0, suspicious=suspicious,
+                                 order_moved=order_moved, ignored_through=ignored, price_ratio=ratio)
+    if (verdict.state == split_basis.UNCONFIRMED and watch_quantity and verdict.unmoved_day is not None
+            and prices is not None and _split_not_applied(p, row, verdict, prices)):
+        return _clear_alert(_reload(p.id), [CODE_SPLIT_UNCONFIRMED]), None
+    if verdict.state == split_basis.UNCONFIRMED:
+        reason = (f"{verdict.detail}. The stop {float(p.sl_price):g} may be on the old share basis: no protective order "
+                  f"is placed until the split is confirmed. Check the position and save the TP/SL again")
+        return _alert(p, CODE_SPLIT_UNCONFIRMED, reason), reason
+    if verdict.state == split_basis.SPLIT:
+        return _rescale(p, verdict), None
+    return _clear_alert(p, [CODE_SPLIT_UNCONFIRMED]), None
+
+
+def _split_not_applied(p: AllocatorProtection, row: Optional[AllocatorProtectionBasis], verdict,
+                       prices: Tuple[Optional[float], Optional[float]]) -> bool:
+    """A listed split the broker's share count never followed: note its price while the split cannot show in it yet,
+    and some sessions later conclude, from the broker's own figures, that it did not happen
+    (``split_basis.never_applied``). True once concluded, with a WARNING. Any failure or doubt: False. It asks the
+    broker nothing: ``prices`` come with the positions of this pass."""
+    day, now = verdict.unmoved_day.isoformat(), _now().replace(tzinfo=timezone.utc)
+    try:
+        if row is None or row.watch_day != day:
+            if not prices[0] or not split_basis.price_predates(now, verdict.unmoved_day):
+                return False
+            fresh = row or AllocatorProtectionBasis(protection_id=p.id, basis_at=_basis_moment(p, None))
+            fresh.watch_day, fresh.watch_price = day, float(prices[0])
+            with get_db() as session:
+                session.merge(fresh)
+                session.commit()
+            return False
+        if not (split_basis.old_enough(verdict.unmoved_day, now) and split_basis.never_applied(
+                factor=verdict.factor, price_before=row.watch_price, prices_now=prices)):
+            return False
+        row.ignored_day = day
+        row.note = f"split listed for {day} (x{verdict.factor:g}) not applied, found {now:%Y-%m-%d}"
+        with get_db() as session:
+            session.merge(row)
+            session.commit()
+    except Exception as e:  # noqa: BLE001 -- unknown stays UNCONFIRMED
+        logger.error(f"allocator TP/SL: could not check whether the split of {p.symbol} listed for {day} happened: {e}",
+                     exc_info=True)
+        return False
+    message = (f"the stock split listed for {day} (x{verdict.factor:g}) did not happen at the broker: the share count "
+               f"did not move and its prices ({', '.join(f'{x:g}' for x in prices)}, {row.watch_price:g} before) show no "
+               f"such jump. TP/SL management of {p.symbol} is back to normal, prices unchanged")
+    logger.warning(f"allocator TP/SL: {p.symbol} (account {p.account_id}): {message}")
+    _log(p.account_id, ActivityLogSeverity.WARNING, f"{p.symbol}: {message}", code="SPLIT_NOT_APPLIED", symbol=p.symbol)
+    return True
+
+
+def _broker_moved_price(s: AllocatorProtectionOrder, wrapper) -> bool:
+    """The resting stop's trigger at the broker is not the one we sent (more than 1% away): nobody edits an order
+    in place, a corporate action does."""
+    for m in (getattr(wrapper, "orders", None) or []):
+        trigger = getattr(m, "stop_trigger", None)
+        if trigger is not None and s.sl_price and abs(float(trigger) / float(s.sl_price) - 1.0) > 0.01:
+            return True
+    return False
+
+
+# =========================================================================================
 # applying a broker observation to a slice
 # =========================================================================================
 
@@ -373,7 +548,6 @@ def _implicit_weights(account, p: AllocatorProtection, held_before: Optional[flo
     Raises ``ImplicitWeightError`` (naming the label and the unpriced symbols) when a share cannot be
     measured: nothing is guessed, and the caller says so loudly instead of claiming the share is freed.
     """
-    from dataclasses import replace
     from ba2_common.core.portfolio_allocation import current_value
     from ..ui.utils.portfolio_allocation_view import resolve_symbol_weights
     from .portfolio_allocation_service import build_position_states
@@ -874,6 +1048,10 @@ def _place_slices(account, p: AllocatorProtection, stop_only: bool = False) -> T
         msg = f"{p.symbol} is a SHORT position ({qty:g}); protection supports long equity only"
         result.errors.append(msg)
         return _alert(p, CODE_PLACEMENT_REFUSED, msg), result
+    p, wrong_basis = _ensure_basis(account, p, qty)
+    if wrong_basis:
+        result.errors.append(wrong_basis)
+        return p, result
 
     unresolved = _unresolved_unknowns(account, p)
     if unresolved:
@@ -1127,6 +1305,8 @@ def save_protection(account, symbol: str, sl_price: float,
         p.disarmed_at = None
         p.disarmed_note = None
         _save(p)
+        _prices_entered(p)
+        p = _clear_alert(p, [CODE_SPLIT_UNCONFIRMED, CODE_SPLIT_RESCALED])
 
         p, cancelled = _cancel_live_slices(account, p)
         if not cancelled.all_confirmed:
@@ -1200,6 +1380,9 @@ def delete_protection(account, symbol: str) -> ActionResult:
                 for s in session.exec(select(AllocatorProtectionOrder).where(
                         AllocatorProtectionOrder.protection_id == p.id)).all():
                     session.delete(s)
+                basis = session.get(AllocatorProtectionBasis, p.id)     # SQLite reuses the id
+                if basis is not None:
+                    session.delete(basis)
                 session.delete(session.get(AllocatorProtection, p.id))
                 session.commit()
         _log(account.id, ActivityLogSeverity.INFO, f"{symbol}: TP/SL configuration deleted by the operator",
@@ -1407,6 +1590,12 @@ def change_stop_and_replace(account, symbol: str, new_sl: float) -> ActionResult
         if float(new_sl) > last * (1.0 - CHANGE_STOP_MIN_DISTANCE_PCT / 100.0):
             return ActionResult(False, f"{symbol}: the stop must be at least {CHANGE_STOP_MIN_DISTANCE_PCT:g}% "
                                        f"below the market ({last:g}); {new_sl:g} is too close.")
+        try:
+            p, wrong_basis = _ensure_basis(account, p)      # the take-profits are rescaled before the new stop is set
+        except BrokerReadError as e:
+            return ActionResult(False, f"Cannot change the stop: {e}")
+        if wrong_basis:
+            return ActionResult(False, f"{symbol}: {wrong_basis}.")
         old = p.sl_price
         p.sl_price = float(new_sl)
         _save(p)
@@ -1437,6 +1626,12 @@ def replace_protection(account, symbol: str) -> ActionResult:
         p.auto_failures = 0
         p.expected_qty = None
         _save(p)
+        try:
+            p, wrong_basis = _ensure_basis(account, p)
+        except BrokerReadError as e:
+            return ActionResult(False, f"{symbol}: cannot re-place: {e}")
+        if wrong_basis:
+            return ActionResult(False, f"{symbol}: nothing was changed.", errors=[wrong_basis])
         errors = _preflight_errors(account, p)
         if errors:
             _alert(p, CODE_PLACEMENT_REFUSED, "the new orders would be refused, so the existing ones were "
@@ -1642,12 +1837,15 @@ def _restore_plan(snapshot, left: int, last: float, stop_only: bool):
 
 
 def _restore_previous(account, p: AllocatorProtection, snapshot, left: int, last: float,
-                      alarm_open: bool, stop_only: bool = False) -> bool:
+                      alarm_open: bool, stop_only: bool = False, rescaled_stop: Optional[float] = None) -> bool:
     """Place the PREVIOUS orders again (see ``_restore_plan``), validated against the market now: a stop at or
-    above the price is skipped. True when every share asked for is covered."""
+    above the price is skipped. True when every share asked for is covered. ``rescaled_stop``: the previous
+    orders are from before a stock split, so their prices and quantities mean nothing now; every share gets a
+    plain stop at this price instead."""
     ok = True
     existing = len(get_slices(p.id))
-    plans = _restore_plan(snapshot, left, last, stop_only or alarm_open)
+    plans = (_restore_plan(snapshot, left, last, stop_only or alarm_open) if rescaled_stop is None
+             else [(ORDER_KIND_STOP, left, None, rescaled_stop, -1)])
     for n, (kind, q, tp, sl_price, target) in enumerate(plans):
         if float(sl_price) >= last:
             _log(p.account_id, ActivityLogSeverity.FAILURE,
@@ -1715,10 +1913,18 @@ def _rollback_if_uncovered(account, p: AllocatorProtection, since: DateTime, why
         _log(p.account_id, ActivityLogSeverity.FAILURE, f"{p.symbol}: {why}; the position or price could not be "
              f"read for the rollback ({e}): NOT restored", code="ROLLBACK_FAILED", symbol=p.symbol)
         return p
+    p, wrong_basis = _ensure_basis(account, p, qty)
+    if wrong_basis:
+        _log(p.account_id, ActivityLogSeverity.FAILURE, f"{p.symbol}: {why}: the previous orders were NOT restored: "
+             f"{wrong_basis}", code="ROLLBACK_FAILED", symbol=p.symbol)
+        return p
     whole = whole_shares(qty)
     left = whole - int(round(covered_quantity(get_slices(p.id))))
     if not is_long or left < 1:
         return p
+    basis = get_basis(p.id)
+    pre_split = basis is not None and basis.split_at is not None and any(
+        _naive(x.placed_at) < basis.split_at for x in snapshot)
     # A LOST order from BEFORE this attempt (the operator cancelled it): never brought back as a take-profit.
     # This attempt's own refused rows are not that.
     cut = min((_naive(x.closed_at) for x in snapshot), default=since)     # the moment WE cancelled
@@ -1726,7 +1932,8 @@ def _rollback_if_uncovered(account, p: AllocatorProtection, since: DateTime, why
                      and (_naive(x.placed_at) or cut) < cut for x in get_slices(p.id))
     refused_text = p.alert_message or ""
     part_placed = covered_quantity(get_slices(p.id)) > 0          # some of the NEW set rests: no take-profit again
-    ok = _restore_previous(account, p, snapshot, left, last, alarm_open, stop_only=part_placed)
+    ok = _restore_previous(account, p, snapshot, left, last, alarm_open, stop_only=part_placed,
+                           rescaled_stop=float(p.sl_price) if pre_split else None)
     for x in (get_slices(p.id) if ok else []):     # a restored plan: this attempt's refused rows are history
         placed_at = _naive(x.placed_at)
         if x.state == SLICE_LOST_REJECTED and x.closed_at is None and placed_at is not None and placed_at >= since:
@@ -1814,7 +2021,15 @@ def _resize_now(account, p: AllocatorProtection, reason: str) -> Tuple[Allocator
     """Cancel (confirmed) and re-place from the stored template at the CURRENT quantity: the
     background resize / GTC renewal. Callers guarantee: no run in flight, nothing pending, no
     unresolved UNKNOWN. ``pending_replace`` is set BEFORE the first cancel. One activity-log entry
-    each time; a failure is loud and counted."""
+    each time; a failure is loud and counted. Prices whose share basis a split may have changed are
+    never re-placed: the alert is raised and the existing orders stay (not counted as a failure)."""
+    try:
+        p, wrong_basis = _ensure_basis(account, p)
+    except BrokerReadError as e:
+        logger.warning(f"allocator TP/SL: {reason} of {p.symbol} postponed: {e}")
+        return p, False
+    if wrong_basis:
+        return p, False
     errors = _preflight_errors(account, p)
     if errors:
         # N8: plan and validate BEFORE cancelling; a re-placement that would be refused leaves the
@@ -1884,25 +2099,33 @@ SHRINK_CONFIRM_SECONDS = 60
 
 
 def _reconcile_one(account, p: AllocatorProtection, report: ReconcileReport,
-                   position: Optional[Tuple[float, bool]], may_place: bool = False) -> None:
+                   position: Optional[Tuple[float, bool]], may_place: bool = False,
+                   prices: Optional[Tuple[Optional[float], Optional[float]]] = None) -> None:
     key = (account.id, p.symbol)
     _SHRINK_TOUCHED.discard(key)
     try:
-        _reconcile_one_inner(account, p, report, position, may_place)
+        _reconcile_one_inner(account, p, report, position, may_place, prices)
     finally:
         if key not in _SHRINK_TOUCHED:
             _SHRINK_SEEN.pop(key, None)
 
 
+def _fill_settled(p: AllocatorProtection) -> bool:
+    fresh = _naive(p.last_fill_at)
+    return fresh is None or (_now() - fresh).total_seconds() >= FILL_SETTLE_SECONDS
+
+
 def _reconcile_one_inner(account, p: AllocatorProtection, report: ReconcileReport,
-                         position: Optional[Tuple[float, bool]], may_place: bool = False) -> None:
-    """Reconcile one protection with the broker.
+                         position: Optional[Tuple[float, bool]], may_place: bool = False,
+                         prices: Optional[Tuple[Optional[float], Optional[float]]] = None) -> None:
+    """Reconcile one protection with the broker. ``prices``: the position's price now and last session's close.
 
     ``may_place`` True lets it act on its own (growth, shrink resize, disarm); ``prepare_for_trade``
     calls it False because it is about to cancel everything anyway.
     """
     fills: list = []
     fills_before = p.last_fill_at
+    order_moved = False
     for s in get_slices(p.id):
         if s.state not in _RECONCILABLE_STATES or (s.closed_at is not None and s.state != SLICE_UNKNOWN):
             continue
@@ -1938,6 +2161,7 @@ def _reconcile_one_inner(account, p: AllocatorProtection, report: ReconcileRepor
         report.checked += 1
         obs = classify_complex_order(placed, slice_quantity=s.quantity,
                                      we_requested_cancel=bool(s.cancel_requested))
+        order_moved = order_moved or (obs.state == SLICE_LIVE and _broker_moved_price(s, placed))
         before = s.state
         p = _apply_observation(account, p, s, obs, fills)
         if obs.state in SLICE_ALARM_STATES and before != obs.state:
@@ -1985,6 +2209,15 @@ def _reconcile_one_inner(account, p: AllocatorProtection, report: ReconcileRepor
                        "protection.")
                 report.alarms.append(p.symbol)
         return
+    # A STOCK SPLIT is asked about before any conclusion is drawn from the quantity (and before an order the
+    # broker cancelled because of it ends the pass): the prices are rescaled once, or nothing is placed.
+    old_basis_already = _on_old_basis(get_basis(p.id), slices)
+    p, wrong_basis = _ensure_basis(account, p, qty, order_moved=order_moved and not old_basis_already,
+                                   watch_quantity=not old_basis_already and _fill_settled(p),
+                                   prices=prices)
+    if wrong_basis:
+        report.alarms.append(p.symbol)
+        return
     if has_alarm:
         return
     fresh = _naive(p.last_fill_at)
@@ -2005,6 +2238,22 @@ def _reconcile_one_inner(account, p: AllocatorProtection, report: ReconcileRepor
         return
 
     working = _working_order_symbols(account.id, [p.symbol])
+    if _on_old_basis(get_basis(p.id), slices):
+        # The prices were rescaled for a split and the orders at the old ones still rest: re-place them all.
+        if not may_place or working or not _auto_allowed(p) or not _interval_ok(p):
+            return
+        errors = _preflight_errors(account, p)
+        if errors:
+            # On the split morning the quote can still be the old basis: kept, said, tried again, not counted.
+            p.last_auto_action_at = _now()
+            _save(p)
+            _alert(p, CODE_SPLIT_RESCALED, "the prices were rescaled for a stock split but the orders at the old "
+                                           "prices could not be re-placed yet: " + " ".join(errors))
+            report.alarms.append(p.symbol)
+            return
+        p, ok = _resize_now(account, p, "re-placement after the stock split")
+        (report.resized if ok else report.alarms).append(p.symbol)
+        return
     if live <= n_whole + 1e-9:
         _SHRINK_SEEN.pop((account.id, p.symbol), None)
     # GROWTH: whole shares nobody covers (a manual buy, a DRIP). Protection is ADDED for exactly
@@ -2213,14 +2462,21 @@ def reconcile_account(account) -> ReconcileReport:
                 logger.error(f"allocator TP/SL: position read failed: {e}", exc_info=True)
                 positions = None
             by_symbol: Dict[str, Tuple[float, bool]] = {}
+            prices: Dict[str, Tuple[Optional[float], Optional[float]]] = {}
             if positions is not None:
                 for pos in positions:
                     by_symbol[_norm(pos.symbol)] = position_magnitude_and_direction(pos.side, pos.qty)
+                    prices[_norm(pos.symbol)] = (getattr(pos, "current_price", None), getattr(pos, "lastday_price", None))
             may_place = not _run_in_flight(account)
+            try:
+                split_basis.refresh_calendar(p.symbol for p in protections if p.enabled)
+            except Exception as e:  # noqa: BLE001 -- the calendars stay as they were read; every protection is still reconciled
+                logger.error(f"allocator TP/SL: the split calendars of account {account.id} could not be refreshed: "
+                             f"{e}", exc_info=True)
             for p in protections:
                 try:
                     position = None if positions is None else by_symbol.get(p.symbol, (0.0, True))
-                    _reconcile_one(account, _reload(p.id), report, position, may_place)
+                    _reconcile_one(account, _reload(p.id), report, position, may_place, prices.get(p.symbol))
                 except Exception as e:  # noqa: BLE001 -- one symbol must not cost the others
                     report.failed_symbols.append(p.symbol)
                     logger.error(f"allocator TP/SL: reconcile of {p.symbol} failed: {e}",
@@ -2482,11 +2738,17 @@ def status_for(p: Optional[AllocatorProtection], position_quantity: Optional[flo
     # A slice that part-filled and still rests counts as LIVE for the shares it still reserves.
     states = [(SLICE_LIVE if s.state in _FILLED_STATES else s.state, _remaining_qty(s)) for s in rows
               if _is_resting(s) or (s.state in SLICE_ALARM_STATES and s.closed_at is None)]
-    return protection_status(
+    status = protection_status(
         enabled=p.enabled, pending_replace=p.pending_replace, disarmed_note=p.disarmed_note,
         pending_replace_since=p.pending_replace_since, slice_states=states,
         position_quantity=position_quantity, alert_message=p.alert_message,
         last_fill_note=p.last_fill_note)
+    if p.enabled and status.code == STATUS_PROTECTED and (
+            p.alert_code in (CODE_SPLIT_UNCONFIRMED, CODE_SPLIT_RESCALED) or _on_old_basis(get_basis(p.id), rows)):
+        # Orders rest, but at prices of another share basis: that is not protection.
+        return replace(status, code=STATUS_UNPROTECTED, label="Split: check TP/SL", color="negative", alarm=True,
+                       tooltip=f"The resting orders are at prices from before a stock split. {p.alert_message or ''}")
+    return status
 
 
 def statuses_for_account(account_id: int, quantities: Dict[str, float]
@@ -2506,6 +2768,7 @@ def open_alerts(account_id: int) -> List[AllocatorProtection]:
 
 # Public names for the UI (the underscored ones stay the implementation).
 read_position = _read_position
+may_rest = _blocks
 read_price = _read_price
 read_average_cost = _read_average_cost
 read_tick_sizes = _tick_sizes

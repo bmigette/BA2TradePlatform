@@ -16,10 +16,11 @@ REVISION_FILE = ROOT / "alembic/versions/a7c3e91d5b24_add_allocator_protection_t
 EXPECTED_QTY_FILE = ROOT / "alembic/versions/b8d1f4a29c63_allocator_protection_expected_qty.py"
 FROZEN_FILE = ROOT / "alembic/versions/d5a1f93e2c70_add_allocator_frozen_table.py"
 REMINDER_FILE = ROOT / "alembic/versions/e3b7c5a91f20_add_allocator_rebalance_reminder.py"
+BASIS_FILE = ROOT / "alembic/versions/b61e0d7f4a92_add_allocator_protection_basis.py"
 TABLES = ["allocator_protection", "allocator_protection_order", "allocator_exclusion",
           "allocator_weight_change"]
 #: the freeze table has its own (later) revision; the first-revision tests above build TABLES only
-ALL_TABLES = TABLES + ["allocator_frozen", "allocator_rebalance_reminder"]
+ALL_TABLES = TABLES + ["allocator_frozen", "allocator_rebalance_reminder", "allocator_protection_basis"]
 
 
 def _load(path=None):
@@ -43,6 +44,7 @@ def migrated(tmp_path):
     _run(engine, "upgrade", EXPECTED_QTY_FILE)
     _run(engine, "upgrade", FROZEN_FILE)
     _run(engine, "upgrade", REMINDER_FILE)
+    _run(engine, "upgrade", BASIS_FILE)
     return engine
 
 
@@ -95,6 +97,7 @@ def test_upgrade_twice_is_harmless(migrated):
 
 
 def test_downgrade_drops_every_table_and_tolerates_a_gap(migrated):
+    _run(migrated, "downgrade", BASIS_FILE)
     _run(migrated, "downgrade", REMINDER_FILE)
     _run(migrated, "downgrade", FROZEN_FILE)
     _run(migrated, "downgrade")
@@ -179,6 +182,7 @@ def test_reminder_revision_is_idempotent_one_row_per_account_and_downgrades(migr
     _run(migrated, "upgrade", REMINDER_FILE)          # twice is harmless
     indexes = {i["name"]: i for i in inspect(migrated).get_indexes("allocator_rebalance_reminder")}
     assert indexes["ix_allocator_rebalance_reminder_account_id"]["unique"]
+    _run(migrated, "downgrade", BASIS_FILE)
     _run(migrated, "downgrade", REMINDER_FILE)
     assert "allocator_rebalance_reminder" not in inspect(migrated).get_table_names()
     # create_all got there first (the app started on this branch before the upgrade): still a no-op

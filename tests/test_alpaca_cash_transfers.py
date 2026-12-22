@@ -262,3 +262,30 @@ def test_a_failing_activities_endpoint_yields_an_empty_list_not_an_exception():
     acct.client.get.side_effect = Exception("503 service unavailable")
 
     assert acct.get_cash_transfers() == []
+
+
+# --- the strict read: [] means none (the option breaker decides on it) -----------------------------------------
+
+def test_the_strict_read_gives_the_same_deposits_and_withdrawals_and_no_dividend():
+    rows = {"CSD": [{"id": "d", "date": "2026-08-01", "net_amount": "1000"}],
+            "CSW": [{"id": "w", "date": "2026-08-02", "net_amount": "250"}],
+            "DIV": [{"id": "v", "date": "2026-08-03", "net_amount": "9", "symbol": "KO"}]}
+    acct = _bare_account(rows)
+    lenient = [t for t in acct.get_cash_transfers() if t.event_type != CASH_TRANSFER_DIVIDEND]
+    acct._check_authentication = lambda: True
+    assert acct.get_cash_transfers_strict(start_date=date(2026, 7, 1)) == lenient
+    assert [t.amount for t in lenient] == [1000.0, -250.0]
+
+
+def test_the_strict_read_raises_where_the_plain_one_answers_empty():
+    import pytest
+    acct = _bare_account({})
+    acct._check_authentication = lambda: True
+    assert acct.get_cash_transfers_strict() == []
+    acct.client.get.side_effect = RuntimeError("HTTP 503")
+    assert acct.get_cash_transfers() == []
+    with pytest.raises(RuntimeError):
+        acct.get_cash_transfers_strict()
+    acct._check_authentication = lambda: False
+    with pytest.raises(ConnectionError):
+        acct.get_cash_transfers_strict()

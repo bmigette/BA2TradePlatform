@@ -82,5 +82,6 @@ def test_the_revision_chains_onto_the_previous_head_and_keeps_a_single_head():
     from alembic.config import Config
     from alembic.script import ScriptDirectory
     script = ScriptDirectory.from_config(Config(str(ROOT / "alembic.ini")))
-    assert script.get_heads() == [REVISION]
+    assert len(script.get_heads()) == 1      # b61e0d7f4a92 chains onto it since 2026-12-22
+    assert REVISION in {r.revision for r in script.walk_revisions()}
     assert script.get_revision(REVISION).down_revision == "e3b7c5a91f20"

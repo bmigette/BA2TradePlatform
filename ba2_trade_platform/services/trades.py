@@ -11,6 +11,8 @@ from typing import Any, Dict, List, Optional, Tuple
 from sqlalchemy import func
 from sqlmodel import select
 
+from ba2_common.core.protective_legs import (date_stated_levels, exit_cancelled_by_owner, forget_owner_cancel,
+                                             mark_exit_cancelled_by_owner)
 from ba2_common.core.trade_store import orders_where
 from ba2_common.core.utils import calculate_transaction_pnl
 
@@ -269,8 +271,9 @@ def plan_tp_sl(txn: Transaction, tp_value: Optional[float], sl_value: Optional[f
     transaction's stored values, deletions included. The wording is the dialog's.
 
     While the last change is stored but its account call failed (``account_sync_failed``), BOTH sides count as
-    changed: the stored values say nothing about what the account holds, so the resulting state is sent whole."""
-    resend = account_sync_failed(txn)
+    changed: the stored values say nothing about what the account holds, so the resulting state is sent whole. The same
+    once the owner has cancelled the protective order and kept the level: saving it again asks for the order."""
+    resend = account_sync_failed(txn) or exit_cancelled_by_owner(txn) is not None
     tp_changed = resend or tp_value != txn.take_profit
     sl_changed = resend or sl_value != txn.stop_loss
     if tp_changed and sl_changed:
@@ -342,16 +345,23 @@ def apply_tp_sl(account, txn: Transaction, tp_price: Optional[float], sl_price: 
     Takes the transaction's lock (so an API write and a page edit serialize) and re-reads the transaction under it,
     so "changed" is judged against the stored values, not a stale copy. ``Conflict`` when the lock stays busy."""
     with transaction_write_lock(txn.id, with_expert=False):
-        return _apply_tp_sl_locked(account, _fresh_transaction(txn.id), tp_price, sl_price, source=source)
+        return _apply_tp_sl_locked(account, _fresh_transaction(txn.id), tp_price, sl_price, source=source,
+                                   stated=(tp_price, sl_price) if source == "manual" else (None, None))
 
 
 def _apply_tp_sl_locked(account, txn: Transaction, tp_price: Optional[float], sl_price: Optional[float], *,
-                        source: str) -> TpSlResult:
+                        source: str, stated: Tuple[Optional[float], Optional[float]] = (None, None)) -> TpSlResult:
+    """``stated``: the (take-profit, stop) the owner typed or saved in this request; those are dated
+    (``date_stated_levels``), which ends a hold for a stock split. A price the app computed or kept is not one."""
+    date_stated_levels(txn, *stated)
     tp_value = tp_price if tp_price else None
     sl_value = sl_price if sl_price else None
     step = plan_tp_sl(txn, tp_value, sl_value)
     if step is None:
+        if any(stated):
+            update_instance(txn)                            # nothing to send; the prices are confirmed
         return TpSlResult(None, True, "", None)
+    forget_owner_cancel(txn)
     if tp_value != txn.take_profit:
         txn.take_profit = tp_value
     if sl_value != txn.stop_loss:
@@ -376,6 +386,50 @@ def _apply_tp_sl_locked(account, txn: Transaction, tp_price: Optional[float], sl
         return TpSlResult(step, False, f"{step.error}{e}", e)
     _record_account_sync(txn.id, failed=not success)
     return TpSlResult(step, bool(success), step.ok if success else step.failed, None)
+
+
+def recreate_tp_sl(transaction_id: int) -> Tuple[bool, str]:
+    """The "Recreate TP/SL" button: cancel what still rests and place the STORED levels again. ``(done, message)``, never
+    raising. Under the transaction's lock (a close under way must not get a stop added to it).
+
+    Refused, with nothing cancelled, while the levels may be from before a stock split (``core.split_guard``): the button
+    states no price, so it cannot confirm one."""
+    from ..core import split_guard
+    try:
+        with transaction_write_lock(transaction_id, with_expert=False):
+            txn, account = tp_sl_context(transaction_id)
+            if txn.status != TransactionStatus.OPENED:
+                return False, "Transaction is not open"
+            tp, sl = txn.take_profit or None, txn.stop_loss or None
+            if not (tp or sl):
+                return False, "No TP/SL defined for this transaction"
+            held = split_guard.hold_reason(account, txn, price=account.get_instrument_current_price(txn.symbol),
+                                           positions=lambda: account.get_positions())
+            if held:
+                return False, f"TP/SL not recreated: {held}"
+            for order in TransactionHelper.get_active_tpsl_orders(txn):
+                try:
+                    account.cancel_order(order.id)
+                    logger.info(f"Canceled existing TP/SL order {order.id} for transaction {transaction_id}")
+                except Exception as e:
+                    logger.warning(f"Failed to cancel order {order.id}: {e}")
+            if tp and sl:
+                placed = account.adjust_tp_sl(txn, tp, sl, source="manual")
+            elif tp:
+                placed = account.adjust_tp(txn, tp, source="manual")
+            else:
+                placed = account.adjust_sl(txn, sl, source="manual")
+        names = " and ".join(name for name, price in (("TP", tp), ("SL", sl)) if price)
+        if not placed:
+            logger.warning(f"No TP/SL orders were created for transaction {transaction_id}")
+            return False, "No TP/SL orders were created"
+        logger.info(f"Recreated the {names} order(s) of transaction {transaction_id}")
+        return True, f"{names} order(s) recreated for {txn.symbol}"
+    except ServiceError as e:
+        return False, e.message
+    except Exception as e:
+        logger.error(f"Error recreating TP/SL orders for transaction {transaction_id}: {e}", exc_info=True)
+        return False, f"Error: {e}"
 
 
 @dataclass
@@ -616,7 +670,8 @@ def update_position(transaction_id: int, opened: PositionSnapshot, *, quantity: 
         _refuse_if_moved(txn, opened)
         validate_tp_sl(account, txn, take_profit, stop_loss)
         if not edited:
-            outcome = _apply_tp_sl_locked(account, txn, take_profit, stop_loss, source="manual")
+            outcome = _apply_tp_sl_locked(account, txn, take_profit, stop_loss, source="manual",
+                                          stated=(take_profit, stop_loss))
             return PositionUpdate(outcome.success, outcome.message)
         result = TransactionHelper.adjust_quantity_with_tpsl(
             account=account, transaction=txn, qty_change=quantity - opened.quantity,
@@ -761,7 +816,8 @@ def set_tp_sl(transaction_id: int, *, take_profit: Optional[float], stop_loss: O
             return jsonable(out)
         if lock:                                           # the operator's intent, committed before any broker work
             _force_override_flags(transaction_id, lock_applied["take_profit"], lock_applied["stop_loss"])
-        result = _apply_tp_sl_locked(account, _fresh_transaction(transaction_id), tp_value, sl_value, source=source)
+        result = _apply_tp_sl_locked(account, _fresh_transaction(transaction_id), tp_value, sl_value, source=source,
+                                     stated=(take_profit, stop_loss) if lock else (None, None))
         if result.step is not None and not result.success:
             _raise_for_failed(account, transaction_id, result)
         out.update({"changed": result.step is not None, "action": result.step.method if result.step else None,
@@ -984,6 +1040,21 @@ def _cancel_warnings(order: TradingOrder) -> List[str]:
     return []
 
 
+def _remember_owner_cancel(order: TradingOrder) -> None:
+    """The owner cancelled a protective order and its level stays stored: note it on the transaction, or the account refresh
+    would put the order back (``TradeManager._reprotect_lost_exits``). Never raises: the cancel has been sent."""
+    if order.transaction_id is None:
+        return
+    try:
+        txn = _fresh_transaction(order.transaction_id)
+        if txn.status == TransactionStatus.OPENED and order.side != txn.side and (txn.take_profit or txn.stop_loss):
+            mark_exit_cancelled_by_owner(txn, order.id)
+            update_instance(txn)
+    except Exception as e:
+        logger.error(f"Transaction {order.transaction_id}: the cancel of protective order {order.id} could not be noted; the "
+                     f"next account refresh may put the order back: {e}", exc_info=True)
+
+
 def cancel_order(order_id: int, *, dry_run: bool) -> Dict[str, Any]:
     """POST /orders/{id}/cancel: ask the broker to cancel one working order -- the call the TP/SL flows already
     make for a standing leg (``account.cancel_order(order.id)``). The account marks the order PENDING_CANCEL; the
@@ -1014,6 +1085,8 @@ def cancel_order(order_id: int, *, dry_run: bool) -> Dict[str, Any]:
         if account is None:
             raise NotFound(f"No account with id {order.account_id}", {"id": order.account_id})
         accepted = broker_write(order.account_id, "the order cancel", account.cancel_order, order.id)
+        if accepted:
+            _remember_owner_cancel(order)
     if not accepted:
         raise BrokerRefused(f"The broker did not accept the cancel of order {order_id}", {"id": order_id})
     with get_db() as session:
