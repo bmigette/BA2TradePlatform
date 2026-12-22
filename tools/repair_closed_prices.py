@@ -12,10 +12,10 @@ stored result differs from its fills by more than ``--min-diff`` dollars (1.00).
 fills do not say what they made (no recorded price, fills that do not balance, closed at the broker,
 assigned or exercised) are counted by reason and never touched.
 
-``--apply`` first writes a full copy of the database next to it, then corrects ``open_price`` and
-``close_price`` ONLY. A row marked QTY also stores the wrong QUANTITY (what was left after a part
-fill, not what was traded): its prices are corrected, but the result stays wrong until the quantity
-is too, which this tool does not do. They are listed again after the repair.
+``--apply`` first writes a full copy of the database next to it, then corrects ``open_price``,
+``close_price`` and ``quantity`` together, as a new close stores them. A row marked QTY stored what was
+LEFT after a part fill instead of what was traded. Only closed rows are written; nothing that sizes or
+protects a position reads the quantity of a closed row.
 """
 import argparse
 import json
@@ -107,7 +107,7 @@ def _report(result: dict) -> None:
     print(f"{len(wrong)} wrong of {result['measured']} measurable ({result['closed']} closed): "
           f"stored {stored:,.2f}, true {true:,.2f}, difference {true - stored:+,.2f}")
     print(f"  of which {sum(w.quantity_wrong for w in wrong)} also store a wrong quantity "
-          f"(a price-only repair cannot make those right)")
+          f"(what was left after a part fill)")
     print(f"  not measurable: {sum(result['unmeasured'].values())}"
           + "".join(f"; {n} {reason}" for reason, n in result["unmeasured"].most_common())
           + f"; {result['no_result']} with no stored result")
@@ -134,7 +134,7 @@ def main(argv=None) -> int:
     parser.add_argument("--db", required=True)
     parser.add_argument("--since", help="only transactions closed on or after this day (YYYY-MM-DD)")
     parser.add_argument("--min-diff", type=float, default=1.0)
-    parser.add_argument("--apply", action="store_true", help="correct open/close price (backs the DB up first)")
+    parser.add_argument("--apply", action="store_true", help="correct prices and quantity (backs the DB up first)")
     args = parser.parse_args(argv)
     if args.since:
         datetime.strptime(args.since, "%Y-%m-%d")
@@ -155,14 +155,15 @@ def main(argv=None) -> int:
         try:
             result = check(con, args.min_diff, args.since)
             for w in result["wrong"]:
-                con.execute("update \"transaction\" set open_price = ?, close_price = ? where id = ?",
-                            (w.fills.open_price, w.fills.close_price, w.txn.id))
+                con.execute("update \"transaction\" set open_price = ?, close_price = ?, quantity = ? "
+                            "where id = ? and status = 'CLOSED'",
+                            (w.fills.open_price, w.fills.close_price, w.fills.quantity, w.txn.id))
             con.execute("commit")
         except BaseException:
             con.execute("rollback")
             raise
         _report(result)
-        print(f"corrected the prices of {len(result['wrong'])} transaction(s); after the repair:")
+        print(f"corrected {len(result['wrong'])} transaction(s); after the repair:")
         _report(check(con, args.min_diff, args.since))
     finally:
         con.close()
