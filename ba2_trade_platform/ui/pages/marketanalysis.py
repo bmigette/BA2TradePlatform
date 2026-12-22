@@ -8,7 +8,7 @@ import time
 from ...core.WorkerQueue import get_worker_queue
 from ...core.db import get_all_instances, get_instance, get_db
 from ...core.models import MarketAnalysis, ExpertInstance, AnalysisOutput, ExpertRecommendation
-from ...core.types import MarketAnalysisStatus, WorkerTaskStatus, OrderDirection, OrderRecommendation, OrderOpenType
+from ...core.types import MarketAnalysisStatus, WorkerTaskStatus, OrderDirection, OrderRecommendation, OrderOpenType, OrderType
 from ...core.models import TradingOrder
 from ...core.types import OrderStatus
 from ...core.models import AccountDefinition
@@ -33,6 +33,7 @@ from ..components.SmartRiskManagerDetailDialog import SmartRiskManagerDetailDial
 from ..account_filter_context import get_selected_account_id, get_expert_ids_for_account
 from ..utils.perf_logger import PerfLogger
 from ..utils.protective_stop import resolve_protective_legs
+from ..utils.submit_once import SubmitOnce
 from sqlmodel import select, func, distinct
 from ..components.refresh_button import refresh_button
 
@@ -4799,12 +4800,14 @@ class OrderRecommendationsTab:
                 with ui.card().classes('w-96'):
                     ui.label(f'Place Order for {symbol}').classes('text-h6 mb-4')
                     
-                    # Get current price
-                    current_price = self._get_current_price(symbol)
-                    if current_price:
-                        ui.label(f'Current Price: ${current_price:.2f}').classes('text-subtitle1 mb-4')
-                    else:
-                        ui.label('Current Price: N/A').classes('text-subtitle1 mb-4')
+                    # The account is always shown, and asked for when nothing decides it. The price is
+                    # THAT account's price; without one the limit stays empty (never an old analysis price).
+                    known_order_ids = self._recommendation_order_ids(recommendation_id)
+                    accounts = {a.id: f'{a.name} ({a.provider})' for a in get_all_instances(AccountDefinition)}
+                    account_id = self._resolve_order_account_id(recommendation_id)
+                    account_select = ui.select(accounts, value=account_id if account_id in accounts else None,
+                                               label='Account').classes('w-full mb-2')
+                    price_label = ui.label('').classes('text-subtitle1 mb-4')
                     
                     # Order form
                     side_select = ui.select([OrderDirection.BUY.value, OrderDirection.SELL.value], value=OrderDirection.BUY.value, label='Side').classes('w-full mb-2')
@@ -4812,8 +4815,21 @@ class OrderRecommendationsTab:
                     order_type_select = ui.select(['market', 'limit'], value='market', label='Order Type').classes('w-full mb-2')
                     
                     # Limit price input (conditional)
-                    limit_price_input = ui.number('Limit Price', value=current_price if current_price else 0, min=0.01, step=0.01).classes('w-full mb-4')
+                    limit_price_input = ui.number('Limit Price', value=None, min=0.01, step=0.01).classes('w-full mb-4')
                     limit_price_input.visible = False
+
+                    def show_account_price():
+                        if account_select.value is None:
+                            price_label.set_text('Choose the account to trade on')
+                            limit_price_input.set_value(None)
+                            return
+                        price = self._account_price(account_select.value, symbol)
+                        price_label.set_text(f'Current Price: ${price:.2f}' if price is not None
+                                             else 'Current Price: not available from this account')
+                        limit_price_input.set_value(price)
+
+                    account_select.on_value_change(show_account_price)
+                    show_account_price()
                     
                     def on_order_type_change():
                         limit_price_input.visible = order_type_select.value == 'limit'
@@ -4835,7 +4851,8 @@ class OrderRecommendationsTab:
 
                     with ui.row().classes('w-full justify-end gap-2'):
                         ui.button('Cancel', on_click=order_dialog.close).props('flat')
-                        ui.button('Place Order', on_click=lambda: self._place_order(
+                        submit = SubmitOnce()
+                        submit.button = ui.button('Place Order', on_click=lambda: submit(lambda: self._place_order(
                             symbol=symbol,
                             side=side_select.value,
                             quantity=quantity_input.value,
@@ -4845,7 +4862,9 @@ class OrderRecommendationsTab:
                             recommendation_id=recommendation_id,
                             sl_price=(sl_price_input.value or None) or None,
                             tp_price=(tp_price_input.value or None) or None,
-                        )).props('color=primary')
+                            account_id=account_select.value,
+                            known_order_ids=known_order_ids,
+                        ))).props('color=primary')
             
             order_dialog.open()
             
@@ -4996,27 +5015,37 @@ class OrderRecommendationsTab:
             logger.error(f"Error navigating to ruleset test {analysis_id if analysis_id else 'unknown'}: {e}", exc_info=True)
             ui.notify(f"Error opening ruleset test: {str(e)}", type='negative')
 
-    def _get_current_price(self, symbol):
-        """Get current price for a symbol."""
+    def _account_price(self, account_id, symbol) -> Optional[float]:
+        """The ACCOUNT's current price of ``symbol``, or None when it has none. No substitute."""
         try:
-            # This is a placeholder - in production you'd get this from market data
-            # For now, we'll try to get it from recent recommendations
-            from ...core.models import ExpertRecommendation
-            
-            with get_db() as session:
-                statement = (
-                    select(ExpertRecommendation.price_at_date)
-                    .where(ExpertRecommendation.symbol == symbol)
-                    .order_by(ExpertRecommendation.created_at.desc())
-                    .limit(1)
-                )
-                
-                result = session.exec(statement).first()
-                return result if result else None
-                
+            price = get_account_instance_from_id(account_id).get_instrument_current_price(symbol)
         except Exception as e:
-            logger.error(f"Error getting current price for {symbol}: {e}", exc_info=True)
+            logger.error(f"Current price of {symbol} from account {account_id} is unavailable: {e}", exc_info=True)
             return None
+        if price is None or not math.isfinite(price) or price <= 0:
+            return None
+        return float(price)
+
+    def _resolve_order_account_id(self, recommendation_id) -> Optional[int]:
+        """The account a manual order goes to: the recommendation's own, else the header's account filter, else
+        the only account configured. None when there are several and nothing chooses between them."""
+        from ...core.utils import get_account_id_for_recommendation
+        account_id = get_account_id_for_recommendation(recommendation_id)
+        if account_id is None:
+            account_id = get_selected_account_id()
+        if account_id is None:
+            accounts = get_all_instances(AccountDefinition)
+            if len(accounts) == 1:
+                account_id = accounts[0].id
+        return account_id
+
+    def _recommendation_order_ids(self, recommendation_id) -> frozenset:
+        """Ids of the orders already linked to a recommendation (empty without one)."""
+        if recommendation_id is None:
+            return frozenset()
+        with get_db() as session:
+            return frozenset(session.exec(select(TradingOrder.id).where(
+                TradingOrder.expert_recommendation_id == recommendation_id)).all())
 
     def _get_recommendation_details(self, recommendation_id):
         """Get details for a specific recommendation."""
@@ -5055,7 +5084,7 @@ class OrderRecommendationsTab:
             return None
 
     def _place_order(self, symbol, side, quantity, order_type, limit_price, dialog, recommendation_id=None,
-                     sl_price=None, tp_price=None):
+                     sl_price=None, tp_price=None, account_id=None, known_order_ids=None):
         """Place a manual order WITH a protective SL/TP bracket (A4).
 
         ``sl_price``/``tp_price`` are passed to the account's ``submit_order`` so the
@@ -5065,30 +5094,43 @@ class OrderRecommendationsTab:
 
         The stop is no longer optional. A blank Stop-Loss field used to mean "no bracket",
         which is a naked position dressed up as a default; the request is now refused
-        before anything is written, so a refusal leaves no orphan order row behind."""
+        before anything is written, so a refusal leaves no orphan order row behind.
+
+        ``account_id`` is the dialog's choice (without one: ``_resolve_order_account_id``; ambiguous is
+        refused, never guessed). ``known_order_ids``: the recommendation's orders when the dialog opened;
+        a NEW one means it was already placed (double click, second tab) and this one is refused.
+
+        Returns True when nothing was written or sent, so the user may correct the form and press
+        again (``SubmitOnce``)."""
         try:
-            accounts = get_all_instances(AccountDefinition)
-            if not accounts:
-                ui.notify('No trading accounts configured', type='negative')
-                return
-
-            # Resolve the target account in priority order:
-            #   1. The recommendation's own expert account (correct broker for the trade)
-            #   2. The globally selected account filter (if a specific one is chosen)
-            #   3. The first configured account (legacy fallback for single-account setups)
-            from ...core.utils import get_account_id_for_recommendation
-            account = None
-            account_id = get_account_id_for_recommendation(recommendation_id)
             if account_id is None:
-                account_id = get_selected_account_id()
-            if account_id is not None:
-                account = get_instance(AccountDefinition, account_id)
-            if account is None:
-                account = accounts[0]
+                account_id = self._resolve_order_account_id(recommendation_id)
+            if account_id is None:
+                ui.notify('Choose the account this order goes to', type='negative')
+                return True
+            account = get_instance(AccountDefinition, account_id)
 
-            # Create order object with account_id
-            # Convert side to uppercase to match OrderDirection enum
             side_upper = side.upper() if isinstance(side, str) else side
+            if not quantity or quantity <= 0:
+                ui.notify('Quantity must be greater than 0', type='negative')
+                return True
+            if order_type == 'limit':
+                if not limit_price or limit_price <= 0:
+                    ui.notify('A limit order needs a limit price', type='negative')
+                    return True
+                order_type = (OrderType.BUY_LIMIT if side_upper == OrderDirection.BUY.value
+                              else OrderType.SELL_LIMIT)
+            else:
+                order_type = OrderType(order_type)
+
+            if known_order_ids is not None:
+                new_ids = self._recommendation_order_ids(recommendation_id) - known_order_ids
+                if new_ids:
+                    ui.notify(f'Not sent: order {", ".join(str(i) for i in sorted(new_ids))} was placed for this '
+                              f'recommendation since this dialog was opened', type='negative', timeout=10000)
+                    dialog.close()
+                    return False
+
             order = TradingOrder(
                 account_id=account.id,
                 symbol=symbol,
@@ -5111,44 +5153,30 @@ class OrderRecommendationsTab:
                 logger.warning(f"Manual place-order refused: {decision.reason}")
                 ui.notify(decision.reason, type='negative', timeout=15000,
                           multi_line=True, close_button=True, classes='break-words')
-                return
+                return True
 
-            # Add to database first
+            # Persisted from here on: whatever happens, another press would create a SECOND order.
             order_id = add_instance(order)
+            order = get_instance(TradingOrder, order_id)
+            try:
+                provider_obj = get_account_instance_from_id(account.id)
+                if not provider_obj:
+                    ui.notify(f'Order {order_id} created but failed to get account instance', type='warning')
+                elif provider_obj.submit_order(order, tp_price=decision.tp_price, sl_price=decision.sl_price):
+                    ui.notify(f'Order {order_id} for {symbol} submitted successfully to {account.name} '
+                              f'({account.provider})', type='positive')
+                else:
+                    ui.notify(f'Order {order_id} created but failed to submit to broker', type='warning')
+            except Exception as e:
+                logger.error(f"Error submitting order {order_id}: {e}", exc_info=True)
+                ui.notify(f'Order {order_id} created but submission failed: {str(e)}', type='warning')
+            dialog.close()
+            self.refresh_data()
 
-            if order_id:
-                # Get the order back from database to get the complete object
-                order = get_instance(TradingOrder, order_id)
-
-                # Submit the order through the account provider
-                try:
-                    provider_obj = get_account_instance_from_id(account.id)
-                    if provider_obj:
-                        submitted_order = provider_obj.submit_order(
-                            order, tp_price=decision.tp_price, sl_price=decision.sl_price)
-                        if submitted_order:
-                            ui.notify(f'Order {order_id} submitted successfully to {account.provider}', type='positive')
-                        else:
-                            ui.notify(f'Order {order_id} created but failed to submit to broker', type='warning')
-                    else:
-                        ui.notify(f'Order {order_id} created but failed to get account instance', type='warning')
-                except Exception as e:
-                    logger.error(f"Error submitting order {order_id}: {e}", exc_info=True)
-                    ui.notify(f'Order {order_id} created but submission failed: {str(e)}', type='warning')
-            else:
-                ui.notify('Failed to create order', type='negative')
-                return
-            
-            if order_id:
-                ui.notify(f'Order {order_id} placed successfully for {symbol}', type='positive')
-                dialog.close()
-                self.refresh_data()  # Refresh the data
-            else:
-                ui.notify('Failed to place order', type='negative')
-                
         except Exception as e:
             logger.error(f"Error placing order: {e}", exc_info=True)
             ui.notify(f'Error placing order: {str(e)}', type='negative')
+        return False
 
     def _get_expert_options(self):
         """Get list of enabled expert instances for dropdown (uses module-level cache)."""
