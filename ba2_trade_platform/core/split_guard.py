@@ -12,15 +12,18 @@ the split's first session prevents that.
 and saves the TP/SL again, which dates the levels (``ba2_common.core.protective_legs.date_stated_levels``) and ends the hold.
 
 WHAT COUNTS. The split calendar of ``allocator_split_basis`` lists one after the day the oldest of the two levels was set; or the
-broker's share count AND average entry price moved by the same ratio against the open transactions, which a trade cannot do; or
-the price is split-like far through a level (or one of the broker's two figures moved) and the calendar cannot be read. An
-ordinary breach costs no request: the stored calendar answers.
+broker's share count AND average entry price moved by the same ratio against the open transactions (all lots of the symbol
+together), which a trade cannot do. An ordinary breach costs no request: the stored calendar answers.
+
+CALENDAR UNREADABLE, and the price is split-like far through a level: a real crash looks the same and must not wait for FMP. The
+broker decides. Its average price unchanged = no split (a split always moves it). Both figures moved by one ratio = a split.
+Neither readable, or the average moved alone: held for ``UNDECIDED_MARKET_TIME`` at most, then acted on with an ERROR.
 """
 from __future__ import annotations
 
 import math
-from datetime import datetime, timezone
-from typing import Callable, Iterable, List, Optional
+from datetime import datetime, timedelta, timezone
+from typing import Callable, Dict, Iterable, List, Optional, Tuple
 
 from sqlmodel import select
 
@@ -35,6 +38,26 @@ NEGLIGIBLE_RATIO = 0.02
 #: Smallest move of the broker's two figures that is a split, and how well they must agree (log).
 _MOVED = math.log(1.2)
 _AGREE = 0.05
+#: How long nothing is done, in regular-session time, while neither FMP nor the broker can say whether there was a split.
+UNDECIDED_MARKET_TIME = timedelta(hours=1)
+#: Not asked for this long (market time) = the price came back; the next time is a new question.
+_UNDECIDED_FORGET = timedelta(minutes=30)
+#: (account id, transaction id) -> (since when undecided, when last asked). Lost at a restart: the hour starts again.
+_UNDECIDED_SINCE: Dict[Tuple[int, int], Tuple[datetime, datetime]] = {}
+
+
+def _now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _market_time(since: datetime, now: datetime) -> timedelta:
+    """Regular-session time between the two moments (wall time when the exchange calendar cannot be read)."""
+    from ba2_common.core import market_calendar
+    try:
+        sessions = market_calendar.nyse_regular_sessions(split_basis.trading_day(since), split_basis.trading_day(now))
+    except market_calendar.MarketCalendarUnavailable:
+        return now - since
+    return sum((max(timedelta(0), min(now, close) - max(since, opened)) for opened, close in sessions), timedelta(0))
 
 
 def keep_calendars_fresh(symbols: Iterable[str]) -> None:
@@ -69,7 +92,7 @@ def hold_reason(account, txn: Transaction, *, price: Optional[float],
                 positions: Callable[[], Optional[list]]) -> Optional[str]:
     """Why the stored levels of ``txn`` may not be acted on, or None. ``positions``: the broker's book (None = unreadable)."""
     from ba2_common.core.protective_legs import exit_levels_set_at
-    now = datetime.now(timezone.utc)
+    now = _now()
     symbol, today = txn.symbol, split_basis.trading_day(now)
     entered = _utc(txn.open_date or txn.created_at)
     set_at = exit_levels_set_at(txn)
@@ -79,9 +102,10 @@ def hold_reason(account, txn: Transaction, *, price: Optional[float],
     basis_day = split_basis.trading_day(basis)
 
     lots = [t for t in open_lots(account.id, symbol) if t.side == txn.side]
-    ledger = sum(abs(t.get_current_open_qty()) for t in lots)
-    priced = [t for t in lots if t.open_price and t.quantity]
-    cost = (sum(t.open_price * t.quantity for t in priced) / sum(t.quantity for t in priced)) if priced else None
+    shares = {t.id: abs(t.get_current_open_qty()) for t in lots}
+    ledger = sum(shares.values())
+    priced = [t for t in lots if t.open_price and shares[t.id]]
+    cost = (sum(t.open_price * shares[t.id] for t in priced) / sum(shares[t.id] for t in priced)) if priced else None
     try:
         book = positions()
     except Exception as e:  # noqa: BLE001 -- the calendar still answers
@@ -121,7 +145,23 @@ def hold_reason(account, txn: Transaction, *, price: Optional[float],
             and abs(shares_moved - price_moved) < _AGREE):
         return (f"the broker holds {held:g} {symbol} at {avg:g} where the open transactions say {ledger:g} at {cost:g}: a change "
                 f"that did not come from a trade, as after a stock split. {advice}")
-    if calendar is None and suspicious:
-        return (f"{symbol} moved as after a stock split (price {price}, {levels}) and the split calendar could not be read. "
-                f"{advice}")
-    return None
+    undecided = (account.id, txn.id)
+    if calendar is not None or not suspicious:
+        _UNDECIDED_SINCE.pop(undecided, None)
+        return None
+    says_no_split = price_moved if price_moved is not None else shares_moved
+    if says_no_split is not None and abs(says_no_split) < _MOVED:
+        _UNDECIDED_SINCE.pop(undecided, None)
+        logger.warning(f"{symbol} transaction {txn.id}: the split calendar could not be read, but the broker's figures did not "
+                       f"move ({held:g} shares at {avg}): no split, its levels stand")
+        return None
+    since, asked = _UNDECIDED_SINCE.get(undecided, (now, now))
+    if _market_time(asked, now) > _UNDECIDED_FORGET:
+        since = now
+    _UNDECIDED_SINCE[undecided] = (since, now)
+    if _market_time(since, now) >= UNDECIDED_MARKET_TIME:
+        logger.error(f"{symbol} transaction {txn.id}: for {UNDECIDED_MARKET_TIME} of market time neither the split calendar nor "
+                     f"the broker could say whether there was a stock split; its stored {levels} is acted on (price {price})")
+        return None
+    return (f"{symbol} moved as after a stock split (price {price}, {levels}); the split calendar could not be read and the broker's "
+            f"position does not settle it. Held for one hour of market time at most. {advice}")

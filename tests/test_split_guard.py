@@ -103,11 +103,106 @@ def test_a_plain_crash_is_not_a_split(calendar):
     assert hold(account, txn, 90.0) is None and calendar.asked == 1       # split-like: asked once, live
 
 
-def test_a_split_like_fall_with_an_unreadable_calendar_waits(calendar):
-    account, txn = position()
+@pytest.fixture
+def fmp_down(calendar):
     calendar.stored, calendar.live = None, RuntimeError("FMP is down")
-    assert "could not be read" in hold(account, txn, 90.0)
-    assert hold(account, txn, 600.0) is None                    # an ordinary breach is not held up by FMP
+
+
+def test_without_a_calendar_an_unchanged_book_means_a_crash(fmp_down):
+    """A real fall of 40 % must not wait for FMP."""
+    account, txn = position()
+    assert hold(account, txn, 90.0) is None
+
+
+def test_without_a_calendar_both_figures_moved_by_one_ratio_mean_a_split(fmp_down):
+    """SNDK, 2026-11-20: Alpaca already showed the 8 shares that morning."""
+    account, txn = position()
+    assert hold(account, txn, 90.0, held=8.0, avg=140.0)
+
+
+def test_without_a_calendar_several_positions_are_compared_as_a_sum(fmp_down):
+    account, txn = position(qty=2.0, cost=1000.0)
+    other = create_transaction(symbol="SNDK", side=OrderDirection.BUY, quantity=6.0, open_price=1200.0, stop_loss=600.0,
+                               status=TransactionStatus.OPENED)
+    create_trading_order(account_id=account.id, transaction_id=other.id, symbol="SNDK", side=OrderDirection.BUY, quantity=6.0,
+                         order_type=OrderType.MARKET, status=OrderStatus.FILLED, filled_qty=6.0, broker_order_id="b2")
+    assert hold(account, txn, 90.0, held=8.0, avg=1150.0) is None
+    assert hold(account, txn, 90.0, held=64.0, avg=1150.0 / 8)
+
+
+def test_shares_bought_by_hand_do_not_make_a_crash_a_split(fmp_down):
+    """A split always moves the average price."""
+    account, txn = position()
+    assert hold(account, txn, 90.0, held=3.0, avg=1100.0) is None
+
+
+@pytest.fixture
+def clock(monkeypatch):
+    """The market opens at 14:30 UTC today; ``set(minutes)`` = that long after the open."""
+    c = SimpleNamespace(open=NOW.replace(hour=14, minute=30, second=0, microsecond=0))
+    c.now = c.open
+    c.set = lambda minutes: setattr(c, "now", c.open + timedelta(minutes=minutes))
+    monkeypatch.setattr(split_guard, "_now", lambda: c.now)
+    monkeypatch.setattr("ba2_common.core.market_calendar.nyse_regular_sessions",
+                        lambda a, b: [(c.open - timedelta(days=1), c.open - timedelta(days=1) + timedelta(hours=6.5)),
+                                      (c.open, c.open + timedelta(hours=6.5))])
+    monkeypatch.setattr(split_guard, "_UNDECIDED_SINCE", {})
+    return c
+
+
+def test_with_nothing_readable_it_holds_one_hour_of_market_time_then_acts_with_an_error(fmp_down, clock, monkeypatch):
+    said = []
+    monkeypatch.setattr(split_guard.logger, "error", lambda m, *a, **k: said.append(str(m)))
+    account, txn = position()
+    clock.set(-14 * 60)                                         # noticed the evening before, after the close
+    assert "one hour" in hold(account, txn, 90.0, held=None)
+    for minutes in (0, 25, 50, 59):
+        clock.set(minutes)
+        assert hold(account, txn, 90.0, held=None)
+    assert not any("acted on" in m for m in said)
+    clock.set(61)
+    assert hold(account, txn, 90.0, held=None) is None
+    assert any("acted on" in m and "SNDK" in m for m in said)
+
+
+def test_the_hour_starts_again_after_an_answer(fmp_down, clock):
+    account, txn = position()
+    assert hold(account, txn, 90.0, held=None)
+    clock.set(40)
+    assert hold(account, txn, 90.0) is None                     # the broker answers: decided on that
+    clock.set(65)
+    assert hold(account, txn, 90.0, held=None)
+
+
+def test_an_older_episode_does_not_use_up_the_hour(fmp_down, clock):
+    """Nobody asks while the price is above the stop; a breach later in the day is a new question."""
+    account, txn = position()
+    assert hold(account, txn, 90.0, held=None)
+    clock.set(200)
+    assert hold(account, txn, 90.0, held=None)
+    clock.set(225)
+    assert hold(account, txn, 90.0, held=None)
+    clock.set(250)
+    assert hold(account, txn, 90.0, held=None)
+    clock.set(265)
+    assert hold(account, txn, 90.0, held=None) is None
+
+
+def test_an_average_price_that_moved_alone_is_undecided_too(fmp_down, clock):
+    """Half sold by hand, then 2-for-1: the share count is back where it was."""
+    account, txn = position(qty=10.0, cost=100.0, stop=80.0)
+    assert hold(account, txn, 45.0, held=10.0, avg=50.0)
+    clock.set(29)
+    assert hold(account, txn, 45.0, held=10.0, avg=50.0)
+    clock.set(58)
+    assert hold(account, txn, 45.0, held=10.0, avg=50.0)
+    clock.set(61)
+    assert hold(account, txn, 45.0, held=10.0, avg=50.0) is None
+
+
+def test_an_ordinary_breach_is_not_held_up_by_fmp(fmp_down, clock):
+    account, txn = position()
+    assert hold(account, txn, 600.0) is None and hold(account, txn, 600.0, held=None) is None
 
 
 def test_a_symbol_never_looked_up_is_looked_up_before_a_sale(calendar):
