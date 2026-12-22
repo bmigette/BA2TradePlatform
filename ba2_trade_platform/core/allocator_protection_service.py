@@ -343,6 +343,7 @@ def _rescale(p: AllocatorProtection, verdict) -> AllocatorProtection:
         becomes = _describe_config(fresh)
         row = session.get(AllocatorProtectionBasis, p.id) or AllocatorProtectionBasis(protection_id=p.id, basis_at=now)
         row.basis_at = row.split_at = now
+        row.watch_day = row.watch_price = row.ignored_day = None
         row.note = f"x{factor:g} on {now:%Y-%m-%d}: {was} -> {becomes}"
         session.add(fresh)
         session.add(row)
@@ -378,7 +379,11 @@ def _ensure_basis(account, p: AllocatorProtection, held: Optional[float] = None,
         held = _read_position(account, p.symbol)[0]
     verdict = split_basis.decide(basis_day=basis_day, today=today, calendar=calendar, shares_before=before,
                                  shares_held=held if held is not None else 0.0, suspicious=suspicious,
-                                 order_moved=order_moved)
+                                 order_moved=order_moved, ignored_through=(
+                                     DateTime.fromisoformat(row.ignored_day).date() if row and row.ignored_day else None))
+    if (verdict.state == split_basis.UNCONFIRMED and watch_quantity and verdict.unmoved_day is not None
+            and _split_not_applied(account, p, row, verdict)):
+        return _clear_alert(_reload(p.id), [CODE_SPLIT_UNCONFIRMED]), None
     if verdict.state == split_basis.UNCONFIRMED:
         reason = (f"{verdict.detail}. The stop {float(p.sl_price):g} may be on the old share basis: no protective order "
                   f"is placed until the split is confirmed. Check the position and save the TP/SL again")
@@ -386,6 +391,43 @@ def _ensure_basis(account, p: AllocatorProtection, held: Optional[float] = None,
     if verdict.state == split_basis.SPLIT:
         return _rescale(p, verdict), None
     return _clear_alert(p, [CODE_SPLIT_UNCONFIRMED]), None
+
+
+def _split_not_applied(account, p: AllocatorProtection, row: Optional[AllocatorProtectionBasis], verdict) -> bool:
+    """A listed split the broker's share count never followed: note its price while the split cannot show in it yet,
+    and some sessions later conclude, from the broker's own figures, that it did not happen
+    (``split_basis.never_applied``). True once concluded, with a WARNING. Any failure or doubt: False."""
+    day, now = verdict.unmoved_day.isoformat(), _now().replace(tzinfo=timezone.utc)
+    try:
+        if row is None or row.watch_day != day:
+            if not split_basis.price_predates(now, verdict.unmoved_day):
+                return False
+            fresh = row or AllocatorProtectionBasis(protection_id=p.id, basis_at=_basis_moment(p, None))
+            fresh.watch_day, fresh.watch_price = day, _read_price(account, p.symbol)
+            with get_db() as session:
+                session.merge(fresh)
+                session.commit()
+            return False
+        closes = [pos.lastday_price for pos in (account.get_positions() or []) if _norm(pos.symbol) == p.symbol]
+        prices = [_read_price(account, p.symbol), closes[0] if closes else None]
+        if not split_basis.never_applied(split_day=verdict.unmoved_day, factor=verdict.factor,
+                                         price_before=row.watch_price, prices_now=prices, now=now):
+            return False
+        row.ignored_day = day
+        row.note = f"split listed for {day} (x{verdict.factor:g}) not applied, found {now:%Y-%m-%d}"
+        with get_db() as session:
+            session.merge(row)
+            session.commit()
+    except Exception as e:  # noqa: BLE001 -- unknown stays UNCONFIRMED
+        logger.error(f"allocator TP/SL: could not check whether the split of {p.symbol} listed for {day} happened: {e}",
+                     exc_info=True)
+        return False
+    message = (f"the stock split listed for {day} (x{verdict.factor:g}) did not happen at the broker: the share count "
+               f"did not move and its prices ({', '.join(f'{x:g}' for x in prices)}, {row.watch_price:g} before) show no "
+               f"such jump. TP/SL management of {p.symbol} is back to normal, prices unchanged")
+    logger.warning(f"allocator TP/SL: {p.symbol} (account {p.account_id}): {message}")
+    _log(p.account_id, ActivityLogSeverity.WARNING, f"{p.symbol}: {message}", code="SPLIT_NOT_APPLIED", symbol=p.symbol)
+    return True
 
 
 def _broker_moved_price(s: AllocatorProtectionOrder, wrapper) -> bool:

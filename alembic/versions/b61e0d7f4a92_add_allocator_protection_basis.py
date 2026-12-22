@@ -29,6 +29,9 @@ def upgrade() -> None:
             sa.Column('basis_at', sa.DateTime(), nullable=False),
             sa.Column('split_at', sa.DateTime(), nullable=True),
             sa.Column('note', sa.String(), nullable=True),
+            sa.Column('watch_day', sa.String(), nullable=True),
+            sa.Column('watch_price', sa.Float(), nullable=True),
+            sa.Column('ignored_day', sa.String(), nullable=True),
             sa.PrimaryKeyConstraint('protection_id'),
         )
 

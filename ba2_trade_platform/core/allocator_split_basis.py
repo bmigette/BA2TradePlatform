@@ -12,6 +12,12 @@ holds moved by that ratio. The calendar alone is not enough (FMP lists spin-offs
 splits, and on the split day the broker applies it hours after midnight); the shares alone are not either (selling
 half looks like a 1-for-2). Anything in between is UNCONFIRMED: nothing is re-placed until it settles or the operator
 saves the TP/SL again.
+
+A LISTED SPLIT THAT NEVER HAPPENS (postponed, or a spin-off listed as a split) must not stay UNCONFIRMED for ever: the
+resting stop ends with its good-till-cancelled date and could not be renewed. ``never_applied`` ends it after
+``NOT_APPLIED_SESSIONS`` sessions, on the broker's own figures only: same share count, and neither its price nor its
+last session's close anywhere near a jump of that ratio from the price seen before the split could show. Without that
+earlier price, or with a ratio too small to tell from an ordinary move, it stays UNCONFIRMED.
 """
 from __future__ import annotations
 
@@ -46,6 +52,8 @@ class Verdict:
     state: str
     factor: float = 1.0           # new shares per old share (4-for-1 -> 4.0, 1-for-10 -> 0.1)
     detail: str = ""
+    #: UNCONFIRMED only: the date of the listed split when the broker's share count has simply not moved
+    unmoved_day: Optional[date] = None
 
 
 def trading_day(when: datetime) -> date:
@@ -63,9 +71,12 @@ def quantity_suspicious(before: Optional[float], held: float) -> bool:
 
 
 def decide(*, basis_day: date, today: date, calendar: Optional[Sequence[Tuple[date, Optional[float]]]],
-           shares_before: Optional[float], shares_held: float, suspicious: bool, order_moved: bool) -> Verdict:
+           shares_before: Optional[float], shares_held: float, suspicious: bool, order_moved: bool,
+           ignored_through: Optional[date] = None) -> Verdict:
     """``calendar`` is ``[(effective date, ratio)]``, None when it could not be read. ``shares_before``: the whole
-    shares the protection covered; ``order_moved``: the broker changed the price of a resting order by itself."""
+    shares the protection covered; ``order_moved``: the broker changed the price of a resting order by itself;
+    ``ignored_through``: splits listed up to that date were found not applied -- only a share count that moves by
+    exactly their ratio brings them back."""
     if calendar is None:
         if suspicious or order_moved:
             return Verdict(UNCONFIRMED, detail="the position or its resting order changed as after a stock split and "
@@ -83,17 +94,51 @@ def decide(*, basis_day: date, today: date, calendar: Optional[Sequence[Tuple[da
     factor = math.prod(r for _, r in window)
     if abs(factor - 1.0) < 1e-9:
         return Verdict(OK)
+    last_day = max(d for d, _ in window)
+    ignored = ignored_through is not None and last_day <= ignored_through and not order_moved
     if not shares_before or shares_before <= 0:
-        return Verdict(UNCONFIRMED, detail=f"a stock split is listed for {named} and there is no earlier share count "
+        return Verdict(OK) if ignored else Verdict(UNCONFIRMED, detail=f"a stock split is listed for {named} and there is no earlier share count "
                                            f"to check it against")
     before, held = float(shares_before), float(shares_held)
     # ``before`` is whole shares: up to one more fractional share was held. Cash in lieu can floor the result.
     applied = math.floor(before * factor + 1e-6) - 1e-6 <= held < (before + 1.0) * factor + 1e-6
     unchanged = before - 1e-6 <= held < before + 1.0
-    if applied and (not unchanged or today > max(d for d, _ in window)):
+    if applied and (not unchanged or (today > last_day and not ignored)):
         return Verdict(SPLIT, factor=factor, detail=f"stock split {named}: {before:g} shares became {held:g}")
-    return Verdict(UNCONFIRMED, detail=f"a stock split is listed for {named} but the broker shows {held:g} shares where "
-                                       f"{before:g} were protected (about {before * factor:g} expected)")
+    if ignored:
+        return Verdict(OK)
+    return Verdict(UNCONFIRMED, factor=factor, unmoved_day=last_day if unchanged and not order_moved else None,
+                   detail=f"a stock split is listed for {named} but the broker shows {held:g} shares where "
+                          f"{before:g} were protected (about {before * factor:g} expected)")
+
+
+#: Finished sessions, the split's own included, after which an unmoved share count can mean "it did not happen".
+NOT_APPLIED_SESSIONS = 3
+#: A listed ratio nearer to 1 than this (or its inverse) cannot be told from an ordinary price move.
+MIN_TELLABLE_RATIO = 1.2
+
+
+def price_predates(now: datetime, split_day: date) -> bool:
+    """Can a price read ``now`` still not show a split effective on ``split_day``? Until 04:00 New York (the first
+    pre-market trade) of its first session."""
+    from ba2_common.core.market_calendar import is_regular_session, next_regular_session
+    session = split_day if is_regular_session(split_day) else next_regular_session(split_day)
+    return now.astimezone(_NEW_YORK) < datetime(session.year, session.month, session.day, 4, tzinfo=_NEW_YORK)
+
+
+def never_applied(*, split_day: date, factor: float, price_before: Optional[float],
+                  prices_now: Sequence[Optional[float]], now: datetime) -> bool:
+    """The broker's share count did not move; do its prices agree that the split did not happen? Any doubt: False."""
+    from ba2_common.core.market_calendar import nyse_regular_sessions
+    if not price_before or price_before <= 0 or abs(math.log(factor)) < math.log(MIN_TELLABLE_RATIO):
+        return False
+    if any(p is None or p <= 0 for p in prices_now):
+        return False
+    finished = [close for _open, close in nyse_regular_sessions(split_day, trading_day(now)) if close <= now]
+    if len(finished) < NOT_APPLIED_SESSIONS:
+        return False
+    # A split moves the price by 1/factor. Less than a third of that way (in log) from the earlier price is no jump.
+    return all(abs(math.log(p / price_before)) < abs(math.log(factor)) / 3.0 for p in prices_now)
 
 
 def read_calendar(symbol: str, basis_day: date, today: date, *, suspicious: bool

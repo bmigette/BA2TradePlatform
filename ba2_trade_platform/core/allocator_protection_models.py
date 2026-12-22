@@ -136,6 +136,9 @@ class AllocatorProtectionBasis(SQLModel, table=True):
     basis_at: DateTime
     split_at: DateTime | None = Field(default=None)
     note: str | None = Field(default=None, description="'x0.1 on 2026-12-21: SL 8 -> SL 80'")
+    watch_day: str | None = Field(default=None, description="Date of the listed split being waited for")
+    watch_price: float | None = Field(default=None, description="The broker's price just before that split could show")
+    ignored_day: str | None = Field(default=None, description="Splits listed up to this date were found NOT applied")
 
 
 class AllocatorProtectionOrder(SQLModel, table=True):

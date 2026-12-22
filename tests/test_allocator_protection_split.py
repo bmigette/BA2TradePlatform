@@ -388,3 +388,98 @@ def test_decide(before, held, ratio, day, expected):
 
 def test_a_save_in_the_new_york_evening_counts_for_that_day():
     assert sb.trading_day(datetime(2026, 12, 22, 2, 0)) == date(2026, 12, 21)
+
+
+# --- a listed split that never happens --------------------------------------------------------------------------
+
+MONDAY = date(2026, 12, 14)
+
+
+class Clock:
+    def __init__(self, monkeypatch):
+        monkeypatch.setattr(aps, "_now", lambda: self.now)
+        self.at(MONDAY - timedelta(days=5), 15)
+
+    def at(self, day, hour, minute=5):
+        """New York wall time (EST)."""
+        self.now = datetime(day.year, day.month, day.day, hour, minute) + timedelta(hours=5)
+
+
+@pytest.fixture
+def clock(monkeypatch):
+    return Clock(monkeypatch)
+
+
+def sessions(acct, clock, days, times=1):
+    """An evening refresh on each of the next ``days`` calendar days from the split date."""
+    for n in range(days):
+        clock.at(MONDAY + timedelta(days=n), 17)
+        refresh(acct, times)
+
+
+def test_a_split_that_never_happens_ends_after_three_sessions(acct, broker, calendar, clock):
+    protect(acct, days_ago=0)
+    calendar.lists(MONDAY, 0.1)
+    clock.at(MONDAY, 0)
+    refresh(acct, 1)                                                # just after midnight: the price is noted
+    assert aps.get_basis(get().id).watch_price == 10.0
+    broker.prices["ABC"] = 10.9
+    sessions(acct, clock, 2)
+    assert get().alert_code == ap.CODE_SPLIT_UNCONFIRMED and status(broker).alarm
+    sessions(acct, clock, 3)
+    assert (get().alert_code, get().sl_price) == (None, 8.0) and status(broker).code == ap.STATUS_PROTECTED
+    assert "not applied" in aps.get_basis(get().id).note
+    assert aps.replace_protection(acct, "ABC").ok and resting(broker) == [(100, 8.0, None)]     # e.g. a GTC renewal
+    broker.positions["ABC"] = Decimal(50)                           # an ordinary sale afterwards
+    refresh(acct, 3)
+    assert resting(broker) == [(50, 8.0, None)]
+
+
+def test_a_split_applied_late_is_still_recognised(acct, broker, calendar, clock):
+    protect(acct, days_ago=0)
+    calendar.lists(MONDAY, 0.1)
+    clock.at(MONDAY, 0)
+    refresh(acct, 1)
+    sessions(acct, clock, 4)
+    assert get().alert_code is None
+    split(broker, 0.1, adjust_orders=False)
+    refresh(acct, 3)
+    assert resting(broker) == [(10, 80.0, None)]
+
+
+@pytest.mark.parametrize("doubt", ["price jumped", "close jumped", "price not seen in time", "small ratio", "order moved"])
+def test_any_doubt_stays_unconfirmed(acct, broker, calendar, clock, monkeypatch, doubt):
+    protect(acct, days_ago=0)
+    calendar.lists(MONDAY, 1.1 if doubt == "small ratio" else 1.281)      # a spin-off FMP lists as a split
+    clock.at(MONDAY, 9 if doubt == "price not seen in time" else 0)
+    refresh(acct, 1)
+    if doubt == "price jumped":
+        broker.prices["ABC"] = 10.0 / 1.281
+    elif doubt == "close jumped":
+        real = type(acct).get_positions
+
+        def with_close(self):
+            out = real(self)
+            for p in out:
+                p.lastday_price = 7.8
+            return out
+        monkeypatch.setattr(type(acct), "get_positions", with_close)
+    elif doubt == "order moved":
+        for r in broker.singles.values():
+            r["member"].stop_trigger = Decimal("6.25")
+    sessions(acct, clock, 8)
+    if doubt == "small ratio":                                      # 100 -> 110 expected: plainly not applied, but
+        assert aps.get_basis(get().id).ignored_day is None          # 10% is an ordinary move
+    assert get().alert_code == ap.CODE_SPLIT_UNCONFIRMED and status(broker).alarm
+
+
+def test_saving_again_forgets_the_ignored_split(acct, broker, calendar, clock):
+    protect(acct, days_ago=0)
+    calendar.lists(MONDAY, 0.1)
+    clock.at(MONDAY, 0)
+    refresh(acct, 1)
+    sessions(acct, clock, 4)
+    assert aps.get_basis(get().id).ignored_day == "2026-12-14"
+    assert aps.save_protection(acct, "ABC", 9.0, []).ok
+    row = aps.get_basis(get().id)
+    assert (row.ignored_day, row.watch_day, row.watch_price) == (None, None, None)
