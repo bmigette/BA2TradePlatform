@@ -566,6 +566,8 @@ def _record_protective_sale(account_id: int, symbol: str, quantity: float,
     price. Never raises (the fill is real whatever the bookkeeping does); a failure is loud.
     """
     try:
+        from ba2_common.core.closed_prices import book_closed_fills
+        from ba2_common.core.trade_store import orders_where
         from .portfolio_allocation_service import _open_transaction_ids
         from .utils import close_transaction_with_logging
         ids = _open_transaction_ids(account_id, [symbol]).get(symbol, [])
@@ -589,6 +591,8 @@ def _record_protective_sale(account_id: int, symbol: str, quantity: float,
             if take + 1e-9 >= have:
                 if price is not None:
                     txn.close_price = float(price)
+                    # the earlier trims of this transaction belong to its result too
+                    book_closed_fills(txn, orders_where(transaction_id=txn_id))
                 close_transaction_with_logging(txn, account_id, "tp_sl_filled")
             else:
                 txn.quantity = have - take

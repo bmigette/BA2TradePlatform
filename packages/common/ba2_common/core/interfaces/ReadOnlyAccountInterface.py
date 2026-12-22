@@ -2184,6 +2184,22 @@ class ReadOnlyAccountInterface(ExtendableSettingsInterface):
         update_instance(entry)
         return derived
 
+    #: Store a closing transaction's open / close price and quantity from ALL its fills
+    #: (``closed_prices``). The backtest account turns this off: its stored rows feed the
+    #: "days since last losing close" conditions, so existing results would move.
+    BOOKS_CLOSED_FILLS = True
+
+    def _book_closed_fills(self, transaction, orders, extra_exit=None) -> bool:
+        if not self.BOOKS_CLOSED_FILLS:
+            return False
+        from ba2_common.core.closed_prices import book_closed_fills
+        try:
+            return book_closed_fills(transaction, orders, extra_exit)
+        except Exception as e:  # a pricing fault must not keep a flat position open in the book
+            logger.error(f"Transaction {transaction.id} ({transaction.symbol}): its closing prices "
+                         f"could not be derived from its fills: {e}", exc_info=True)
+            return False
+
     def refresh_transactions(self) -> bool:
         """
         Refresh/synchronize transaction states based on linked order and position states.
@@ -2665,6 +2681,7 @@ class ReadOnlyAccountInterface(ExtendableSettingsInterface):
                                 has_changes = True
                                 logger.debug(f"Transaction {transaction.id} close_price updated to {oco_leg.open_price} from filled OCO leg {oco_leg.id}")
 
+                        self._book_closed_fills(transaction, orders)
                         from ba2_common.core.utils import close_transaction_with_logging
                         close_transaction_with_logging(
                             transaction=transaction,
@@ -2693,6 +2710,7 @@ class ReadOnlyAccountInterface(ExtendableSettingsInterface):
                           and transaction.status == TransactionStatus.OPENED
                           and not option_contracts_still_open
                           and equity_position_is_flat):
+                        self._book_closed_fills(transaction, orders)
                         from ba2_common.core.utils import close_transaction_with_logging
                         close_transaction_with_logging(
                             transaction=transaction,
@@ -2710,6 +2728,7 @@ class ReadOnlyAccountInterface(ExtendableSettingsInterface):
                     # sweep keep covering it.
                     elif (all_orders_terminal and transaction.status != TransactionStatus.CLOSED
                           and equity_position_is_flat):
+                        self._book_closed_fills(transaction, orders)
                         from ba2_common.core.utils import close_transaction_with_logging
                         close_transaction_with_logging(
                             transaction=transaction,
@@ -2731,6 +2750,7 @@ class ReadOnlyAccountInterface(ExtendableSettingsInterface):
                                 has_changes = True
                                 logger.debug(f"Transaction {transaction.id} close_price updated to {last_order.open_price} from last filled order {last_order.id}")
 
+                        self._book_closed_fills(transaction, orders)
                         from ba2_common.core.utils import close_transaction_with_logging
                         close_transaction_with_logging(
                             transaction=transaction,
@@ -2962,6 +2982,11 @@ class ReadOnlyAccountInterface(ExtendableSettingsInterface):
                         f"realised P/L is unknown until it is repaired by hand")
                 else:
                     txn.close_price, fill_time, source = fill
+                    # With earlier partial sales the row is priced from ALL its exits, the
+                    # broker's fill standing in for the shares no order of ours sold.
+                    extra = (None if fill_time is None
+                             else (abs(float(txn.quantity)), txn.close_price))
+                    self._book_closed_fills(txn, txn_orders, extra)
                     if fill_time is not None:
                         txn.close_date = fill_time
                     logger.info(f"[Account {self.id}] reconcile: transaction {txn.id} "
@@ -3010,6 +3035,10 @@ class ReadOnlyAccountInterface(ExtendableSettingsInterface):
         from ba2_common.core.types import OrderDirection
         closing_side = OrderDirection.SELL if txn.side == OrderDirection.BUY else OrderDirection.BUY
         want = abs(float(txn.quantity or 0))
+        # ``want`` is what is LEFT after earlier partial sales; those sales must not be read as
+        # the fill that closed the rest, so our own exits count only when they cover the entry.
+        from ba2_common.core.closed_prices import filled_quantity
+        entered = sum(filled_quantity(o) for o in txn_orders if o.side == txn.side)
         qty = value = 0.0
         for o in txn_orders:
             if o.side != closing_side or o.status != OrderStatus.FILLED:
@@ -3020,7 +3049,7 @@ class ReadOnlyAccountInterface(ExtendableSettingsInterface):
                 continue
             qty += q
             value += q * float(px)
-        if want > 0 and qty >= want - 1e-9:
+        if want > 0 and qty >= max(want, entered) - 1e-9:
             return value / qty, None, "its own filled closing order(s)"
 
         since = txn.open_date

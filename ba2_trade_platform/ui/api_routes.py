@@ -39,7 +39,7 @@ class ReloadRequest(BaseModel):
 
 
 @router.post("/reload")
-def reload_from_db(body: ReloadRequest = ReloadRequest()):
+def reload_from_db(body: ReloadRequest = ReloadRequest(), dry_run: bool = False):
     """Drop cached expert/account instances (which also drops their cached settings — see
     ExpertInstanceCache/AccountInstanceCache) so the next access re-reads from the DB, and
     queue an APScheduler schedule refresh so any changed run-schedule settings take effect.
@@ -49,11 +49,24 @@ def reload_from_db(body: ReloadRequest = ReloadRequest()):
     background thread and is a no-op if the JobManager isn't running yet, so relying on it
     alone would make the "caches are now clear" guarantee this endpoint returns unreliable.
     The schedule refresh is still queued afterward as a best-effort addition on top.
+
+    ``?dry_run=true`` drops and queues nothing, and names the cached instances a reload would drop.
     """
     from ..core.AccountInstanceCache import AccountInstanceCache
     from ..core.ExpertInstanceCache import ExpertInstanceCache
     from ..core.instance_registry import drop_market_condition_resolver
     from ..core.JobManager import get_job_manager
+
+    if dry_run:
+        everything = body.expert_instance_id is None and body.account_id is None
+        return {
+            "status": "dry_run",
+            "dry_run": True,
+            "expertsToReload": (ExpertInstanceCache.get_cache_stats()["expert_instance_ids"] if everything
+                                else [i for i in [body.expert_instance_id] if i is not None]),
+            "accountsToReload": "all" if everything else [i for i in [body.account_id] if i is not None],
+            "schedulesRefresh": "all" if body.expert_instance_id is None else [body.expert_instance_id],
+        }
 
     try:      # the iv_rank gate answer of the ATM-IV analysis-task hook is cached 5 min
         from ..modules.dataproviders.options.atm_iv_task_hook import invalidate_gate_cache
@@ -208,9 +221,9 @@ def run_schedule(expert_instance_id: int, subtype_text: str, dry_run: bool = Fal
 
 
 @router.post("/run-schedule")
-def run_schedule_now(body: RunScheduleRequest):
+def run_schedule_now(body: RunScheduleRequest, dry_run: bool = False):
     """Fire a registered schedule now (see ``run_schedule``); also served as POST /api/v1/run-schedule."""
-    return run_schedule(body.expert_instance_id, body.subtype)
+    return run_schedule(body.expert_instance_id, body.subtype, dry_run=dry_run)
 
 
 class ProcessRecommendationsRequest(BaseModel):
@@ -222,7 +235,7 @@ class ProcessRecommendationsRequest(BaseModel):
 
 
 @router.post("/process-recommendations")
-def process_recommendations(body: ProcessRecommendationsRequest):
+def process_recommendations(body: ProcessRecommendationsRequest, dry_run: bool = False):
     """Run the classic risk-manager pass over an expert's EXISTING recommendations -- the API
     equivalent of the Trade Recommendations card's "Process Recommendations" button.
 
@@ -242,7 +255,14 @@ def process_recommendations(body: ProcessRecommendationsRequest):
     Every guard the pass itself applies still applies -- HOLDs are skipped, an existing
     open/waiting transaction for the symbol blocks a duplicate entry, automated trading must be
     enabled -- so calling this twice is safe; the second call finds nothing left to do.
+
+    ``?dry_run=true`` is REFUSED (400): the pass decides and submits in one go, so there is no honest
+    answer to "what would it do" without doing it.
     """
+    if dry_run:
+        raise HTTPException(status_code=400,
+                            detail="process-recommendations has no dry run: the pass creates and submits orders as "
+                                   "it decides. Nothing was run. Call it without dry_run to execute it.")
     from ..core.TradeManager import get_trade_manager
     from ..core.db import InstanceNotFound, get_instance
     from ..core.models import ExpertInstance

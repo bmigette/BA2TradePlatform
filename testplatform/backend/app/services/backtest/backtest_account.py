@@ -627,6 +627,11 @@ class BacktestAccount(AccountInterface, OptionsAccountInterface):
     supports_trading = True
     supports_options = True
 
+    # Closed rows keep the prices the engine has always stored. The live accounts store them from
+    # all fills (``ba2_common.core.closed_prices``); doing it here would change which closes read
+    # as losing / profitable in the days_since_last_*_close rules, i.e. existing GA results.
+    BOOKS_CLOSED_FILLS = False
+
     def __init__(
         self,
         id: int,

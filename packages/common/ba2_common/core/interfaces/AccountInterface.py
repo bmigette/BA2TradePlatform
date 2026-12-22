@@ -2762,6 +2762,7 @@ class AccountInterface(ReadOnlyAccountInterface):
                 all_orders_terminal = all(order.status in terminal_statuses for order in all_orders)
                 
                 if all_orders_terminal and transaction.status != TransactionStatus.CLOSED:
+                    self._book_closed_fills(transaction, all_orders)
                     from ba2_common.core.utils import close_transaction_with_logging
                     close_transaction_with_logging(
                         transaction=transaction,
