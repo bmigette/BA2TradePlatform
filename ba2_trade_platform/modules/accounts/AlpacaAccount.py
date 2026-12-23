@@ -40,6 +40,7 @@ from ba2_common.core.assignment_liquidation import (
     LIQUIDATION_META_KEY, PENDING_META, pending_meta, sweep_pending_liquidations)
 from ba2_common.core.entry_tag import order_entry_tag
 from ba2_common.core.protective_legs import forget_owner_cancel
+from ba2_common.core.stock_splits import fill_price, price_today
 from sqlmodel import Session, select, or_
 from .alpaca_cover_protection import (
     CoverProtectionMixin, PROTECTION_SUSPENDED_KEY, is_protection_suspended)
@@ -4617,9 +4618,9 @@ class AlpacaAccount(CoverProtectionMixin, AccountInterface, OptionsAccountInterf
         
         # TP is opposite side of entry
         if entry_order.side == OrderDirection.BUY:
-            return order.side == OrderDirection.SELL and order.limit_price > (entry_order.open_price or 0)
+            return order.side == OrderDirection.SELL and order.limit_price > (fill_price(entry_order) or 0)
         else:
-            return order.side == OrderDirection.BUY and order.limit_price < (entry_order.open_price or 0)
+            return order.side == OrderDirection.BUY and order.limit_price < (fill_price(entry_order) or 0)
     
     def _is_sl_order(self, order: TradingOrder, entry_order: TradingOrder) -> bool:
         """
@@ -4638,9 +4639,9 @@ class AlpacaAccount(CoverProtectionMixin, AccountInterface, OptionsAccountInterf
         
         # SL is opposite side of entry
         if entry_order.side == OrderDirection.BUY:
-            return order.side == OrderDirection.SELL and order.stop_price < (entry_order.open_price or 0)
+            return order.side == OrderDirection.SELL and order.stop_price < (fill_price(entry_order) or 0)
         else:
-            return order.side == OrderDirection.BUY and order.stop_price > (entry_order.open_price or 0)
+            return order.side == OrderDirection.BUY and order.stop_price > (fill_price(entry_order) or 0)
     
     def adjust_tp(self, transaction: Transaction, new_tp_price: float, source: str = "") -> bool:
         """
@@ -5812,9 +5813,8 @@ class AlpacaAccount(CoverProtectionMixin, AccountInterface, OptionsAccountInterf
 
     def _calculate_tp_percent(self, entry_order: TradingOrder, tp_price: float) -> float:
         """Calculate TP percent from entry price"""
-        if not entry_order.open_price or entry_order.open_price == 0:
-            return 0.0
-        return ((tp_price - entry_order.open_price) / entry_order.open_price) * 100
+        entry_price = fill_price(entry_order)
+        return ((tp_price - entry_price) / entry_price) * 100 if entry_price else 0.0
     
     def _create_broker_tp_order(self, session: Session, transaction: Transaction, entry_order: TradingOrder, tp_price: float,
                                 quantity: float | None = None) -> bool:
@@ -6034,9 +6034,8 @@ class AlpacaAccount(CoverProtectionMixin, AccountInterface, OptionsAccountInterf
 
     def _calculate_sl_percent(self, entry_order: TradingOrder, sl_price: float) -> float:
         """Calculate SL percent from entry price"""
-        if not entry_order.open_price or entry_order.open_price == 0:
-            return 0.0
-        return ((entry_order.open_price - sl_price) / entry_order.open_price) * 100
+        entry_price = fill_price(entry_order)
+        return ((entry_price - sl_price) / entry_price) * 100 if entry_price else 0.0
 
     def _tpsl_reference_price(self, entry_order: TradingOrder, transaction=None):
         """Best pre-fill anchor the TP/SL were computed against, so a pending OCO can be
@@ -6072,7 +6071,7 @@ class AlpacaAccount(CoverProtectionMixin, AccountInterface, OptionsAccountInterf
 
         from ba2_common.core.tpsl_fill_rebase import read_anchor
         return resolve_tpsl_reference_price(
-            entry_order.open_price, entry_order.limit_price, _rec_price, _live_price,
+            fill_price(entry_order), price_today(entry_order, entry_order.limit_price), _rec_price, _live_price,
             stamped_stop_anchor=read_anchor(getattr(transaction, "meta_data", None), "stop"))
 
     def _target_exit_spec(self, transaction: Transaction, entry_order: TradingOrder):

@@ -20,6 +20,7 @@ assigned / exercised (its value moved to a share transaction) yields ``None`` an
 from dataclasses import dataclass
 from typing import Any, Iterable, List, Optional, Tuple
 
+from ba2_common.core.stock_splits import fills_today, is_split_row
 from ba2_common.core.types import AssetClass, OrderDirection, OrderOpenType, OrderStatus
 from ba2_common.logger import logger
 
@@ -76,15 +77,14 @@ def _two_sided(transaction: Any, rows: List[Any], zero_is_a_price: bool, multipl
     entry: List[Tuple[float, float]] = []
     exit_: List[Tuple[float, float]] = []
     entered = exited = 0.0
-    for order in rows:
-        qty, is_entry = filled_quantity(order), order.side == transaction.side
+    for order, side, qty, price in fills_today(rows, filled_quantity):     # a split in between: all on today's shares
+        is_entry = side == transaction.side
         if is_entry:
             entered += qty
         else:
             exited += qty
-        price = order.open_price
         if price is None or (price == 0 and not zero_is_a_price):
-            if _is_reconciliation(order):
+            if _is_reconciliation(order) or is_split_row(order):
                 continue
             return None, UNPRICED
         (entry if is_entry else exit_).append((qty, float(price)))

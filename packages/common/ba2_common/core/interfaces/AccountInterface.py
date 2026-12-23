@@ -853,6 +853,10 @@ class AccountInterface(ReadOnlyAccountInterface):
                 transaction_id=transaction_id, account_id=self.id, depends_on_order=None,
             )
             market_entry_orders = [o for o in candidate_orders if o.side == target_side]
+            # A reverse split takes shares away through a row on the exit side: not a sale, it belongs to the entries.
+            from ba2_common.core.stock_splits import is_split_row
+            removed_by_split = sum(float(o.quantity) for o in candidate_orders
+                                   if o.side != target_side and is_split_row(o))
 
             if not market_entry_orders:
                 logger.debug(f"No market entry orders found for transaction {transaction_id}")
@@ -868,6 +872,7 @@ class AccountInterface(ReadOnlyAccountInterface):
                 qty = float(order.quantity) if order.quantity else 0.0
                 total_quantity += qty
                 valid_count += 1
+            total_quantity -= removed_by_split
 
             # Quantity is always positive - direction field indicates LONG/SHORT
             # No need to negate for SELL transactions
@@ -920,7 +925,9 @@ class AccountInterface(ReadOnlyAccountInterface):
             parent_order: The parent order to calculate percent from
         """
         try:
+            from ba2_common.core.stock_splits import fill_price
             from ba2_common.core.types import OrderType
+            parent_price = fill_price(parent_order)
 
             # Skip if no data field or already has tp_percent/sl_percent
             if not tp_or_sl_order.data:
@@ -934,40 +941,40 @@ class AccountInterface(ReadOnlyAccountInterface):
             if tp_or_sl_order.order_type in [OrderType.BUY_LIMIT, OrderType.SELL_LIMIT]:
                 if "tp_percent" not in tp_or_sl_order.data["TP_SL"] or tp_or_sl_order.data["TP_SL"].get("tp_percent") is None:
                     # Calculate TP percent from current limit_price and parent's open_price
-                    if parent_order.open_price and parent_order.open_price > 0 and tp_or_sl_order.limit_price:
-                        tp_percent = ((tp_or_sl_order.limit_price - parent_order.open_price) / parent_order.open_price) * 100
+                    if parent_price and parent_price > 0 and tp_or_sl_order.limit_price:
+                        tp_percent = ((tp_or_sl_order.limit_price - parent_price) / parent_price) * 100
                         tp_or_sl_order.data["TP_SL"]["tp_percent"] = round(tp_percent, 2)
-                        tp_or_sl_order.data["TP_SL"]["parent_filled_price"] = parent_order.open_price
+                        tp_or_sl_order.data["TP_SL"]["parent_filled_price"] = parent_price
                         tp_or_sl_order.data["TP_SL"]["type"] = "tp"
                         update_instance(tp_or_sl_order)
                         logger.info(
                             f"Calculated and stored TP percent for order {tp_or_sl_order.id}: "
-                            f"{tp_percent:.2f}% (parent filled ${parent_order.open_price:.2f} → TP target ${tp_or_sl_order.limit_price:.2f}) - FALLBACK calculation"
+                            f"{tp_percent:.2f}% (parent filled ${parent_price:.2f} → TP target ${tp_or_sl_order.limit_price:.2f}) - FALLBACK calculation"
                         )
                     else:
                         logger.warning(
                             f"Cannot calculate TP percent for order {tp_or_sl_order.id}: "
-                            f"parent open_price=${parent_order.open_price}, tp limit_price=${tp_or_sl_order.limit_price}"
+                            f"parent open_price=${parent_price}, tp limit_price=${tp_or_sl_order.limit_price}"
                         )
             
             # Check if this is an SL order (BUY_STOP or SELL_STOP)
             elif tp_or_sl_order.order_type in [OrderType.BUY_STOP, OrderType.SELL_STOP]:
                 if "sl_percent" not in tp_or_sl_order.data["TP_SL"] or tp_or_sl_order.data["TP_SL"].get("sl_percent") is None:
                     # Calculate SL percent from current stop_price and parent's open_price
-                    if parent_order.open_price and parent_order.open_price > 0 and tp_or_sl_order.stop_price:
-                        sl_percent = ((tp_or_sl_order.stop_price - parent_order.open_price) / parent_order.open_price) * 100
+                    if parent_price and parent_price > 0 and tp_or_sl_order.stop_price:
+                        sl_percent = ((tp_or_sl_order.stop_price - parent_price) / parent_price) * 100
                         tp_or_sl_order.data["TP_SL"]["sl_percent"] = round(sl_percent, 2)
-                        tp_or_sl_order.data["TP_SL"]["parent_filled_price"] = parent_order.open_price
+                        tp_or_sl_order.data["TP_SL"]["parent_filled_price"] = parent_price
                         tp_or_sl_order.data["TP_SL"]["type"] = "sl"
                         update_instance(tp_or_sl_order)
                         logger.info(
                             f"Calculated and stored SL percent for order {tp_or_sl_order.id}: "
-                            f"{sl_percent:.2f}% (parent filled ${parent_order.open_price:.2f} → SL target ${tp_or_sl_order.stop_price:.2f}) - FALLBACK calculation"
+                            f"{sl_percent:.2f}% (parent filled ${parent_price:.2f} → SL target ${tp_or_sl_order.stop_price:.2f}) - FALLBACK calculation"
                         )
                     else:
                         logger.warning(
                             f"Cannot calculate SL percent for order {tp_or_sl_order.id}: "
-                            f"parent open_price=${parent_order.open_price}, sl stop_price=${tp_or_sl_order.stop_price}"
+                            f"parent open_price=${parent_price}, sl stop_price=${tp_or_sl_order.stop_price}"
                         )
         
         except Exception as e:

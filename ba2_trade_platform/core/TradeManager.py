@@ -15,6 +15,7 @@ from .models import ExpertRecommendation, ExpertInstance, TradingOrder, Ruleset,
 from .types import OrderRecommendation, OrderStatus, OrderDirection, OrderOpenType, OrderType
 from .db import get_instance, get_all_instances, add_instance, update_instance
 from ba2_common.core.replay.clock import replay_now
+from ba2_common.core.stock_splits import fill_price
 from ba2_common.core.trade_cycle import (
     cancel_waiting_trigger_dependents, entry_submit_stop, fail_unsent_entry,
     fail_waiting_transaction, row_or_none, select_enter_candidates, stage_funded_entry,
@@ -2986,7 +2987,7 @@ class TradeManager:
                             # the order row / Transaction.
                             transaction_updated = False
                             try:
-                                fill_px = parent_order.open_price
+                                fill_px = fill_price(parent_order)      # on today's shares after a stock split
                                 data_dict = dependent_order.data if isinstance(dependent_order.data, dict) else None
                                 # Protection staged behind an ADD is a level for the whole
                                 # position: the add's own fill price is no anchor for it.

@@ -34,6 +34,7 @@ from ba2_common.core.db import get_db, get_instance
 from ba2_common.core.models import TradingOrder, Transaction
 from ba2_common.core.types import OrderDirection, OrderOpenType, OrderStatus
 from ba2_common.core.types import OrderType as CoreOrderType
+from ba2_common.core.stock_splits import fill_price, price_today
 from ba2_common.logger import logger
 
 
@@ -137,15 +138,13 @@ class ProtectiveLegsMixin:
 
     @staticmethod
     def _calculate_tp_percent(entry_order: TradingOrder, tp_price: float) -> float:
-        if not entry_order.open_price or entry_order.open_price == 0:
-            return 0.0
-        return ((tp_price - entry_order.open_price) / entry_order.open_price) * 100
+        entry_price = fill_price(entry_order)
+        return ((tp_price - entry_price) / entry_price) * 100 if entry_price else 0.0
 
     @staticmethod
     def _calculate_sl_percent(entry_order: TradingOrder, sl_price: float) -> float:
-        if not entry_order.open_price or entry_order.open_price == 0:
-            return 0.0
-        return ((entry_order.open_price - sl_price) / entry_order.open_price) * 100
+        entry_price = fill_price(entry_order)
+        return ((entry_price - sl_price) / entry_price) * 100 if entry_price else 0.0
 
     def _tpsl_reference_price(self, entry_order: TradingOrder, transaction=None):
         """The pre-fill anchor the stop was computed against, so a pending OCO can be re-based to
@@ -174,7 +173,7 @@ class ProtectiveLegsMixin:
                 return None
 
         return resolve_tpsl_reference_price(
-            entry_order.open_price, entry_order.limit_price, _rec_price, _live_price,
+            fill_price(entry_order), price_today(entry_order, entry_order.limit_price), _rec_price, _live_price,
             stamped_stop_anchor=read_anchor(getattr(transaction, "meta_data", None), "stop"))
 
     @staticmethod
