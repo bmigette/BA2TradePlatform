@@ -155,17 +155,19 @@ def test_fail_fast_retries_no_answer_once_within_seconds(clock):
 
 
 def test_fail_fast_bounds_the_wall_clock_of_a_call_that_hangs(monkeypatch):
-    """fmpsdk's own read timeout is 30 s and cannot be set per call: the limit is on the wall clock."""
+    """fmpsdk's own read timeout is 30 s and cannot be set per call: the first try has it, every later one is
+    limited on the wall clock."""
+    monkeypatch.setattr(fc, "RETRY_READ_S", 0.5)
+    monkeypatch.setattr(fc, "_FMPSDK_TIMEOUT_S", 0.4)
     monkeypatch.setattr(fc, "_GATE_UNTIL", 0.0)
     monkeypatch.setattr(fc, "_FAIL_FAST_LEDGER", {})
     release = threading.Event()
     policy = _policy("hang", per_call_s=0.5, total_failed_s=0.5, gate_wait_s=0.1, cool_off_s=30)
+    waits = iter([0.5])                                    # the first try ends with fmpsdk's own timeout
     t0 = real_time.monotonic()
     with fc.fmp_fail_fast(policy):
         with pytest.raises(fc.FMPNoAnswer):
-            fc.fmp_list_call(lambda: release.wait(20), endpoint="quote")
-        with pytest.raises(fc.FMPNoAnswer):                # one timeout is one slow call; two are a dead endpoint
-            fc.fmp_list_call(lambda: release.wait(20), endpoint="quote")
+            fc.fmp_list_call(lambda: release.wait(next(waits, 20)) or None, endpoint="quote")
         t1 = real_time.monotonic()
         for _ in range(50):                                # the other symbols of the pass
             with pytest.raises(fc.FMPNoAnswer, match="cool-off"):
@@ -173,14 +175,14 @@ def test_fail_fast_bounds_the_wall_clock_of_a_call_that_hangs(monkeypatch):
         t2 = real_time.monotonic()
         assert fc.fmp_list_call(lambda: [1], endpoint="another") == [1]      # the ledger is per endpoint
     release.set()
-    assert t1 - t0 < 2 and t2 - t1 < 0.5
+    assert t1 - t0 < 3 and t2 - t1 < 0.5
 
 
-def test_fail_fast_gives_the_http_read_what_is_left(clock):
+def test_fail_fast_gives_the_first_try_the_callers_timeout_and_the_retry_a_bounded_one(clock):
     seen = []
     with fc.fmp_fail_fast(_policy()), pytest.raises(fc.FMPNoAnswer):
         _http(_raises(requests.exceptions.ReadTimeout("t"), seen), clock, timeout=60)
-    assert seen and max(seen) <= 6
+    assert seen == [60, fc.RETRY_READ_S]
 
 
 def test_the_retries_of_a_json_read_share_one_deadline(clock):

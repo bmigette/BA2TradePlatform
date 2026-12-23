@@ -11,7 +11,7 @@ import pytest
 import requests
 
 from ba2_providers import fmp_common as fc
-from .fmp_open_simulation import HARSH_OPEN, OPEN_2026_12_21, simulate_open
+from .fmp_open_simulation import HARSH_OPEN, OPEN_2026_12_21, SLOW_OPEN, simulate_open
 
 LIMIT = {"Error Message": "Limit Reach . Please upgrade your plan or visit our documentation"}
 PATIENT = [None, fc.FAIL_FAST_PRICE, fc.FAIL_FAST_AFTERMARKET, fc.FAIL_FAST_EXIT]
@@ -135,7 +135,7 @@ def test_a_rate_limit_answer_is_proof_of_life(clock):
     p = fc.FailFastPolicy("t", per_call_s=5, total_failed_s=5, gate_wait_s=1, cool_off_s=30)
 
     def dead():
-        clock.now += 6
+        clock.now += 4                              # an error page after 4 s: not a timeout
         return None
     with fc.fmp_fail_fast(p):
         with pytest.raises(fc.FMPNoAnswer):
@@ -255,6 +255,131 @@ def test_prices_read_one_by_one_outside_a_pass_do_not_flood_either(clock, logs):
     assert len(logs["error"]) <= 2
 
 
+# ---------------------------------------------------------------------- slow but answering
+class _Vendor:
+    """Answers after the given seconds (``"429"`` at once); a caller whose read timeout is shorter gets a timeout."""
+
+    def __init__(self, clock, *script):
+        self.clock, self.script, self.limits = clock, list(script), []
+
+    def __call__(self, *a, timeout, **k):
+        self.limits.append(timeout)
+        step = self.script.pop(0) if len(self.script) > 1 else self.script[0]
+        if step == "429":
+            return _Resp(status=429)
+        self.clock.now += min(step, timeout)
+        if step > timeout:
+            raise requests.exceptions.ReadTimeout("t")
+        return _Resp([1])
+
+
+@pytest.fixture
+def inline(monkeypatch, clock):
+    """``_run_within`` on the virtual clock (its real thread: the simulated open and the hanging-call tests)."""
+    def within(fn, seconds):
+        t0 = clock.now
+        try:
+            got = fn()
+        finally:
+            if clock.now - t0 > seconds:
+                clock.now = t0 + seconds
+                raise fc._CallTimeout("t")
+        return got
+    monkeypatch.setattr(fc, "_run_within", within)
+
+
+def _ask(clock, vendor, policy, endpoint="quote", symbol="AAA", timeout=15):
+    with fc.fmp_fail_fast(policy):
+        return fc.fmp_http_get("u", endpoint=endpoint, symbol=symbol, sleep=clock.sleep, getter=vendor,
+                               timeout=timeout).json()
+
+
+@pytest.mark.parametrize("policy,timeout", [(fc.FAIL_FAST_PRICE, 15), (fc.FAIL_FAST_AFTERMARKET, 10),
+                                            (fc.FAIL_FAST_EXIT, 60)], ids=lambda v: getattr(v, "name", v))
+def test_the_first_try_has_the_callers_own_read_timeout(policy, timeout, clock, inline):
+    v = _Vendor(clock, timeout - 1)
+    assert _ask(clock, v, policy, timeout=timeout) == [1] and v.limits == [timeout]
+
+
+@pytest.mark.parametrize("script", [(99, 12), ("429", 12), (99, "429", 12), ("429", 99, "429", 99, 12)])
+def test_a_slow_answer_after_a_timeout_or_a_rate_limit_is_not_lost(script, clock, inline):
+    assert _ask(clock, _Vendor(clock, *script), fc.FAIL_FAST_PRICE) == [1]
+
+
+def test_the_retry_catches_an_answer_slower_than_the_callers_own_timeout(clock, inline):
+    """An extended-hours quote gives up after 10 s; b51eacdc then had three more tries, there is one now."""
+    v = _Vendor(clock, 11, 12)
+    assert _ask(clock, v, fc.FAIL_FAST_AFTERMARKET, timeout=10) == [1] and v.limits == [10, 15]
+
+
+def test_a_429_proves_fmp_alive_for_the_call_itself(clock, inline):
+    """Two timeouts are a dead endpoint only if nothing was answered between them."""
+    v = _Vendor(clock, 99, "429", 99, 1)
+    assert _ask(clock, v, fc.FAIL_FAST_EXIT, timeout=60) == [1]
+    assert v.limits[2] == 60                                            # the full read timeout again
+    assert fc.fmp_http_get("u", endpoint="e", sleep=clock.sleep, timeout=60,
+                           getter=_Vendor(clock, 99, "429", 99, 1)).json() == [1]        # an analysis too
+
+
+def test_the_short_budget_starts_once_the_endpoint_was_refused(clock, inline):
+    v = _Vendor(clock, 99)
+    with pytest.raises(fc.FMPNoAnswer):
+        _ask(clock, v, fc.FAIL_FAST_PRICE)                              # 15 s, then 15 s
+    with pytest.raises(fc.FMPNoAnswer, match="cool-off"):
+        _ask(clock, v, fc.FAIL_FAST_PRICE, symbol="BBB")
+    clock.now += fc.FAIL_FAST_PRICE.cool_off_s + 1
+    with pytest.raises(fc.FMPNoAnswer):
+        _ask(clock, v, fc.FAIL_FAST_PRICE, symbol="CCC")                # probation
+    assert v.limits[:2] == [15, 15] and max(v.limits[2:]) <= fc.FAIL_FAST_PRICE.per_call_s
+
+
+def test_a_page_has_the_short_budget_at_once(clock, inline):
+    v = _Vendor(clock, 99)
+    with pytest.raises(fc.FMPNoAnswer):
+        _ask(clock, v, fc.FAIL_FAST_PAGE, timeout=60)
+    assert max(v.limits) <= fc.FAIL_FAST_PAGE.per_call_s
+
+
+def test_an_fmpsdk_call_that_took_its_whole_timeout_counts_as_one(clock, inline):
+    """fmpsdk returns None for a timeout and for a refused connection; only the first is evidence of a dead endpoint."""
+    def slow_none():
+        clock.now += 35
+    with fc.fmp_fail_fast(fc.FAIL_FAST_EXIT):
+        with pytest.raises(fc.FMPNoAnswer):
+            fc.fmp_list_call(slow_none, endpoint="e", symbol="A")
+        with pytest.raises(fc.FMPNoAnswer, match="cool-off"):
+            fc.fmp_list_call(lambda: [1], endpoint="e", symbol="B")
+
+
+def test_old_failures_expire(clock, inline):
+    v = _Vendor(clock, 99)
+    with pytest.raises(fc.FMPNoAnswer):
+        _ask(clock, v, fc.FAIL_FAST_EXIT)
+    clock.now += 86400                                                  # nobody asked since yesterday
+    v = _Vendor(clock, 99, 12)
+    assert _ask(clock, v, fc.FAIL_FAST_EXIT) == [1] and v.limits == [15, 15]
+    for symbol in ("A", "B"):                                           # failures spread over days never add up
+        with pytest.raises(fc.FMPNoAnswer):
+            with fc.fmp_fail_fast(fc.FAIL_FAST_EXIT):
+                fc.fmp_list_call(lambda: None, endpoint="z", symbol=symbol)
+        clock.now += 86400
+    with fc.fmp_fail_fast(fc.FAIL_FAST_EXIT):
+        assert fc.fmp_list_call(lambda: [1], endpoint="z", symbol="C") == [1]
+
+
+def test_waiting_out_a_rate_limit_is_not_unanswered_time_in_a_json_read(clock, inline):
+    """The get inside waited 50 s for the throttle, then an error page came: the retry still has its budget."""
+    html = _Resp(ValueError("<html>"))
+    answers = iter([_Resp(status=429), _Resp(status=429), _Resp(status=429), html, _Resp([1])])
+
+    def get():
+        return fc.fmp_http_get("u", endpoint="e", sleep=clock.sleep, getter=lambda *a, **k: next(answers))
+    fc._FAIL_FAST_LEDGER[("price", "e")] = entry = fc._DeadEntry()      # on probation: the short budget
+    entry.seconds, entry.until, entry.timeouts = 99.0, clock.now - 1, 2
+    with fc.fmp_fail_fast(fc.FAIL_FAST_PRICE):
+        assert fc.fmp_json_call(get, expect=list, endpoint="e") == [1]
+
+
 # ---------------------------------------------------------------------- the open of 2026-12-21
 @pytest.mark.parametrize("seed", range(10))
 def test_no_call_fails_during_a_throttled_open(seed):
@@ -268,3 +393,10 @@ def test_a_far_harsher_open_loses_fewer_calls_than_before():
     """300 requests a minute for the same load: b51eacdc lost 39 calls (seed 0)."""
     out = simulate_open(fc, HARSH_OPEN)
     assert out.rate_limited > 500 and len(out.failed) < 39
+
+
+@pytest.mark.parametrize("seed", range(5))
+def test_no_call_is_lost_while_fmp_is_slow_and_throttled(seed):
+    """A fifth of the answers take 4-12 s and timeouts alternate with the rate limits; the real ``_run_within``."""
+    out = simulate_open(fc, SLOW_OPEN, seed=seed)
+    assert out.failed == [] and out.throttled_minutes >= 15

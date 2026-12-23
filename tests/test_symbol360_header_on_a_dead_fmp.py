@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import threading
 import time
+from dataclasses import replace
 
 import pytest
 
@@ -17,8 +18,8 @@ def _env(monkeypatch):
     monkeypatch.setattr(fc, "_FAIL_FAST_LEDGER", {})
     monkeypatch.setattr(fc, "_GATE_UNTIL", 0.0)
     p = fc.FAIL_FAST_PAGE
-    monkeypatch.setattr(page, "FAIL_FAST_PAGE", fc.FailFastPolicy(
-        p.name, per_call_s=0.4, total_failed_s=0.4, gate_wait_s=0.1, cool_off_s=10, retry_pause_s=0.01))
+    monkeypatch.setattr(page, "FAIL_FAST_PAGE", replace(p, per_call_s=0.4, total_failed_s=0.4, gate_wait_s=0.1,
+                                                        cool_off_s=10, retry_pause_s=0.01))
 
 
 def _vendor(monkeypatch, quote, profile):

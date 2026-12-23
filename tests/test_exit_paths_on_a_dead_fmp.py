@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import threading
 import time
+from dataclasses import replace
 
 import pytest
 
@@ -35,9 +36,25 @@ def _clean(monkeypatch):
 def _tighten(monkeypatch, module, name, seconds):
     """The same policy shape with a short clock, so that a test does not wait out the real one."""
     p = getattr(fc, name)
-    monkeypatch.setattr(module, name, fc.FailFastPolicy(
-        p.name, per_call_s=seconds, total_failed_s=seconds, gate_wait_s=seconds / 4, cool_off_s=30, retry_pause_s=0.01,
-        is_pass=p.is_pass))
+    monkeypatch.setattr(module, name, replace(p, per_call_s=seconds, total_failed_s=seconds, gate_wait_s=seconds / 4,
+                                              cool_off_s=30, retry_pause_s=0.01))
+    monkeypatch.setattr(fc, "RETRY_READ_S", seconds)
+    monkeypatch.setattr(fc, "_FMPSDK_TIMEOUT_S", seconds * 0.8)
+
+
+def _hanging_sdk(release, own_timeout):
+    """An fmpsdk call on a dead FMP: the first try ends with its own read timeout, the next ones would hang on."""
+    waits = iter([own_timeout])
+    return lambda **k: release.wait(next(waits, 20)) or None
+
+
+def _hanging_get(asked, scale):
+    """``requests.get`` on a dead FMP: gives up after the caller's read timeout (scaled down)."""
+    def get(*a, timeout=None, **k):
+        asked.append(timeout)
+        time.sleep(min(timeout, 15) * scale)
+        raise fc.requests.exceptions.ReadTimeout("dead")
+    return get
 
 
 class _Expert:
@@ -112,7 +129,7 @@ def test_an_fmp_that_hangs_holds_the_exit_pass_for_one_call_not_one_per_position
     expert_id, fired = exits
     _tighten(monkeypatch, tm_mod, "FAIL_FAST_EXIT", 0.5)
     release = threading.Event()
-    _wire(monkeypatch, lambda: release.wait(20))
+    _wire(monkeypatch, _hanging_sdk(release, 0.5))
     t0 = time.monotonic()
     tm_mod.TradeManager().process_open_positions_recommendations(expert_id)
     took = time.monotonic() - t0
@@ -184,18 +201,14 @@ def test_a_dead_fmp_is_one_error_per_endpoint_in_an_exit_pass(exits, monkeypatch
 # ------------------------------------------------------------------------------ live prices
 def test_live_prices_give_up_within_the_price_policy(monkeypatch):
     _tighten(monkeypatch, flp, "FAIL_FAST_PRICE", 0.5)
-    release, asked = threading.Event(), []
-
-    def hang(url, params=None, timeout=None):
-        asked.append(timeout)
-        release.wait(20)
-    monkeypatch.setattr(fc.requests, "get", hang)
+    asked = []
+    monkeypatch.setattr(fc.requests, "get", _hanging_get(asked, 0.04))
     t0 = time.monotonic()
     for sym in SYMBOLS:                                     # one read per symbol, as an exit pass does
         assert flp.fetch_fmp_last_prices([sym], api_key="k") == {}
     took = time.monotonic() - t0
-    release.set()
-    assert took < 2.5 and len(asked) == 2 and max(asked) <= 0.5      # two timeouts, then the endpoint is refused
+    # its own 15 s first (a slow answer is an answer), one retry, then the endpoint is refused
+    assert took < 2.5 and asked == [15, 0.5]
 
 
 def test_the_price_policy_is_a_few_seconds():
@@ -226,14 +239,14 @@ def test_penny_quotes_fail_fast_in_and_out_of_the_session(penny, monkeypatch, re
     _tighten(monkeypatch, dg, "FAIL_FAST_PRICE", 0.5)
     _tighten(monkeypatch, dg, "FAIL_FAST_AFTERMARKET", 0.3)
     release = threading.Event()
-    monkeypatch.setattr(fc.requests, "get", lambda *a, **k: release.wait(20))
+    monkeypatch.setattr(fc.requests, "get", _hanging_get([], 0.04))
     import fmpsdk
-    monkeypatch.setattr(fmpsdk, "quote", lambda **k: release.wait(20))
+    monkeypatch.setattr(fmpsdk, "quote", _hanging_sdk(release, 0.5))
     t0 = time.monotonic()
     out = p._get_fmp_quotes(SYMBOLS)
     took = time.monotonic() - t0
     release.set()
-    assert out == {s: None for s in SYMBOLS} and took < 0.5 + 2 * 0.3 + 1.5
+    assert out == {s: None for s in SYMBOLS} and took < 3.5
 
 
 @pytest.mark.parametrize("phase", ["_phase_0_review", "_phase_5_monitor", "_phase_6_eod", "_eod_flat_close_all",

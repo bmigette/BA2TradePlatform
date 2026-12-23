@@ -16,9 +16,12 @@ import itertools
 import logging
 import random
 import threading
+import types
 from collections import Counter
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Dict, List, Tuple
+
+import requests
 
 LIMIT = {"Error Message": "Limit Reach . Please upgrade your plan or visit our documentation"}
 
@@ -32,6 +35,8 @@ class Open:
     analyses_per_thread: int
     minutes: int
     other_apps_per_minute: int = 0        # prod and options share the key
+    slow_share: float = 0.0               # of the served requests: answered only after 4-12 s
+    timeout_share: float = 0.0            # of the requests: never answered (not twice in a row for one call)
 
     @property
     def calls(self) -> int:
@@ -46,15 +51,22 @@ ANALYSIS_CALLS = [("http", None, "insider-trading"), ("http", None, "price-targe
                   ("http", "FAIL_FAST_PRICE", "quote")]
 #: What the live loops read once a minute: entry pricing, sizing, validation (prices), the account refresh and the
 #: exit pass (exit policy), the penny monitor (aftermarket, bars).
-LIVE_CALLS = [("http", "FAIL_FAST_PRICE", "quote"), ("http", "FAIL_FAST_PRICE", "quote"),
+LIVE_CALLS = [("http", "FAIL_FAST_PRICE", "quote"), ("json", "FAIL_FAST_PRICE", "quote"),
               ("list", "FAIL_FAST_PRICE", "quote"), ("http", "FAIL_FAST_EXIT", "historical-price-full"),
-              ("list", "FAIL_FAST_EXIT", "historical_earning_calendar"), ("http", "FAIL_FAST_EXIT", "historical-chart"),
+              ("list", "FAIL_FAST_EXIT", "historical_earning_calendar"), ("json", "FAIL_FAST_EXIT", "historical-chart"),
               ("http", "FAIL_FAST_AFTERMARKET", "batch-aftermarket-quote")]
+#: The read timeout each caller passes (b51eacdc and now); fmpsdk's own limit is 5 + 30 s.
+READ_TIMEOUT = {"quote": 15, "batch-aftermarket-quote": 10}
+FMPSDK_LIMIT = 35
 
-#: Throttled for 22-24 minutes. 30 seeds, 367,050 calls: b51eacdc loses 29 of them (live prices and exit reads), at
-#: ~1,200 rate-limit lines an open; 89fa5991 (fail fast on rate limits) lost ~100 per OPEN; now 0, at ~820 lines.
+#: Throttled for 22-24 minutes. 30 seeds, 367,050 calls: b51eacdc loses 23 of them (live prices and exit reads), at
+#: ~1,200 rate-limit lines an open; 89fa5991 (fail fast on rate limits) lost 6,387, i.e. ~213 per OPEN; now 0, at ~830.
 OPEN_2026_12_21 = Open(quota_per_minute=750, screens=13, chunks_per_screen=85, analysis_threads=14,
                        analyses_per_thread=130, minutes=30, other_apps_per_minute=250)
+#: The same open on a vendor that is also SLOW: a fifth of the answers take 4-12 s, and timeouts alternate with the rate
+#: limits. (More threads: slow answers alone would take the load off the quota.) Throttled for 25-29 minutes. 20 seeds,
+#: 296,300 calls: b51eacdc loses 4,428 (nearly all fmpsdk timeouts read as "no data"; 45 live reads); now 0.
+SLOW_OPEN = replace(OPEN_2026_12_21, slow_share=0.2, timeout_share=0.03, analysis_threads=50, analyses_per_thread=45)
 #: Far worse than anything seen: b51eacdc loses ~39 calls here.
 HARSH_OPEN = Open(quota_per_minute=300, screens=13, chunks_per_screen=85, analysis_threads=16,
                   analyses_per_thread=60, minutes=30, other_apps_per_minute=40)
@@ -108,6 +120,31 @@ class _Baton:
             self._back.acquire()
 
 
+def _thread_class(baton):
+    """``threading.Thread`` on this clock, so that ``fmp_common``'s real ``_run_within`` runs unchanged: ``join``
+    waits virtual seconds, and an abandoned thread goes on until its own read timeout."""
+    class Thread:
+        def __init__(self, target, name=None, daemon=None):
+            self._target, self._done = target, False
+
+        def start(self):
+            def body():
+                try:
+                    self._target()
+                finally:
+                    self._done = True
+            baton.spawn(body, baton.now)
+
+        def join(self, seconds):
+            end = baton.now + seconds
+            while not self._done and baton.now < end:
+                baton.sleep(min(0.1, end - baton.now))
+
+        def is_alive(self):
+            return not self._done
+    return Thread
+
+
 class _Resp:
     headers, content = {}, b"[1]"
 
@@ -127,9 +164,12 @@ def simulate_open(fc, scenario: Open, *, seed: int = 0) -> Outcome:
     lines: Counter = Counter()
     throttle: List[float] = []
 
-    def vendor(endpoint) -> bool:
-        """One request; True when it is over the minute's quota. A served history chunk is slow (log: ~6 s)."""
+    def vendor(endpoint, limit, may_time_out) -> str:
+        """One request: ``ok``, ``limited`` (over the minute's quota) or ``timeout`` (after ``limit`` seconds)."""
         baton.sleep(rng.uniform(0.2, 0.9))
+        if may_time_out and rng.random() < scenario.timeout_share:
+            baton.sleep(limit)
+            return "timeout"
         minute = int(baton.now // 60)
         if minute != window["id"]:
             window.update(id=minute, used=scenario.other_apps_per_minute)
@@ -138,9 +178,13 @@ def simulate_open(fc, scenario: Open, *, seed: int = 0) -> Outcome:
         out.rate_limited += limited
         if limited:
             throttle.append(baton.now)
-        if not limited and endpoint == "historical-price-full":
-            baton.sleep(rng.uniform(2, 8))
-        return limited
+        if limited:
+            return "limited"
+        # A served history chunk is slow anyway (log: ~6 s).
+        slow = (rng.uniform(4, 12) if rng.random() < scenario.slow_share else
+                rng.uniform(2, 8) if endpoint == "historical-price-full" else 0.0)
+        baton.sleep(min(slow, limit))
+        return "ok" if slow < limit else "timeout"
 
     def scope(policy):
         if policy is None or not hasattr(fc, "fmp_fail_fast"):
@@ -148,25 +192,40 @@ def simulate_open(fc, scenario: Open, *, seed: int = 0) -> Outcome:
         return fc.fmp_fail_fast(getattr(fc, policy))
 
     def call(kind, policy, endpoint, symbol):
-        tries, t0 = [0], baton.now
+        tries, last, t0 = [0], [""], baton.now
 
-        def answer():
+        def answer(limit):
             tries[0] += 1
-            limited = vendor(endpoint)
-            if limited:
+            last[0] = vendor(endpoint, limit, last[0] != "timeout")
+            if last[0] == "limited":
                 lines[tries[0]] += 1
-            return limited
+            return last[0]
+
+        def getter(*a, timeout, **k):
+            what = answer(timeout)
+            if what == "timeout":
+                raise requests.exceptions.ReadTimeout("simulated")
+            return _Resp(what == "limited")
+
+        def http():
+            return fc.fmp_http_get("https://example.invalid", endpoint=endpoint, symbol=symbol, sleep=baton.sleep,
+                                   timeout=READ_TIMEOUT.get(endpoint, 60), getter=getter)
+
+        def sdk():
+            return {"ok": [1], "limited": LIMIT, "timeout": None}[answer(FMPSDK_LIMIT)]
         path = {None: "analysis"}.get(policy, (policy or "").replace("FAIL_FAST_", "").lower())
         out.calls += 1
         out.by_path[(path, endpoint)] += 1
         try:
             with scope(policy):
-                if kind == "http":
-                    fc.fmp_http_get("https://example.invalid", endpoint=endpoint, symbol=symbol, sleep=baton.sleep,
-                                    getter=lambda *a, **k: _Resp(answer()))
+                if kind == "http" or (kind == "json" and not hasattr(fc, "fmp_json_call")):
+                    got = http().json()
+                elif kind == "json":
+                    got = fc.fmp_json_call(http, expect=list, endpoint=endpoint, symbol=symbol, sleep=baton.sleep)
                 else:
-                    fc.fmp_list_call(lambda: LIMIT if answer() else [1], endpoint=endpoint, symbol=symbol,
-                                     sleep=baton.sleep)
+                    got = fc.fmp_list_call(sdk, endpoint=endpoint, symbol=symbol, sleep=baton.sleep)
+            if got != [1]:                                  # b51eacdc: a timeout read as "no data"
+                out.failed.append((path, endpoint, f"wrong answer {got!r}"))
         except fc.FMPError as e:
             out.failed.append((path, endpoint, str(e)[:120]))
         out.longest[path] = max(out.longest.get(path, 0.0), baton.now - t0)
@@ -185,7 +244,7 @@ def simulate_open(fc, scenario: Open, *, seed: int = 0) -> Outcome:
             call(*spec, f"L{n}-{i}")
             baton.sleep(max(0.0, (i + 1) * 60 + rng.uniform(0, 5) - (baton.now - 1000)))
 
-    saved = {k: getattr(fc, k) for k in ("_now", "_GATE_UNTIL", "_ERROR_GATE_UNTIL", "_run_within",
+    saved = {k: getattr(fc, k) for k in ("_now", "_GATE_UNTIL", "_ERROR_GATE_UNTIL", "_threading",
                                          "_FAIL_FAST_LEDGER") if hasattr(fc, k)}
     state, previous = random.getstate(), logging.root.manager.disable
     random.seed(seed)
@@ -195,8 +254,9 @@ def simulate_open(fc, scenario: Open, *, seed: int = 0) -> Outcome:
         fc._now, fc._GATE_UNTIL = (lambda: baton.now), 0.0
         if "_ERROR_GATE_UNTIL" in saved:
             fc._ERROR_GATE_UNTIL = 0.0
-        if "_run_within" in saved:                       # every answer comes within a second: run it in line
-            fc._run_within, fc._FAIL_FAST_LEDGER = (lambda fn, seconds: fn()), {}
+        if "_FAIL_FAST_LEDGER" in saved:                 # the real _run_within, its thread on the virtual clock
+            fc._FAIL_FAST_LEDGER = {}
+            fc._threading = types.SimpleNamespace(Thread=_thread_class(baton), Lock=threading.Lock)
         start = baton.now
         for s in range(scenario.screens):
             queue = [f"C{s}-{i}" for i in range(scenario.chunks_per_screen)]
