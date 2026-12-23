@@ -31,6 +31,7 @@ def upgrade() -> None:
             sa.Column('shares_before', sa.Float(), nullable=True),
             sa.Column('avg_before', sa.Float(), nullable=True),
             sa.Column('price_before', sa.Float(), nullable=True),
+            sa.Column('split_shown', sa.Boolean(), nullable=False),
             sa.Column('fills_before', sa.JSON(), nullable=True),
             sa.Column('attempts', sa.Integer(), nullable=False),
             sa.Column('note', sa.String(), nullable=True),

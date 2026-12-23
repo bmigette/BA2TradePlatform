@@ -27,7 +27,8 @@ One pure function (`split_day.decide`) holds this table; `tests/test_split_day_t
 **Evidence, price** (not asked for a small ratio):
 * SPLIT: jumped by the ratio; ratio unknown: moved by 1.2 or more and through a resting level.
 * NONE: a LIVE price (changed since the first look after 04:00, not the evening's) that did not jump; ratio unknown, or no evening price
-  noted: a live price at which no resting level can fire. UNKNOWN: anything else.
+  noted: a live price at which no resting level can fire. UNKNOWN: anything else, but when the
+  last thing the price said was SPLIT it still counts as SPLIT (stored, `split_shown`): a missing quote does not bring an old exit back.
 
 **Phases**: EVE (from the close before the split day), MORNING (its midnight to 09:00), OPENING (09:00), RESTORING (09:20), SESSION (09:30 to
 midnight), LATER, LIMIT (three sessions finished). The split day is the first SESSION on or after the listed date.
@@ -44,7 +45,8 @@ First matching row wins:
 | same | any | later | any | small | HOLD, nothing cancelled, nothing blocked |
 | same | any | later | any | other | HOLD_OUT: old exits cancelled, asked again at every pass |
 | not booked | any | LIMIT | any | small | DROP |
-| not booked | any | LIMIT | any | other | DROP once every exit is back at its old price |
+| not booked | RESTORED | LIMIT | any | other | DROP once every exit is back at its old price |
+| not booked | any | LIMIT | NONE, UNKNOWN | other | same |
 | not booked / unreadable | any | any | any | small | WAIT |
 | same | RESTORED | any | any | other | RESTORE: the exits stay, a price can never reopen it |
 | same | WATCHING | EVE, MORNING | any | other | WAIT |
@@ -67,7 +69,9 @@ Invariants (asserted for every combination):
    state, every 15 minutes; no final state while an exit is missing;
 3. no exit is cancelled after the listed session on the price alone; RESTORED is reopened by the broker only;
 4. nothing changes for a symbol without a listing, and nothing is cancelled for a small one;
-5. every listing the broker can be read for and has not booked ends after three sessions.
+5. every listing the broker can be read for and has not booked ends after three sessions, unless the price shows the split: then it
+   stays open, exits out and alarm on, until the broker books it, the price shows none, or the owner dismisses it;
+6. no exit is ever placed at an old price while the price shows the split, in any state and phase.
 
 Before the EVE only the broker's figures are noted. Which exits are "old": placed before the split day, or at a stored level that is not
 dated on it or later (the app dates a level when it rescales it or the owner saves it), so an exit put back on the split day counts.

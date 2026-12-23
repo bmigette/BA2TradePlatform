@@ -650,12 +650,13 @@ def _needs_exit(account, txn: Transaction) -> bool:
 
 def decide(state: str, broker: str, phase: str, price: str, small: bool) -> str:
     """The table "State x evidence -> action" of the plan, first match wins. A price alone never moves RESTORED, and never takes an
-    exit away after the split's first session; what the broker booked never goes back."""
+    exit away after the split's first session; what the broker booked never goes back; and a split the price shows does not end with
+    the old exits back in the market, however late the broker is. ``price``: what it says, else SPLIT when that is the last it said."""
     if broker == APPLICABLE:
         return APPLY
     if broker == BOOKED or state in (HELD, RESCALED):
         return HOLD if small or phase == EVE else HOLD_OUT
-    if phase == LIMIT and broker == NOT_BOOKED:
+    if phase == LIMIT and broker == NOT_BOOKED and (small or state == RESTORED or price != SPLIT):
         return DROP
     if small:
         return WAIT
@@ -848,6 +849,14 @@ class Case:
             return SPLIT
         return NONE if live and (not fires or moved is not None) else UNKNOWN
 
+    def price_evidence(self) -> str:
+        """What the price says now, or that it showed the split the last time it said anything (stored: it outlives a restart and a
+        missing quote)."""
+        says = self.price_says()
+        if says != UNKNOWN and self.row.split_shown != (says == SPLIT):
+            self.save(split_shown=says == SPLIT)
+        return SPLIT if self.row.split_shown and not _small(self.ratio) else says
+
     def has_options(self) -> bool:
         with get_db() as session:
             return session.exec(select(Transaction.id).join(TradingOrder).where(
@@ -871,7 +880,7 @@ class Case:
         broker, why, verdict = self.broker()
         if broker == UNREADABLE:
             self.say("book", f"{self.symbol}: {why}, so the split listed for {self.day} is undecided")
-        price, small = self.price_says(), _small(self.ratio)
+        price, small = self.price_evidence(), _small(self.ratio)
         action = decide(self.row.state, broker, phase, price, small)
         if action == APPLY:
             self.rescale(verdict)
@@ -893,13 +902,13 @@ class Case:
                                      f"exits stay at, or go back to, their old prices", bad=False)
             self.ensure_exits()
         elif action == DROP:
+            if not small:
+                self.enter(RESTORED, "not booked by the broker; its exits go back")
             if small or self.ensure_exits():
                 self.enter(NOT_TAKEN, f"not booked by the broker after {split_basis.NOT_APPLIED_SESSIONS} sessions ({why})")
                 self.say("not-taken", f"{self.symbol}: the {self.listed()} listed for {self.day} did not take place: {why}"
                          + (f". Its price did fall or rise as after one ({self.price()}): check the position" if price == SPLIT else ""),
                          bad=price == SPLIT)
-            else:
-                self.enter(RESTORED, "not booked by the broker; its exits are being put back")
 
     def applied(self) -> None:
         """The positions are on the new shares: final when each has its exit at the broker."""
@@ -961,6 +970,7 @@ class Case:
         """The exit of each position at its stored levels; True when each one that needs it has it at the broker. A position still on
         the old shares is only given one while the split counts as not taken place; otherwise its old orders go."""
         place, tried, booked = self.may_place(), [], self.row.state in (RESCALED, HELD)
+        shows_split = self.price_evidence() == SPLIT
 
         def work(lot: Lot) -> bool:
             txn, applied, old = get_instance(Transaction, lot.txn.id), split_row(lot, self.day) is not None, self.stale(lot)
@@ -978,7 +988,7 @@ class Case:
             if not _needs_exit(self.account, txn):
                 return True
             state = _exit_state(lot, txn)
-            if state == "none" and place:
+            if state == "none" and place and (applied or not shows_split):      # never an old price while the market shows the split
                 tried.append(txn.id)
                 if not applied and self.now < self.clock.opens:
                     txn.meta_data = {**(txn.meta_data or {}), NO_MARKET_EXIT_BEFORE_KEY: self.clock.opens.isoformat()}

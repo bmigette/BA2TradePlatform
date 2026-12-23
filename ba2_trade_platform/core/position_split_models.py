@@ -38,6 +38,7 @@ class PositionSplit(SQLModel, table=True):
     shares_before: float | None = Field(default=None, description="The broker's signed share count at the last look before the split")
     avg_before: float | None = Field(default=None, description="The broker's average entry price at that look")
     price_before: float | None = Field(default=None, description="The last price seen before the split could show in it (04:00 New York)")
+    split_shown: bool = Field(default=False, description="The last thing the market price said was: split")
     fills_before: Any = Field(default=None, sa_column=Column(JSON), description="Ids of the orders filled at that look")
     attempts: int = Field(default=0, description="Failed placements of the new exits")
     note: str | None = Field(default=None)

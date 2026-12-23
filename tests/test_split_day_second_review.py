@@ -392,3 +392,51 @@ def test_an_unknown_ratio_after_the_old_stop_fired(world):  # noqa: F811
     world.run(ny(20, 9, 40))
     world.acct.refresh_transactions()
     assert (fresh(txn).status, fresh(txn).quantity) == (TransactionStatus.OPENED, 7.0) and exits(txn) == [(7.0, NEW_STOP, None)]
+
+
+# third review: the end of a listing whose split shows in the price ------------------------------------------------------------------
+
+def late_broker(world):  # noqa: F811
+    """A real 8-for-1 the broker has not booked after three sessions."""
+    txn = world.lot()
+    world.run(ny(19, 15, 55))
+    world.run(ny(20, 9, 0))
+    world.cancels_land()
+    world.price = 89.0
+    world.run(ny(20, 9, 31))
+    return txn
+
+
+@pytest.mark.parametrize("now_priced", [89.0, None, 200.0], ids=["still shown", "no price", "a price that does not say"])
+def test_a_split_the_price_showed_never_ends_with_the_old_stop_back(world, said, now_priced):  # noqa: F811
+    txn = late_broker(world)
+    world.price = now_priced
+    for now in (ny(24, 16, 30), ny(25, 11), ny(27, 11), datetime(2026, 12, 21, 16, tzinfo=timezone.utc)):
+        said.clear()
+        world.run(now)
+        world.cancels_land()
+        assert exits(txn) == [] and state() == PULLED and split_day.open_question(world.acct.id, "SNDK", now=now)
+        assert now == ny(24, 16, 30) or alarms(said)
+    world.booked()
+    world.run(datetime(2026, 12, 22, 16, tzinfo=timezone.utc))
+    assert exits(txn) == [(8.0, NEW_STOP, None)]
+
+
+def test_it_ends_when_the_price_comes_back(world):  # noqa: F811
+    txn = late_broker(world)
+    world.price = 700.0
+    world.run(ny(25, 11))
+    assert exits(txn) == [(1.0, 632.9828, None)]
+    world.run(ny(25, 11, 5))
+    assert state() == NOT_TAKEN
+
+
+def test_a_listing_the_price_never_spoke_about_ends(world):  # noqa: F811
+    txn = world.lot()
+    world.run(ny(19, 15, 55))
+    world.run(ny(20, 9, 0))
+    world.cancels_land()
+    world.price = None
+    world.run(ny(24, 16, 30))
+    world.run(ny(24, 16, 35))
+    assert state() == NOT_TAKEN and exits(txn) == [(1.0, 632.9828, None)]

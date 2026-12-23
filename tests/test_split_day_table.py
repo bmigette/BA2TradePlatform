@@ -6,7 +6,7 @@ import pytest
 from sqlmodel import select
 
 from ba2_trade_platform.core import split_day as sd
-from ba2_trade_platform.core.db import get_db, update_instance
+from ba2_trade_platform.core.db import get_db, get_instance, update_instance
 from ba2_trade_platform.core.models import TradingOrder, Transaction
 from ba2_trade_platform.core.position_split_models import (APPLIED, DONE, HELD, NOT_TAKEN, PULLED, RESCALED, RESTORED, WATCHING,
                                                            PositionSplit)
@@ -16,7 +16,8 @@ from tests.test_split_day import _sl_comment
 
 pytestmark = pytest.mark.usefixtures("reset_test_db")
 
-STATES = (WATCHING, PULLED, RESTORED, HELD)
+BARE = "RESTORED, its exit lost"
+STATES = (WATCHING, PULLED, RESTORED, BARE, HELD)
 BROKER = ("booked", "booked by another ratio", "not booked", "unreadable")
 PRICE = ("split", "none", "unknown", "missing")
 PHASES = {sd.EVE: ny(19, 20), sd.MORNING: ny(20, 6), sd.OPENING: ny(20, 9, 5), sd.RESTORING: ny(20, 9, 22), sd.SESSION: ny(20, 10),
@@ -36,6 +37,7 @@ def set_up(world, state, broker, price, ratio):  # noqa: F811
     if state == RESTORED:
         world.order(txn, SELL, 10.0, OrderType.SELL_STOP, OrderStatus.NEW, at=ny(20, 9, 20), stop_price=OLD_STOP,
                     comment=_sl_comment(world.definition, txn, 1))
+    state = RESTORED if state == BARE else state
     real = ratio or 8.0
     with get_db() as s:
         s.add(PositionSplit(account_id=world.acct.id, symbol="SNDK", split_day=DAY.isoformat(), ratio=ratio, state=state,
@@ -68,6 +70,7 @@ def test_the_whole_table(world, monkeypatch, state, kind, phase):  # noqa: F811
         for memory in (sd._FIRST_LOOK, sd._SAID, sd._TRIED):
             memory.clear()
         world.cancels.clear()
+        world.submits.clear()
         txn = set_up(world, state, broker, price, ratio)
         where = f"{state} / {broker} / price {price} / {phase} / {kind}"
 
@@ -89,17 +92,23 @@ def test_the_whole_table(world, monkeypatch, state, kind, phase):  # noqa: F811
         if row.state in DONE and kind != "small":
             assert working, where
         # 3. the price alone takes no exit away after the listed session, and never one a price put back
-        if not booked and (phase in (sd.LATER, sd.LIMIT) or state == RESTORED) and state != HELD:
+        if not booked and (phase in (sd.LATER, sd.LIMIT) or state in (RESTORED, BARE)) and state != HELD:
             assert cancelled == [], where
         # 4. a small ratio takes nothing away without the broker
         if kind == "small" and not booked:
             assert cancelled == [], where
-        # 5. it ends
-        if phase == sd.LIMIT and broker == "not booked" and state != HELD:
+        # 5. it ends, unless the price shows the split (a disproved listing ends all the same)
+        shows = price == "split" and kind != "small"
+        if phase == sd.LIMIT and broker == "not booked" and state != HELD and not (shows and state != RESTORED):      # (its exit lost: open, with the alarm)
             assert row.state in (NOT_TAKEN, RESTORED), where
             world.run(now)
             with get_db() as s:
                 assert s.exec(select(PositionSplit)).one().state == NOT_TAKEN, where
+        if phase == sd.LIMIT and broker == "not booked" and shows and state in (WATCHING, PULLED):
+            assert row.state == state and sd.open_question(world.acct.id, "SNDK", now=now), where
+        # 6. no exit is placed at an old price while the price shows the split
+        if shows:
+            assert [s for s in world.submits if abs(get_instance(TradingOrder, s).stop_price - OLD_STOP) < 0.01] == [], where
         # the position is on the new shares exactly when the broker booked the listed ratio (or any clean one, when the listing
         # names none, or one too small to tell)
         applied = broker == "booked" or (broker == "booked by another ratio" and kind != "known")
@@ -128,7 +137,9 @@ def test_every_cell_of_the_plan_is_what_the_function_says():
         ((sd.BOOKED,), any_state, (sd.EVE,), prices, (False, True), sd.HOLD), (no, held, (sd.EVE,), prices, (False, True), sd.HOLD),
         ((sd.BOOKED,), any_state, rest, prices, (True,), sd.HOLD), (no, held, rest, prices, (True,), sd.HOLD),
         ((sd.BOOKED,), any_state, rest, prices, (False,), sd.HOLD_OUT), (no, held, rest, prices, (False,), sd.HOLD_OUT),
-        ((sd.NOT_BOOKED,), any_state, (sd.LIMIT,), prices, (False, True), sd.DROP),
+        ((sd.NOT_BOOKED,), any_state, (sd.LIMIT,), prices, (True,), sd.DROP),
+        ((sd.NOT_BOOKED,), (RESTORED,), (sd.LIMIT,), prices, (False,), sd.DROP),
+        ((sd.NOT_BOOKED,), any_state, (sd.LIMIT,), (sd.NONE, sd.UNKNOWN), (False,), sd.DROP),
         (no, any_state, any_phase, prices, (True,), sd.WAIT),
         (no, (RESTORED,), any_phase, prices, (False,), sd.RESTORE),
         (no, (WATCHING,), (sd.EVE, sd.MORNING), prices, (False,), sd.WAIT),
