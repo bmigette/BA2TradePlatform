@@ -55,6 +55,8 @@ _EXECUTED = OrderStatus.get_executed_statuses()
 _UNSENT = OrderStatus.get_unsent_statuses()
 #: (account id, symbol, kind) -> New York day it was said on
 _SAID: Dict[Tuple, date] = {}
+#: the engine whose database is known to have the table
+_TABLE_IN: Dict[str, object] = {}
 
 
 def _now() -> datetime:
@@ -134,7 +136,18 @@ def load_lot(session, txn: Transaction) -> Lot:
     return Lot(txn, [o for o in orders if o.asset_class != AssetClass.OPTION])
 
 
+def _table() -> None:
+    """The app builds the table at startup; a process that runs the live passes on a database of its own (the backtest's parity and
+    replay harnesses) gets it here, once per database."""
+    from ba2_common.core.db import get_engine
+    engine = get_engine()
+    if _TABLE_IN.get("engine") is not engine:
+        PositionSplit.__table__.create(engine, checkfirst=True)
+        _TABLE_IN["engine"] = engine
+
+
 def rows_of(account_id: int, symbol: Optional[str] = None) -> List[PositionSplit]:
+    _table()
     with get_db() as session:
         query = select(PositionSplit).where(PositionSplit.account_id == account_id)
         rows = session.exec(query if symbol is None else query.where(PositionSplit.symbol == symbol)).all()
@@ -851,6 +864,7 @@ def run(account, *, now: Optional[datetime] = None) -> None:
 def due_now(now: Optional[datetime] = None) -> bool:
     """Is a split of an open position listed for these days, or not settled? (asked by the job around the open)"""
     today = split_basis.trading_day(now or _now())
+    _table()
     with get_db() as session:
         if session.exec(select(PositionSplit.id).where(PositionSplit.state.notin_(DONE),
                                                        PositionSplit.split_day <= today.isoformat())).first():
