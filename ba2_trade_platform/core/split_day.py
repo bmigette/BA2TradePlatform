@@ -20,7 +20,7 @@ from typing import Dict, List, Optional, Sequence, Tuple
 from sqlmodel import select
 
 from ba2_common.core.db import _db_write_lock
-from ba2_common.core.protective_legs import EXIT_LEVELS_SET_AT_KEY
+from ba2_common.core.protective_legs import EXIT_LEVELS_SET_AT_KEY, exit_levels_set_at
 from ba2_common.core.stock_splits import (NO_MARKET_EXIT_BEFORE_KEY, SPLIT_FACTOR_KEY, SPLIT_ROW_KEY, fill_price, is_split_row,
                                           rescale_meta, split_factor)
 from ba2_common.core.TransactionHelper import TransactionHelper
@@ -385,10 +385,19 @@ def _rescale_unsent(order: TradingOrder, txn: Transaction, ratio: float) -> None
                       for k, v in order.data.items()}
 
 
-def rescale_lot(txn_id: int, *, day: date, ratio: float, plan: LotPlan, fraction_price: Optional[float], opens: datetime,
+def _stated_since(txn: Transaction, side: str, level: Optional[float], day: date, ratio: float, price: Optional[float]) -> bool:
+    """The owner saved this level on the split day or later, before the split was applied, and it is a price of the new shares."""
+    stated = exit_levels_set_at(txn).get(side)
+    if not level or not stated or _day_of(datetime.fromisoformat(stated)) < day:
+        return False
+    return price is None or abs(math.log(level / price)) <= abs(math.log(level / ratio / price))
+
+
+def rescale_lot(txn_id: int, *, day: date, ratio: float, plan: LotPlan, price: Optional[float], opens: datetime,
                 now: datetime) -> Optional[str]:
-    """Everything stored about one position onto the new shares, in ONE commit. The caller holds its lock. Returns what was
-    done, or None when there was nothing to do (already done, or its fills changed since ``plan``)."""
+    """Everything stored about one position onto the new shares, in ONE commit. The caller holds its lock. ``price``: today's, for
+    the fraction paid out in cash. Returns what was done, or None when there was nothing to do (already done, or its fills
+    changed since ``plan``)."""
     with _db_write_lock, get_db() as session:
         txn = session.get(Transaction, txn_id)
         rows = session.exec(select(TradingOrder).where(TradingOrder.transaction_id == txn_id).order_by(TradingOrder.id)).all()
@@ -400,7 +409,11 @@ def rescale_lot(txn_id: int, *, day: date, ratio: float, plan: LotPlan, fraction
             return None
         change, after = plan.before * (ratio - 1.0) - plan.fraction, plan.held(ratio)
         was = f"{plan.before:g} share{'s' if plan.before != 1 else ''} at {txn.open_price or 0:,.2f}"
-        old_levels = [(name, value) for name, value in (("stop", txn.stop_loss), ("take-profit", txn.take_profit)) if value]
+        new_stop = txn.stop_loss if _stated_since(txn, "sl", txn.stop_loss, day, ratio, price) else _level(txn.stop_loss, ratio)
+        new_target = txn.take_profit if _stated_since(txn, "tp", txn.take_profit, day, ratio, price) else _level(txn.take_profit, ratio)
+        levels = "".join(f", {name} {value:,.2f} " + (f"is now {new:,.2f}" if new != value else "(set since the split) stays")
+                         for name, value, new in (("stop", txn.stop_loss, new_stop), ("take-profit", txn.take_profit, new_target))
+                         if value)
 
         for o in lot.orders:
             if o.id in plan.before_ids:
@@ -420,14 +433,14 @@ def rescale_lot(txn_id: int, *, day: date, ratio: float, plan: LotPlan, fraction
                     f"- no broker order",
             data={SPLIT_ROW_KEY: {"day": day.isoformat(), "ratio": ratio, "quantity_before": plan.before, "quantity_after": after,
                                   "exit_side": exit_side.name, "fraction": plan.fraction if paid else 0.0,
-                                  "fraction_price": fraction_price if paid else None, "open_price_before": txn.open_price,
+                                  "fraction_price": price if paid else None, "open_price_before": txn.open_price,
                                   "stop_before": txn.stop_loss, "take_profit_before": txn.take_profit}}))
         # the refresh's own rule (``refresh_transactions``: the oldest filled entry), so it finds nothing to change
         entries = [o for o in lot.orders if (o.status in _EXECUTED or (o.filled_qty or 0) > 0) and o.open_price and not o.depends_on_order]
         txn.open_price = (fill_price(min(entries, key=lambda o: _utc(o.created_at))) if entries
                           else txn.open_price / ratio if txn.open_price else None)
         txn.quantity = round(after, 9) if after > _EPS else txn.quantity * ratio
-        txn.stop_loss, txn.take_profit = _level(txn.stop_loss, ratio), _level(txn.take_profit, ratio)
+        txn.stop_loss, txn.take_profit = new_stop, new_target
         if txn.close_price and not plan.after_trades:
             txn.close_price = txn.close_price / ratio
         meta = rescale_meta(txn.meta_data, ratio) or {}
@@ -439,7 +452,6 @@ def rescale_lot(txn_id: int, *, day: date, ratio: float, plan: LotPlan, fraction
         session.add(txn)
         _rescale_recommendations(session, txn.symbol, day, ratio,
                                  [o.expert_recommendation_id for o in lot.orders if o.expert_recommendation_id], now)
-        levels = "".join(f", {name} {value:,.2f} is now {value / ratio:,.2f}" for name, value in old_levels)
         said = (f"{ratio_text(ratio)} split of {txn.symbol}: {was} {'is' if plan.before == 1 else 'are'} now "
                 f"{plan.before * ratio - plan.fraction:g} at {txn.open_price or 0:,.2f}{levels}{cash}")
         if plan.after_trades:
@@ -667,7 +679,7 @@ class Case:
             try:
                 with self.lock(lot):
                     said = rescale_lot(lot.txn.id, day=self.day, ratio=self.ratio, plan=plan, opens=self.clock.opens, now=self.now,
-                                       fraction_price=self.price() if plan.fraction > _EPS else None)
+                                       price=self.price())
             except Conflict as e:
                 logger.warning(f"{self.symbol} transaction {lot.txn.id}: not rescaled yet, it is being changed ({e})")
                 continue
@@ -845,11 +857,13 @@ def due_now(now: Optional[datetime] = None) -> bool:
     return any(today - timedelta(days=4) <= d <= today for days in split_announcements.events(symbols).values() for d in days)
 
 
-def open_question(account_id: int, symbol: str, *, now: Optional[datetime] = None) -> Optional[str]:
-    """Why nothing may be sold or decided on the stored prices of ``symbol`` right now, or None."""
-    today = split_basis.trading_day(now or _now())
+def open_question(account_id: int, symbol: str, *, now: Optional[datetime] = None, opened: Optional[datetime] = None) -> Optional[str]:
+    """Why nothing may be sold or decided on the stored prices of ``symbol`` right now, or None. ``opened``: when the position in
+    question was opened; a split before that is none of its business."""
+    today, since = split_basis.trading_day(now or _now()), _day_of(opened)
     for row in rows_of(account_id, symbol):
-        if row.state in UNDECIDED and date.fromisoformat(row.split_day) <= today:
+        day = date.fromisoformat(row.split_day)
+        if row.state in UNDECIDED and day <= today and (since is None or since < day):
             return (f"the {ratio_text(row.ratio) if row.ratio else 'stock'} split of {symbol} on {row.split_day} is not settled "
                     f"({row.note or 'the broker has not booked it'})")
     return None

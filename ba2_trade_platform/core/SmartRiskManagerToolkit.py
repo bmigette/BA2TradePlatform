@@ -1357,7 +1357,8 @@ class SmartRiskManagerToolkit:
                     }
                 
                 from .split_day import open_question
-                split_question = open_question(self.account.id, transaction.symbol)
+                split_question = open_question(self.account.id, transaction.symbol,
+                                               opened=transaction.open_date or transaction.created_at)
                 if split_question:
                     return {
                         "success": False,

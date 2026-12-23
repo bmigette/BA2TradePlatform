@@ -131,7 +131,7 @@ def repair(args, now: datetime) -> int:
         print("\nREFUSED: --apply needs --shares, the share count of this position at the broker now")
         return 1
 
-    said = sd.rescale_lot(lot.txn.id, day=args.day, ratio=args.ratio, plan=plan, fraction_price=args.fraction_price,
+    said = sd.rescale_lot(lot.txn.id, day=args.day, ratio=args.ratio, plan=plan, price=args.fraction_price,
                           opens=sd.Clock.of(args.day, now).opens, now=now)
     with get_db() as session:
         txn = session.get(Transaction, args.transaction)

@@ -592,3 +592,72 @@ def test_the_job_around_the_open_costs_nothing_without_a_split(world, monkeypatc
     world.listed = {datetime.now(timezone.utc).astimezone(split_day.split_basis._NEW_YORK).date(): 8.0}
     TradeManager().run_split_day()
     assert touched == [1]
+
+
+# ------------------------------------------------------------------------------------------------- the callers that must wait
+
+@pytest.fixture
+def undecided(world):
+    txn = world.lot()
+    today = datetime.now(timezone.utc)
+    with get_db() as s:
+        s.add(PositionSplit(account_id=world.acct.id, symbol="SNDK", ratio=8.0, state=HELD,
+                            split_day=split_day.split_basis.trading_day(today).isoformat()))
+        s.commit()
+    return txn
+
+
+def test_an_expert_or_rule_does_not_move_the_stop_meanwhile_the_owner_does(world, undecided):
+    assert world.acct.adjust_sl(fresh(undecided), 85.0, source="ruleset") is False
+    assert fresh(undecided).stop_loss == 632.9828 and world.cancels == []
+    assert world.acct.adjust_sl(fresh(undecided), 85.0, source="manual") is True
+
+
+def test_a_position_opened_after_the_split_day_is_managed_as_usual(world, undecided):
+    now = datetime.now(timezone.utc)
+    assert split_day.open_question(world.acct.id, "SNDK", opened=now) is None
+    assert split_day.open_question(world.acct.id, "SNDK", opened=now - timedelta(days=5))
+
+
+def test_the_smart_risk_manager_does_not_close_it(world, undecided):
+    from ba2_trade_platform.core.SmartRiskManagerToolkit import SmartRiskManagerToolkit
+    kit = object.__new__(SmartRiskManagerToolkit)
+    kit.account = types.SimpleNamespace(id=world.acct.id, close_transaction=lambda _id: 1 / 0)
+    kit._validate_transaction_ownership = lambda _id: fresh(undecided)
+    got = SmartRiskManagerToolkit.close_position(kit, undecided.id, "-92 %")
+    assert got["success"] is False and "not settled" in got["message"]
+
+
+def test_a_level_the_owner_entered_on_the_split_day_is_not_divided_again(world):
+    from ba2_common.core.protective_legs import EXIT_LEVELS_SET_AT_KEY
+    txn = world.lot(tp=1600.0, stop=632.98)
+    world.run(ny(19, 15, 55))
+    got = fresh(txn)
+    got.stop_loss, got.meta_data = 80.0, {EXIT_LEVELS_SET_AT_KEY: {"sl": ny(20, 8).isoformat(), "tp": ny(3, 8).isoformat()}}
+    update_instance(got)
+    world.booked()
+    world.run(ny(20, 9, 35))
+    assert (fresh(txn).stop_loss, fresh(txn).take_profit) == (80.0, 200.0)
+
+
+def test_the_close_button_settles_the_split_first(monkeypatch):
+    from ba2_trade_platform.services import trades
+    account = create_account_definition()
+    txn = create_transaction(symbol="SNDK", quantity=1.0)
+    create_trading_order(account.id, "SNDK", 1.0, status=OrderStatus.FILLED, transaction_id=txn.id)
+    asked, fake = [], types.SimpleNamespace(id=account.id)
+    monkeypatch.setattr(trades, "get_account_instance_from_transaction", lambda _id: fake)
+    monkeypatch.setattr(split_day, "settle_before_close", lambda acct, _id: asked.append((acct, _id)))
+    trades.prepare_close(txn.id).release()
+    assert asked == [(fake, txn.id)]
+
+
+def test_the_job_is_scheduled_around_the_open():
+    from apscheduler.schedulers.background import BackgroundScheduler
+    from ba2_trade_platform.core import JobManager as JM
+    manager = object.__new__(JM.JobManager)
+    manager._scheduler, manager._scheduled_jobs = BackgroundScheduler(), {}
+    manager._schedule_split_day_job()
+    trigger = manager._scheduled_jobs[JM.SPLIT_DAY_JOB_ID].trigger
+    fields = {f.name: str(f) for f in trigger.fields}
+    assert (fields["hour"], fields["minute"], str(trigger.timezone)) == ("9", "0,10,20,25,31", "America/New_York")

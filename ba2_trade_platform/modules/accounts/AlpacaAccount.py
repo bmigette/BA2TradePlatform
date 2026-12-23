@@ -4752,6 +4752,15 @@ class AlpacaAccount(CoverProtectionMixin, AccountInterface, OptionsAccountInterf
                 # request — it falls through so the standing exit order gets rebuilt
                 # (or cancelled) to match the transaction's current TP/SL values.
                 requested_any = new_tp_price is not None or new_sl_price is not None
+                if requested_any and source != "manual":
+                    # A rule or an expert computing on prices from before a split that is not applied yet; its level would be
+                    # divided once more when it is.
+                    from ...core.split_day import open_question
+                    question = open_question(self.id, transaction_in_session.symbol,
+                                             opened=transaction_in_session.open_date or transaction_in_session.created_at)
+                    if question:
+                        logger.error(f"TP/SL of transaction {transaction.id} not changed ({source or 'auto'}): {question}")
+                        return False
                 if source == "manual":
                     if new_tp_price is not None:
                         transaction_in_session.tp_manual_override = True

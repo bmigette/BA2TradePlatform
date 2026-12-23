@@ -5102,7 +5102,9 @@ class TradeManager:
 
                         # A split nobody confirmed yet: the entry price is from before it, a 2-for-1 reads as -50 %.
                         from . import split_day
-                        split_question = split_day.open_question(account.id, recommendation.symbol)
+                        split_question = split_day.open_question(
+                            account.id, recommendation.symbol,
+                            opened=min(t.open_date or t.created_at for t in existing_transactions))
                         if split_question:
                             self.logger.error(f"Exit rules of {recommendation.symbol} (expert {expert_instance_id}) not evaluated: "
                                               f"{split_question}")
