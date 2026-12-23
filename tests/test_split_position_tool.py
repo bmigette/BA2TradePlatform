@@ -89,3 +89,15 @@ def test_dismiss_refuses_a_split_that_is_already_applied(db, capsys):
     assert "already applied" in capsys.readouterr().out
     with get_db() as s:
         assert s.exec(select(PositionSplit)).one().state == "RESCALED"
+
+
+def test_the_app_applied_it_between_the_look_and_the_write(db, monkeypatch, capsys):
+    """``rescale_lot`` looks again inside its own write transaction and does nothing; the tool must not reopen or record anything."""
+    from ba2_trade_platform.core import split_day
+    _path, txn, stop, run = db
+    monkeypatch.setattr(split_day, "rescale_lot", lambda *a, **k: None)
+    assert run("--ratio", 8, "--after", stop.id, "--shares", 7, "--apply") == 1
+    assert "meanwhile" in capsys.readouterr().out
+    assert get_instance(Transaction, txn.id).status == TransactionStatus.CLOSED
+    with get_db() as s:
+        assert s.exec(select(PositionSplit)).all() == []

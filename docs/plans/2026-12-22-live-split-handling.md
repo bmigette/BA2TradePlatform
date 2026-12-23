@@ -55,6 +55,9 @@ First matching row wins:
 | same | WATCHING | SESSION | SPLIT | other | PULL |
 | same | WATCHING | SESSION, LATER | other | other | WAIT |
 
+At LIMIT with an unreadable broker the phase counts as LATER: nothing is dropped unseen. A small listing whose broker figures moved by
+1.2 or more is treated as one without a ratio. HELD never goes back by itself; a dismissal or a repair by hand ends it.
+
 An unknown ratio is "other". It is pulled at 09:00 like a known one: waiting for a price to show the jump would leave the stop in the
 market whenever there is no pre-market quote, which is the SNDK case.
 
@@ -116,6 +119,9 @@ unclear is settled by the count; if neither reading fits, refused.
 Fraction lost in a reverse split: taken off the positions with a fractional rest, booked as an exit at the price of that moment.
 
 ## Other decisions
+
+* The look "is it applied already?" and the write are one `BEGIN IMMEDIATE` transaction in `rescale_lot`, so the repair tool and a
+  running app cannot both apply a split. The tool still asks to stop the app: its other steps are not protected.
 
 * PULLED is stored BEFORE the first cancel, so a crash in between is finished by the next pass. An exit the owner cancelled in the
   app stays cancelled.

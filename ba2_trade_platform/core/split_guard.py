@@ -99,8 +99,6 @@ def hold_reason(account, txn: Transaction, *, price: Optional[float],
     basis = min(dates, default=entered)
     basis_day = split_basis.trading_day(basis)
     if basis_day < today:                                        # levels stated since then are on today's shares
-        if split_day.on_old_shares(account.id, symbol, price, now=now):
-            return None                                          # listed, but the live price shows there was none
         question = split_day.open_question(account.id, symbol, now=now)
         if question:
             return question

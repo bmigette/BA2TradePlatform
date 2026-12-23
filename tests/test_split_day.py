@@ -51,6 +51,7 @@ class World:
         monkeypatch.setattr("ba2_trade_platform.modules.accounts.get_account_class", lambda provider: (lambda _id: self.acct))
         split_day._SAID.clear()
         split_day._FIRST_LOOK.clear()
+        split_day._TRIED.clear()
 
     def positions(self):
         self.asked += 1
@@ -699,23 +700,23 @@ def test_a_small_ratio_the_broker_books_is_applied(world):
     assert (fresh(txn).quantity, fresh(txn).stop_loss) == (105.0, 80.0)
 
 
-def test_an_unknown_ratio_is_held_for_three_sessions_and_then_dropped(world):
+def test_an_unknown_ratio_is_undecided_for_three_sessions_and_then_dropped(world):
     world.listed = {DAY: None}
     world.lot()
     world.run(ny(19, 15, 55))
     world.run(ny(20, 9, 35))
-    assert state() == HELD and split_day.open_question(world.acct.id, "SNDK", now=ny(20, 10))
+    assert state() == WATCHING and split_day.open_question(world.acct.id, "SNDK", now=ny(20, 10))
     world.run(ny(24, 16, 30))
     assert state() == NOT_TAKEN and split_day.open_question(world.acct.id, "SNDK", now=ny(24, 17)) is None
 
 
-def test_an_unknown_ratio_the_broker_did_book_stays_with_the_owner(world):
+def test_an_unknown_ratio_the_broker_did_book_is_applied_however_late(world):
     world.listed = {DAY: None}
     world.lot()
     world.run(ny(19, 15, 55))
     world.booked()
     world.run(ny(24, 16, 30))
-    assert state() == HELD
+    assert state() == RESCALED
 
 
 def test_a_small_ratio_leaves_a_waiting_entry_alone(world):
@@ -883,6 +884,8 @@ def test_the_breached_stop_check_works_on_a_price_of_the_old_shares(world, monke
     monkeypatch.setattr(split_day.split_basis, "read_calendar", lambda *a, **k: [(DAY, 8.0)])
     ask = lambda price: split_guard.hold_reason(world.acct, fresh(txn), price=price, positions=world.positions)
     assert ask(720.0) and ask(90.0) and ask(None)
+    world.price = 600.0
+    world.run(ny(20, 9, 35))                                  # the refresh looks at the split before it looks at the stops
     assert ask(600.0) is None
 
 
@@ -955,4 +958,4 @@ def test_shares_under_an_option_lose_the_old_stop_as_soon_as_the_broker_books_it
     world.run(ny(19, 15, 55))
     world.booked()
     world.run(ny(20, 5, 0))
-    assert len(world.cancels) == 1 and state() == PULLED and exits(call) == []
+    assert len(world.cancels) == 1 and state() == HELD and exits(call) == []

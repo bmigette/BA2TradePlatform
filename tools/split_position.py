@@ -133,6 +133,9 @@ def repair(args, now: datetime) -> int:
 
     said = sd.rescale_lot(lot.txn.id, day=args.day, ratio=args.ratio, plan=plan, price=args.fraction_price,
                           opens=sd.Clock.of(args.day, now).opens, now=now)
+    if said is None:
+        print("\nREFUSED: the position changed, or the split was applied, meanwhile. Is the app still running? Look again")
+        return 1
     with get_db() as session:
         txn = session.get(Transaction, args.transaction)
         reopened = txn.status == TransactionStatus.CLOSED and plan.held(args.ratio) > 1e-6
