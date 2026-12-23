@@ -80,3 +80,12 @@ def test_dismiss(db):
     assert run("--dismiss", "--apply") == 0
     with get_db() as s:
         assert s.exec(select(PositionSplit)).one().state == "NOT_TAKEN"
+
+
+def test_dismiss_refuses_a_split_that_is_already_applied(db, capsys):
+    _path, txn, stop, run = db
+    assert run("--ratio", 8, "--after", stop.id, "--shares", 7, "--apply") == 0
+    assert run("--dismiss", "--apply") == 1
+    assert "already applied" in capsys.readouterr().out
+    with get_db() as s:
+        assert s.exec(select(PositionSplit)).one().state == "RESCALED"

@@ -296,8 +296,11 @@ def plan_lots(lots: Sequence[Lot], day: date, known_before: Optional[Sequence[in
 
 
 def judge(lots: Sequence[Lot], *, day: date, ratio: float, held: float, avg: Optional[float], price: Optional[float],
-          shares_before: Optional[float], avg_before: Optional[float], fills_before: Optional[Sequence[int]]) -> Verdict:
-    """Did the broker book this split, and what does it make of each lot? ``held`` / ``shares_before`` are signed."""
+          shares_before: Optional[float], avg_before: Optional[float], fills_before: Optional[Sequence[int]],
+          shown: Optional[bool] = None) -> Verdict:
+    """Did the broker book this split, and what does it make of each lot? ``held`` / ``shares_before`` are signed. ``shown``: the
+    market price jumped by the ratio (``shown_by_price``). The average price moved by the ratio, or the share count did AND the
+    market price agrees: shares bought by hand can double a count too."""
     lots = [lot for lot in lots if lot.txn.status != TransactionStatus.WAITING]
     straddling = [lot for lot in lots if straddles(lot, day)]
     old = [lot for lot in straddling if split_row(lot, day) is None]
@@ -320,9 +323,8 @@ def judge(lots: Sequence[Lot], *, day: date, ratio: float, held: float, avg: Opt
         priced_lots = [lot for lot in old if lot.txn.open_price]
         weight = sum(max(net(lot), _EPS) for lot in priced_lots)
         avg_before = sum(lot.txn.open_price * max(net(lot), _EPS) for lot in priced_lots) / weight if weight else None
-    moved, tellable = _log(avg_before, avg), abs(step) > 0.1
-    price_ok = tellable and moved is not None and abs(moved - step) < 0.05
-    price_unmoved = tellable and moved is not None and abs(moved) < 0.02
+    moved = _log(avg_before, avg)
+    price_ok = moved is not None and abs(step) > 0.01 and abs(moved - step) < min(0.05, abs(step) / 3)
     noted = shares_before if len(old) == len(straddling) else None      # some are done already: compare the app's own
 
     fits = []                         # (plans, what the app's lots make, the count shows it, the broker holds enough)
@@ -330,11 +332,11 @@ def judge(lots: Sequence[Lot], *, day: date, ratio: float, held: float, avg: Opt
         traded = rest + sum(p.after_trades for p in plans.values())
         ours = traded + sum(p.before for p in plans.values()) * ratio
         base = sum(p.before for p in plans.values()) if noted is None else noted * sign
-        count_ok = _matches(held, base * ratio + traded) and abs(held - base - traded) > _EPS and not price_unmoved
+        count_ok = _matches(held, base * ratio + traded) and abs(held - base - traded) > _EPS
         fits.append((plans, ours, count_ok, held > ours or _matches(held, ours)))
-    confirmed = [f for f in fits if (f[2] or price_ok) and f[3]]
+    confirmed = [f for f in fits if (price_ok or (f[2] and shown)) and f[3]]
     if not confirmed:
-        if price_ok or any(f[2] for f in fits):
+        if price_ok or (shown and any(f[2] for f in fits)):
             return Verdict("REFUSED", f"the broker holds {held:g} shares, fewer than the app's positions make after the split "
                                       f"({fits[0][1]:g})")
         return Verdict("NOT_YET", f"the broker shows {held:g} shares at {avg if avg is None else format(avg, 'g')}")
@@ -717,7 +719,8 @@ class Case:
             return None
         row = self.row
         return judge(self.lots, day=self.day, ratio=self.ratio, held=position[0], avg=position[1], price=self.price(),
-                     shares_before=row.shares_before, avg_before=row.avg_before, fills_before=row.fills_before)
+                     shares_before=row.shares_before, avg_before=row.avg_before, fills_before=row.fills_before,
+                     shown=self.shown_by_price())
 
     def has_options(self) -> bool:
         with get_db() as session:
@@ -827,8 +830,8 @@ class Case:
                 return self.place()
             if self.row.state == PULLED:
                 self.cancel_old()
-            elif now >= clock.opens - PULL_BEFORE_OPEN:
-                self.pull("and the account holds options on it")
+            elif not _small(self.ratio):
+                self.pull("booked by the broker, and the account holds options on it")
             return self.hold("the account holds options on it, which the exchange adjusts; the shares pledged to them cannot be "
                              "worked out here")
         self.undecided(verdict)
@@ -857,7 +860,10 @@ class Case:
         shown = self.shown_by_price()
         around_open = split_basis.trading_day(now) == clock.session and clock.opens - PULL_BEFORE_OPEN <= now < clock.opens
         pulled_now = True
-        if self.row.state in (WATCHING, HELD) and around_open:
+        booked = verdict is not None and verdict.state == "REFUSED" and shown is not False
+        if self.row.state in (WATCHING, HELD) and booked:
+            self.pull(f"booked by the broker, but it does not fit the app's positions ({why})")
+        elif self.row.state in (WATCHING, HELD) and around_open:
             self.pull(f"not confirmed yet ({why})")
         elif self.row.state in (WATCHING, HELD, RESTORED) and shown and now >= clock.opens:
             self.pull(f"the price shows it, the broker does not confirm it ({why})")

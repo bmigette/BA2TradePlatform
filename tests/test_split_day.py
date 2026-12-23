@@ -905,3 +905,54 @@ def test_only_the_account_with_the_split_is_looked_at_every_minute(world):
     world.run(ny(20, 9, 0))
     assert other.id not in split_day.accounts_due(ny(20, 10, 0))
     assert split_day.accounts_due(ny(23, 10, 0)) == []        # later sessions: the ordinary refresh
+
+
+# ------------------------------------------------------------------------------------------ the share count alone is not enough
+
+def test_a_manual_buy_of_the_same_size_is_not_a_split(world):
+    """10 shares held, 10 bought by hand on the day of a wrong 2-for-1 listing."""
+    world.listed = {DAY: 2.0}
+    txn = world.lot(qty=10.0, cost=100.0, stop=80.0)
+    world.held, world.avg, world.price = 10.0, 100.0, 95.0
+    world.run(ny(19, 15, 55))
+    world.held, world.avg = 20.0, 97.0
+    world.run(ny(20, 5, 0))
+    world.price = 94.0
+    world.run(ny(20, 9, 35))
+    assert fresh(txn).quantity == 10.0 and fresh(txn).stop_loss == 80.0
+
+
+@pytest.mark.parametrize("avg", [None, 60.0])
+def test_the_count_and_the_price_together_confirm(world, avg):
+    """A broker without an average price, or one moved by another purchase."""
+    world.listed = {DAY: 2.0}
+    txn = world.lot(qty=10.0, cost=100.0, stop=80.0)
+    world.held, world.avg, world.price = 10.0, 100.0, 95.0
+    world.run(ny(19, 15, 55))
+    world.held, world.avg = 20.0, avg
+    world.run(ny(20, 5, 0))
+    assert fresh(txn).quantity == 10.0                        # the price is still yesterday's
+    world.price = 48.0
+    world.run(ny(20, 9, 5))
+    assert fresh(txn).quantity == 20.0
+
+
+def test_a_small_ratio_needs_the_average_price_too(world):
+    world.listed = {DAY: 1.05}
+    txn = world.lot(qty=100.0, cost=105.0, stop=84.0)
+    world.held, world.avg, world.price = 100.0, 105.0, 110.0
+    world.run(ny(19, 15, 55))
+    world.held, world.avg = 105.0, 105.2                      # five shares bought by hand
+    world.run(ny(20, 9, 35))
+    assert fresh(txn).quantity == 100.0
+
+
+def test_shares_under_an_option_lose_the_old_stop_as_soon_as_the_broker_books_it(world):
+    world.lot()
+    call = create_transaction(symbol="SNDK", side=SELL, quantity=1.0, asset_class=AssetClass.OPTION, multiplier=100)
+    create_trading_order(world.acct.id, "SNDK", 1.0, SELL, OrderType.SELL_LIMIT, OrderStatus.FILLED, call.id, filled_qty=1.0,
+                         asset_class=AssetClass.OPTION, contract_symbol="SNDK261218C01200000", created_at=BOUGHT)
+    world.run(ny(19, 15, 55))
+    world.booked()
+    world.run(ny(20, 5, 0))
+    assert len(world.cancels) == 1 and state() == PULLED and exits(call) == []

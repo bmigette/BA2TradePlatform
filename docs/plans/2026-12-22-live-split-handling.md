@@ -20,14 +20,16 @@ New York and sold 1 share at 89.67. 7 shares were left unknown to the app, the b
 |---|---|
 | once a day | ONE market-wide FMP request (`stock_split_calendar`, 10 days back, 14 ahead), stored on disk. The per-symbol calendars the app already keeps are read too |
 | until the close before the split day | the broker's share count and average price are noted (`position_split`, WATCHING) |
-| from that close on, every refresh | CONFIRMED = listed AND the broker's share count or average price moved by that ratio. Then at once: rescale, cancel the old exit, place the new one |
+| from that close on, every refresh | CONFIRMED = listed AND the broker's average price moved by that ratio, or its share count did and the market price agrees (shares bought by hand can double a count too). Then at once: rescale, cancel the old exit, place the new one. A refused cancel is asked again at every pass |
 | 09:00 to the open, still unconfirmed, ratio of at least 1.2 | the old exits are cancelled so they cannot fire (PULLED), ERROR + activity entry |
-| 09:20 to the open | still unconfirmed AND a live price says no split: the old exits go back (RESTORED). A price identical to the last one seen before 04:00 proves nothing: decided at the first price after the open (09:31 job) |
-| after the open, unconfirmed | price jumped by the ratio: nothing is placed, held and reported until the broker books it. No jump: the old exits go back |
+| 09:20 to the open | still unconfirmed AND a live price says no split: the old exits go back (RESTORED). A live price has changed since the first look after 04:00 and is not the price of the evening before |
+| from 09:30:30, every minute of that session until settled | first live price without a jump: the old exits go back. Price jumped by the ratio: nothing is placed at a guessed price. While a position has no exit: ERROR and activity entry every 15 minutes. The breached-stop check works on a live price of the old shares |
+| after three sessions | a split that shows neither at the broker nor in the price is dropped (NOT_TAKEN); so is one with a ratio under 1.2 or an unknown ratio the broker did not book |
 | app was off | the first refresh does the same. A stop that fired meanwhile counts as sold AFTER the split |
 
 Jobs: the 5-minute refresh (before the transactions are recomputed, or the fired stop would close the position with 7 shares left)
-plus a small job at 09:00, 09:10, 09:20, 09:25 and 09:31, which returns at once when nothing is listed.
+plus a small job at 09:00, 09:10, 09:20, 09:25 and every minute from 09:30:30 on (one query when nothing is unsettled; only the
+accounts concerned). If the refresh keeps its lock for 20 s the job says so (ERROR) and tries again 30 s later.
 
 ## Where a split is written
 
@@ -71,6 +73,10 @@ unclear is settled by the count; if neither reading fits, refused.
 Fraction lost in a reverse split: taken off the positions with a fractional rest, booked as an exit at the price of that moment.
 
 ## Other decisions
+
+* A ratio under 1.2 never blocks, cancels or holds anything: it is applied when the broker's figures show it, else dropped.
+* PULLED is stored BEFORE the first cancel, so a crash in between is finished by the next pass. An exit the owner cancelled in the
+  app stays cancelled.
 
 * While a split is listed for today and undecided, neither the sweeps nor the exit rules nor the Smart Risk Manager act on that symbol,
   and at Alpaca no rule or expert moves a stop. A position opened on or after the split day is managed as usual.

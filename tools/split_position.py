@@ -98,14 +98,14 @@ def repair(args, now: datetime) -> int:
             session.commit()
 
     _show("STORED", lot.txn, lot.orders)
+    if sd.split_row(lot, args.day) is not None:
+        print(f"\nREFUSED: the split of {args.day} is already applied to this position")
+        return 1
     if args.dismiss:
         store(NOT_TAKEN, "dismissed by hand")
         print(f"\nthe split of {symbol} listed for {args.day} counts as not taken place"
               + ("" if args.apply else " (NOT written, add --apply)"))
         return 0
-    if sd.split_row(lot, args.day) is not None:
-        print(f"\nthe split of {args.day} is already applied to this position")
-        return 1
 
     late = set(args.after)
     unknown = late - {o.id for o in lot.orders}
