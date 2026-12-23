@@ -132,7 +132,13 @@ Fraction lost in a reverse split: taken off the positions with a fractional rest
 
 * While a split is listed for today and undecided, neither the sweeps nor the exit rules nor the Smart Risk Manager act on that symbol,
   and at Alpaca no rule or expert moves a stop. A position opened on or after the split day is managed as usual.
-  Not covered: a FactorRanker rebalance that runs in that window sizes on the old share count.
+* No automatic order is sized on the old share count meanwhile. `AccountInterface.submit_order` asks a hook that only the live app sets
+  (`stock_splits.set_live_split_state`, in `seam_wiring`); a backtest never does. The owner's orders (MANUAL) go out with a warning, and
+  so do the close of a position already being closed and the exit of a position on the new shares. What acts before an order is
+  submitted asks first: the partial close (it cancels the stops), both rule passes, the stuck-close retry, opening an option.
+* FactorRanker leaves such a symbol as it is: a target keeps its weight unspent; a name that should go keeps its place, at cost, and the
+  others share the rest. This had to be in the expert: it cancels stops and writes positions before `submit_order` could refuse, and
+  only it knows the other weights.
   The owner's close button is never blocked: it first tries to settle the split, then closes, whatever the answer.
 * Backtest: prices and shares are split-adjusted over the whole history, so a split changes nothing there. After the rescale live
   shows the same entry, stop and profit percent. Left: whole-share rounding at entry, cash for fractions.

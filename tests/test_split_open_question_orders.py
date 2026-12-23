@@ -220,3 +220,47 @@ def test_the_app_sets_the_hook_at_startup():
     from ba2_trade_platform.core import seam_wiring
     assert "set_live_split_state(question=split_day.open_question, refusal=split_day.order_refusal)" in inspect.getsource(
         seam_wiring.wire_all_seams)
+
+
+def test_the_backtest_never_sets_the_hook():
+    """Nothing the test platform runs calls the setter or the live seam wiring, so its orders and rebalances ask nobody."""
+    import pathlib
+    import re
+    root = pathlib.Path(__file__).resolve().parents[1]
+    files = [*(root / "testplatform" / "backend" / "app").rglob("*.py"), root / "testplatform" / "ba2test_launcher.py",
+             *(root / "packages").glob("*/ba2_*/**/*.py")]
+    assert len(files) > 300
+    calls = [str(f) for f in files if re.search(r"^[^#\"']*\b(wire_all_seams|set_live_split_state)\(", f.read_text(encoding="utf-8"),
+                                                re.MULTILINE)
+             and f.name != "stock_splits.py"]
+    assert calls == []
+
+
+def test_the_entry_rules_are_not_evaluated(monkeypatch):
+    """The real pass and the real order path: the same recommendation that opens a short is left alone."""
+    from tests import test_short_selling_live_path as live
+    acct_def, inst, expert = live._world(enter_ruleset_id=live._seed_short_entry_ruleset())
+    account = live._FakeAlpaca(acct_def.id, asset=live._asset())
+    live._bearish_rec(inst.id)
+    monkeypatch.setattr(split_day, "open_question", lambda account_id, symbol, **kw: f"the split of {symbol} is not settled")
+    with live._wired(expert, account) as manager:
+        assert manager.process_expert_recommendations_after_analysis(inst.id, lookback_days=1) == []
+        assert account.sent() == [] and live._rows(TradingOrder) == []
+        monkeypatch.setattr(split_day, "open_question", lambda *a, **kw: None)
+        assert len(manager.process_expert_recommendations_after_analysis(inst.id, lookback_days=1)) == 1
+
+
+def test_no_option_is_opened_on_it_but_one_can_be_closed(held):
+    from ba2_common.core.interfaces.OptionsAccountInterface import OptionsAccountInterface
+    from ba2_common.core.option_types import OptionLeg
+    leg = lambda intent: OptionLeg("SNDK261218C01200000", SELL, position_intent=intent, underlying="SNDK")
+
+    class Reached(Exception):
+        pass
+
+    def cap(*a):
+        raise Reached
+    account = types.SimpleNamespace(id=held.acct.id, option_order_quantity_limit=cap, _transaction_declares_multi_expiry=lambda _id: False)
+    assert OptionsAccountInterface.submit_option_order(account, [leg("sell_to_open")], 1) is None
+    with pytest.raises(Reached):
+        OptionsAccountInterface.submit_option_order(account, [leg("buy_to_close")], 1)
