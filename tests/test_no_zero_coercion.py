@@ -432,7 +432,7 @@ BASELINE: dict = {
     # ``_build_structure`` into ba2_common.core.OptionRiskManagement (the shared sleeve
     # reader, listed below at the same count), and the service now delegates.
     "ba2_trade_platform/core/portfolio_allocation_service.py": 6,       # recount: 3 -> 6
-    "ba2_trade_platform/modules/accounts/AlpacaAccount.py": 9,
+    "ba2_trade_platform/modules/accounts/AlpacaAccount.py": 5,
     # moved verbatim out of ui/pages/overview.py (the Account Growth series); same debt, new home. The page kept
     # its display behaviour (a golden number would shift). The API path never reaches these sites with a missing
     # field: services/account_growth.py validates every broker row first and SKIPS + COUNTS a bad one
@@ -463,7 +463,7 @@ BASELINE: dict = {
     "packages/common/ba2_common/core/TradeConditions.py": 5,
     "packages/common/ba2_common/core/TransactionHelper.py": 4,
     "packages/common/ba2_common/core/interfaces/OptionsAccountInterface.py": 1,
-    "packages/common/ba2_common/core/interfaces/ReadOnlyAccountInterface.py": 4,   # recount: 1 -> 4
+    "packages/common/ba2_common/core/interfaces/ReadOnlyAccountInterface.py": 3,   # recount: 1 -> 4 -> 3
     "packages/common/ba2_common/core/models.py": 2,
     "packages/common/ba2_common/core/portfolio_allocation.py": 50,     # recount: 39 -> 50
     # 2 MOVED here, not added, and the total below is unchanged: the per-contract
@@ -502,7 +502,7 @@ BASELINE: dict = {
     "testplatform/backend/app/services/strategy_optimization_handler.py": 1,
 }
 # 166 -> 198 at the 2026-11-24 recount: +33 counted, -1 (overview.py).
-BASELINE_TOTAL = 198
+BASELINE_TOTAL = 193
 
 
 # =========================================================================== #

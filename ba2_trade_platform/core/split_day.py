@@ -385,6 +385,10 @@ def _rescale_unsent(order: TradingOrder, txn: Transaction, ratio: float) -> None
                       for k, v in order.data.items()}
 
 
+def _price_text(price: Optional[float]) -> str:
+    return "an unknown price" if price is None else f"{price:,.2f}"
+
+
 def _stated_since(txn: Transaction, side: str, level: Optional[float], day: date, ratio: float, price: Optional[float]) -> bool:
     """The owner saved this level on the split day or later, before the split was applied, and it is a price of the new shares."""
     stated = exit_levels_set_at(txn).get(side)
@@ -408,7 +412,7 @@ def rescale_lot(txn_id: int, *, day: date, ratio: float, plan: LotPlan, price: O
             logger.warning(f"{txn.symbol} transaction {txn_id}: a trade came in while its split was worked out; next pass")
             return None
         change, after = plan.before * (ratio - 1.0) - plan.fraction, plan.held(ratio)
-        was = f"{plan.before:g} share{'s' if plan.before != 1 else ''} at {txn.open_price or 0:,.2f}"
+        was = f"{plan.before:g} share{'s' if plan.before != 1 else ''} at {_price_text(txn.open_price)}"
         new_stop = txn.stop_loss if _stated_since(txn, "sl", txn.stop_loss, day, ratio, price) else _level(txn.stop_loss, ratio)
         new_target = txn.take_profit if _stated_since(txn, "tp", txn.take_profit, day, ratio, price) else _level(txn.take_profit, ratio)
         levels = "".join(f", {name} {value:,.2f} " + (f"is now {new:,.2f}" if new != value else "(set since the split) stays")
@@ -436,7 +440,7 @@ def rescale_lot(txn_id: int, *, day: date, ratio: float, plan: LotPlan, price: O
                                   "fraction_price": price if paid else None, "open_price_before": txn.open_price,
                                   "stop_before": txn.stop_loss, "take_profit_before": txn.take_profit}}))
         # the refresh's own rule (``refresh_transactions``: the oldest filled entry), so it finds nothing to change
-        entries = [o for o in lot.orders if (o.status in _EXECUTED or (o.filled_qty or 0) > 0) and o.open_price and not o.depends_on_order]
+        entries = [o for o in lot.orders if (o.status in _EXECUTED or (o.filled_qty and o.filled_qty > 0)) and o.open_price and not o.depends_on_order]
         txn.open_price = (fill_price(min(entries, key=lambda o: _utc(o.created_at))) if entries
                           else txn.open_price / ratio if txn.open_price else None)
         txn.quantity = round(after, 9) if after > _EPS else txn.quantity * ratio
@@ -453,7 +457,7 @@ def rescale_lot(txn_id: int, *, day: date, ratio: float, plan: LotPlan, price: O
         _rescale_recommendations(session, txn.symbol, day, ratio,
                                  [o.expert_recommendation_id for o in lot.orders if o.expert_recommendation_id], now)
         said = (f"{ratio_text(ratio)} split of {txn.symbol}: {was} {'is' if plan.before == 1 else 'are'} now "
-                f"{plan.before * ratio - plan.fraction:g} at {txn.open_price or 0:,.2f}{levels}{cash}")
+                f"{plan.before * ratio - plan.fraction:g} at {_price_text(txn.open_price)}{levels}{cash}")
         if plan.after_trades:
             said += f"; {abs(plan.after_trades):g} {'sold' if plan.after_trades < 0 else 'added'} after the split, {after:g} held"
         session.commit()

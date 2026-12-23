@@ -49,7 +49,8 @@ The original fills keep their quantity and price. Two things are added:
 | `transaction.stop_loss`, `take_profit` | rules, exits, sweeps | / ratio, dated so the hold ends |
 | `transaction.close_price` | reports | / ratio when a partial exit had set it; at the close from the rebased fills |
 | `meta_data.tpsl_anchor`, `max_loss_stop`, `TradeConditionsData.current_target_price` | stop re-base, stop floor, target rules | / ratio |
-| `meta_data.exit_levels_set_at` | split hold | the split day |
+| `meta_data.exit_levels_set_at` | split hold | the split day. A level the owner entered on the split day and that fits today's price is kept, not divided |
+| `meta_data.no_market_exit_before` (new) | order submission | the open of the split day. A broker may still compare a new stop with a price from before the split and call it "through the market"; until then such a stop is refused and tried again, never sent as a market order |
 | `meta_data.partial_fill_reconciliations`, `exit_cancelled_by_owner`, `exit_put_back` | audit notes, no price read back | unchanged |
 | filled orders: `quantity`, `filled_qty`, `open_price`, `limit_price` | facts | unchanged; readers go through `stock_splits` |
 | ... read by rules as "order open price" (`TradeActions`), TP floor, TP/SL percent and anchor of a new exit (`AlpacaAccount`, `protective_legs`), fill-time re-base (`TradeManager`), floating P/L, heatmap lots, closed prices, external close fill | | patched |
@@ -71,8 +72,11 @@ Fraction lost in a reverse split: taken off the positions with a fractional rest
 
 ## Other decisions
 
-* While a split is listed for today and undecided, neither the sweeps nor the exit rules nor the Smart Risk Manager act on that symbol.
+* While a split is listed for today and undecided, neither the sweeps nor the exit rules nor the Smart Risk Manager act on that symbol,
+  and at Alpaca no rule or expert moves a stop. A position opened on or after the split day is managed as usual.
+  Not covered: a FactorRanker rebalance that runs in that window sizes on the old share count.
   The owner's close button is never blocked: it first tries to settle the split, then closes, whatever the answer.
 * Backtest: prices and shares are split-adjusted over the whole history, so a split changes nothing there. After the rescale live
   shows the same entry, stop and profit percent. Left: whole-share rounding at entry, cash for fractions.
+* A new exit refused in the night is tried again from 09:00 on, 12 passes at most, then the lost-exit sweep owns it.
 * `tools/split_position.py` shows and, with `--apply` (backup first, app stopped), repairs one transaction.
