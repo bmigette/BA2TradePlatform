@@ -812,9 +812,13 @@ def gate_remaining_seconds() -> float:
 # ---- Fail fast on a DEAD FMP: live prices, exits, page cards --------------------------------------
 # DEAD = no answer: timeout, connection error, 5xx, a body that is not JSON. Waiting minutes for that is
 # right for an analysis and wrong for a loop that watches stops. Inside ``fmp_fail_fast(policy)`` a call
-# spends at most ``per_call_s`` on unanswered tries and retries once, and an endpoint that cost
-# ``total_failed_s`` is refused at once for ``cool_off_s``, so fifty symbols do not each pay for it. The
-# refusal needs evidence about the ENDPOINT, not about one symbol: two different symbols, or two timeouts.
+# retries once, and an endpoint that cost ``total_failed_s`` is refused at once for ``cool_off_s``, so
+# fifty symbols do not each pay for it. The refusal needs evidence about the ENDPOINT, not about one symbol:
+# two different symbols, or two timeouts.
+#
+# SLOW IS NOT DEAD. At a busy open an answer may take ten seconds. On an endpoint that was not refused the
+# first try has the caller's own read timeout and the retry ``RETRY_READ_S``; the short ``per_call_s`` is for
+# an endpoint that was refused before and is asked again (probation), and for a page.
 #
 # A RATE LIMIT IS NOT DEATH (decided 2026-12-22). FMP throttles the platform every day at the open; on
 # 2026-12-21 for 26 minutes, and every call succeeded within its retries. A 429 / "Limit Reach" therefore
@@ -823,7 +827,7 @@ def gate_remaining_seconds() -> float:
 @dataclass(frozen=True)
 class FailFastPolicy:
     name: str
-    #: unanswered seconds one call may cost
+    #: unanswered seconds one call may cost on an endpoint that was refused before (a page: always)
     per_call_s: float
     #: unanswered seconds after which the endpoint is refused ...
     total_failed_s: float
@@ -837,6 +841,12 @@ class FailFastPolicy:
     #: a pass over many symbols: a dead endpoint is one ERROR per pass, not one per symbol
     is_pass: bool = False
 
+
+#: Read timeout of the one retry on an endpoint that was not refused before.
+RETRY_READ_S = 15.0
+#: fmpsdk answers ``None`` for a timeout (5 s to connect, 30 s to read) and for a refused connection alike: a
+#: ``None`` that took this long is a timeout.
+_FMPSDK_TIMEOUT_S = 5.0
 
 #: A live quote: the caller asks again within seconds anyway.
 FAIL_FAST_PRICE = FailFastPolicy("price", per_call_s=5, total_failed_s=5, gate_wait_s=2, cool_off_s=10)
@@ -852,9 +862,19 @@ FAIL_FAST_PAGE = FailFastPolicy("page", per_call_s=10, total_failed_s=10, gate_w
 _fail_fast: "contextvars.ContextVar[Optional[FailFastPolicy]]" = contextvars.ContextVar(
     "fmp_fail_fast", default=None)
 #: The unanswered seconds of an enclosing ``fmp_json_call``: its inner ``fmp_http_get`` calls share them.
-_outer_dead: "contextvars.ContextVar[Optional[list]]" = contextvars.ContextVar("fmp_outer_dead", default=None)
+_outer_dead: "contextvars.ContextVar[Optional[_Unanswered]]" = contextvars.ContextVar("fmp_outer_dead", default=None)
 #: The endpoints already reported dead in the current pass (``None``: not inside a pass).
 _pass_reported: "contextvars.ContextVar[Optional[set]]" = contextvars.ContextVar("fmp_pass_reported", default=None)
+
+
+class _Unanswered:
+    """What one call has spent on tries that got no answer; shared by a nested read."""
+    __slots__ = ("seconds", "last_run")
+
+    def __init__(self):
+        self.seconds = 0.0
+        #: how long the last request itself took, without the waits around it
+        self.last_run: Optional[float] = None
 
 
 class _DeadEntry:
@@ -866,6 +886,10 @@ class _DeadEntry:
 
     def is_dead(self, policy: FailFastPolicy) -> bool:
         return self.seconds >= policy.total_failed_s and (len(self.symbols) >= 2 or self.timeouts >= 2)
+
+    def expired(self, policy: FailFastPolicy, now: float) -> bool:
+        """Nothing failed for a while: failures of another hour say nothing about this one."""
+        return now - self.until > max(4 * policy.cool_off_s, 300.0)
 
 
 #: ``{(policy name, endpoint): _DeadEntry}``, process-wide.
@@ -965,18 +989,26 @@ class _CallClock:
         self.start = _now()
         #: inside an ``fmp_json_call``: it shares the unanswered seconds, and judges the 200 body itself
         self.nested = _outer_dead.get() is not None
-        self.dead = _outer_dead.get() if self.nested else [0.0]
-        self.timeouts = self.free_tries = 0
-        self.free_try = False
+        self.dead = _outer_dead.get() if self.nested else _Unanswered()
+        #: unanswered tries, and how many of them were timeouts, since FMP last answered this call
+        self.tries = self.timeouts = 0
+        self.free_tries, self.free_try = 0, False
+        self.short = self.policy is not None and not self.policy.patient
         if self.policy is None:
             return
         with _FAIL_FAST_LOCK:
             entry = _FAIL_FAST_LEDGER.get(self._key())
+            if entry is not None and entry.expired(self.policy, self.start):
+                del _FAIL_FAST_LEDGER[self._key()]
+                entry = None
             if entry is None or not entry.is_dead(self.policy):
                 return
             left = entry.until - self.start
             if left <= 0:
-                return            # on probation: this call asks; one more failure refuses it again, an answer clears it
+                # On probation: this call asks, on the short budget; one more failure refuses the endpoint
+                # again, an answer clears it.
+                self.short = True
+                return
         raise _no_answer(self.endpoint, f"FMP {self.endpoint} is not answering; not asked again for {left:.0f}s "
                                         f"(cool-off, {self.policy.name})", refused=True)
 
@@ -1007,30 +1039,48 @@ class _CallClock:
         self.sleep(delay if self.patient else min(delay, self.policy.retry_pause_s))
 
     def left(self) -> float:
-        """Unanswered seconds this call may still spend."""
-        return float("inf") if self.policy is None else self.policy.per_call_s - self.dead[0]
+        """Seconds the next try may take (``inf``: the caller's own read timeout is the only limit)."""
+        if self.policy is None:
+            return float("inf")
+        if self.short:
+            return self.policy.per_call_s - self.dead.seconds
+        return RETRY_READ_S if self.tries or self.dead.seconds > 0 else float("inf")
+
+    def read_timeout(self, own: float) -> float:
+        """The read timeout of the next HTTP try; ``own`` is the caller's. The one retry on an endpoint that was
+        not refused gets ``RETRY_READ_S`` even where the caller's is shorter: it has to catch a slow answer."""
+        left = self.left()
+        if left == float("inf"):
+            return own
+        return max(0.1, min(own, left)) if self.short else left
 
     def run(self, fn: Callable[[], Any]) -> Any:
-        self.run_start = _now()
-        return fn() if self.policy is None else _run_within(fn, self.left())
+        limit, start = self.left(), _now()
+        try:
+            return fn() if limit == float("inf") else _run_within(fn, limit)
+        finally:
+            self.dead.last_run = _now() - start
 
     def unanswered(self, *, timeout: bool = False) -> None:
-        """The last ``run`` got no answer: its seconds count."""
-        self.dead[0] += _now() - self.run_start
+        """The last request got no answer: the seconds IT took count, not the pauses waited out around it."""
+        self.dead.seconds += self.dead.last_run or 0.0
+        self.tries += 1
         self.timeouts += timeout
 
-    def dead_retry(self, tries: int, n: int, delay: float) -> bool:
-        """After ``tries`` unanswered tries: wait and try again (True), or give up."""
+    def dead_retry(self, n: int, delay: float) -> bool:
+        """After an unanswered try: wait and try again (True), or give up."""
         if self.policy is not None:
             n, delay = min(n, 1), min(delay, self.policy.retry_pause_s)
-        if tries > n or self.timeouts >= 2 or self.left() <= max(1.0, delay):
+        if self.tries > n or self.timeouts >= 2 or (self.short and self.left() <= max(1.0, delay)):
             return False
         if delay > 0:
             self.sleep(delay)
         return True
 
     def answered(self) -> None:
-        """Any answer, a rate limit included, proves the endpoint alive."""
+        """Any answer, a rate limit included, proves the endpoint alive: for the others and for this call."""
+        self.tries = self.timeouts = 0
+        self.dead.seconds = 0.0
         if self.policy is not None:
             with _FAIL_FAST_LOCK:
                 _FAIL_FAST_LEDGER.pop(self._key(), None)
@@ -1040,7 +1090,7 @@ class _CallClock:
             return
         with _FAIL_FAST_LOCK:
             entry = _FAIL_FAST_LEDGER.setdefault(self._key(), _DeadEntry())
-            entry.seconds += self.dead[0]
+            entry.seconds += self.dead.seconds
             entry.until = _now() + self.policy.cool_off_s
             entry.symbols.add(self.symbol)
             entry.timeouts += self.timeouts
@@ -1307,7 +1357,7 @@ def fmp_http_get(
     _assert_not_hermetic("fmp_http_get", endpoint or url, symbol)
     clock = _CallClock(endpoint, symbol, sleep)
     what, who = f"FMP {endpoint or 'call'}", symbol or "?"
-    limit_tries, no_answers, last_reason = clock.limit_retries(len(delays)) + 1, 0, None
+    limit_tries, last_reason = clock.limit_retries(len(delays)) + 1, None
     limited = 0
 
     while True:
@@ -1318,7 +1368,7 @@ def fmp_http_get(
         # to), which is what a rate-limit budget has to see. Bytes are added below, only on
         # a response that actually carried a body.
         record_fmp_request(endpoint or "unknown")
-        read_timeout = min(timeout, max(0.1, clock.left()))
+        read_timeout = clock.read_timeout(timeout)
         resp, status = None, None
         try:
             resp = clock.run(lambda: getter(url, params=params, timeout=read_timeout))
@@ -1364,12 +1414,12 @@ def fmp_http_get(
             clock.unanswered()
 
         # NO ANSWER: a transport error, a timeout or a 5xx.
-        no_answers += 1
+        no_answers = clock.tries
         delay = delays[min(no_answers, len(delays)) - 1] if delays else 0.0
         _error_gate_arm(delay)                           # brief pause of the ordinary callers
         logger.warning(f"{what} request error for {who} (attempt {no_answers}/{len(delays) + 1}): {last_reason}")
         # The ordinary caller's own backoff is served by the pause it just armed.
-        if not clock.dead_retry(no_answers, len(delays), delay if clock.policy else 0.0):
+        if not clock.dead_retry(len(delays), delay if clock.policy else 0.0):
             clock.gave_up()
             raise _no_answer(endpoint or "?", f"{what} failed for {who} after {no_answers} attempts "
                                               f"(last: {last_reason})")
@@ -1427,19 +1477,20 @@ def fmp_json_call(
     what = f"FMP {endpoint or 'call'} for {symbol or '?'}"
     clock = _CallClock(endpoint, symbol, sleep or time.sleep)
     token = _outer_dead.set(clock.dead)
-    limited = undecodable = 0
+    limited = 0
     try:
         while True:
-            clock.run_start = _now()
+            clock.dead.last_run, asked = None, _now()
             resp = get()
+            if clock.dead.last_run is None:             # not an fmp_http_get: it has no waits of its own
+                clock.dead.last_run = _now() - asked
             try:
                 payload = resp.json()
             except ValueError as e:
-                undecodable += 1
                 reason = f"the body is not JSON ({type(e).__name__})"
                 logger.warning(f"{what}: {reason}")
                 clock.unanswered()
-                if not clock.dead_retry(undecodable, min(1, len(delays)), min(_NO_ANSWER_PAUSE_S, *delays or (0,))):
+                if not clock.dead_retry(min(1, len(delays)), min(_NO_ANSWER_PAUSE_S, *delays or (0,))):
                     clock.gave_up()
                     raise _no_answer(endpoint or "?", f"{what} failed (last: {reason})") from e
                 continue
@@ -1503,7 +1554,7 @@ def fmp_list_call(
     clock = _CallClock(endpoint, symbol, sleep)
     what, who = f"FMP {endpoint or 'call'}", symbol or "?"
     max_retries = clock.limit_retries(len(delays))
-    errors = unanswered = 0
+    errors = 0
 
     while True:
         clock.gate()
@@ -1534,10 +1585,9 @@ def fmp_list_call(
         if result is None:
             # fmpsdk returns [] itself for a genuinely empty body, so None is ALWAYS a call that
             # failed (it logged the timeout / connection / decode error and swallowed it).
-            unanswered += 1
-            clock.unanswered(timeout=timed_out)
-            logger.warning(f"{what} got no answer for {who} ({unanswered}/2)")
-            if clock.dead_retry(unanswered, min(1, len(delays)), min(_NO_ANSWER_PAUSE_S, *delays or (0,))):
+            clock.unanswered(timeout=timed_out or clock.dead.last_run >= _FMPSDK_TIMEOUT_S)
+            logger.warning(f"{what} got no answer for {who} ({clock.tries}/2)")
+            if clock.dead_retry(min(1, len(delays)), min(_NO_ANSWER_PAUSE_S, *delays or (0,))):
                 continue
             clock.gave_up()
             raise _no_answer(endpoint or "?", f"{what} did not answer for {who}")
