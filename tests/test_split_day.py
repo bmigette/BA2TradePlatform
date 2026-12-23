@@ -716,3 +716,95 @@ def test_a_small_ratio_leaves_a_waiting_entry_alone(world):
     world.order(txn, BUY, 2.0, OrderType.BUY_LIMIT, OrderStatus.NEW, at=ny(18, 12), limit_price=690.0)
     world.run(ny(20, 9, 0))
     assert world.cancels == []
+
+
+# --------------------------------------------------------------------------------------------- interrupted between two steps
+
+def test_a_crash_right_after_the_cancel_still_gives_the_stop_back(world):
+    """The intention is stored before the first cancel is sent."""
+    txn = world.lot()
+    world.run(ny(19, 15, 55))
+    good = world.acct.cancel_order
+
+    def cancel_then_die(order_id):
+        good(order_id)
+        raise KeyboardInterrupt
+    world.acct.cancel_order = cancel_then_die
+    with pytest.raises(KeyboardInterrupt):
+        world.run(ny(20, 9, 0))
+    world.acct.cancel_order = good
+    assert state() == PULLED
+    world.cancels_land()
+    world.price = 715.0
+    world.run(ny(20, 9, 31))
+    world.price = 716.0
+    world.run(ny(20, 9, 32))
+    assert exits(txn) == [(1.0, 632.9828, None)]
+
+
+def test_a_watched_position_without_an_exit_gets_it_back(world):
+    """However it was lost, the refresh sweeps do not put it back while the split is undecided."""
+    txn = world.lot()
+    world.run(ny(19, 15, 55))
+    stop = all_orders(txn)[1]
+    stop.status = OrderStatus.CANCELED
+    update_instance(stop)
+    world.price = 715.0
+    world.run(ny(20, 9, 40))
+    world.price = 716.0
+    world.run(ny(20, 9, 41))
+    assert exits(txn) == [(1.0, 632.9828, None)] and state() == RESTORED
+
+
+def test_an_exit_the_owner_cancelled_stays_cancelled(world):
+    from ba2_common.core.protective_legs import mark_exit_cancelled_by_owner
+    txn = world.lot()
+    stop, got = all_orders(txn)[1], fresh(txn)
+    stop.status = OrderStatus.CANCELED
+    update_instance(stop)
+    mark_exit_cancelled_by_owner(got, stop.id)
+    update_instance(got)
+    world.run(ny(19, 15, 55))
+    world.booked()
+    world.run(ny(20, 5, 0))
+    assert fresh(txn).quantity == 8.0 and exits(txn) == [] and state() == APPLIED
+
+
+def test_a_busy_position_does_not_keep_the_other_stop_in_the_market(world):
+    from ba2_trade_platform.services._locks import transaction_lock
+    a, b = world.lot(), world.lot()
+    world.held = 2.0
+    world.run(ny(19, 15, 55))
+    lock = transaction_lock(a.id)
+    lock.acquire()
+    try:
+        world.run(ny(20, 9, 0))
+    finally:
+        lock.release()
+    assert world.cancels == [all_orders(b)[1].id] and state() == PULLED
+    world.run(ny(20, 9, 10))
+    assert sorted(world.cancels) == [all_orders(a)[1].id, all_orders(b)[1].id]
+
+
+def test_a_refused_cancel_is_asked_again_at_every_pass(world):
+    world.lot()
+    world.run(ny(19, 15, 55))
+    good, asked = world.acct.cancel_order, []
+    world.acct.cancel_order = lambda order_id: asked.append(order_id)
+    for minute in (0, 10, 20):
+        world.run(ny(20, 9, minute))
+    assert len(asked) == 3
+    world.booked()                                            # and in the night, once the broker has booked it
+    world.acct.cancel_order = good
+    world.run(ny(20, 9, 25))
+    assert len(world.cancels) == 1
+
+
+def test_a_refused_cancel_after_the_booking_is_asked_again_in_the_night(world):
+    world.lot()
+    world.booked()
+    asked = []
+    world.acct.cancel_order = lambda order_id: asked.append(order_id)
+    for minute in (0, 5, 10, 15):
+        world.run(ny(20, 5, minute))
+    assert len(asked) == 4

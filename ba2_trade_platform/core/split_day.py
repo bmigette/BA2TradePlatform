@@ -20,7 +20,7 @@ from typing import Dict, List, Optional, Sequence, Tuple
 from sqlmodel import select
 
 from ba2_common.core.db import _db_write_lock
-from ba2_common.core.protective_legs import EXIT_LEVELS_SET_AT_KEY, exit_levels_set_at
+from ba2_common.core.protective_legs import EXIT_LEVELS_SET_AT_KEY, exit_cancelled_by_owner, exit_levels_set_at
 from ba2_common.core.stock_splits import (NO_MARKET_EXIT_BEFORE_KEY, SPLIT_FACTOR_KEY, SPLIT_ROW_KEY, fill_price, is_split_row,
                                           rescale_meta, split_factor)
 from ba2_common.core.TransactionHelper import TransactionHelper
@@ -52,8 +52,10 @@ _REC_TARGETS = ("target_low", "target_high", "target_consensus", "target_median"
 _ENDED = OrderStatus.get_terminal_statuses()
 _EXECUTED = OrderStatus.get_executed_statuses()
 _UNSENT = OrderStatus.get_unsent_statuses()
-#: (account id, symbol, kind) -> New York day it was said on
-_SAID: Dict[Tuple, date] = {}
+#: A position without its exit during the session is said again after this long.
+_ALARM_EVERY = timedelta(minutes=15)
+#: (account id, symbol, kind) -> when it was said
+_SAID: Dict[Tuple, datetime] = {}
 #: the engine whose database is known to have the table
 _TABLE_IN: Dict[str, object] = {}
 
@@ -202,14 +204,15 @@ def _alive(order: TradingOrder) -> bool:
 # ------------------------------------------------------------------------------------------------------------------
 
 def _say(account_id: int, symbol: str, kind: str, message: str, *, now: datetime, bad: bool = True, data: Optional[dict] = None,
-         expert_id: Optional[int] = None) -> None:
-    """ERROR (or INFO) and an activity entry; a repeated ``bad`` one once per New York day."""
-    today = split_basis.trading_day(now)
+         expert_id: Optional[int] = None, every: Optional[timedelta] = None) -> None:
+    """ERROR (or INFO) and an activity entry; a repeated ``bad`` one once per New York day, or once in ``every``."""
     if bad:
-        if _SAID.get((account_id, symbol, kind)) == today:
+        last = _SAID.get((account_id, symbol, kind))
+        if last is not None and (split_basis.trading_day(last) == split_basis.trading_day(now) if every is None
+                                 else now - last < every):
             logger.debug(f"[Account {account_id}] {message}")
             return
-        _SAID[(account_id, symbol, kind)] = today
+        _SAID[(account_id, symbol, kind)] = now
         logger.error(f"[Account {account_id}] {message}")
     else:
         logger.info(f"[Account {account_id}] {message}")
@@ -533,8 +536,9 @@ def _exit_state(lot: Lot, txn: Transaction) -> str:
 
 
 def _needs_exit(account, txn: Transaction) -> bool:
+    """An open position with a stored level, unless its owner cancelled its exit in the app or its shares cover a call."""
     from ..modules.accounts.alpaca_cover_protection import is_protection_suspended
-    return (txn.status == TransactionStatus.OPENED and bool(txn.stop_loss or txn.take_profit)
+    return (txn.status == TransactionStatus.OPENED and bool(txn.stop_loss or txn.take_profit) and exit_cancelled_by_owner(txn) is None
             and getattr(account, "supports_protective_legs", True) and not is_protection_suspended(txn))
 
 
@@ -640,28 +644,51 @@ class Case:
         jump = math.log(before / price) / step
         return True if jump >= 2 / 3 else False if jump <= 1 / 3 else None
 
-    def pull(self, why: str) -> None:
-        refused = []
+    def cancel_old(self) -> List[int]:
+        """Cancel what still works at the old prices; the ids that stay (refused, or their position is busy: next pass)."""
+        from ..services.errors import Conflict
+        left = []
         for lot in self.held():
-            with self.lock(lot, with_expert=False):
-                refused += _cancel(self.account, _stale(lot, self.day))
-        self.save(state=PULLED, note=why[:500])
+            old = _stale(lot, self.day)
+            if not old:
+                continue
+            try:
+                with self.lock(lot, with_expert=False):
+                    left += _cancel(self.account, old)
+            except Conflict as e:
+                logger.warning(f"{self.symbol} transaction {lot.txn.id}: its old orders are cancelled at the next pass ({e})")
+                left += [o.id for o in old]
+        if left:
+            self.say("cancel-refused", f"{self.symbol}: order(s) {left} at prices from before the split of {self.day} are still at the "
+                                       f"broker, their cancel did not go through; asked again at every pass", every=_ALARM_EVERY)
+        return left
+
+    def pull(self, why: str) -> None:
+        self.save(state=PULLED, note=why[:500], attempts=0)      # before the first cancel: a crash in between must not lose it
+        refused = self.cancel_old()
         self.say("pulled", f"{self.symbol}: a {ratio_text(self.ratio)} split is listed for {self.day}, {why}. The orders at its old "
                            f"prices are cancelled so that they cannot fire; they go back when the price shows there was no split"
                  + (f". The broker did NOT accept the cancel of order(s) {refused}" if refused else ""))
 
     def put_back(self) -> None:
+        """The exits at their old prices. The row is RESTORED when all are there; until then the next pass tries again."""
+        from ..services.errors import Conflict
         failed = []
         for lot in self.held():
-            with self.lock(lot, with_expert=False):
-                txn = get_instance(Transaction, lot.txn.id)
-                if not _needs_exit(self.account, txn):
-                    continue
-                txn.meta_data = {**(txn.meta_data or {}), NO_MARKET_EXIT_BEFORE_KEY: self.clock.opens.isoformat()}
-                update_instance(txn)
-                if not self.account.adjust_tp_sl(txn, None, None, source="stock_split"):
-                    failed.append(txn.id)
-        self.save(state=RESTORED, note="the price shows no split")
+            try:
+                with self.lock(lot, with_expert=False):
+                    txn = get_instance(Transaction, lot.txn.id)
+                    if not _needs_exit(self.account, txn):
+                        continue
+                    txn.meta_data = {**(txn.meta_data or {}), NO_MARKET_EXIT_BEFORE_KEY: self.clock.opens.isoformat()}
+                    update_instance(txn)
+                    if not self.account.adjust_tp_sl(txn, None, None, source="stock_split"):
+                        failed.append(txn.id)
+            except Conflict as e:
+                logger.warning(f"{self.symbol} transaction {lot.txn.id}: its exit goes back at the next pass ({e})")
+                failed.append(lot.txn.id)
+        again = bool(failed) and self.row.attempts + 1 < MAX_ATTEMPTS
+        self.save(state=PULLED if again else RESTORED, note="the price shows no split", attempts=self.row.attempts + 1 if again else 0)
         self.say("restored", f"{self.symbol}: the split listed for {self.day} does not show in the price ({self.price()}); the exits "
                              f"are back at their old prices" + (f", but NOT those of transaction(s) {failed}" if failed else ""),
                  bad=bool(failed))
@@ -710,7 +737,7 @@ class Case:
     def place(self) -> None:
         """The exits at the new prices. APPLIED when each of them works at the broker."""
         from ..services.errors import Conflict
-        pending, tried, failed = False, False, []
+        pending, tried, still_there, failed = False, False, False, []
         for lot in self.held():
             if split_row(lot, self.day) is None:
                 pending = True
@@ -733,14 +760,20 @@ class Case:
                         pending = True                    # still being cancelled
                         continue
                     if not _needs_exit(self.account, txn):
+                        if stale:
+                            _cancel(self.account, stale)
+                            pending = still_there = True
                         continue
                     state = _exit_state(lot, txn)
                     if state != "none":
                         pending = pending or state == "staged"
                         continue
                     pending = True
-                    if self.row.attempts and self.now < self.clock.opens - PULL_BEFORE_OPEN:
-                        continue                          # refused in the night: again from 09:00 on
+                    still_there = still_there or bool(stale)
+                    if self.row.attempts and (self.now < self.clock.opens - PULL_BEFORE_OPEN or self.row.attempts >= MAX_ATTEMPTS):
+                        # Refused in the night: placed again from 09:00 on. The old order's cancel is asked every time.
+                        _cancel(self.account, stale)
+                        continue
                     tried = True
                     if not self.account.adjust_tp_sl(txn, None, None, source="stock_split"):
                         failed.append(txn.id)
@@ -751,7 +784,7 @@ class Case:
         if failed:
             self.say("exit-refused", f"{self.symbol}: after the split of {self.day} the new exit of transaction(s) {failed} was not "
                                      f"placed (attempt {attempts}): UNPROTECTED until it is")
-        done = not pending or attempts >= MAX_ATTEMPTS
+        done = not pending or (attempts >= MAX_ATTEMPTS and not still_there)
         if done or tried or self.row.state != RESCALED:
             self.save(state=APPLIED if done else RESCALED, attempts=attempts)
 
@@ -777,9 +810,11 @@ class Case:
         elif verdict.state == "CONFIRMED":
             if not self.has_options():
                 self.rescale(verdict)
-                self.save(state=RESCALED, note=verdict.why)
+                self.save(state=RESCALED, note=verdict.why, attempts=0)
                 return self.place()
-            if self.row.state != PULLED and now >= clock.opens - PULL_BEFORE_OPEN:
+            if self.row.state == PULLED:
+                self.cancel_old()
+            elif now >= clock.opens - PULL_BEFORE_OPEN:
                 self.pull("and the account holds options on it")
             return self.hold("the account holds options on it, which the exchange adjusts; the shares pledged to them cannot be "
                              "worked out here")
@@ -808,16 +843,23 @@ class Case:
             return
         shown = self.shown_by_price()
         around_open = split_basis.trading_day(now) == clock.session and clock.opens - PULL_BEFORE_OPEN <= now < clock.opens
-        if self.row.state in (WATCHING, HELD) and around_open and abs(math.log(self.ratio)) >= _TELLABLE:
+        pulled_now = True
+        if self.row.state in (WATCHING, HELD) and around_open:
             self.pull(f"not confirmed yet ({why})")
         elif self.row.state in (WATCHING, HELD, RESTORED) and shown and now >= clock.opens:
             self.pull(f"the price shows it, the broker does not confirm it ({why})")
-        if self.row.state == PULLED and now >= clock.opens - RESTORE_BEFORE_OPEN:
-            if shown is False:
-                self.put_back()
-            elif now >= clock.opens:
-                self.say("bare", f"{self.symbol}: the split of {self.day} is still not confirmed ({why}) and the price "
-                                 f"{'shows it' if shown else 'does not settle it'}: its positions have NO exit order at the broker")
+        else:
+            pulled_now = False
+        without_exit = self.row.state == PULLED or (self.row.state in (WATCHING, HELD) and any(
+            _needs_exit(self.account, lot.txn) and _exit_state(lot, lot.txn) == "none" for lot in self.held()))
+        if without_exit and shown is False and now >= clock.opens - RESTORE_BEFORE_OPEN:
+            return self.put_back()
+        if without_exit and now >= clock.opens:
+            self.say("bare", f"{self.symbol}: the split of {self.day} is still not confirmed ({why}) and the price ({self.price()}) "
+                             f"{'shows it' if shown else 'does not settle it'}: its positions have NO exit order at the broker",
+                     every=_ALARM_EVERY)
+        if self.row.state == PULLED and not pulled_now:
+            self.cancel_old()
         if verdict is not None and verdict.state == "REFUSED" and now >= clock.opens and self.row.state != RESTORED:
             return self.hold(why)
         position = self.position()
