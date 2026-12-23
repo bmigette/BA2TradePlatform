@@ -741,6 +741,10 @@ class TradeManager:
                         account.refresh_orders(fetch_all=True)
                         self.logger.debug(f"Refreshed orders for {account_def.name}")
                     
+                    # A stock split of an open position, BEFORE the transactions are recomputed: a stop that
+                    # fired at the old price would close the position with its new shares unaccounted for.
+                    self._handle_splits(account)
+
                     if hasattr(account, 'refresh_transactions'):
                         account.refresh_transactions()
                         self.logger.debug(f"Refreshed transactions for {account_def.name}")
@@ -906,6 +910,42 @@ class TradeManager:
         finally:
             _REFRESH_LOCK.release()
     
+    def _handle_splits(self, account) -> None:
+        """``core.split_day``; never raises."""
+        from . import split_day
+        from ..services import split_announcements
+        try:
+            split_announcements.refresh_if_due()
+            split_day.run(account)
+        except Exception as e:  # noqa: BLE001 -- the rest of the refresh goes on; the split hold stays
+            self.logger.error(f"Error handling the stock splits of account {account.id}: {e}", exc_info=True)
+
+    def run_split_day(self) -> None:
+        """The extra looks around the open of a split day (JobManager): between two account refreshes an old stop could fire, or
+        a position stay without its exit. Returns at once when no split is listed for an open position."""
+        from . import split_day
+        from .models import AccountDefinition
+        from ..modules.accounts import get_account_class
+        if not split_day.due_now():
+            return
+        if not _REFRESH_LOCK.acquire(timeout=120):
+            self.logger.error("Split check around the open skipped: the account refresh has been running for 2 minutes")
+            return
+        try:
+            for account_def in get_all_instances(AccountDefinition):
+                try:
+                    account_class = get_account_class(account_def.provider)
+                    if account_class is None:
+                        continue
+                    account = account_class(account_def.id)
+                    account.refresh_orders(fetch_all=True)
+                    self._handle_splits(account)
+                except Exception as e:  # noqa: BLE001 -- one account must not cost the others
+                    self.logger.error(f"Split check of account {account_def.name} failed: {e}", exc_info=True)
+            self._check_all_waiting_trigger_orders()
+        finally:
+            _REFRESH_LOCK.release()
+
     # Reason stamped on a transaction the safety net closes, and the string an operator
     # greps for. Distinct from "tp_sl_filled": nothing filled — that is the whole problem.
     STOP_BREACH_CLOSE_REASON = "stop_breached_forced_close"
@@ -5058,6 +5098,14 @@ class TradeManager:
 
                         if not existing_transactions:
                             self.logger.debug(f"No OPENED transaction to manage for {recommendation.symbol}, skipping recommendation {recommendation.id}")
+                            continue
+
+                        # A split nobody confirmed yet: the entry price is from before it, a 2-for-1 reads as -50 %.
+                        from . import split_day
+                        split_question = split_day.open_question(account.id, recommendation.symbol)
+                        if split_question:
+                            self.logger.error(f"Exit rules of {recommendation.symbol} (expert {expert_instance_id}) not evaluated: "
+                                              f"{split_question}")
                             continue
                         
                         # Create TradeActionEvaluator with existing transactions for open_positions use case

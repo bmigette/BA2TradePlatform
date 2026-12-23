@@ -238,7 +238,14 @@ class AccountInterface(ReadOnlyAccountInterface):
 
         error_msg = f"[{reason.value}] {str(exc)[:180]}"
 
-        if reason == BrokerOrderErrorReason.STOP_THROUGH_MARKET and fresh_order.order_type in self._STOP_ORDER_TYPES:
+        to_market = reason == BrokerOrderErrorReason.STOP_THROUGH_MARKET and fresh_order.order_type in self._STOP_ORDER_TYPES
+        if to_market and fresh_order.transaction_id:
+            from ba2_common.core.stock_splits import market_exit_barred
+            if market_exit_barred(get_instance(Transaction, fresh_order.transaction_id), datetime.now(timezone.utc)):
+                logger.error(f"Order {fresh_order.id} ({fresh_order.symbol}): the broker calls its stop through the market before the "
+                             f"first session after a stock split. NOT sent as a market order; the stop is tried again")
+                to_market = False
+        if to_market:
             logger.warning(
                 f"Order {fresh_order.id} ({fresh_order.symbol}) stop already through market; "
                 f"resubmitting as MARKET order"

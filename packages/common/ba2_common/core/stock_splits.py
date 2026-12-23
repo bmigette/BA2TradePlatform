@@ -11,12 +11,16 @@ THE FILLS STAY FACTS. A split changes neither the price nor the quantity an orde
 
 The backtest never writes either (its prices are split-adjusted over the whole history), so every function is an identity there.
 """
+from datetime import datetime
 from typing import Any, Iterable, List, NamedTuple, Optional
 
 from ba2_common.core.types import OrderDirection
 
 SPLIT_FACTOR_KEY = "split_factor"
 SPLIT_ROW_KEY = "stock_split"
+#: ``Transaction.meta_data``: until this moment (ISO, the open of the split's first session) a stop the broker calls "through the
+#: market" is NOT re-sent as a market order. The broker may still compare it with a price from before the split.
+NO_MARKET_EXIT_BEFORE_KEY = "no_market_exit_before"
 
 
 class SplitFill(NamedTuple):
@@ -81,3 +85,9 @@ def rescale_meta(meta: Optional[dict], ratio: float) -> Optional[dict]:
     if conditions and conditions.get("current_target_price"):
         out["TradeConditionsData"] = {**conditions, "current_target_price": round(conditions["current_target_price"] / ratio, 4)}
     return out
+
+
+def market_exit_barred(transaction: Any, now: datetime) -> bool:
+    meta = getattr(transaction, "meta_data", None)
+    until = meta.get(NO_MARKET_EXIT_BEFORE_KEY) if isinstance(meta, dict) else None
+    return until is not None and now < datetime.fromisoformat(until)

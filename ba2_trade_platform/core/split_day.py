@@ -1,0 +1,887 @@
+"""A stock split of an open expert position: detect, confirm, rescale once, place the exits again.
+
+Plan, timeline and the list of rescaled fields: ``docs/plans/2026-12-22-live-split-handling.md``. ``run(account)`` is called by every
+account refresh, after the orders are read and BEFORE the transactions are recomputed (a stop that fired at the old price would
+otherwise close the position with the rest of its shares unaccounted for), and by a small job around the open. Without a listed
+split of a held symbol it costs one query and a dictionary look-up.
+
+CONFIRMED means: the calendar lists it AND the broker's share count or average price moved by that ratio. Nothing is rescaled before.
+What the fills look like afterwards: ``ba2_common.core.stock_splits``. Allocator positions have no transaction and their own code
+(``allocator_split_basis``); here their shares are only "shares the app's transactions do not know".
+"""
+from __future__ import annotations
+
+import math
+from contextlib import nullcontext
+from dataclasses import dataclass, field
+from datetime import date, datetime, timedelta, timezone
+from typing import Dict, List, Optional, Sequence, Tuple
+
+from sqlmodel import select
+
+from ba2_common.core.db import _db_write_lock
+from ba2_common.core.protective_legs import EXIT_LEVELS_SET_AT_KEY
+from ba2_common.core.stock_splits import (NO_MARKET_EXIT_BEFORE_KEY, SPLIT_FACTOR_KEY, SPLIT_ROW_KEY, fill_price, is_split_row,
+                                          rescale_meta, split_factor)
+from ba2_common.core.TransactionHelper import TransactionHelper
+
+from ..logger import logger
+from . import allocator_split_basis as split_basis
+from .db import get_db, get_instance, log_activity, update_instance
+from .models import ExpertRecommendation, TradingOrder, Transaction
+from .position_split_models import (APPLIED, DONE, HELD, NOT_TAKEN, PULLED, RESCALED, RESTORED, UNDECIDED, WATCHING, PositionSplit)
+from .types import (ActivityLogSeverity, ActivityLogType, AssetClass, OrderDirection, OrderOpenType, OrderStatus, OrderType,
+                    TransactionStatus)
+
+#: Splits this many days back are still caught up with (app off, broker late); as far ahead the broker's figures are noted.
+LOOK_BACK_DAYS = 10
+WATCH_AHEAD_DAYS = 7
+#: Unconfirmed this long before the open: the old exits are cancelled. From the second one on, a price that shows no split puts
+#: them back.
+PULL_BEFORE_OPEN = timedelta(minutes=30)
+RESTORE_BEFORE_OPEN = timedelta(minutes=10)
+#: A smaller ratio cannot be told from an ordinary price move: the old exits stay unless the broker confirms.
+_TELLABLE = math.log(split_basis.MIN_TELLABLE_RATIO)
+_NEGLIGIBLE = 0.02
+_EPS = 1e-6
+#: Passes that tried to place the new exits, before the lost-exit sweep takes over (it waits longer and longer).
+MAX_ATTEMPTS = 12
+RECOMMENDATION_DAYS = 30
+_LOCK_SECONDS = 2.0
+_REC_TARGETS = ("target_low", "target_high", "target_consensus", "target_median")
+
+_ENDED = OrderStatus.get_terminal_statuses()
+_EXECUTED = OrderStatus.get_executed_statuses()
+_UNSENT = OrderStatus.get_unsent_statuses()
+#: (account id, symbol, kind) -> New York day it was said on
+_SAID: Dict[Tuple, date] = {}
+
+
+def _now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+# ------------------------------------------------------------------------------------------------------------------
+# reading
+# ------------------------------------------------------------------------------------------------------------------
+
+@dataclass
+class Lot:
+    """One transaction and its orders, detached."""
+    txn: Transaction
+    orders: List[TradingOrder]
+
+    @property
+    def sign(self) -> int:
+        return 1 if self.txn.side == OrderDirection.BUY else -1
+
+
+@dataclass
+class Clock:
+    day: date               # the listed day
+    now: datetime
+    eve: datetime           # close of the last session before it
+    dawn: datetime          # 04:00 New York of its first session: from then on a price can show it
+    opens: datetime
+    session: date
+
+    @classmethod
+    def of(cls, day: date, now: datetime) -> "Clock":
+        from ba2_common.core.market_calendar import is_regular_session, next_regular_session, nyse_regular_sessions
+        session = day if is_regular_session(day) else next_regular_session(day)
+        eve = nyse_regular_sessions(session - timedelta(days=12), session - timedelta(days=1))[-1][1]
+        dawn = datetime(session.year, session.month, session.day, 4, tzinfo=split_basis._NEW_YORK).astimezone(timezone.utc)
+        return cls(day, now, eve, dawn, nyse_regular_sessions(session, session)[0][0], session)
+
+
+def _utc(moment: datetime) -> datetime:
+    return moment if moment.tzinfo else moment.replace(tzinfo=timezone.utc)
+
+
+def _midnight(day: date) -> datetime:
+    return datetime(day.year, day.month, day.day, tzinfo=split_basis._NEW_YORK).astimezone(timezone.utc)
+
+
+def _day_of(moment: Optional[datetime]) -> Optional[date]:
+    return None if moment is None else split_basis.trading_day(_utc(moment))
+
+
+def _placed_before(order: TradingOrder, day: date) -> bool:
+    return order.created_at is None or _day_of(order.created_at) < day
+
+
+def _symbols(account_id: int) -> List[str]:
+    with get_db() as session:
+        rows = session.exec(select(Transaction.symbol).join(TradingOrder).where(
+            TradingOrder.account_id == account_id, Transaction.asset_class != AssetClass.OPTION,
+            Transaction.status.in_([TransactionStatus.OPENED, TransactionStatus.CLOSING, TransactionStatus.WAITING])).distinct()).all()
+    return sorted(s for s in rows if s)
+
+
+def lots_of(account_id: int, symbol: str) -> List[Lot]:
+    """The account's equity transactions in ``symbol`` that are open or waiting for their entry."""
+    with get_db() as session:
+        txns = session.exec(select(Transaction).join(TradingOrder).where(
+            TradingOrder.account_id == account_id, Transaction.symbol == symbol, Transaction.status.in_(
+                [TransactionStatus.OPENED, TransactionStatus.CLOSING, TransactionStatus.WAITING])).distinct()).all()
+        return [load_lot(session, t) for t in txns if t.asset_class != AssetClass.OPTION and t.multiplier in (None, 1)]
+
+
+def load_lot(session, txn: Transaction) -> Lot:
+    orders = session.exec(select(TradingOrder).where(TradingOrder.transaction_id == txn.id).order_by(TradingOrder.id)).all()
+    for row in (txn, *orders):
+        session.expunge(row)
+    return Lot(txn, [o for o in orders if o.asset_class != AssetClass.OPTION])
+
+
+def rows_of(account_id: int, symbol: Optional[str] = None) -> List[PositionSplit]:
+    with get_db() as session:
+        query = select(PositionSplit).where(PositionSplit.account_id == account_id)
+        rows = session.exec(query if symbol is None else query.where(PositionSplit.symbol == symbol)).all()
+        for row in rows:
+            session.expunge(row)
+    return rows
+
+
+def _listed(symbols: Sequence[str], today: date) -> Dict[str, Dict[date, Optional[float]]]:
+    """The market-wide calendar, plus the dates only the per-symbol calendars know (their ratio is read once a day)."""
+    from ..services import split_announcements, split_calendar_store
+    first, last = today - timedelta(days=LOOK_BACK_DAYS), today + timedelta(days=WATCH_AHEAD_DAYS)
+    out = {s: {d: r for d, r in days.items() if first <= d <= last} for s, days in split_announcements.events(symbols).items()}
+    for symbol, days in split_calendar_store.split_inputs(symbols).splits.items():
+        for day in days:
+            if first <= day <= last and day not in out.get(symbol, {}):
+                ratio = None
+                if day <= today:
+                    known = split_basis.read_calendar(symbol, day - timedelta(days=1), today, suspicious=False) or []
+                    ratio = next((r for d, r in known if d == day), None)
+                out.setdefault(symbol, {})[day] = ratio
+    return {s: days for s, days in out.items() if days}
+
+
+def filled(order: TradingOrder) -> float:
+    """What ``Transaction.get_current_open_qty`` counts of ``order``."""
+    if order.filled_qty and order.filled_qty > 0 and (order.status in _EXECUTED or order.status in _ENDED):
+        return float(order.filled_qty)
+    return 0.0
+
+
+def net(lot: Lot) -> float:
+    """Shares held, positive in the position's own direction."""
+    return lot.sign * sum(filled(o) if o.side == OrderDirection.BUY else -filled(o) for o in lot.orders)
+
+
+def split_row(lot: Lot, day: date) -> Optional[TradingOrder]:
+    return next((o for o in lot.orders if is_split_row(o) and o.data[SPLIT_ROW_KEY]["day"] == day.isoformat()), None)
+
+
+def straddles(lot: Lot, day: date) -> bool:
+    opened = _day_of(lot.txn.open_date or lot.txn.created_at)
+    return opened is not None and opened < day
+
+
+def _alive(order: TradingOrder) -> bool:
+    """Working at the broker (a cancel on its way included)."""
+    return bool(order.broker_order_id) and order.status not in _ENDED and order.status != OrderStatus.FILLED
+
+
+# ------------------------------------------------------------------------------------------------------------------
+# messages
+# ------------------------------------------------------------------------------------------------------------------
+
+def _say(account_id: int, symbol: str, kind: str, message: str, *, now: datetime, bad: bool = True, data: Optional[dict] = None,
+         expert_id: Optional[int] = None) -> None:
+    """ERROR (or INFO) and an activity entry; a repeated ``bad`` one once per New York day."""
+    today = split_basis.trading_day(now)
+    if bad:
+        if _SAID.get((account_id, symbol, kind)) == today:
+            logger.debug(f"[Account {account_id}] {message}")
+            return
+        _SAID[(account_id, symbol, kind)] = today
+        logger.error(f"[Account {account_id}] {message}")
+    else:
+        logger.info(f"[Account {account_id}] {message}")
+    try:
+        log_activity(ActivityLogSeverity.FAILURE if bad else ActivityLogSeverity.SUCCESS, ActivityLogType.TP_SL_ADJUSTED, message,
+                     data={"symbol": symbol, "reason": f"split-{kind}", **(data or {})}, source_account_id=account_id,
+                     source_expert_id=expert_id)
+    except Exception as e:  # noqa: BLE001 -- the log line above already said it
+        logger.error(f"Could not record the split activity of {symbol}: {e}")
+
+
+def ratio_text(ratio: float) -> str:
+    return f"{ratio:g}-for-1" if ratio >= 1 else f"1-for-{1 / ratio:g}"
+
+
+# ------------------------------------------------------------------------------------------------------------------
+# confirmation (pure)
+# ------------------------------------------------------------------------------------------------------------------
+
+@dataclass
+class LotPlan:
+    before: float                     # shares at the split
+    after_trades: float               # traded since, on the new shares
+    before_ids: List[int]             # the fills from before it
+    fraction: float = 0.0             # paid out in cash
+
+    def held(self, ratio: float) -> float:
+        return self.before * ratio + self.after_trades - self.fraction
+
+
+@dataclass
+class Verdict:
+    state: str                        # "CONFIRMED" | "NOT_YET" | "REFUSED"
+    why: str
+    lots: Dict[int, LotPlan] = field(default_factory=dict)
+    unknown: float = 0.0              # shares the app's transactions do not hold
+
+
+def _log(a, b) -> Optional[float]:
+    return math.log(a / b) if a and b and a > 0 and b > 0 else None
+
+
+def _matches(held: float, expected: float) -> bool:
+    """Equal, or short of it by the fraction a broker pays out in cash."""
+    return math.floor(expected + _EPS) - _EPS <= held <= expected + _EPS
+
+
+def _rest_of(quantity: float) -> float:
+    """The fractional part, 0 for a whole number of shares."""
+    rest = (quantity + _EPS) % 1.0 - _EPS
+    return rest if rest > _EPS else 0.0
+
+
+def plan_lots(lots: Sequence[Lot], day: date, known_before: Optional[Sequence[int]], late_by_price=None
+              ) -> Tuple[Dict[int, LotPlan], bool]:
+    """Which fills are from before the split. The second value: some were placed before it and filled nobody noted when."""
+    plans, doubtful = {}, False
+    for lot in lots:
+        first = next((o for o in lot.orders if filled(o) and o.side == lot.txn.side), None)
+        plan = LotPlan(0.0, 0.0, [])
+        for o in lot.orders:
+            if not filled(o):
+                continue
+            signed = filled(o) if o.side == lot.txn.side else -filled(o)
+            if not _placed_before(o, day):
+                late = True
+            elif is_split_row(o) or o is first or (known_before is not None and o.id in known_before):
+                late = False
+            else:
+                doubtful = True
+                late = late_by_price is not None and late_by_price(o)
+            if late:
+                plan.after_trades += signed
+            else:
+                plan.before += signed
+                plan.before_ids.append(o.id)
+        plans[lot.txn.id] = plan
+    return plans, doubtful
+
+
+def judge(lots: Sequence[Lot], *, day: date, ratio: float, held: float, avg: Optional[float], price: Optional[float],
+          shares_before: Optional[float], avg_before: Optional[float], fills_before: Optional[Sequence[int]]) -> Verdict:
+    """Did the broker book this split, and what does it make of each lot? ``held`` / ``shares_before`` are signed."""
+    lots = [lot for lot in lots if lot.txn.status != TransactionStatus.WAITING]
+    straddling = [lot for lot in lots if straddles(lot, day)]
+    old = [lot for lot in straddling if split_row(lot, day) is None]
+    if len({lot.sign for lot in lots}) > 1:
+        return Verdict("REFUSED", "the app holds it both long and short")
+    sign, step = old[0].sign, math.log(ratio)
+    held = held * sign
+    rest = sum(net(lot) for lot in lots if lot not in old)
+
+    def by_price(order) -> bool:
+        paid = _log(fill_price(order), price)
+        return paid is not None and abs(paid) < abs(paid - step)
+    variants = [plan_lots(old, day, fills_before)[0]]
+    unclear = plan_lots(old, day, fills_before)[1]
+    if unclear and price:
+        priced = plan_lots(old, day, fills_before, by_price)[0]
+        if priced != variants[0]:
+            variants.append(priced)
+    if avg_before is None:
+        priced_lots = [lot for lot in old if lot.txn.open_price]
+        weight = sum(max(net(lot), _EPS) for lot in priced_lots)
+        avg_before = sum(lot.txn.open_price * max(net(lot), _EPS) for lot in priced_lots) / weight if weight else None
+    moved, tellable = _log(avg_before, avg), abs(step) > 0.1
+    price_ok = tellable and moved is not None and abs(moved - step) < 0.05
+    price_unmoved = tellable and moved is not None and abs(moved) < 0.02
+    noted = shares_before if len(old) == len(straddling) else None      # some are done already: compare the app's own
+
+    fits = []                         # (plans, what the app's lots make, the count shows it, the broker holds enough)
+    for plans in variants:
+        traded = rest + sum(p.after_trades for p in plans.values())
+        ours = traded + sum(p.before for p in plans.values()) * ratio
+        base = sum(p.before for p in plans.values()) if noted is None else noted * sign
+        count_ok = _matches(held, base * ratio + traded) and abs(held - base - traded) > _EPS and not price_unmoved
+        fits.append((plans, ours, count_ok, held > ours or _matches(held, ours)))
+    confirmed = [f for f in fits if (f[2] or price_ok) and f[3]]
+    if not confirmed:
+        if price_ok or any(f[2] for f in fits):
+            return Verdict("REFUSED", f"the broker holds {held:g} shares, fewer than the app's positions make after the split "
+                                      f"({fits[0][1]:g})")
+        return Verdict("NOT_YET", f"the broker shows {held:g} shares at {avg if avg is None else format(avg, 'g')}")
+    plans, ours, count_ok, _enough = min(confirmed, key=lambda f: (not f[2], max(0.0, held - f[1])))
+    unknown = held - ours
+    if unknown > 0.01 and len(variants) > 1 and not (count_ok and noted is not None):
+        return Verdict("REFUSED", f"the broker holds {held:g} shares, the app's positions make {ours:g}, and it is not clear which of "
+                                  f"their sales came after the split")
+    short = -unknown
+    if short > _EPS:                  # cash for a fraction: from the positions with a fractional rest, the largest first
+        for plan in sorted(plans.values(), key=lambda p: -_rest_of(p.held(ratio))):
+            plan.fraction = min(short, _rest_of(plan.held(ratio)))
+            short -= plan.fraction
+        if short > _EPS:
+            return Verdict("REFUSED", f"{short:g} shares are missing at the broker")
+    for plan in plans.values():
+        if plan.before > _EPS and plan.held(ratio) < -_EPS:
+            return Verdict("REFUSED", "a position would end up oversold")
+        if plan.before > _EPS and not plan.after_trades and plan.held(ratio) <= _EPS:
+            return Verdict("REFUSED", "the broker paid a whole position out in cash")
+    return Verdict("CONFIRMED", "the broker's " + ("share count" if count_ok else "average price") + " moved by the ratio",
+                   plans, max(0.0, unknown))
+
+
+# ------------------------------------------------------------------------------------------------------------------
+# the rescale: one commit
+# ------------------------------------------------------------------------------------------------------------------
+
+def _level(price: Optional[float], ratio: float) -> Optional[float]:
+    return None if price is None else round(price / ratio, 4)
+
+
+def _rescale_recommendations(session, symbol: str, day: date, ratio: float, linked: Sequence[int], now: datetime) -> None:
+    """Rules compare today's price with the price and targets of a recommendation. Once per recommendation and split."""
+    midnight, key = _midnight(day), day.isoformat()
+    for rec in session.exec(select(ExpertRecommendation).where(ExpertRecommendation.symbol == symbol)).all():
+        made = _utc(rec.created_at) if rec.created_at else None
+        if made is None or made >= midnight or (made < now - timedelta(days=RECOMMENDATION_DAYS) and rec.id not in linked):
+            continue
+        data = dict(rec.data) if isinstance(rec.data, dict) else {}
+        noted = dict(data.get("before_split") or {})
+        if key in noted:
+            continue
+        noted[key] = {"ratio": ratio, "price_at_date": rec.price_at_date, "target_price": rec.target_price}
+        targets = data.get("FMPRating")
+        if isinstance(targets, dict):
+            old = {k: targets[k] for k in _REC_TARGETS if isinstance(targets.get(k), (int, float)) and targets[k]}
+            noted[key].update(old)
+            data["FMPRating"] = {**targets, **{k: v / ratio for k, v in old.items()}}
+        rec.data = {**data, "before_split": noted}
+        rec.price_at_date = rec.price_at_date / ratio
+        rec.target_price = _level(rec.target_price, ratio)
+        session.add(rec)
+
+
+def _rescale_unsent(order: TradingOrder, txn: Transaction, ratio: float) -> None:
+    if order.side == txn.side:
+        order.status = OrderStatus.CANCELED
+        order.comment = f"{order.comment or ''} | not sent: sized before the stock split"[:500]
+        return
+    order.quantity = round(order.quantity * ratio, 6)
+    order.limit_price, order.stop_price = _level(order.limit_price, ratio), _level(order.stop_price, ratio)
+    if isinstance(order.data, dict):
+        order.data = {k: (v / ratio if k in ("tpsl_reference_price", "parent_filled_price") and v else v)
+                      for k, v in order.data.items()}
+
+
+def rescale_lot(txn_id: int, *, day: date, ratio: float, plan: LotPlan, fraction_price: Optional[float], opens: datetime,
+                now: datetime) -> Optional[str]:
+    """Everything stored about one position onto the new shares, in ONE commit. The caller holds its lock. Returns what was
+    done, or None when there was nothing to do (already done, or its fills changed since ``plan``)."""
+    with _db_write_lock, get_db() as session:
+        txn = session.get(Transaction, txn_id)
+        rows = session.exec(select(TradingOrder).where(TradingOrder.transaction_id == txn_id).order_by(TradingOrder.id)).all()
+        lot = Lot(txn, [o for o in rows if o.asset_class != AssetClass.OPTION])
+        if split_row(lot, day) is not None or plan.before <= _EPS:
+            return None
+        if abs(net(lot) - plan.before - plan.after_trades) > _EPS:
+            logger.warning(f"{txn.symbol} transaction {txn_id}: a trade came in while its split was worked out; next pass")
+            return None
+        change, after = plan.before * (ratio - 1.0) - plan.fraction, plan.held(ratio)
+        was = f"{plan.before:g} share{'s' if plan.before != 1 else ''} at {txn.open_price or 0:,.2f}"
+        old_levels = [(name, value) for name, value in (("stop", txn.stop_loss), ("take-profit", txn.take_profit)) if value]
+
+        for o in lot.orders:
+            if o.id in plan.before_ids:
+                o.data = {**(o.data if isinstance(o.data, dict) else {}), SPLIT_FACTOR_KEY: split_factor(o) * ratio}
+                session.add(o)
+            elif o.status in _UNSENT and not o.broker_order_id:
+                _rescale_unsent(o, txn, ratio)
+                session.add(o)
+        exit_side = OrderDirection.SELL if lot.sign > 0 else OrderDirection.BUY
+        paid = plan.fraction > _EPS
+        cash = f", {plan.fraction:g} paid out in cash" if paid else ""
+        session.add(TradingOrder(
+            account_id=lot.orders[0].account_id, symbol=txn.symbol, quantity=round(abs(change), 9), filled_qty=round(abs(change), 9),
+            side=txn.side if change > 0 else exit_side, order_type=OrderType.MARKET, status=OrderStatus.FILLED, open_price=None,
+            transaction_id=txn_id, open_type=OrderOpenType.EXTERNAL, asset_class=AssetClass.EQUITY, created_at=now,
+            comment=f"{ratio_text(ratio)} stock split of {day}: {plan.before:g} -> {plan.before * ratio:g} shares{cash} "
+                    f"- no broker order",
+            data={SPLIT_ROW_KEY: {"day": day.isoformat(), "ratio": ratio, "quantity_before": plan.before, "quantity_after": after,
+                                  "exit_side": exit_side.name, "fraction": plan.fraction if paid else 0.0,
+                                  "fraction_price": fraction_price if paid else None, "open_price_before": txn.open_price,
+                                  "stop_before": txn.stop_loss, "take_profit_before": txn.take_profit}}))
+        # the refresh's own rule (``refresh_transactions``: the oldest filled entry), so it finds nothing to change
+        entries = [o for o in lot.orders if (o.status in _EXECUTED or (o.filled_qty or 0) > 0) and o.open_price and not o.depends_on_order]
+        txn.open_price = (fill_price(min(entries, key=lambda o: _utc(o.created_at))) if entries
+                          else txn.open_price / ratio if txn.open_price else None)
+        txn.quantity = round(after, 9) if after > _EPS else txn.quantity * ratio
+        txn.stop_loss, txn.take_profit = _level(txn.stop_loss, ratio), _level(txn.take_profit, ratio)
+        if txn.close_price and not plan.after_trades:
+            txn.close_price = txn.close_price / ratio
+        meta = rescale_meta(txn.meta_data, ratio) or {}
+        # Dated on the split day or later: the levels are on that day's shares, so the split hold does not apply to them.
+        dated = max(now, _midnight(day)).isoformat()
+        meta[EXIT_LEVELS_SET_AT_KEY] = {**(meta.get(EXIT_LEVELS_SET_AT_KEY) or {}), "sl": dated, "tp": dated}
+        meta[NO_MARKET_EXIT_BEFORE_KEY] = opens.isoformat()
+        txn.meta_data = meta
+        session.add(txn)
+        _rescale_recommendations(session, txn.symbol, day, ratio,
+                                 [o.expert_recommendation_id for o in lot.orders if o.expert_recommendation_id], now)
+        levels = "".join(f", {name} {value:,.2f} is now {value / ratio:,.2f}" for name, value in old_levels)
+        said = (f"{ratio_text(ratio)} split of {txn.symbol}: {was} {'is' if plan.before == 1 else 'are'} now "
+                f"{plan.before * ratio - plan.fraction:g} at {txn.open_price or 0:,.2f}{levels}{cash}")
+        if plan.after_trades:
+            said += f"; {abs(plan.after_trades):g} {'sold' if plan.after_trades < 0 else 'added'} after the split, {after:g} held"
+        session.commit()
+    return said
+
+
+# ------------------------------------------------------------------------------------------------------------------
+# orders at the broker
+# ------------------------------------------------------------------------------------------------------------------
+
+def _stale(lot: Lot, day: date) -> List[TradingOrder]:
+    """What the lot still has working at the broker from before the split. A leg goes with its container."""
+    alive = [o for o in lot.orders if _alive(o) and o.status != OrderStatus.PENDING_CANCEL and _placed_before(o, day)]
+    ids = {o.id for o in alive}
+    return [o for o in alive if o.parent_order_id not in ids]
+
+
+def _cancel(account, orders: Sequence[TradingOrder]) -> List[int]:
+    """Returns the ids the broker did not accept the cancel of."""
+    refused = []
+    for order in orders:
+        try:
+            ok = account.cancel_order(order.id)
+        except Exception as e:  # noqa: BLE001 -- reported with the refused ones
+            logger.error(f"Order {order.id} ({order.symbol}) could not be cancelled for the split: {e}", exc_info=True)
+            ok = False
+        if not ok:
+            refused.append(order.id)
+    return refused
+
+
+def _cancel_waiting_entries(account, lots: Sequence[Lot], day: date, now: datetime) -> None:
+    """A buy decided before the split has the wrong size and limit after it. The expert decides again."""
+    for lot in lots:
+        orders = [o for o in lot.orders if o.side == lot.txn.side and _placed_before(o, day) and o.status not in _ENDED
+                  and o.status != OrderStatus.PENDING_CANCEL]
+        if lot.txn.status != TransactionStatus.WAITING or not orders or any(filled(o) or o.filled_qty for o in lot.orders):
+            continue
+        for order in orders:
+            if order.broker_order_id:
+                _cancel(account, [order])
+            else:
+                order.status = OrderStatus.CANCELED
+                order.comment = f"{order.comment or ''} | not sent: sized before the stock split of {day}"[:500]
+                update_instance(order)
+        _say(account.id, lot.txn.symbol, f"entry-{lot.txn.id}", f"{lot.txn.symbol} transaction {lot.txn.id}: its waiting entry is "
+             f"cancelled, it was sized before the stock split of {day}", now=now, bad=False,
+             data={"transaction_id": lot.txn.id}, expert_id=lot.txn.expert_id)
+
+
+def _exit_state(lot: Lot, txn: Transaction) -> str:
+    """The exit at the stored levels: "working" at the broker, "staged" in the app, or "none" (also: one at other prices)."""
+    exits = [o for o in lot.orders if o.side != txn.side and TransactionHelper.is_resting_protection(o)
+             and o.status not in _ENDED and o.status not in (OrderStatus.FILLED, OrderStatus.PENDING_CANCEL)]
+
+    def fits(price, level) -> bool:
+        return price is None or (level is not None and abs(price - level) < 0.01)
+    if not exits or not all(fits(o.stop_price, txn.stop_loss) and fits(o.limit_price, txn.take_profit) for o in exits):
+        return "none"
+    return "working" if any(o.broker_order_id for o in exits) else "staged"
+
+
+def _needs_exit(account, txn: Transaction) -> bool:
+    from ..modules.accounts.alpaca_cover_protection import is_protection_suspended
+    return (txn.status == TransactionStatus.OPENED and bool(txn.stop_loss or txn.take_profit)
+            and getattr(account, "supports_protective_legs", True) and not is_protection_suspended(txn))
+
+
+# ------------------------------------------------------------------------------------------------------------------
+# one split of one symbol
+# ------------------------------------------------------------------------------------------------------------------
+
+class Case:
+    """``book()``: the broker's positions, or None when unreadable. ``locked``: the caller holds that transaction's lock."""
+
+    def __init__(self, account, symbol: str, day: date, ratio: Optional[float], now: datetime, book, *, locked: Optional[int] = None):
+        self.account, self.symbol, self.day, self.ratio = account, symbol, day, ratio
+        self.now, self._book, self.locked = now, book, locked
+        self.clock = Clock.of(day, now)
+        self.lots = lots_of(account.id, symbol)
+        self.row: Optional[PositionSplit] = None
+        self._price: Optional[Tuple[Optional[float]]] = None
+
+    # -- helpers
+    def held(self) -> List[Lot]:
+        return [lot for lot in self.lots if lot.txn.status != TransactionStatus.WAITING and straddles(lot, self.day)]
+
+    def save(self, **changes) -> None:
+        for key, value in {**changes, "updated_at": self.now}.items():
+            setattr(self.row, key, value)
+        update_instance(self.row)
+
+    def say(self, kind: str, message: str, **kw) -> None:
+        _say(self.account.id, self.symbol, f"{kind}-{self.day}", message, now=self.now, **kw)
+
+    def position(self) -> Optional[Tuple[float, Optional[float]]]:
+        """The broker's signed share count and average price; None when its book cannot be read."""
+        book = self._book()
+        if book is None:
+            return None
+        for p in book:
+            get = p.get if isinstance(p, dict) else lambda name, p=p: getattr(p, name, None)
+            if get("symbol") == self.symbol and get("qty"):
+                quantity, side = float(get("qty")), str(getattr(get("side"), "value", get("side")) or "").lower()
+                quantity = -abs(quantity) if side in ("short", "sell") else quantity
+                return quantity, (float(get("avg_entry_price")) if get("avg_entry_price") else None)
+        return 0.0, None
+
+    def price(self) -> Optional[float]:
+        if self._price is None:
+            try:
+                value = self.account.get_instrument_current_price(self.symbol)
+                value = float(value) if value is not None else None
+            except Exception as e:  # noqa: BLE001 -- "no price" is one of the answers
+                logger.warning(f"Split of {self.symbol}: no price ({type(e).__name__}: {e})")
+                value = None
+            self._price = (value if value and math.isfinite(value) and value > 0 else None,)
+        return self._price[0]
+
+    def lock(self, lot: Lot, *, with_expert: bool = True):
+        from ..services._locks import transaction_write_lock
+        if self.locked is not None:
+            return nullcontext()
+        return transaction_write_lock(lot.txn.id, lot.txn.expert_id, with_expert=with_expert, timeout=_LOCK_SECONDS)
+
+    # -- the stored state
+    def load(self, rows: Sequence[PositionSplit]) -> None:
+        self.row = next((r for r in rows if r.symbol == self.symbol and r.split_day == self.day.isoformat()), None)
+        if self.row is None:
+            row = PositionSplit(account_id=self.account.id, symbol=self.symbol, split_day=self.day.isoformat(), ratio=self.ratio)
+            with _db_write_lock, get_db() as session:
+                session.add(row)
+                session.commit()
+                session.refresh(row)
+                session.expunge(row)
+            self.row = row
+        elif self.ratio is not None and self.row.ratio != self.ratio and self.row.state not in (RESCALED, *DONE):
+            self.save(ratio=self.ratio)
+        self.ratio = self.row.ratio
+
+    def note_figures(self) -> None:
+        """The broker's figures before the split."""
+        position = self.position()
+        if position is None or not position[0]:
+            return
+        fills = sorted(o.id for lot in self.held() for o in lot.orders if filled(o))
+        row, price = self.row, self.price()
+        moved = _log(price, row.price_before)
+        if (row.shares_before, row.avg_before, row.fills_before) != (*position, fills) or (
+                price and (moved is None or abs(moved) > 0.01)):
+            self.save(shares_before=position[0], avg_before=position[1], fills_before=fills, price_before=price or row.price_before)
+
+    def note_night_price(self) -> None:
+        """The last price that cannot show the split. One that already does (a vendor that adjusts in the night) is not it."""
+        price, before = self.price(), self.row.price_before
+        moved = _log(price, before)
+        if price and price != before and (moved is None or abs(moved) < abs(math.log(self.ratio)) / 3):
+            self.save(price_before=price)
+
+    # -- decisions
+    def shown_by_price(self) -> Optional[bool]:
+        """True: the price jumped by the ratio. False: it did not, and it is a live price. None: it does not say."""
+        price, before, step = self.price(), self.row.price_before, math.log(self.ratio)
+        if not price or not before or abs(step) < _TELLABLE:
+            return None
+        if self.now < self.clock.opens and price == before:
+            return None                                  # a quote nobody updated since yesterday says nothing
+        jump = math.log(before / price) / step
+        return True if jump >= 2 / 3 else False if jump <= 1 / 3 else None
+
+    def pull(self, why: str) -> None:
+        refused = []
+        for lot in self.held():
+            with self.lock(lot, with_expert=False):
+                refused += _cancel(self.account, _stale(lot, self.day))
+        self.save(state=PULLED, note=why[:500])
+        self.say("pulled", f"{self.symbol}: a {ratio_text(self.ratio)} split is listed for {self.day}, {why}. The orders at its old "
+                           f"prices are cancelled so that they cannot fire; they go back when the price shows there was no split"
+                 + (f". The broker did NOT accept the cancel of order(s) {refused}" if refused else ""))
+
+    def put_back(self) -> None:
+        failed = []
+        for lot in self.held():
+            with self.lock(lot, with_expert=False):
+                txn = get_instance(Transaction, lot.txn.id)
+                if not _needs_exit(self.account, txn):
+                    continue
+                txn.meta_data = {**(txn.meta_data or {}), NO_MARKET_EXIT_BEFORE_KEY: self.clock.opens.isoformat()}
+                update_instance(txn)
+                if not self.account.adjust_tp_sl(txn, None, None, source="stock_split"):
+                    failed.append(txn.id)
+        self.save(state=RESTORED, note="the price shows no split")
+        self.say("restored", f"{self.symbol}: the split listed for {self.day} does not show in the price ({self.price()}); the exits "
+                             f"are back at their old prices" + (f", but NOT those of transaction(s) {failed}" if failed else ""),
+                 bad=bool(failed))
+
+    def hold(self, why: str) -> None:
+        self.save(state=PULLED if self.row.state == PULLED else HELD, note=why[:500])
+        self.say("held", f"{self.symbol}: the {ratio_text(self.ratio) if self.ratio else 'stock'} split of {self.day} is not applied: "
+                         f"{why}. Nothing is sold or placed on its old prices. See tools/split_position.py")
+
+    def judge(self) -> Optional[Verdict]:
+        position = self.position()
+        if position is None:
+            return None
+        row = self.row
+        return judge(self.lots, day=self.day, ratio=self.ratio, held=position[0], avg=position[1], price=self.price(),
+                     shares_before=row.shares_before, avg_before=row.avg_before, fills_before=row.fills_before)
+
+    def has_options(self) -> bool:
+        with get_db() as session:
+            return session.exec(select(Transaction.id).join(TradingOrder).where(
+                TradingOrder.account_id == self.account.id, Transaction.symbol == self.symbol,
+                Transaction.asset_class == AssetClass.OPTION,
+                Transaction.status.in_([TransactionStatus.OPENED, TransactionStatus.CLOSING]))).first() is not None
+
+    def rescale(self, verdict: Verdict, only: Optional[int] = None) -> None:
+        from ..services.errors import Conflict
+        for lot in self.held():
+            plan = verdict.lots.get(lot.txn.id)
+            if plan is None or (only is not None and lot.txn.id != only):
+                continue
+            try:
+                with self.lock(lot):
+                    said = rescale_lot(lot.txn.id, day=self.day, ratio=self.ratio, plan=plan, opens=self.clock.opens, now=self.now,
+                                       fraction_price=self.price() if plan.fraction > _EPS else None)
+            except Conflict as e:
+                logger.warning(f"{self.symbol} transaction {lot.txn.id}: not rescaled yet, it is being changed ({e})")
+                continue
+            if said is not None:
+                self.say(f"rescaled-{lot.txn.id}", f"{said} (transaction {lot.txn.id}; {verdict.why})", bad=False,
+                         data={"transaction_id": lot.txn.id, "ratio": self.ratio, "split_day": self.day.isoformat()},
+                         expert_id=lot.txn.expert_id)
+        if verdict.unknown > 0.01:
+            logger.info(f"{self.symbol}: {verdict.unknown:g} shares at the broker belong to no transaction of the app; left alone")
+        self.lots = lots_of(self.account.id, self.symbol)
+
+    def place(self) -> None:
+        """The exits at the new prices. APPLIED when each of them works at the broker."""
+        from ..services.errors import Conflict
+        pending, tried, failed = False, False, []
+        for lot in self.held():
+            if split_row(lot, self.day) is None:
+                pending = True
+                continue
+            stale = _stale(lot, self.day)
+            try:
+                with self.lock(lot, with_expert=False):
+                    txn = get_instance(Transaction, lot.txn.id)
+                    if any(not TransactionHelper.is_resting_protection(o) for o in stale) or (
+                            txn.status == TransactionStatus.CLOSING and stale):
+                        # An add, a trim or a close sized before the split. Its cancel has to land before an exit is sized;
+                        # a position being closed is closed again by the stuck-close sweep.
+                        refused = _cancel(self.account, stale)
+                        logger.warning(f"{self.symbol} transaction {txn.id}: order(s) {[o.id for o in stale]} from before the split "
+                                       f"are cancelled{f', refused: {refused}' if refused else ''}")
+                        pending = True
+                        continue
+                    if any(_alive(o) and _placed_before(o, self.day) and not TransactionHelper.is_resting_protection(o)
+                           for o in lot.orders):
+                        pending = True                    # still being cancelled
+                        continue
+                    if not _needs_exit(self.account, txn):
+                        continue
+                    state = _exit_state(lot, txn)
+                    if state != "none":
+                        pending = pending or state == "staged"
+                        continue
+                    pending = True
+                    if self.row.attempts and self.now < self.clock.opens - PULL_BEFORE_OPEN:
+                        continue                          # refused in the night: again from 09:00 on
+                    tried = True
+                    if not self.account.adjust_tp_sl(txn, None, None, source="stock_split"):
+                        failed.append(txn.id)
+            except Conflict as e:
+                logger.info(f"{self.symbol} transaction {lot.txn.id}: its exit is placed at the next pass ({e})")
+                pending = True
+        attempts = self.row.attempts + tried
+        if failed:
+            self.say("exit-refused", f"{self.symbol}: after the split of {self.day} the new exit of transaction(s) {failed} was not "
+                                     f"placed (attempt {attempts}): UNPROTECTED until it is")
+        done = not pending or attempts >= MAX_ATTEMPTS
+        if done or tried or self.row.state != RESCALED:
+            self.save(state=APPLIED if done else RESCALED, attempts=attempts)
+
+    # -- one pass
+    def step(self) -> None:
+        clock, now = self.clock, self.now
+        if all(split_row(lot, self.day) for lot in self.held()):
+            return self.place()
+        if now < clock.eve:
+            return self.note_figures()
+        if self.ratio is None or not math.isfinite(self.ratio) or self.ratio <= 0:
+            return self.hold("its ratio is not known")
+        if abs(self.ratio - 1.0) < 1e-9:
+            return self.save(state=NOT_TAKEN, note="ratio 1")
+        if now < clock.dawn:
+            self.note_night_price()
+        verdict = self.judge()
+        if verdict is None:
+            self.say("book", f"{self.symbol}: the broker's positions cannot be read, so the split listed for {self.day} is undecided")
+        elif verdict.state == "CONFIRMED":
+            if not self.has_options():
+                self.rescale(verdict)
+                self.save(state=RESCALED, note=verdict.why)
+                return self.place()
+            if self.row.state != PULLED and now >= clock.opens - PULL_BEFORE_OPEN:
+                self.pull("and the account holds options on it")
+            return self.hold("the account holds options on it, which the exchange adjusts; the shares pledged to them cannot be "
+                             "worked out here")
+        self.undecided(verdict)
+
+    def undecided(self, verdict: Optional[Verdict]) -> None:
+        clock, now = self.clock, self.now
+        why = verdict.why if verdict is not None else "the broker's positions cannot be read"
+        shown = self.shown_by_price()
+        around_open = split_basis.trading_day(now) == clock.session and clock.opens - PULL_BEFORE_OPEN <= now < clock.opens
+        if self.row.state in (WATCHING, HELD) and around_open and abs(math.log(self.ratio)) >= _TELLABLE:
+            self.pull(f"not confirmed yet ({why})")
+        elif self.row.state in (WATCHING, HELD, RESTORED) and shown and now >= clock.opens:
+            self.pull(f"the price shows it, the broker does not confirm it ({why})")
+        if self.row.state == PULLED and now >= clock.opens - RESTORE_BEFORE_OPEN:
+            if shown is False:
+                self.put_back()
+            elif now >= clock.opens:
+                self.say("bare", f"{self.symbol}: the split of {self.day} is still not confirmed ({why}) and the price "
+                                 f"{'shows it' if shown else 'does not settle it'}: its positions have NO exit order at the broker")
+        if verdict is not None and verdict.state == "REFUSED" and now >= clock.opens and self.row.state != RESTORED:
+            return self.hold(why)
+        position = self.position()
+        if position is not None and split_basis.old_enough(self.day, now):
+            before = self.row.price_before or next((lot.txn.open_price for lot in self.held() if lot.txn.open_price), None)
+            if split_basis.never_applied(factor=self.ratio, price_before=before, prices_now=[position[1], self.price()]):
+                if self.row.state == PULLED:
+                    self.put_back()
+                self.save(state=NOT_TAKEN, note="not booked by the broker and not in the price")
+                self.say("not-taken", f"{self.symbol}: the split listed for {self.day} did not happen", bad=False)
+
+
+# ------------------------------------------------------------------------------------------------------------------
+# entry points
+# ------------------------------------------------------------------------------------------------------------------
+
+def _wanted(account_id: int, symbols: Sequence[str], now: datetime):
+    """``[(symbol, day, ratio)]`` to look at, and the stored rows."""
+    if not symbols:
+        return [], []
+    rows = [r for r in rows_of(account_id) if r.symbol in symbols]
+    wanted = {(s, d): r for s, days in _listed(symbols, split_basis.trading_day(now)).items() for d, r in days.items()}
+    for row in rows:
+        if row.state not in DONE:
+            wanted.setdefault((row.symbol, date.fromisoformat(row.split_day)), row.ratio)
+    return sorted(((s, d, r) for (s, d), r in wanted.items()), key=lambda w: w[:2]), rows
+
+
+def run(account, *, now: Optional[datetime] = None) -> None:
+    """One pass over ``account``. Each symbol on its own; a failure is reported and never raised."""
+    now = now or _now()
+    wanted, rows = _wanted(account.id, _symbols(account.id), now)
+    seen = {}
+
+    def book():
+        if "book" not in seen:
+            try:
+                seen["book"] = account.get_positions()
+            except Exception as e:  # noqa: BLE001 -- "unreadable" is an answer
+                logger.warning(f"Split check: the positions of account {account.id} could not be read: {e}")
+                seen["book"] = None
+        return seen["book"]
+
+    for symbol, day, ratio in wanted:
+        try:
+            case = Case(account, symbol, day, ratio, now, book)
+            if now >= case.clock.opens - PULL_BEFORE_OPEN and not (ratio and abs(ratio - 1) < _NEGLIGIBLE):
+                _cancel_waiting_entries(account, case.lots, day, now)
+            known = next((r for r in rows if r.symbol == symbol and r.split_day == day.isoformat()), None)
+            if known is not None and known.state in DONE:
+                continue
+            if case.held():
+                case.load(rows)
+                case.step()
+            elif known is not None and now >= case.clock.eve:
+                case.load(rows)
+                case.save(state=APPLIED, note="no position from before it is left")
+        except Exception as e:  # noqa: BLE001 -- one symbol must not cost the others; the split hold stays on
+            logger.debug("split handling failed", exc_info=True)
+            _say(account.id, symbol, f"error-{day}", f"{symbol}: the split of {day} could not be handled ({type(e).__name__}: {e})",
+                 now=now)
+
+
+def due_now(now: Optional[datetime] = None) -> bool:
+    """Is a split of an open position listed for these days, or not settled? (asked by the job around the open)"""
+    today = split_basis.trading_day(now or _now())
+    with get_db() as session:
+        if session.exec(select(PositionSplit.id).where(PositionSplit.state.notin_(DONE),
+                                                       PositionSplit.split_day <= today.isoformat())).first():
+            return True
+        symbols = session.exec(select(Transaction.symbol).where(Transaction.status.in_(
+            [TransactionStatus.OPENED, TransactionStatus.CLOSING, TransactionStatus.WAITING])).distinct()).all()
+    from ..services import split_announcements
+    return any(today - timedelta(days=4) <= d <= today for days in split_announcements.events(symbols).values() for d in days)
+
+
+def open_question(account_id: int, symbol: str, *, now: Optional[datetime] = None) -> Optional[str]:
+    """Why nothing may be sold or decided on the stored prices of ``symbol`` right now, or None."""
+    today = split_basis.trading_day(now or _now())
+    for row in rows_of(account_id, symbol):
+        if row.state in UNDECIDED and date.fromisoformat(row.split_day) <= today:
+            return (f"the {ratio_text(row.ratio) if row.ratio else 'stock'} split of {symbol} on {row.split_day} is not settled "
+                    f"({row.note or 'the broker has not booked it'})")
+    return None
+
+
+def answered(account_id: int, symbol: str) -> List[date]:
+    """The listed days whose split is settled for the stored prices of ``symbol``."""
+    return [date.fromisoformat(r.split_day) for r in rows_of(account_id, symbol) if r.state in (*DONE, RESCALED)]
+
+
+def settle_before_close(account, transaction_id: int, *, now: Optional[datetime] = None) -> None:
+    """The owner closes a position whose split is not applied yet: apply it to THIS transaction first when the broker confirms it,
+    so that all of its shares are sold. The caller holds its lock. Never raises: the close goes on whatever happens here."""
+    try:
+        now = now or _now()
+        txn = get_instance(Transaction, transaction_id)
+        if txn.asset_class == AssetClass.OPTION:
+            return
+        wanted, rows = _wanted(account.id, [txn.symbol], now)
+        for symbol, day, ratio in wanted:
+            case = Case(account, symbol, day, ratio, now, account.get_positions, locked=transaction_id)
+            lot = next((lot for lot in case.held() if lot.txn.id == transaction_id), None)
+            if lot is None or split_row(lot, day) is not None or now < case.clock.eve:
+                continue
+            case.load(rows)
+            if case.row.state in DONE or not case.ratio:
+                continue
+            verdict = case.judge()
+            if verdict is not None and verdict.state == "CONFIRMED" and not case.has_options():
+                case.rescale(verdict, only=transaction_id)
+            else:
+                logger.warning(f"{symbol} transaction {transaction_id} is closed on its share count from before the split of {day}: "
+                               f"{verdict.why if verdict else 'the positions cannot be read'}")
+    except Exception as e:  # noqa: BLE001 -- see the docstring
+        logger.error(f"Transaction {transaction_id}: the split check before its close failed, closing anyway: {e}", exc_info=True)

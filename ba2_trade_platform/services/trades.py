@@ -923,6 +923,8 @@ def prepare_close(transaction_id: int, *, retry: bool = False, api: bool = False
             update_instance(txn)
             return PreparedClose(transaction_id, None, {"success": True, "orphaned": True,
                                                         "message": "Transaction closed (was orphaned with no orders)"})
+        from ..core.split_day import settle_before_close
+        settle_before_close(account, transaction_id)      # all the shares after a stock split; never blocks the close
         keep = True
         return PreparedClose(transaction_id, account, None, lock)
     finally:
