@@ -42,7 +42,6 @@ PULL_BEFORE_OPEN = timedelta(minutes=30)
 RESTORE_BEFORE_OPEN = timedelta(minutes=10)
 #: A smaller ratio cannot be told from an ordinary price move: the old exits stay unless the broker confirms.
 _TELLABLE = math.log(split_basis.MIN_TELLABLE_RATIO)
-_NEGLIGIBLE = 0.02
 _EPS = 1e-6
 #: Passes that tried to place the new exits, before the lost-exit sweep takes over (it waits longer and longer).
 MAX_ATTEMPTS = 12
@@ -764,6 +763,9 @@ class Case:
         if now < clock.eve:
             return self.note_figures()
         if self.ratio is None or not math.isfinite(self.ratio) or self.ratio <= 0:
+            if split_basis.old_enough(self.day, now) and self.figures_unmoved():
+                self.save(state=NOT_TAKEN, note="ratio unknown, and the broker's figures did not move")
+                return self.say("not-taken", f"{self.symbol}: the split listed for {self.day} without a ratio did not happen", bad=False)
             return self.hold("its ratio is not known")
         if abs(self.ratio - 1.0) < 1e-9:
             return self.save(state=NOT_TAKEN, note="ratio 1")
@@ -783,9 +785,27 @@ class Case:
                              "worked out here")
         self.undecided(verdict)
 
+    def figures_unmoved(self) -> bool:
+        """False: the broker's share count and average price moved by one ratio, as after a split, or cannot be read."""
+        position = self.position()
+        if position is None:
+            return False
+        lots = self.held()
+        shares = self.row.shares_before or sum(lot.sign * net(lot) for lot in lots)
+        cost = self.row.avg_before or next((lot.txn.open_price for lot in lots if lot.txn.open_price), None)
+        by_count, by_price = _log(abs(position[0]), abs(shares)), _log(cost, position[1])
+        return by_count is None or by_price is None or abs(by_count) < _TELLABLE or abs(by_count - by_price) >= 0.05
+
     def undecided(self, verdict: Optional[Verdict]) -> None:
         clock, now = self.clock, self.now
         why = verdict.why if verdict is not None else "the broker's positions cannot be read"
+        if _small(self.ratio):
+            if split_basis.old_enough(self.day, now):
+                refused = verdict is not None and verdict.state == "REFUSED"
+                self.save(state=NOT_TAKEN, note=f"dropped after {split_basis.NOT_APPLIED_SESSIONS} sessions: {why}"[:500])
+                self.say("not-taken", f"{self.symbol}: the {ratio_text(self.ratio)} split listed for {self.day} is dropped, the broker "
+                                      f"did not book it" + (f" as listed ({why}): check the position" if refused else ""), bad=refused)
+            return
         shown = self.shown_by_price()
         around_open = split_basis.trading_day(now) == clock.session and clock.opens - PULL_BEFORE_OPEN <= now < clock.opens
         if self.row.state in (WATCHING, HELD) and around_open and abs(math.log(self.ratio)) >= _TELLABLE:
@@ -813,6 +833,11 @@ class Case:
 # ------------------------------------------------------------------------------------------------------------------
 # entry points
 # ------------------------------------------------------------------------------------------------------------------
+
+def _small(ratio: Optional[float]) -> bool:
+    """Too near to 1 to tell from an ordinary price move: the broker's figures alone decide, and nothing waits for them."""
+    return ratio is not None and ratio > 0 and abs(math.log(ratio)) < _TELLABLE
+
 
 def _wanted(account_id: int, symbols: Sequence[str], now: datetime):
     """``[(symbol, day, ratio)]`` to look at, and the stored rows."""
@@ -844,7 +869,7 @@ def run(account, *, now: Optional[datetime] = None) -> None:
     for symbol, day, ratio in wanted:
         try:
             case = Case(account, symbol, day, ratio, now, book)
-            if now >= case.clock.opens - PULL_BEFORE_OPEN and not (ratio and abs(ratio - 1) < _NEGLIGIBLE):
+            if now >= case.clock.opens - PULL_BEFORE_OPEN and not _small(ratio):
                 _cancel_waiting_entries(account, case.lots, day, now)
             known = next((r for r in rows if r.symbol == symbol and r.split_day == day.isoformat()), None)
             if known is not None and known.state in DONE:
@@ -881,7 +906,7 @@ def open_question(account_id: int, symbol: str, *, now: Optional[datetime] = Non
     today, since = split_basis.trading_day(now or _now()), _day_of(opened)
     for row in rows_of(account_id, symbol):
         day = date.fromisoformat(row.split_day)
-        if row.state in UNDECIDED and day <= today and (since is None or since < day):
+        if row.state in UNDECIDED and day <= today and (since is None or since < day) and not _small(row.ratio):
             return (f"the {ratio_text(row.ratio) if row.ratio else 'stock'} split of {symbol} on {row.split_day} is not settled "
                     f"({row.note or 'the broker has not booked it'})")
     return None

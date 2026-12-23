@@ -30,8 +30,8 @@ from .db import get_db
 from .models import TradingOrder, Transaction
 from .types import AssetClass, OrderDirection, TransactionStatus
 
-#: A listed ratio this close to 1 (a stock dividend) moves a stop by less than its own cushion matters.
-NEGLIGIBLE_RATIO = 0.02
+#: A listed ratio nearer to 1 than this (a stock dividend) never holds anything: ``split_day`` applies it when the broker books it.
+SMALL_RATIO = math.log(split_basis.MIN_TELLABLE_RATIO)
 #: Smallest move of the broker's two figures that is a split, and how well they must agree (log).
 _MOVED = math.log(1.2)
 _AGREE = 0.05
@@ -131,7 +131,7 @@ def hold_reason(account, txn: Transaction, *, price: Optional[float],
     if calendar is None and not suspicious:                      # never looked up: once, before the first sale
         calendar = split_basis.read_calendar(symbol, basis_day, today, suspicious=True)
     settled = split_day.answered(account.id, symbol) if calendar else []
-    listed = [(d, r) for d, r in calendar or [] if basis_day < d <= today and not (r and abs(r - 1.0) < NEGLIGIBLE_RATIO)
+    listed = [(d, r) for d, r in calendar or [] if basis_day < d <= today and not (r and r > 0 and abs(math.log(r)) < SMALL_RATIO)
               and d not in settled]
     levels = f"stop {txn.stop_loss:g}" if txn.stop_loss else f"take-profit {txn.take_profit:g}"
     advice = (f"The stored {levels} (set {basis_day}) may be from before it, so nothing is sold or placed on it. Check the "

@@ -661,3 +661,58 @@ def test_the_job_is_scheduled_around_the_open():
     trigger = manager._scheduled_jobs[JM.SPLIT_DAY_JOB_ID].trigger
     fields = {f.name: str(f) for f in trigger.fields}
     assert (fields["hour"], fields["minute"], str(trigger.timezone)) == ("9", "0,10,20,25,31", "America/New_York")
+
+
+# ------------------------------------------------------------------------------------------- a listing that is never decided
+
+@pytest.mark.parametrize("ratio", [1.05, 1.15, 0.9])
+def test_a_small_ratio_never_blocks_and_ends_after_three_sessions(world, ratio, monkeypatch):
+    """A stock dividend cannot be told from a price move: only the broker's figures decide, and nobody waits for them."""
+    world.listed = {DAY: ratio}
+    txn = world.lot()
+    for now in (ny(19, 15, 55), ny(20, 9, 0), ny(20, 9, 31), ny(23, 10)):
+        world.run(now)
+        assert split_day.open_question(world.acct.id, "SNDK", now=now) is None and world.cancels == []
+        monkeypatch.setattr(split_guard, "_now", lambda now=now: now)
+        assert split_guard.hold_reason(world.acct, fresh(txn), price=600.0, positions=world.positions) is None
+    world.run(ny(24, 16, 30))
+    assert state() == NOT_TAKEN and split_day.due_now(ny(26, 9)) is False
+
+
+def test_a_small_ratio_the_broker_books_is_applied(world):
+    world.listed = {DAY: 1.05}
+    txn = world.lot(qty=100.0, cost=105.0, stop=84.0)
+    world.held, world.avg, world.price = 100.0, 105.0, 110.0
+    world.run(ny(19, 15, 55))
+    world.held, world.avg = 105.0, 100.0
+    world.run(ny(20, 5, 0))
+    assert (fresh(txn).quantity, fresh(txn).stop_loss) == (105.0, 80.0)
+
+
+def test_an_unknown_ratio_is_held_for_three_sessions_and_then_dropped(world):
+    world.listed = {DAY: None}
+    world.lot()
+    world.run(ny(19, 15, 55))
+    world.run(ny(20, 9, 35))
+    assert state() == HELD and split_day.open_question(world.acct.id, "SNDK", now=ny(20, 10))
+    world.run(ny(24, 16, 30))
+    assert state() == NOT_TAKEN and split_day.open_question(world.acct.id, "SNDK", now=ny(24, 17)) is None
+
+
+def test_an_unknown_ratio_the_broker_did_book_stays_with_the_owner(world):
+    world.listed = {DAY: None}
+    world.lot()
+    world.run(ny(19, 15, 55))
+    world.booked()
+    world.run(ny(24, 16, 30))
+    assert state() == HELD
+
+
+def test_a_small_ratio_leaves_a_waiting_entry_alone(world):
+    world.listed = {DAY: 1.1}
+    txn = create_transaction(symbol="SNDK", quantity=2.0, status=TransactionStatus.WAITING, open_price=700.0)
+    txn.open_date, txn.created_at = None, ny(18, 12)
+    update_instance(txn)
+    world.order(txn, BUY, 2.0, OrderType.BUY_LIMIT, OrderStatus.NEW, at=ny(18, 12), limit_price=690.0)
+    world.run(ny(20, 9, 0))
+    assert world.cancels == []
