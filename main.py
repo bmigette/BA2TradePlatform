@@ -168,6 +168,8 @@ def initialize_system():
     import ba2_trade_platform.core.allocator_protection_models  # noqa: F401
     # Same for the stored page snapshots (Account Growth / allocator dividends / FMP dividend histories).
     import ba2_trade_platform.core.growth_snapshot_models  # noqa: F401
+    # And the state of a stock split of an open position.
+    import ba2_trade_platform.core.position_split_models  # noqa: F401
     init_db()
 
     # Housekeeping, FIRST and alone. The activity-log purge is cheap; the conditional

@@ -272,6 +272,13 @@ def wire_all_seams() -> None:
 
         install_provisional_repair()
 
+        # 9) Undecided stock splits: no automatic order on the old share count (the hook of ``submit_order``).
+        from ba2_common.core.stock_splits import set_live_split_state
+
+        from . import split_day
+
+        set_live_split_state(question=split_day.open_question, refusal=split_day.order_refusal)
+
         _wired = True
         logger.info(
             "All ba2_common/providers/experts seams wired to live implementations"

@@ -1356,6 +1356,18 @@ class SmartRiskManagerToolkit:
                         "transaction_id": transaction_id
                     }
                 
+                from .split_day import open_question
+                split_question = open_question(self.account.id, transaction.symbol,
+                                               opened=transaction.open_date or transaction.created_at)
+                if split_question:
+                    return {
+                        "success": False,
+                        "message": f"Position #{transaction_id} is not closed: {split_question}. Its entry price and profit are not "
+                                   f"valid until then",
+                        "order_id": None,
+                        "transaction_id": transaction_id
+                    }
+
                 # Close via account interface
                 result = self.account.close_transaction(transaction_id)
                 

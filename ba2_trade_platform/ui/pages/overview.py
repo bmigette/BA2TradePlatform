@@ -1811,6 +1811,8 @@ class AccountOverviewTab:
                 if not provider_obj:
                     ui.notify(f'Failed to get account instance for {account.name}', type='negative')
                     return
+                from ..utils.split_warning import warn_undecided_split
+                warn_undecided_split(account.id, order.symbol)
                 submitted_order = provider_obj.submit_order(
                     order, tp_price=decision.tp_price, sl_price=decision.sl_price)
 
@@ -3728,13 +3730,17 @@ class TransactionsTab:
                 qty_change = new_quantity - old_quantity
                 
                 # Use TransactionHelper to adjust quantity with TP/SL handling
-                result = TransactionHelper.adjust_quantity_with_tpsl(
-                    account=account,
-                    transaction=txn,
-                    qty_change=qty_change,
-                    tp_price=tp_price if tp_price else None,
-                    sl_price=sl_price if sl_price else None
-                )
+                from ba2_common.core.stock_splits import owner_action
+                from ..utils.split_warning import warn_undecided_split
+                warn_undecided_split(account.id, txn.symbol)
+                with owner_action():
+                    result = TransactionHelper.adjust_quantity_with_tpsl(
+                        account=account,
+                        transaction=txn,
+                        qty_change=qty_change,
+                        tp_price=tp_price if tp_price else None,
+                        sl_price=sl_price if sl_price else None
+                    )
                 
                 if result["success"]:
                     msg = f'Position adjusted from {old_quantity:.2f} to {new_quantity:.2f}'

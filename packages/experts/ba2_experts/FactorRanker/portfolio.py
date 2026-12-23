@@ -21,6 +21,7 @@ from ba2_common.core.share_grid import (
     PROTECTIVE_ORDERS_BLOCK_FRACTIONAL, QUANTITY_EPSILON, WHOLE_SHARE, floor_to_unit,
     fractional_unit, is_whole_grid,
 )
+from ba2_common.core.stock_splits import split_questions
 from ba2_common.logger import logger
 
 # Lightweight per-OPENED-transaction record carried in get_holdings()'s ``by_symbol``: just the
@@ -298,6 +299,7 @@ class FactorPortfolioManager:
         if equity is None:
             raise ValueError("FactorRanker: virtual equity not available for rebalance")
 
+        target_weights, held = self._without_undecided_splits(target_weights, held, by_symbol, equity)
         quantity_units = self._quantity_units(symbols)
         deltas = rebalance_deltas(target_weights, held, prices, equity,
                                   quantity_units=quantity_units)
@@ -352,6 +354,27 @@ class FactorPortfolioManager:
                 f"add(s) under the per-symbol max-loss rule (the other {len(submitted)} "
                 f"order(s) stand): " + "; ".join(refused))
         return submitted
+
+    def _without_undecided_splits(self, target_weights, held, by_symbol, equity):
+        """LIVE: the targets and holdings without the symbols whose stock split nobody has settled yet.
+
+        Their stored share count and today's price are on different shares: 1 share at 89 for a real 8 reads as an eighth of its
+        weight and would be topped up. They count as held and unchanged. A target keeps its weight (not given to the others); one
+        that is held and no longer a target still fills its place, so the others share what is left of the equity. Its place is its
+        COST, which a split does not change. ``submit_order`` refuses such an order too, but only after ``_submit_sell`` has cancelled
+        the stops and ``_submit_buy`` has written a position. In a backtest there is never a question and both come back as they are."""
+        undecided = split_questions(self.account_id, sorted(set(target_weights) | set(held)))
+        if not undecided:
+            return target_weights, held
+        filled = sum(abs(t.open_qty) * t.open_price for s in undecided if s not in target_weights
+                     for t in by_symbol.get(s, []) if t.open_price and t.open_qty)
+        left = max(0.0, 1.0 - filled / equity) if equity > 0 else 0.0
+        logger.error(
+            f"FactorRanker[{self.expert_instance_id}]: {len(undecided)} symbol(s) left as they are in this rebalance"
+            + (f" (the other weights x {left:.3f}, {filled:,.2f} stays in names that should go)" if filled else "") + ": "
+            + "; ".join(undecided.values()))
+        return ({s: w * left for s, w in target_weights.items() if s not in undecided},
+                {s: q for s, q in held.items() if s not in undecided})
 
     def _symbols_being_closed(self) -> set:
         """LIVE: the symbols with a CLOSING transaction of this expert. ``get_holdings`` leaves them out

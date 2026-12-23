@@ -1,15 +1,12 @@
 """Is an open position's stored stop / take-profit from before a stock split? Then nothing may be sold or placed on it.
 
-WHY. Nothing in the live app rescales a ``Transaction`` for a split: quantity, entry price, stop and take-profit stay as they
-were. The daily corporate-actions job rebases price HISTORY, ``allocator_split_basis`` the allocator's own prices. After an
-8-for-1 split a stop at 633 lies far above a market at 90, and every sweep that compares the two would sell.
+WHY. ``split_day`` puts a position on the new shares once the broker confirms the split. Until then, and for whatever it cannot
+settle, the stored levels may be from before it: after an 8-for-1 split a stop at 633 lies far above a market at 90, and every sweep
+that compares the two would sell.
 
-NOT COVERED HERE: the order already resting at the broker. Alpaca neither cancelled nor adjusted it on dev 8080, 2026-11-20 (SNDK
-transaction 465, order 1552): the stop at 632.98 fired at the open and sold the share at 89.67. Only rescaling the order before
-the split's first session prevents that.
-
-``hold_reason`` answers for the refresh sweeps of ``TradeManager``. It does not rescale anything: the owner checks the position
-and saves the TP/SL again, which dates the levels (``ba2_common.core.protective_legs.date_stated_levels``) and ends the hold.
+``hold_reason`` answers for the refresh sweeps of ``TradeManager``. It does not rescale anything. A hold ends when ``split_day``
+settles the split, or when the owner checks the position and saves the TP/SL again, which dates the levels
+(``ba2_common.core.protective_legs.date_stated_levels``).
 
 WHAT COUNTS. The split calendar of ``allocator_split_basis`` lists one after the day the oldest of the two levels was set; or the
 broker's share count AND average entry price moved by the same ratio against the open transactions (all lots of the symbol
@@ -33,8 +30,8 @@ from .db import get_db
 from .models import TradingOrder, Transaction
 from .types import AssetClass, OrderDirection, TransactionStatus
 
-#: A listed ratio this close to 1 (a stock dividend) moves a stop by less than its own cushion matters.
-NEGLIGIBLE_RATIO = 0.02
+#: A listed ratio nearer to 1 than this (a stock dividend) never holds anything: ``split_day`` applies it when the broker books it.
+SMALL_RATIO = math.log(split_basis.MIN_TELLABLE_RATIO)
 #: Smallest move of the broker's two figures that is a split, and how well they must agree (log).
 _MOVED = math.log(1.2)
 _AGREE = 0.05
@@ -92,6 +89,7 @@ def hold_reason(account, txn: Transaction, *, price: Optional[float],
                 positions: Callable[[], Optional[list]]) -> Optional[str]:
     """Why the stored levels of ``txn`` may not be acted on, or None. ``positions``: the broker's book (None = unreadable)."""
     from ba2_common.core.protective_legs import exit_levels_set_at
+    from . import split_day
     now = _now()
     symbol, today = txn.symbol, split_basis.trading_day(now)
     entered = _utc(txn.open_date or txn.created_at)
@@ -100,6 +98,10 @@ def hold_reason(account, txn: Transaction, *, price: Optional[float],
              for side, level in (("sl", txn.stop_loss), ("tp", txn.take_profit)) if level]
     basis = min(dates, default=entered)
     basis_day = split_basis.trading_day(basis)
+    if basis_day < today:                                        # levels stated since then are on today's shares
+        question = split_day.open_question(account.id, symbol, now=now)
+        if question:
+            return question
 
     lots = [t for t in open_lots(account.id, symbol) if t.side == txn.side]
     shares = {t.id: abs(t.get_current_open_qty()) for t in lots}
@@ -128,7 +130,9 @@ def hold_reason(account, txn: Transaction, *, price: Optional[float],
     calendar = split_basis.read_calendar(symbol, basis_day, today, suspicious=suspicious)
     if calendar is None and not suspicious:                      # never looked up: once, before the first sale
         calendar = split_basis.read_calendar(symbol, basis_day, today, suspicious=True)
-    listed = [(d, r) for d, r in calendar or [] if basis_day < d <= today and not (r and abs(r - 1.0) < NEGLIGIBLE_RATIO)]
+    settled = split_day.answered(account.id, symbol) if calendar else []
+    listed = [(d, r) for d, r in calendar or [] if basis_day < d <= today and not (r and r > 0 and abs(math.log(r)) < SMALL_RATIO)
+              and d not in settled]
     levels = f"stop {txn.stop_loss:g}" if txn.stop_loss else f"take-profit {txn.take_profit:g}"
     advice = (f"The stored {levels} (set {basis_day}) may be from before it, so nothing is sold or placed on it. Check the "
               f"position, then open its TP/SL dialog in the app, enter the prices that fit today's share price and save")

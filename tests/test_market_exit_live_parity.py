@@ -241,3 +241,12 @@ def test_live_pass_closes_on_the_session_after_the_flip_and_not_before(world, mo
     assert row.values[FIELD_STRUCTURE_STATE].status == STATUS_VALID
     assert row.values[FIELD_STRUCTURE_STATE].value == BEAR
     assert resolver.reader.observe(SYMBOL, BEFORE).values[FIELD_STRUCTURE_STATE].value == BULL
+
+
+def test_no_exit_rule_acts_while_a_stock_split_is_undecided(world, monkeypatch):
+    """The entry price is from before it: a 2-for-1 reads as a loss of 50 %."""
+    from ba2_trade_platform.core import split_day
+    monkeypatch.setattr(split_day, "open_question", lambda account_id, symbol, **kw: "not settled")
+    _decide_during(monkeypatch, next_regular_session(FLIP))
+    _pass(world.expert_id)
+    assert _Account.closed == []

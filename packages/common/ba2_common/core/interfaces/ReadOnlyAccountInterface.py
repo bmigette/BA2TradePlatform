@@ -2221,6 +2221,7 @@ class ReadOnlyAccountInterface(ExtendableSettingsInterface):
             from ba2_common.core.types import OrderStatus, OrderDirection, OrderType, TransactionStatus, AssetClass
             from ba2_common.core.db import update_instance, delete_instance
             from ba2_common.core import trade_store as _ts
+            from ba2_common.core.stock_splits import fill_price
 
             # Get terminal and executed order states from OrderStatus
             terminal_statuses = OrderStatus.get_terminal_statuses()
@@ -2532,10 +2533,11 @@ class ReadOnlyAccountInterface(ExtendableSettingsInterface):
                     ]
                     if filled_entry_orders:
                         oldest_order = min(filled_entry_orders, key=lambda o: o.created_at or datetime.min.replace(tzinfo=timezone.utc))
-                        if transaction.open_price != oldest_order.open_price:
-                            transaction.open_price = oldest_order.open_price
+                        entry_price = fill_price(oldest_order)      # on today's shares after a stock split
+                        if transaction.open_price != entry_price:
+                            transaction.open_price = entry_price
                             has_changes = True
-                            logger.debug(f"Transaction {transaction.id} open_price updated to {oldest_order.open_price} from oldest filled order {oldest_order.id}")
+                            logger.debug(f"Transaction {transaction.id} open_price updated to {entry_price} from oldest filled order {oldest_order.id}")
 
                     # WAITING -> OPENED: If any market entry order is FILLED
                     if has_filled_entry_order and transaction.status == TransactionStatus.WAITING:
@@ -2550,10 +2552,11 @@ class ReadOnlyAccountInterface(ExtendableSettingsInterface):
                     # Update close_price from filled closing orders
                     if filled_closing_orders:
                         closing_order = filled_closing_orders[0]
-                        if closing_order.open_price and transaction.close_price != closing_order.open_price:
-                            transaction.close_price = closing_order.open_price
+                        closing_price = fill_price(closing_order)
+                        if closing_price and transaction.close_price != closing_price:
+                            transaction.close_price = closing_price
                             has_changes = True
-                            logger.debug(f"Transaction {transaction.id} close_price updated to {closing_order.open_price} from filled closing order {closing_order.id}")
+                            logger.debug(f"Transaction {transaction.id} close_price updated to {closing_price} from filled closing order {closing_order.id}")
 
                     # OPENED -> CLOSED: If at least one OCO leg is filled
                     oco_leg_filled = False
@@ -2676,8 +2679,8 @@ class ReadOnlyAccountInterface(ExtendableSettingsInterface):
                         ]
                         if filled_oco_legs:
                             oco_leg = filled_oco_legs[0]
-                            if transaction.close_price != oco_leg.open_price:
-                                transaction.close_price = oco_leg.open_price
+                            if transaction.close_price != fill_price(oco_leg):
+                                transaction.close_price = fill_price(oco_leg)
                                 has_changes = True
                                 logger.debug(f"Transaction {transaction.id} close_price updated to {oco_leg.open_price} from filled OCO leg {oco_leg.id}")
 
@@ -2745,8 +2748,8 @@ class ReadOnlyAccountInterface(ExtendableSettingsInterface):
                         if filled_orders:
                             filled_orders.sort(key=lambda x: x.created_at if x.created_at else datetime.min)
                             last_order = filled_orders[-1]
-                            if transaction.close_price != last_order.open_price:
-                                transaction.close_price = last_order.open_price
+                            if transaction.close_price != fill_price(last_order):
+                                transaction.close_price = fill_price(last_order)
                                 has_changes = True
                                 logger.debug(f"Transaction {transaction.id} close_price updated to {last_order.open_price} from last filled order {last_order.id}")
 
@@ -3038,16 +3041,17 @@ class ReadOnlyAccountInterface(ExtendableSettingsInterface):
         # ``want`` is what is LEFT after earlier partial sales; those sales must not be read as
         # the fill that closed the rest, so our own exits count only when they cover the entry.
         # Shares taken off by a hand-made quantity correction left without a price: they are not awaited here.
+        # Everything on today's shares: a stock split leaves the older fills as they were recorded.
         from ba2_common.core.closed_prices import _is_reconciliation, filled_quantity
-        entered = (sum(filled_quantity(o) for o in txn_orders if o.side == txn.side)
-                   - sum(filled_quantity(o) for o in txn_orders
-                         if o.side == closing_side and o.open_price is None and _is_reconciliation(o)))
+        from ba2_common.core.stock_splits import fills_today, is_split_row
+        fills = fills_today(txn_orders, filled_quantity)
+        entered = (sum(f.quantity for f in fills if f.side == txn.side)
+                   - sum(f.quantity for f in fills if f.side == closing_side
+                         and (is_split_row(f.order) or (f.price is None and _is_reconciliation(f.order)))))
         qty = value = 0.0
-        for o in txn_orders:
-            if o.side != closing_side or o.status != OrderStatus.FILLED:
+        for o, side, q, px in fills:
+            if side != closing_side or o.status != OrderStatus.FILLED or is_split_row(o):
                 continue
-            px = o.open_price                 # TradingOrder's fill price ("opened at")
-            q = float(o.filled_qty or o.quantity or 0)
             if px is None or q <= 0:
                 continue
             qty += q
