@@ -28,7 +28,7 @@ from ba2_common.core.TransactionHelper import TransactionHelper
 from ..logger import logger
 from . import allocator_split_basis as split_basis
 from .db import get_db, get_instance, log_activity, update_instance
-from .models import ExpertRecommendation, TradingOrder, Transaction
+from .models import AccountDefinition, ExpertRecommendation, TradingOrder, Transaction
 from .position_split_models import (APPLIED, DONE, HELD, NOT_TAKEN, PULLED, RESCALED, RESTORED, UNDECIDED, WATCHING, PositionSplit)
 from .types import (ActivityLogSeverity, ActivityLogType, AssetClass, OrderDirection, OrderOpenType, OrderStatus, OrderType,
                     TransactionStatus)
@@ -56,6 +56,8 @@ _UNSENT = OrderStatus.get_unsent_statuses()
 _ALARM_EVERY = timedelta(minutes=15)
 #: (account id, symbol, kind) -> when it was said
 _SAID: Dict[Tuple, datetime] = {}
+#: (account id, symbol, split day) -> the first price seen from 04:00 New York of its first session on
+_FIRST_LOOK: Dict[Tuple[int, str, str], float] = {}
 #: the engine whose database is known to have the table
 _TABLE_IN: Dict[str, object] = {}
 
@@ -546,6 +548,21 @@ def _needs_exit(account, txn: Transaction) -> bool:
 # one split of one symbol
 # ------------------------------------------------------------------------------------------------------------------
 
+def shown_by_price(row: PositionSplit, price: Optional[float]) -> Optional[bool]:
+    """True: the price jumped by the ratio. False: it did not, and it is a live price. None: it does not say.
+
+    LIVE = it changed since the first look after 04:00 New York, and is not the price of the evening before: a vendor or a cache may
+    go on showing yesterday's price into the session, which must not bring a stop back that then fires."""
+    before = row.price_before
+    if not price or not before or not row.ratio or _small(row.ratio):
+        return None
+    jump = math.log(before / price) / math.log(row.ratio)
+    if jump >= 2 / 3:
+        return True
+    first = _FIRST_LOOK.get((row.account_id, row.symbol, row.split_day))
+    return False if jump <= 1 / 3 and price != before and first is not None and price != first else None
+
+
 class Case:
     """``book()``: the broker's positions, or None when unreadable. ``locked``: the caller holds that transaction's lock."""
 
@@ -635,14 +652,10 @@ class Case:
 
     # -- decisions
     def shown_by_price(self) -> Optional[bool]:
-        """True: the price jumped by the ratio. False: it did not, and it is a live price. None: it does not say."""
-        price, before, step = self.price(), self.row.price_before, math.log(self.ratio)
-        if not price or not before or abs(step) < _TELLABLE:
-            return None
-        if self.now < self.clock.opens and price == before:
-            return None                                  # a quote nobody updated since yesterday says nothing
-        jump = math.log(before / price) / step
-        return True if jump >= 2 / 3 else False if jump <= 1 / 3 else None
+        price = self.price()
+        if price and self.now >= self.clock.dawn:
+            _FIRST_LOOK.setdefault((self.account.id, self.symbol, self.day.isoformat()), price)
+        return shown_by_price(self.row, price)
 
     def cancel_old(self) -> List[int]:
         """Cancel what still works at the old prices; the ids that stay (refused, or their position is busy: next pass)."""
@@ -929,7 +942,7 @@ def run(account, *, now: Optional[datetime] = None) -> None:
 
 
 def due_now(now: Optional[datetime] = None) -> bool:
-    """Is a split of an open position listed for these days, or not settled? (asked by the job around the open)"""
+    """Is a split of an open position listed for these days, or not settled?"""
     today = split_basis.trading_day(now or _now())
     _table()
     with get_db() as session:
@@ -942,6 +955,27 @@ def due_now(now: Optional[datetime] = None) -> bool:
     return any(today - timedelta(days=4) <= d <= today for days in split_announcements.events(symbols).values() for d in days)
 
 
+def accounts_due(now: Optional[datetime] = None) -> List[int]:
+    """The accounts the job around the open has to look at now. Before the open: all, when a split of an open position is listed or
+    unsettled. From the open on, every minute of the split's first session: those with one that is not settled yet."""
+    from ba2_common.core.market_calendar import is_regular_session
+    now = now or _now()
+    today = split_basis.trading_day(now)
+    if not is_regular_session(today):
+        return []
+    if now < Clock.of(today, now).opens:
+        if not due_now(now):
+            return []
+        with get_db() as session:
+            return list(session.exec(select(AccountDefinition.id)).all())
+    _table()
+    with get_db() as session:
+        rows = session.exec(select(PositionSplit).where(PositionSplit.state.in_([WATCHING, PULLED, RESCALED]),
+                                                        PositionSplit.split_day <= today.isoformat())).all()
+        return sorted({r.account_id for r in rows if r.ratio and not _small(r.ratio)
+                       and Clock.of(date.fromisoformat(r.split_day), now).session == today})
+
+
 def open_question(account_id: int, symbol: str, *, now: Optional[datetime] = None, opened: Optional[datetime] = None) -> Optional[str]:
     """Why nothing may be sold or decided on the stored prices of ``symbol`` right now, or None. ``opened``: when the position in
     question was opened; a split before that is none of its business."""
@@ -952,6 +986,13 @@ def open_question(account_id: int, symbol: str, *, now: Optional[datetime] = Non
             return (f"the {ratio_text(row.ratio) if row.ratio else 'stock'} split of {symbol} on {row.split_day} is not settled "
                     f"({row.note or 'the broker has not booked it'})")
     return None
+
+
+def on_old_shares(account_id: int, symbol: str, price: Optional[float], *, now: Optional[datetime] = None) -> bool:
+    """``price`` is live and shows that the split listed for ``symbol`` did not take place: its stored levels stand."""
+    today = split_basis.trading_day(now or _now())
+    rows = [r for r in rows_of(account_id, symbol) if r.state in (*UNDECIDED, RESTORED) and date.fromisoformat(r.split_day) <= today]
+    return bool(rows) and all(shown_by_price(r, price) is False for r in rows)
 
 
 def answered(account_id: int, symbol: str) -> List[date]:

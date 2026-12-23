@@ -50,6 +50,7 @@ class World:
         monkeypatch.setattr(store, "split_inputs", lambda symbols, reload=True: store.SplitInputs({}, {}, {}, tuple(symbols)))
         monkeypatch.setattr("ba2_trade_platform.modules.accounts.get_account_class", lambda provider: (lambda _id: self.acct))
         split_day._SAID.clear()
+        split_day._FIRST_LOOK.clear()
 
     def positions(self):
         self.asked += 1
@@ -586,10 +587,11 @@ def test_the_job_around_the_open_costs_nothing_without_a_split(world, monkeypatc
     world.lot()
     touched = []
     monkeypatch.setattr(world.acct, "refresh_orders", lambda **k: touched.append(1), raising=False)
+    monkeypatch.setattr(split_day, "_now", lambda: ny(20, 9, 0))
     world.listed = {}
     TradeManager().run_split_day()
     assert touched == []
-    world.listed = {datetime.now(timezone.utc).astimezone(split_day.split_basis._NEW_YORK).date(): 8.0}
+    world.listed = {DAY: 8.0}
     TradeManager().run_split_day()
     assert touched == [1]
 
@@ -658,9 +660,17 @@ def test_the_job_is_scheduled_around_the_open():
     manager = object.__new__(JM.JobManager)
     manager._scheduler, manager._scheduled_jobs = BackgroundScheduler(), {}
     manager._schedule_split_day_job()
-    trigger = manager._scheduled_jobs[JM.SPLIT_DAY_JOB_ID].trigger
+    before, *_later = both = manager._scheduled_jobs[JM.SPLIT_DAY_JOB_ID].trigger.triggers
+    from zoneinfo import ZoneInfo
+    at = datetime(2026, 11, 20, 9, 26, tzinfo=ZoneInfo("America/New_York"))
+    looks = []
+    for _ in range(3):
+        at = min(t.get_next_fire_time(at, at + timedelta(seconds=1)) for t in both)
+        looks.append(at.strftime("%H:%M:%S"))
+    assert looks == ["09:30:30", "09:31:30", "09:32:30"]
+    trigger = before
     fields = {f.name: str(f) for f in trigger.fields}
-    assert (fields["hour"], fields["minute"], str(trigger.timezone)) == ("9", "0,10,20,25,31", "America/New_York")
+    assert (fields["hour"], fields["minute"], str(trigger.timezone)) == ("9", "0,10,20,25", "America/New_York")
 
 
 # ------------------------------------------------------------------------------------------- a listing that is never decided
@@ -808,3 +818,90 @@ def test_a_refused_cancel_after_the_booking_is_asked_again_in_the_night(world):
     for minute in (0, 5, 10, 15):
         world.run(ny(20, 5, minute))
     assert len(asked) == 4
+
+
+def test_a_busy_refresh_on_a_split_day_is_said_and_tried_again_within_a_minute(world, monkeypatch):
+    from apscheduler.schedulers.background import BackgroundScheduler
+    from ba2_trade_platform.core import JobManager as JM, TradeManager as TM
+    said = []
+    manager = TradeManager()
+    monkeypatch.setattr(manager.logger, "error", lambda m, *a, **k: said.append(str(m)))
+    monkeypatch.setattr(TM, "_SPLIT_LOCK_SECONDS", 0.01)
+    monkeypatch.setattr(split_day, "accounts_due", lambda now=None: [world.acct.id])
+    TM._REFRESH_LOCK.acquire()
+    try:
+        assert manager.run_split_day() is False
+    finally:
+        TM._REFRESH_LOCK.release()
+    assert any("split" in m.lower() for m in said)
+    jobs = object.__new__(JM.JobManager)
+    jobs._scheduler, jobs._scheduled_jobs = BackgroundScheduler(), {}
+    monkeypatch.setattr(TM, "get_trade_manager", lambda: types.SimpleNamespace(run_split_day=lambda: False))
+    jobs._execute_split_day()
+    retry, = jobs._scheduler.get_jobs()
+    assert (retry.trigger.run_date - datetime.now(timezone.utc)).total_seconds() < 60
+
+
+# ------------------------------------------------------------------------------------- a wrong listing and no pre-market price
+
+def test_a_wrong_listing_is_decided_at_the_first_live_price_after_the_open(world):
+    """No quote moved before the open. The first one that does, a minute into the session, gives the stop back."""
+    txn = world.lot()
+    world.run(ny(19, 15, 55))
+    for minute in (0, 10, 20, 25):
+        world.run(ny(20, 9, minute))
+        world.cancels_land()
+    world.run(ny(20, 9, 30) + timedelta(seconds=30))          # still yesterday's price: a cached quote proves nothing
+    assert exits(txn) == []
+    assert split_day.accounts_due(ny(20, 9, 31)) == [world.acct.id]
+    world.price = 717.0
+    world.run(ny(20, 9, 31) + timedelta(seconds=30))
+    assert exits(txn) == [(1.0, 632.9828, None)]
+    assert split_day.accounts_due(ny(20, 9, 32)) == []
+
+
+def test_a_price_that_never_moved_since_the_night_is_not_live(world):
+    """The app noted 720 at 15:55, the vendor kept showing the 16:00 close of 718 the next morning."""
+    txn = world.lot()
+    world.run(ny(19, 15, 55))
+    world.price = 718.0
+    for minute in (0, 10, 20, 25):
+        world.run(ny(20, 9, minute))
+        world.cancels_land()
+    assert state() == PULLED and exits(txn) == []
+
+
+def test_the_breached_stop_check_works_on_a_price_of_the_old_shares(world, monkeypatch):
+    """A crash on the day of a wrong listing: 720 -> 600, stop 632.98. It is sold; at 90 it is not."""
+    txn = world.lot()
+    world.run(ny(19, 15, 55))
+    world.run(ny(20, 9, 0))
+    monkeypatch.setattr(split_guard, "_now", lambda: ny(20, 9, 35))
+    from ba2_trade_platform.services import split_calendar_store as store
+    monkeypatch.setattr(store, "split_inputs", lambda symbols, reload=True: store.SplitInputs(
+        {"SNDK": [DAY]}, {}, {"SNDK": ny(20, 1)}, ()))
+    monkeypatch.setattr(split_day.split_basis, "read_calendar", lambda *a, **k: [(DAY, 8.0)])
+    ask = lambda price: split_guard.hold_reason(world.acct, fresh(txn), price=price, positions=world.positions)
+    assert ask(720.0) and ask(90.0) and ask(None)
+    assert ask(600.0) is None
+
+
+def test_the_alarm_repeats_while_nothing_settles_it(world, monkeypatch):
+    said = []
+    monkeypatch.setattr(split_day.logger, "error", lambda m, *a, **k: said.append(str(m)))
+    world.lot()
+    world.run(ny(19, 15, 55))
+    world.run(ny(20, 9, 0))
+    world.price = None
+    for minute in range(31, 59):
+        world.run(ny(20, 9, minute))
+    assert sum("NO exit order" in m for m in said) == 2
+
+
+def test_only_the_account_with_the_split_is_looked_at_every_minute(world):
+    world.lot()
+    other = create_account_definition()
+    world.run(ny(19, 15, 55))
+    world.run(ny(20, 9, 0))
+    assert other.id not in split_day.accounts_due(ny(20, 10, 0))
+    assert split_day.accounts_due(ny(23, 10, 0)) == []        # later sessions: the ordinary refresh

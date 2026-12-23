@@ -37,6 +37,8 @@ from ..modules.accounts.alpaca_cover_protection import is_protection_suspended, 
 # expert's entry pass also calls _check_all_waiting_trigger_orders, outside this lock --
 # that is what the per-order claim below is for.
 _REFRESH_LOCK = threading.Lock()
+#: How long the split check around the open waits for a running refresh before it says so and tries again.
+_SPLIT_LOCK_SECONDS = 20.0
 
 # Per-ORDER claim on the submission of a WAITING_TRIGGER dependent order. The scheduled
 # refresh and any number of entry passes run _check_all_waiting_trigger_orders concurrently,
@@ -920,19 +922,24 @@ class TradeManager:
         except Exception as e:  # noqa: BLE001 -- the rest of the refresh goes on; the split hold stays
             self.logger.error(f"Error handling the stock splits of account {account.id}: {e}", exc_info=True)
 
-    def run_split_day(self) -> None:
+    def run_split_day(self) -> bool:
         """The extra looks around the open of a split day (JobManager): between two account refreshes an old stop could fire, or
-        a position stay without its exit. Returns at once when no split is listed for an open position."""
+        a position stay without its exit. Returns at once when no split is listed for an open position. False: the account
+        refresh kept its lock, to be tried again within a minute."""
         from . import split_day
         from .models import AccountDefinition
         from ..modules.accounts import get_account_class
-        if not split_day.due_now():
-            return
-        if not _REFRESH_LOCK.acquire(timeout=120):
-            self.logger.error("Split check around the open skipped: the account refresh has been running for 2 minutes")
-            return
+        due = split_day.accounts_due()
+        if not due:
+            return True
+        if not _REFRESH_LOCK.acquire(timeout=_SPLIT_LOCK_SECONDS):
+            self.logger.error(f"Stock split check of account(s) {due} is late: the account refresh is still running; tried again "
+                              f"within a minute")
+            return False
         try:
             for account_def in get_all_instances(AccountDefinition):
+                if account_def.id not in due:
+                    continue
                 try:
                     account_class = get_account_class(account_def.provider)
                     if account_class is None:
@@ -945,6 +952,7 @@ class TradeManager:
             self._check_all_waiting_trigger_orders()
         finally:
             _REFRESH_LOCK.release()
+        return True
 
     # Reason stamped on a transaction the safety net closes, and the string an operator
     # greps for. Distinct from "tp_sl_filled": nothing filled — that is the whole problem.

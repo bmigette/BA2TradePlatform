@@ -848,11 +848,14 @@ class JobManager:
             logger.error(f"Error scheduling the pre-open FRED refresh job: {e}", exc_info=True)
 
     def _schedule_split_day_job(self):
-        """09:00, 09:10, 09:20, 09:25 and 09:31 New York: ``TradeManager.run_split_day`` (core/split_day.py)."""
+        """``TradeManager.run_split_day`` (core/split_day.py) at 09:00, 09:10, 09:20 and 09:25 New York, then every minute of the
+        session from 09:30:30 on, where it is one small query unless a split of that day is not settled."""
         try:
             job = self._scheduler.add_job(
                 func=self._execute_split_day,
-                trigger=CronTrigger(hour=9, minute="0,10,20,25,31", day_of_week='mon-fri', timezone=_MARKET_TZ),
+                trigger=OrTrigger([CronTrigger(day_of_week='mon-fri', timezone=_MARKET_TZ, **at) for at in (
+                    {"hour": 9, "minute": "0,10,20,25"}, {"hour": 9, "minute": "30-59", "second": 30},
+                    {"hour": "10-15", "minute": "*", "second": 30})]),
                 id=SPLIT_DAY_JOB_ID, name="Stock split check around the open", replace_existing=True, max_instances=1, coalesce=True)
             self._scheduled_jobs[SPLIT_DAY_JOB_ID] = job
         except Exception as e:
@@ -861,7 +864,10 @@ class JobManager:
     def _execute_split_day(self):
         try:
             from .TradeManager import get_trade_manager
-            get_trade_manager().run_split_day()
+            if not get_trade_manager().run_split_day():
+                self._scheduler.add_job(func=self._execute_split_day, id=f"{SPLIT_DAY_JOB_ID}_retry", replace_existing=True,
+                                        trigger=DateTrigger(run_date=datetime.now(timezone.utc) + timedelta(seconds=30)),
+                                        name="Stock split check, again", max_instances=1)
         except Exception as e:
             logger.error(f"Error in the stock split check: {e}", exc_info=True)
 
