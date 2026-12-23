@@ -32,6 +32,7 @@ def _open(path: str, apply: bool, now: datetime):
     import ba2_common.core.db as db
     from sqlalchemy.pool import StaticPool
     from sqlmodel import create_engine
+    import ba2_trade_platform.core.models  # noqa: F401 -- the tables position_split refers to
     from ba2_trade_platform.core.position_split_models import PositionSplit
     source = sqlite3.connect(f"file:{os.path.abspath(path).replace(os.sep, '/')}?mode=ro", uri=True)
     if apply:
