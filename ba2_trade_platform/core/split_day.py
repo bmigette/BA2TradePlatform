@@ -800,8 +800,12 @@ class Case:
         if shares is None and len({lot.sign for lot in lots}) == 1:
             shares = sum(lot.sign * net(lot) for lot in lots)
             cost = _cost(lots)
-        clean = clean_ratio(shares, cost, held, avg)
-        by_count, by_cost = _log(abs(held), abs(shares)) if shares and held * shares > 0 else None, _log(cost, avg)
+        # Without what the app traded since that look (the old stop may have sold one of the new shares).
+        noted = held if row.fills_before is None else held - sum(
+            filled(o) if o.side == OrderDirection.BUY else -filled(o) for lot in lots for o in lot.orders
+            if o.id not in row.fills_before and not is_split_row(o))
+        clean = clean_ratio(shares, cost, noted, avg)
+        by_count, by_cost = _log(abs(noted), abs(shares)) if shares and noted * shares > 0 else None, _log(cost, avg)
         together = clean is not None or (by_count is not None and by_cost is not None and abs(by_count) >= _TELLABLE
                                          and abs(by_count - by_cost) < 0.05)
         figures = f"the broker shows {held:g} shares at {_price_text(avg)}"

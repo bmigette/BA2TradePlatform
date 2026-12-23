@@ -378,3 +378,17 @@ def test_an_exit_that_only_waits_in_the_app_is_missing_after_five_minutes(world,
     assert alarms(said) == []
     world.run(ny(20, 9, 41))
     assert len(alarms(said)) == 1
+
+
+def test_an_unknown_ratio_after_the_old_stop_fired(world):  # noqa: F811
+    """SNDK without a ratio in the calendar, the app off at the open: 1 of the 8 shares is sold, the broker holds 7."""
+    world.listed = {DAY: None}
+    txn = world.lot()
+    world.run(ny(19, 15, 55))
+    stop = all_orders(txn)[1]
+    stop.status, stop.filled_qty, stop.open_price = OrderStatus.FILLED, 1.0, 89.67
+    update_instance(stop)
+    world.held, world.avg, world.price = 7.0, 1119.99 / 8, 90.0
+    world.run(ny(20, 9, 40))
+    world.acct.refresh_transactions()
+    assert (fresh(txn).status, fresh(txn).quantity) == (TransactionStatus.OPENED, 7.0) and exits(txn) == [(7.0, NEW_STOP, None)]
