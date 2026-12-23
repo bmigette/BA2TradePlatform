@@ -11,10 +11,12 @@ THE FILLS STAY FACTS. A split changes neither the price nor the quantity an orde
 
 The backtest never writes either (its prices are split-adjusted over the whole history), so every function is an identity there.
 """
+from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import datetime
-from typing import Any, Iterable, List, NamedTuple, Optional
+from typing import Any, Callable, Iterable, List, NamedTuple, Optional
 
-from ba2_common.core.types import OrderDirection
+from ba2_common.core.types import OrderDirection, OrderOpenType
 
 SPLIT_FACTOR_KEY = "split_factor"
 SPLIT_ROW_KEY = "stock_split"
@@ -91,3 +93,50 @@ def market_exit_barred(transaction: Any, now: datetime) -> bool:
     meta = getattr(transaction, "meta_data", None)
     until = meta.get(NO_MARKET_EXIT_BEFORE_KEY) if isinstance(meta, dict) else None
     return until is not None and now < datetime.fromisoformat(until)
+
+
+# ------------------------------------------------------------------------------------------------------------------
+# a split nobody has settled yet (live only)
+# ------------------------------------------------------------------------------------------------------------------
+
+#: Set by the live app (``core.seam_wiring``), never by a backtest: with both None every function below is "no" at once.
+_LIVE = {"question": None, "refusal": None}
+_OWNER: ContextVar[bool] = ContextVar("ba2_owner_order", default=False)
+
+
+def set_live_split_state(*, question: Optional[Callable], refusal: Optional[Callable]) -> None:
+    """``question(account_id, symbol)``: why the share count and prices stored for a symbol cannot be trusted right now, or None.
+    ``refusal(account_id, order)``: why an order may not go to the broker for that reason, or None."""
+    _LIVE.update(question=question, refusal=refusal)
+
+
+def split_questions(account_id: int, symbols: Iterable[str]) -> dict:
+    """``{symbol: why}`` for those of ``symbols`` with an open question."""
+    ask = _LIVE["question"]
+    if ask is None:
+        return {}
+    answers = {symbol: ask(account_id, symbol) for symbol in symbols}
+    return {symbol: why for symbol, why in answers.items() if why}
+
+
+def order_refusal(account_id: int, order: Any) -> Optional[str]:
+    refuse = _LIVE["refusal"]
+    return None if refuse is None else refuse(account_id, order)
+
+
+@contextmanager
+def owner_action():
+    """What is ordered inside was typed in by the owner: it is marked MANUAL and goes out even while a split is undecided."""
+    token = _OWNER.set(True)
+    try:
+        yield
+    finally:
+        _OWNER.reset(token)
+
+
+def is_owner_action() -> bool:
+    return _OWNER.get()
+
+
+def placed_by() -> OrderOpenType:
+    return OrderOpenType.MANUAL if _OWNER.get() else OrderOpenType.AUTOMATIC

@@ -1546,6 +1546,12 @@ class TradeManager:
                 newest = max(as_utc_key(o.created_at, default=now) for o in orders)
                 if newest > cutoff:
                     continue
+                from . import split_day
+                split_question = split_day.open_question(account.id, txn.symbol, opened=txn.open_date or txn.created_at)
+                if split_question:
+                    self._report_unprotected(account, txn, "split-close", f"its close died at the broker and is not sent again by "
+                                                                          f"itself: {split_question}")
+                    continue
 
                 self.logger.warning(
                     f"[Account {account.id}] {txn.symbol} transaction {txn.id} is CLOSING with "
@@ -4234,6 +4240,14 @@ class TradeManager:
                 # Process each recommendation through the enter_market ruleset
                 for recommendation in recommendations:
                     try:
+                        # A held position's split nobody settled: neither the held shares nor the price can size an entry.
+                        from . import split_day
+                        split_question = split_day.open_question(account.id, recommendation.symbol)
+                        if split_question:
+                            self.logger.error(f"Entry rules of {recommendation.symbol} (expert {expert_instance_id}) not evaluated: "
+                                              f"{split_question}")
+                            continue
+
                         # Create TradeActionEvaluator with instrument_name for this recommendation
                         # No existing_transactions for entering_markets use case
                         evaluator = TradeActionEvaluator(

@@ -24,7 +24,7 @@ from sqlmodel import select
 from ba2_common.core.db import _db_write_lock
 from ba2_common.core.protective_legs import EXIT_LEVELS_SET_AT_KEY, exit_cancelled_by_owner, exit_levels_set_at
 from ba2_common.core.stock_splits import (NO_MARKET_EXIT_BEFORE_KEY, SPLIT_FACTOR_KEY, SPLIT_ROW_KEY, fill_price, is_split_row,
-                                          rescale_meta, split_factor)
+                                          is_owner_action, rescale_meta, split_factor)
 from ba2_common.core.TransactionHelper import TransactionHelper
 
 from ..logger import logger
@@ -1119,6 +1119,37 @@ def open_question(account_id: int, symbol: str, *, now: Optional[datetime] = Non
             return (f"the {ratio_text(row.ratio) if row.ratio else 'stock'} split of {symbol} on {row.split_day} is not settled "
                     f"({row.note or 'the broker has not booked it'})")
     return None
+
+
+def order_refusal(account_id: int, order: TradingOrder) -> Optional[str]:
+    """Why ``order`` may not go to the broker while a split of its symbol is undecided, or None (the hook of
+    ``AccountInterface.submit_order``). The owner's orders go, with a warning; so does the close of a position somebody decided to close,
+    and the exit of a position that is on the new shares: opened since, rescaled already, or at a level its owner stated since."""
+    if order.asset_class == AssetClass.OPTION:
+        return None
+    question = open_question(account_id, order.symbol)
+    if question is None:
+        return None
+    if order.open_type == OrderOpenType.MANUAL or is_owner_action():
+        logger.warning(f"{order.side.value} {order.quantity:g} {order.symbol} goes out on the owner's word although {question}")
+        return None
+    if order.transaction_id is not None:
+        with get_db() as session:
+            lot = load_lot(session, session.get(Transaction, order.transaction_id))
+        txn = lot.txn
+        if order.side != txn.side:
+            if txn.status == TransactionStatus.CLOSING:
+                return None
+            days = [r for r in rows_of(account_id, order.symbol) if r.state in UNDECIDED]
+            old = [r for r in days if straddles(lot, date.fromisoformat(r.split_day))
+                   and split_row(lot, date.fromisoformat(r.split_day)) is None]
+            if not old:
+                return None
+            levels = [(side, level) for side, level in (("sl", order.stop_price), ("tp", order.limit_price)) if level]
+            if levels and all(_stated_since(txn, side, level, date.fromisoformat(r.split_day), r.ratio, None)
+                              for side, level in levels for r in old):
+                return None
+    return question
 
 
 def answered(account_id: int, symbol: str) -> List[date]:

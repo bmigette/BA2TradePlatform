@@ -13,6 +13,7 @@ from sqlmodel import select
 
 from ba2_common.core.protective_legs import (date_stated_levels, exit_cancelled_by_owner, forget_owner_cancel,
                                              mark_exit_cancelled_by_owner)
+from ba2_common.core.stock_splits import owner_action
 from ba2_common.core.trade_store import orders_where
 from ba2_common.core.utils import calculate_transaction_pnl
 
@@ -673,13 +674,17 @@ def update_position(transaction_id: int, opened: PositionSnapshot, *, quantity: 
             outcome = _apply_tp_sl_locked(account, txn, take_profit, stop_loss, source="manual",
                                           stated=(take_profit, stop_loss))
             return PositionUpdate(outcome.success, outcome.message)
-        result = TransactionHelper.adjust_quantity_with_tpsl(
-            account=account, transaction=txn, qty_change=quantity - opened.quantity,
-            tp_price=take_profit or None, sl_price=stop_loss or None)
+        from ..core.split_day import open_question
+        undecided = open_question(account.id, txn.symbol, opened=txn.open_date or txn.created_at)
+        with owner_action():
+            result = TransactionHelper.adjust_quantity_with_tpsl(
+                account=account, transaction=txn, qty_change=quantity - opened.quantity,
+                tp_price=take_profit or None, sl_price=stop_loss or None)
     if not result["success"]:
         return PositionUpdate(False, f"Failed to adjust position: {result['message']}")
     return PositionUpdate(True, f"Position adjusted from {opened.quantity:.2f} to {quantity:.2f}"
-                          + (" with TP/SL" if take_profit or stop_loss else ""))
+                          + (" with TP/SL" if take_profit or stop_loss else "")
+                          + (f". CAREFUL: {undecided}; check the share count at the broker" if undecided else ""))
 
 
 async def batch_close(transaction_id: int) -> Tuple[bool, str]:

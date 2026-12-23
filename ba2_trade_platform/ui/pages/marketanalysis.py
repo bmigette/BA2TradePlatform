@@ -5165,6 +5165,8 @@ class OrderRecommendationsTab:
             # Persisted from here on: whatever happens, another press would create a SECOND order.
             order_id = add_instance(order)
             order = get_instance(TradingOrder, order_id)
+            from ..utils.split_warning import warn_undecided_split
+            warn_undecided_split(account.id, symbol)
             try:
                 provider_obj = get_account_instance_from_id(account.id)
                 if not provider_obj:

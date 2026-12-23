@@ -331,6 +331,20 @@ class AccountInterface(ReadOnlyAccountInterface):
                 f"reporting it as success is not an acceptable outcome."
             )
 
+        # A STOCK SPLIT NOBODY HAS SETTLED: an order sized on the old share count is not sent (live only: the hook is None in a
+        # backtest). Here because every equity order of every expert, rule and sweep passes this line, before any write.
+        from ba2_common.core.stock_splits import order_refusal
+        refused = order_refusal(self.id, trading_order)
+        if refused:
+            logger.error(f"Order NOT sent: {trading_order.side.value} {trading_order.quantity:g} {trading_order.symbol} "
+                         f"(order {trading_order.id}, transaction {trading_order.transaction_id}): {refused}")
+            if trading_order.id is not None:
+                row = get_instance(TradingOrder, trading_order.id)
+                row.status = OrderStatus.ERROR
+                row.comment = f"{row.comment or ''} | not sent: {refused}"[:500]
+                update_instance(row)
+            return None
+
         # ONE ORDER AT A TIME PER ACCOUNT, from the risk checks through the broker call.
         #
         # The account-wide exposure ceiling (_validate_account_exposure) is a

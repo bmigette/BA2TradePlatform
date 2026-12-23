@@ -929,6 +929,15 @@ class TransactionHelper:
             "orders_canceled": []
         }
         
+        # Refused before the exits are cancelled (live only): the share count is from before a stock split nobody has settled.
+        from ba2_common.core.stock_splits import is_owner_action, placed_by, split_questions
+        undecided = {} if is_owner_action() else split_questions(account.id, [transaction.symbol])
+        if undecided:
+            result["message"] = f"Not adjusted: {undecided[transaction.symbol]}"
+            logger.error(f"Quantity of transaction {transaction.id} ({transaction.symbol}) not changed by {qty_change:+g}: "
+                         f"{undecided[transaction.symbol]}")
+            return result
+
         try:
             # SEAM 1 / OPT-L3 — same defect as AccountInterface.submit_close_order_for_transaction:
             # this builds an EQUITY order from `transaction.symbol`, which for an option is the
@@ -1107,6 +1116,7 @@ class TransactionHelper:
                     trigger_order_id = existing_tpsl_orders[0].id
                 
                 close_order = TradingOrder(
+                    open_type=placed_by(),
                     transaction_id=transaction.id,
                     account_id=account.id,
                     symbol=symbol,
@@ -1198,6 +1208,7 @@ class TransactionHelper:
                     if tp_price and sl_price:
                         # Both TP and SL - create a single OCO order
                         oco_order = TradingOrder(
+                            open_type=placed_by(),
                             transaction_id=transaction.id,
                             account_id=account.id,
                             symbol=symbol,
@@ -1223,6 +1234,7 @@ class TransactionHelper:
                     elif tp_price:
                         tp_order_type = OrderType.SELL_LIMIT if entry_direction == OrderDirection.BUY else OrderType.BUY_LIMIT
                         tp_order = TradingOrder(
+                            open_type=placed_by(),
                             transaction_id=transaction.id,
                             account_id=account.id,
                             symbol=symbol,
@@ -1247,6 +1259,7 @@ class TransactionHelper:
                     else:
                         sl_order_type = OrderType.SELL_STOP if entry_direction == OrderDirection.BUY else OrderType.BUY_STOP
                         sl_order = TradingOrder(
+                            open_type=placed_by(),
                             transaction_id=transaction.id,
                             account_id=account.id,
                             symbol=symbol,
@@ -1299,6 +1312,7 @@ class TransactionHelper:
                 
                 # Step 1: Submit add-to-position order immediately
                 add_order = TradingOrder(
+                    open_type=placed_by(),
                     transaction_id=transaction.id,
                     account_id=account.id,
                     symbol=symbol,
@@ -1369,6 +1383,7 @@ class TransactionHelper:
                     if tp_price and sl_price:
                         # Both TP and SL - create a single OCO order
                         oco_order = TradingOrder(
+                            open_type=placed_by(),
                             transaction_id=transaction.id,
                             account_id=account.id,
                             symbol=symbol,
@@ -1394,6 +1409,7 @@ class TransactionHelper:
                     elif tp_price:
                         tp_order_type = OrderType.SELL_LIMIT if entry_direction == OrderDirection.BUY else OrderType.BUY_LIMIT
                         tp_order = TradingOrder(
+                            open_type=placed_by(),
                             transaction_id=transaction.id,
                             account_id=account.id,
                             symbol=symbol,
@@ -1418,6 +1434,7 @@ class TransactionHelper:
                     else:
                         sl_order_type = OrderType.SELL_STOP if entry_direction == OrderDirection.BUY else OrderType.BUY_STOP
                         sl_order = TradingOrder(
+                            open_type=placed_by(),
                             transaction_id=transaction.id,
                             account_id=account.id,
                             symbol=symbol,
