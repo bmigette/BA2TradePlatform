@@ -42,6 +42,7 @@ from ba2_trade_platform.core import models  # Import all models to register them
 # In-tree (live-only) tables that ba2_common.core.models does not declare.
 from ba2_trade_platform.core import allocator_protection_models  # noqa: F401
 from ba2_trade_platform.core import growth_snapshot_models  # noqa: F401
+from ba2_trade_platform.core import position_split_models  # noqa: F401
 
 # Allow targeting a non-default DB (e.g. prod) without editing config.py.
 # Set BA2_DB_FILE to point alembic at any sqlite file. Falls back to the

@@ -54,6 +54,7 @@ from ba2_trade_platform.core.models import (
 # (tests/test_portfolio_allocation_submit.py run alone), and passed whenever an earlier file had imported it.
 import ba2_trade_platform.core.allocator_protection_models  # noqa: E402,F401
 import ba2_trade_platform.core.growth_snapshot_models  # noqa: E402,F401
+import ba2_trade_platform.core.position_split_models  # noqa: E402,F401
 from ba2_trade_platform.core.types import (
     OrderStatus, OrderDirection, OrderType, OrderOpenType,
     OrderRecommendation, RiskLevel, TimeHorizon, TransactionStatus,
