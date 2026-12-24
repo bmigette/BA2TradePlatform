@@ -13,7 +13,8 @@ import time
 import threading
 import functools
 
-from ...core.alpaca_symbols import WrongShareClassSpelling, from_alpaca_symbol, to_alpaca_symbol
+from ...core.alpaca_symbols import (
+    WrongShareClassSpelling, alpaca_lookup_symbol, from_alpaca_symbol, to_alpaca_symbol)
 from ...core.fmp_live_price import fetch_fmp_last_prices, FMPPriceError
 from ba2_providers.fmp_common import FMPHermeticViolation, redact
 from ...logger import logger
@@ -2121,7 +2122,7 @@ class AlpacaAccount(CoverProtectionMixin, AccountInterface, OptionsAccountInterf
         replacement needs the magnitude).
         """
         try:
-            position = self.client.get_open_position(to_alpaca_symbol(symbol))
+            position = self.client.get_open_position(alpaca_lookup_symbol(symbol))
         except Exception as e:
             # Includes the 404 "position does not exist" — the broker holds
             # nothing, so nothing is available — and any transport failure.
@@ -2541,11 +2542,11 @@ class AlpacaAccount(CoverProtectionMixin, AccountInterface, OptionsAccountInterf
                     f"{len(missing)} per-symbol lookups")
                 universe = None
             if universe is not None:
-                wanted = set(missing)
+                wanted = {alpaca_lookup_symbol(s): s for s in missing}
                 resolved = 0
                 for asset in universe:
-                    sym = from_alpaca_symbol((getattr(asset, 'symbol', '') or '').strip().upper())
-                    if sym in wanted:
+                    sym = wanted.get((getattr(asset, 'symbol', '') or '').strip().upper())
+                    if sym is not None:
                         cache[sym] = (now, asset)
                         out[sym] = asset
                         resolved += 1
@@ -2562,7 +2563,7 @@ class AlpacaAccount(CoverProtectionMixin, AccountInterface, OptionsAccountInterf
 
         for symbol in missing:
             try:
-                asset = self.client.get_asset(to_alpaca_symbol(symbol))
+                asset = self.client.get_asset(alpaca_lookup_symbol(symbol))
             except Exception as e:
                 logger.warning(f"[Account {self.id}] get_asset({symbol}) failed: {e}")
                 continue
@@ -3218,8 +3219,7 @@ class AlpacaAccount(CoverProtectionMixin, AccountInterface, OptionsAccountInterf
                 "otc": DataFeed.OTC,
             }
             feed = feed_map[feed_setting]
-            # Either spelling is priced: one odd symbol must not cost the whole basket its prices.
-            broker_symbols = {s: to_alpaca_symbol(from_alpaca_symbol(s)) for s in symbols_list}
+            broker_symbols = {s: alpaca_lookup_symbol(s) for s in symbols_list}
 
             # Fetch last trade prices — these match what the Alpaca broker displays and are
             # reliable even for thinly traded stocks where bid/ask can be stale.
@@ -3696,7 +3696,7 @@ class AlpacaAccount(CoverProtectionMixin, AccountInterface, OptionsAccountInterf
             for order in (parent, *(getattr(parent, 'legs', None) or [])):
                 status = self._sanitize_enum_field(getattr(order, 'status', None), OrderStatus, 'status', nullable=True)
                 if order.symbol and status not in done:
-                    result.setdefault(order.symbol, []).append(order)
+                    result.setdefault(from_alpaca_symbol(order.symbol), []).append(order)
         return result
 
     def _refresh_unlisted_orders(self, listed, answered) -> Tuple[int, int, bool]:

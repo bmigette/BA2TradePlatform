@@ -3,14 +3,15 @@
 Dev orders 3453 and 3461 (2026-12-14/15) were refused: ``asset "BRK-B" not found``. The broker double below knows Alpaca's
 spelling only, so a symbol that crosses the adapter untranslated fails the way it does live.
 """
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
 
 from ba2_trade_platform.core.alpaca_symbols import WrongShareClassSpelling, from_alpaca_symbol, to_alpaca_symbol
-from ba2_trade_platform.core.db import get_instance
-from ba2_trade_platform.core.models import TradingOrder
+from ba2_trade_platform.core.db import get_instance, update_instance
+from ba2_trade_platform.core.models import TradingOrder, Transaction
 from ba2_trade_platform.core.types import OrderDirection, OrderStatus, OrderType, TransactionStatus
 from ba2_trade_platform.modules.accounts.AlpacaAccount import AlpacaAccount
 from tests.factories import create_account_definition, create_trading_order, create_transaction
@@ -125,19 +126,41 @@ def test_positions_and_orders_come_back_in_the_apps_spelling(account):
     assert account.alpaca_order_to_tradingorder(_raw_order()).symbol == "BRK-B"
 
 
+def test_a_stranger_order_is_found_under_the_transactions_symbol(account):
+    """The re-protect sweep looks it up by ``txn.symbol``: missed, a second stop is sent beside it."""
+    leg = _raw_order(id="leg", side="sell", type="stop", stop_price="450", status="held")
+    account._fetch_raw_alpaca_orders = lambda *a, **k: [_raw_order(id="oco", side="sell", legs=[leg])]
+    assert {s: [o.id for o in orders] for s, orders in account.open_orders_by_symbol().items()} == {"BRK-B": ["oco", "leg"]}
+
+
+def test_a_held_share_class_is_not_read_as_closed_at_the_broker(account):
+    """The one that would cost most: BRK-B in the books, BRK.B at the broker."""
+    txn = create_transaction(symbol="BRK-B", quantity=3.0, status=TransactionStatus.OPENED, open_price=560.0)
+    txn.open_date = datetime.now(timezone.utc) - timedelta(hours=2)
+    update_instance(txn)
+    create_trading_order(account_id=account.id, symbol="BRK-B", quantity=3.0, status=OrderStatus.FILLED, filled_qty=3.0,
+                         transaction_id=txn.id)
+    assert account.reconcile_externally_closed_transactions() == 0
+    assert get_instance(Transaction, txn.id).status == TransactionStatus.OPENED
+    account.client.get_all_positions = lambda: []         # and the check does run
+    assert account.reconcile_externally_closed_transactions() == 1
+
+
 def test_the_targeted_position_reads(account):
     assert account.get_available_position_quantity("BRK-B") == 3.0
     assert account._broker_available_shares("BRK-B") == 3.0
 
 
+@pytest.mark.parametrize("asked", ["BRK-B", "BRK.B"])
 @pytest.mark.parametrize("bulk", [False, True])
-def test_asset_facts_are_keyed_by_the_apps_symbol(account, bulk):
+def test_asset_facts_are_keyed_by_the_symbol_asked(account, bulk, asked):
     if bulk:
         account._BULK_ASSET_FETCH_THRESHOLD = 1
         asset = account.client.get_asset("BRK.B")
         account._fetch_all_assets = lambda: [asset]
-    assert account.get_fractionability(["BRK-B"]) == {"BRK-B": True}
-    account._require_shortable("BRK-B")
+        account.client.get_asset = None                   # the bulk answer is enough
+    assert account.get_fractionability([asked]) == {asked: True}
+    account._require_shortable(asked)
 
 
 def test_the_tradeable_check_takes_the_apps_spelling_only(account):
