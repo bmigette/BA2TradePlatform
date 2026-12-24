@@ -727,3 +727,111 @@ def test_normal_breach_with_no_fills_still_closes_all_four(monkeypatch):
     assert account.sent == [(OrderDirection.SELL, pytest.approx(4.0), True)]
     assert get_instance(TradingOrder, close.id).quantity == pytest.approx(4.0)
     assert rec.error_msgs == []
+
+
+# --------------------------------------------------------------------------- #
+# A stop that is FILLING is not a stop that did not fill (dev, 2026-11-24..12-14: eight closes
+# refused with 40310000, e.g. GILD 852: the stop had sold 7 of 8 when the sweep ran, the close
+# for the last share was sent beside it, and the stop sold that share 27 s later).
+# --------------------------------------------------------------------------- #
+
+
+def _filling_position(acct_def, *, filled, order_type=OrderType.SELL_STOP):
+    txn, _entry, oco, stop_leg = _nvda_long_with_oco(acct_def)
+    if order_type == OrderType.OCO:                       # the take-profit side: the OCO parent row
+        _set(oco.id, OrderStatus.PARTIALLY_FILLED, filled)
+        _set(stop_leg.id, OrderStatus.CANCELED, 0.0)
+        return txn, oco
+    _set(stop_leg.id, OrderStatus.PARTIALLY_FILLED, filled)
+    _set(oco.id, OrderStatus.CANCELED, 0.0)               # Alpaca ends the sibling
+    return txn, stop_leg
+
+
+def _sweeper(monkeypatch, account):
+    import ba2_trade_platform.modules.accounts as accounts
+    monkeypatch.setattr(accounts, "get_account_class", lambda provider: (lambda _id: account))
+    monkeypatch.setattr("ba2_common.core.utils.log_close_order_activity", lambda **kw: None)
+    tm = TradeManager()
+    tm.logger = _LogRecorder()
+    clock = [T0]
+    monkeypatch.setattr(tm, "_utcnow", lambda: clock[0], raising=False)
+
+    def sweep(minutes_later=0.0):
+        clock[0] += timedelta(minutes=minutes_later)
+        tm._force_close_breached_stops(account)
+    return tm, sweep
+
+
+def test_a_stop_that_is_filling_is_left_to_finish(monkeypatch):
+    acct_def = create_account_definition()
+    txn, stop = _filling_position(acct_def, filled=3.0)
+    account = _BrokerBook(acct_def.id, book={}, held=1.0)
+    tm, sweep = _sweeper(monkeypatch, account)
+    sweep()
+    assert account.cancels == [] and account.sent == []
+    assert get_instance(Transaction, txn.id).status == TransactionStatus.OPENED
+    assert any("3 of 4" in m for m in tm.logger.info_msgs) and tm.logger.warning_msgs == []
+
+
+def test_progress_restarts_the_wait_and_a_second_refresh_seconds_later_is_no_stall(monkeypatch):
+    acct_def = create_account_definition()
+    _txn, stop = _filling_position(acct_def, filled=1.0)
+    account = _BrokerBook(acct_def.id, book={}, held=3.0)
+    _tm, sweep = _sweeper(monkeypatch, account)
+    sweep()
+    sweep(minutes_later=0.2)                              # a manual refresh
+    _set(stop.id, OrderStatus.PARTIALLY_FILLED, 3.0)
+    sweep(minutes_later=5)                                # moved: wait again
+    sweep(minutes_later=1)
+    assert account.cancels == [] and account.sent == []
+
+
+@pytest.mark.parametrize("fill_after_cancel, expected", [(3.0, 1.0), (4.0, None)])
+def test_a_stalled_stop_is_cancelled_first_and_only_the_rest_is_sold(monkeypatch, fill_after_cancel, expected):
+    acct_def = create_account_definition()
+    txn, stop = _filling_position(acct_def, filled=3.0)
+    book = {"brk-stop": {"status": OrderStatus.PARTIALLY_FILLED, "filled_qty": 3.0},
+            "brk-oco": {"status": OrderStatus.CANCELED, "filled_qty": 0.0}}
+    account = _BrokerBook(acct_def.id, book=book, held=1.0)
+    _tm, sweep = _sweeper(monkeypatch, account)
+    sweep()
+    sweep(minutes_later=5)
+    assert account.cancels == ["brk-stop"] and account.sent == [], "nothing is sold beside a working stop"
+    final = OrderStatus.FILLED if fill_after_cancel == 4.0 else OrderStatus.CANCELED
+    book["brk-stop"] = {"status": final, "filled_qty": fill_after_cancel}
+    _set(stop.id, final, fill_after_cancel)
+    _sweep(account)
+    assert account.sent == ([] if expected is None else [(OrderDirection.SELL, expected, True)])
+
+
+def test_a_partly_filled_take_profit_does_not_hold_up_a_breached_stop(monkeypatch):
+    """It is resting on the other side of the market: nothing is about to fill."""
+    acct_def = create_account_definition()
+    txn, take_profit = _filling_position(acct_def, filled=1.0, order_type=OrderType.OCO)
+    account = _BrokerBook(acct_def.id, book={}, held=3.0)
+    _tm, sweep = _sweeper(monkeypatch, account)
+    sweep()
+    assert account.cancels == ["brk-oco"] and account.sent == []
+    assert get_instance(Transaction, txn.id).status == TransactionStatus.CLOSING
+
+
+def test_a_close_asked_by_hand_cancels_a_partly_filled_stop_instead_of_selling_beside_it(monkeypatch):
+    monkeypatch.setattr("ba2_common.core.utils.log_close_order_activity", lambda **kw: None)
+    acct_def = create_account_definition()
+    txn, stop = _filling_position(acct_def, filled=3.0)
+    account = _BrokerBook(acct_def.id, book={}, held=1.0)
+    result = account.close_transaction(txn.id)
+    assert result["success"] and account.cancels == ["brk-stop"] and account.sent == []
+    close = _deferred_close_row(txn, exclude=())
+    assert (close.status, close.depends_on_order) == (OrderStatus.WAITING_TRIGGER, stop.id)
+
+
+def test_a_partly_filled_entry_is_not_cancelled_by_the_close(monkeypatch):
+    """Unchanged: only the EXIT side holds shares against the close."""
+    monkeypatch.setattr("ba2_common.core.utils.log_close_order_activity", lambda **kw: None)
+    acct_def = create_account_definition()
+    txn, entry, oco, stop_leg = _nvda_long_with_oco(acct_def)
+    _set(entry.id, OrderStatus.PARTIALLY_FILLED, 2.0)
+    account = _BrokerBook(acct_def.id, book={}, held=2.0)
+    account.close_transaction(txn.id)
+    assert sorted(account.cancels) == ["brk-oco", "brk-stop"]

@@ -13,6 +13,7 @@ import time
 import threading
 import functools
 
+from ...core.alpaca_symbols import WrongShareClassSpelling, from_alpaca_symbol, to_alpaca_symbol
 from ...core.fmp_live_price import fetch_fmp_last_prices, FMPPriceError
 from ba2_providers.fmp_common import FMPHermeticViolation, redact
 from ...logger import logger
@@ -1135,7 +1136,7 @@ class AlpacaAccount(CoverProtectionMixin, AccountInterface, OptionsAccountInterf
 
         return TradingOrder(
             broker_order_id=str(getattr(order, "id", None)) if getattr(order, "id", None) else None,  # Set Alpaca order ID as broker_order_id
-            symbol=getattr(order, "symbol", None),
+            symbol=from_alpaca_symbol(getattr(order, "symbol", None)),
             # Alpaca returns qty as a string ("0.4018"); the model field is a float.
             quantity=self._safe_float(getattr(order, "qty", None)),
             side=side,
@@ -1162,7 +1163,7 @@ class AlpacaAccount(CoverProtectionMixin, AccountInterface, OptionsAccountInterf
             Position: A Position object containing the position information.
         """
         return Position(
-            symbol=getattr(position, "symbol", None),
+            symbol=from_alpaca_symbol(getattr(position, "symbol", None)),
             qty=float(getattr(position, "qty")) if getattr(position, "qty") is not None else None,
             qty_available=float(getattr(position, "qty_available")) if getattr(position, "qty_available") is not None else None,
             avg_entry_price=float(getattr(position, "avg_entry_price")) if getattr(position, "avg_entry_price") is not None else None,
@@ -1533,7 +1534,8 @@ class AlpacaAccount(CoverProtectionMixin, AccountInterface, OptionsAccountInterf
                 if transaction and transaction.status == TransactionStatus.WAITING:
                     try:
                         positions = self.client.get_all_positions()
-                        broker_position = next((pos for pos in positions if pos.symbol == trading_order.symbol), None)
+                        broker_position = next((pos for pos in positions
+                                                if from_alpaca_symbol(pos.symbol) == trading_order.symbol), None)
                         
                         if broker_position:
                             position_qty = float(broker_position.qty)
@@ -1562,6 +1564,8 @@ class AlpacaAccount(CoverProtectionMixin, AccountInterface, OptionsAccountInterf
             # conflict above: FAILURE activity + order marked ERROR with the reason.
             if self._order_opens_short(trading_order, is_closing_order):
                 self._require_shortable(trading_order.symbol)
+
+            broker_symbol = to_alpaca_symbol(trading_order.symbol)
 
             # Convert side to Alpaca enum
             side = OrderSide.BUY if trading_order.side == OrderDirection.BUY else OrderSide.SELL
@@ -1625,7 +1629,7 @@ class AlpacaAccount(CoverProtectionMixin, AccountInterface, OptionsAccountInterf
                     raise ValueError(f"Order must be saved to database before broker submission (missing ID)")
                 
                 order_request = MarketOrderRequest(
-                    symbol=trading_order.symbol,
+                    symbol=broker_symbol,
                     qty=trading_order.quantity,
                     side=side,
                     time_in_force=time_in_force,
@@ -1644,7 +1648,7 @@ class AlpacaAccount(CoverProtectionMixin, AccountInterface, OptionsAccountInterf
                 rounded_limit_price = self._round_price(trading_order.limit_price, trading_order.symbol)
                     
                 order_request = LimitOrderRequest(
-                    symbol=trading_order.symbol,
+                    symbol=broker_symbol,
                     qty=trading_order.quantity,
                     side=side,
                     time_in_force=time_in_force,
@@ -1664,7 +1668,7 @@ class AlpacaAccount(CoverProtectionMixin, AccountInterface, OptionsAccountInterf
                 rounded_stop_price = self._round_price(trading_order.stop_price, trading_order.symbol)
                     
                 order_request = StopOrderRequest(
-                    symbol=trading_order.symbol,
+                    symbol=broker_symbol,
                     qty=trading_order.quantity,
                     side=side,
                     time_in_force=time_in_force,
@@ -1683,7 +1687,7 @@ class AlpacaAccount(CoverProtectionMixin, AccountInterface, OptionsAccountInterf
                 rounded_limit_price = self._round_price(trading_order.limit_price, trading_order.symbol)
                     
                 order_request = StopLimitOrderRequest(
-                    symbol=trading_order.symbol,
+                    symbol=broker_symbol,
                     qty=trading_order.quantity,
                     side=side,
                     time_in_force=time_in_force,
@@ -1716,7 +1720,7 @@ class AlpacaAccount(CoverProtectionMixin, AccountInterface, OptionsAccountInterf
                 
                 # OCO order: MarketOrderRequest (no limit_price) with take_profit and stop_loss legs
                 order_request = LimitOrderRequest(
-                    symbol=trading_order.symbol,
+                    symbol=broker_symbol,
                     qty=trading_order.quantity,
                     side=side,
                     time_in_force=time_in_force,
@@ -2117,7 +2121,7 @@ class AlpacaAccount(CoverProtectionMixin, AccountInterface, OptionsAccountInterf
         replacement needs the magnitude).
         """
         try:
-            position = self.client.get_open_position(symbol)
+            position = self.client.get_open_position(to_alpaca_symbol(symbol))
         except Exception as e:
             # Includes the 404 "position does not exist" — the broker holds
             # nothing, so nothing is available — and any transport failure.
@@ -2540,7 +2544,7 @@ class AlpacaAccount(CoverProtectionMixin, AccountInterface, OptionsAccountInterf
                 wanted = set(missing)
                 resolved = 0
                 for asset in universe:
-                    sym = (getattr(asset, 'symbol', '') or '').strip().upper()
+                    sym = from_alpaca_symbol((getattr(asset, 'symbol', '') or '').strip().upper())
                     if sym in wanted:
                         cache[sym] = (now, asset)
                         out[sym] = asset
@@ -2558,7 +2562,7 @@ class AlpacaAccount(CoverProtectionMixin, AccountInterface, OptionsAccountInterf
 
         for symbol in missing:
             try:
-                asset = self.client.get_asset(symbol)
+                asset = self.client.get_asset(to_alpaca_symbol(symbol))
             except Exception as e:
                 logger.warning(f"[Account {self.id}] get_asset({symbol}) failed: {e}")
                 continue
@@ -2879,7 +2883,7 @@ class AlpacaAccount(CoverProtectionMixin, AccountInterface, OptionsAccountInterf
                 return None, False
             page = page if isinstance(page, list) else ([page] if page else [])
             for act in page:
-                if act.get("symbol") != symbol or act.get("side") not in sides:
+                if from_alpaca_symbol(act.get("symbol")) != symbol or act.get("side") not in sides:
                     continue
                 q = float(act["qty"])
                 take = min(q, quantity - qty)
@@ -2911,7 +2915,7 @@ class AlpacaAccount(CoverProtectionMixin, AccountInterface, OptionsAccountInterf
         params: Dict[str, Any] = {"direction": "asc", "page_size": 100}
         if since is not None:
             params["after"] = since.astimezone(timezone.utc).isoformat()
-        acts = self._fetch_activities("MA", params)
+        acts = [{**a, "symbol": from_alpaca_symbol(a.get("symbol"))} for a in self._fetch_activities("MA", params)]
         # Shares LEAVE the account: negative qty for a long (closed by a SELL), positive for a short.
         leaving = -1.0 if side == OrderDirection.SELL else 1.0
         for share_leg in acts:
@@ -3075,7 +3079,7 @@ class AlpacaAccount(CoverProtectionMixin, AccountInterface, OptionsAccountInterf
         Check if multiple symbols exist and are tradeable on Alpaca.
         
         Uses Alpaca's get_asset API to verify each symbol exists and is tradeable.
-        Symbols must be in the exact format Alpaca expects (e.g., BRK.B not BRK/B).
+        Share classes are asked in the app's spelling (BRK-B); BRK.B is answered False (core/alpaca_symbols).
         
         Args:
             symbols (List[str]): List of stock symbols to check
@@ -3090,12 +3094,11 @@ class AlpacaAccount(CoverProtectionMixin, AccountInterface, OptionsAccountInterf
         
         for symbol in symbols:
             try:
-                # Use exact symbol - don't normalize, as the symbol format matters for trading
-                # If caller provides BRK/B but Alpaca needs BRK.B, we should return False
+                # No guessing: only the app's own spelling is translated, any other is False
                 symbol_upper = symbol.upper()
                 
                 # Fetch asset info from Alpaca
-                asset = self.client.get_asset(symbol_upper)
+                asset = self.client.get_asset(to_alpaca_symbol(symbol_upper))
                 
                 # Check if asset exists and is tradeable
                 if asset and hasattr(asset, 'tradable') and asset.tradable:
@@ -3106,6 +3109,9 @@ class AlpacaAccount(CoverProtectionMixin, AccountInterface, OptionsAccountInterf
                     status = getattr(asset, 'status', 'unknown') if asset else 'not found'
                     logger.debug(f"Symbol {symbol} exists but not tradeable (status: {status})")
                     
+            except WrongShareClassSpelling as e:
+                results[symbol] = False
+                logger.warning(f"[Account {self.id}] {e}")
             except Exception as e:
                 # Symbol doesn't exist or API error
                 results[symbol] = False
@@ -3212,29 +3218,31 @@ class AlpacaAccount(CoverProtectionMixin, AccountInterface, OptionsAccountInterf
                 "otc": DataFeed.OTC,
             }
             feed = feed_map[feed_setting]
+            # Either spelling is priced: one odd symbol must not cost the whole basket its prices.
+            broker_symbols = {s: to_alpaca_symbol(from_alpaca_symbol(s)) for s in symbols_list}
 
             # Fetch last trade prices — these match what the Alpaca broker displays and are
             # reliable even for thinly traded stocks where bid/ask can be stale.
-            trade_request = StockLatestTradeRequest(symbol_or_symbols=symbols_list, feed=feed)
+            trade_request = StockLatestTradeRequest(symbol_or_symbols=list(broker_symbols.values()), feed=feed)
             trades = data_client.get_stock_latest_trade(trade_request)
 
             # Fetch quotes as fallback for symbols with no trade data
-            quote_request = StockLatestQuoteRequest(symbol_or_symbols=symbols_list, feed=feed)
+            quote_request = StockLatestQuoteRequest(symbol_or_symbols=list(broker_symbols.values()), feed=feed)
             quotes = data_client.get_stock_latest_quote(quote_request)
 
             def get_trade_price(symbol):
                 """Return last trade price for symbol, or None if unavailable."""
-                if symbol in trades:
-                    trade = trades[symbol]
+                if broker_symbols[symbol] in trades:
+                    trade = trades[broker_symbols[symbol]]
                     price = float(trade.price) if trade.price else None
                     return price if price and price > 0 else None
                 return None
 
             def get_quote_price(symbol):
                 """Return quote-based price for symbol using price_type, or None if unavailable."""
-                if symbol not in quotes:
+                if broker_symbols[symbol] not in quotes:
                     return None
-                quote = quotes[symbol]
+                quote = quotes[broker_symbols[symbol]]
                 bid_price = float(quote.bid_price) if quote.bid_price else None
                 ask_price = float(quote.ask_price) if quote.ask_price else None
                 if price_type == 'bid':
@@ -6527,7 +6535,7 @@ class AlpacaAccount(CoverProtectionMixin, AccountInterface, OptionsAccountInterf
         # Build map of tax withholding by (symbol, date)
         nra_map = {}
         for nra in raw_nra:
-            nra_symbol = nra.get('symbol')
+            nra_symbol = from_alpaca_symbol(nra.get('symbol'))
             nra_date = nra.get('date') or nra.get('transaction_time')
             if nra_symbol and nra_date:
                 nra_date_str = str(nra_date)[:10]  # Extract YYYY-MM-DD
@@ -6536,7 +6544,7 @@ class AlpacaAccount(CoverProtectionMixin, AccountInterface, OptionsAccountInterf
 
         dividends = []
         for activity in raw_activities:
-            act_symbol = activity.get('symbol')
+            act_symbol = from_alpaca_symbol(activity.get('symbol'))
             if symbol and act_symbol != symbol:
                 continue
 
@@ -6769,7 +6777,7 @@ class AlpacaAccount(CoverProtectionMixin, AccountInterface, OptionsAccountInterf
                 if filled_qty <= 0:
                     continue
 
-                order_symbol = getattr(order, 'symbol', None)
+                order_symbol = from_alpaca_symbol(getattr(order, 'symbol', None))
                 if symbol and order_symbol != symbol:
                     continue
 

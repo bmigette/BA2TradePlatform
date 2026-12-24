@@ -55,6 +55,7 @@ from alpaca.common.exceptions import APIError
 from sqlmodel import Session, select
 
 from ...logger import logger
+from ...core.alpaca_symbols import to_alpaca_symbol
 from ...core.db import get_db, get_instance, update_instance
 from ...core.models import TradingOrder, Transaction
 from ...core.types import (
@@ -158,7 +159,7 @@ class CoverProtectionMixin:
         none of the symbol: a measured 0.
         """
         try:
-            position = self.client.get_open_position(symbol)
+            position = self.client.get_open_position(to_alpaca_symbol(symbol))
         except APIError as e:
             if e.status_code == 404:
                 return 0.0

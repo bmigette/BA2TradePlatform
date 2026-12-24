@@ -2671,8 +2671,12 @@ class AccountInterface(ReadOnlyAccountInterface):
                             logger.error(f"Error marking unsent order {order.id} as CLOSED: {e}")
                         continue
 
-                    # Cancel unfilled orders at broker (only if they were sent to broker)
-                    if order.status in unfilled_statuses and not is_closing_order:
+                    # Cancel unfilled orders at broker (only if they were sent to broker). A PARTLY FILLED exit counts
+                    # as executed, yet its rest still holds the shares: a close sent beside it is refused (Alpaca 40310000,
+                    # eight times on dev, 2026-11-24..12-14), or sells shares the exit is about to sell itself.
+                    partly_filled_exit = (order.status == OrderStatus.PARTIALLY_FILLED
+                                          and order.side != transaction.side)
+                    if order.status in unfilled_statuses or partly_filled_exit:
                         try:
                             if hasattr(self, 'cancel_order') and order.broker_order_id:
                                 self.cancel_order(order.broker_order_id)

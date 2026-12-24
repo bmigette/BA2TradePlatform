@@ -137,6 +137,12 @@ _STRANDED_ENTRY_GRACE_MINUTES = 5.0
 # position is retried the same session. See _retry_stuck_closes.
 _STUCK_CLOSE_RETRY_MINUTES = 30.0
 
+# A stop that has started to fill is left to finish; without another fill for this long it is stalled and the
+# breached-stop sweep takes over. Just under the 5-minute account refresh, so a stall is acted on at the next one.
+_STOP_FILL_STALL_MINUTES = 4.0
+_STOP_ORDER_TYPES = frozenset({OrderType.BUY_STOP, OrderType.SELL_STOP, OrderType.BUY_STOP_LIMIT,
+                               OrderType.SELL_STOP_LIMIT, OrderType.TRAILING_STOP})
+
 # _reprotect_lost_exits: a transaction somebody traded or cancelled on this recently is left to them (a
 # replacement is being written); the wait after the first, second, ... attempt to put an exit back that did not
 # last (the last wait repeats; the count starts again a day after the last attempt); how long a busy transaction
@@ -436,6 +442,8 @@ class TradeManager:
         # Key format: "expert_{expert_id}_usecase_{use_case}"
         self._processing_locks: Dict[str, threading.Lock] = {}
         self._locks_dict_lock = threading.Lock()  # Lock for accessing the locks dictionary
+        # order id -> (filled quantity, when the breached-stop sweep first saw it): see _stop_still_filling
+        self._stop_fill_progress: Dict[int, tuple] = {}
     
     def _publish_market_regime(self) -> None:
         """Classify the benchmark ONCE per calendar day and publish it on the regime seam.
@@ -957,6 +965,30 @@ class TradeManager:
             _REFRESH_LOCK.release()
         return True
 
+    @staticmethod
+    def _utcnow():
+        return datetime.now(timezone.utc)
+
+    def _stop_still_filling(self, txn) -> Optional[str]:
+        """Why the breached-stop sweep must leave ``txn`` alone: its stop is filling right now. None to go ahead.
+
+        A stop that sold 7 of 8 shares HAS fired; the rest usually follows within seconds (dev GILD transaction 852,
+        2026-12-14: 27 s). Cancelling it to send the same market order again only leaves the rest unsold until the next
+        refresh. It is left alone while its filled quantity moves, and for ``_STOP_FILL_STALL_MINUTES`` after that.
+        Only STOPS: a partly filled take-profit rests on the far side of the market and is not about to fill."""
+        from ba2_common.core.trade_store import orders_where
+        for order in orders_where(transaction_id=txn.id):
+            if (order.status != OrderStatus.PARTIALLY_FILLED or order.side == txn.side
+                    or order.order_type not in _STOP_ORDER_TYPES):
+                continue
+            now, filled = self._utcnow(), order.filled_qty
+            seen = self._stop_fill_progress.get(order.id)
+            if seen is None or seen[0] != filled:
+                seen = self._stop_fill_progress[order.id] = (filled, now)
+            if now - seen[1] < timedelta(minutes=_STOP_FILL_STALL_MINUTES):
+                return f"stop order {order.id} is filling ({filled or 0:g} of {order.quantity:g} done)"
+        return None
+
     # Reason stamped on a transaction the safety net closes, and the string an operator
     # greps for. Distinct from "tp_sl_filled": nothing filled — that is the whole problem.
     STOP_BREACH_CLOSE_REASON = "stop_breached_forced_close"
@@ -985,6 +1017,8 @@ class TradeManager:
         Inside the cushion the triggered limit can still fill normally, so we leave it to
         the broker. Options are skipped: an option transaction's ``symbol`` is the
         UNDERLYING and its stop is not a share price.
+
+        A STOP THAT IS FILLING is left to finish (``_stop_still_filling``).
 
         WHAT IT REFUSES TO DO. Nothing is closed on an assumption. A price that is
         missing, non-finite or non-positive is UNKNOWN, and unknown is not "safe" — the
@@ -1107,6 +1141,12 @@ class TradeManager:
                 if split:
                     self._report_unprotected(account, txn, "split", f"NOT closed at market although the price is "
                                                                     f"through its stop: {split}")
+                    continue
+
+                filling = self._stop_still_filling(txn)
+                if filling:
+                    self.logger.info(f"[Account {account.id}] {symbol} transaction {txn_id} is through its stop {stop} at "
+                                     f"{price}: {filling}; left to finish")
                     continue
 
                 # 3) NEVER close on a guess: the position must still be at the broker, on
