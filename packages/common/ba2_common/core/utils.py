@@ -302,18 +302,20 @@ def get_market_analysis_id_from_order_id(order_id: int) -> Optional[int]:
 
 def has_existing_transactions_for_expert_and_symbol(expert_instance_id: int, symbol: str) -> bool:
     """
-    Check if there are existing OPENED or WAITING transactions for a specific expert and symbol.
+    Is this symbol occupied for this expert: a transaction that still holds capital
+    (``CAPITAL_HOLDING_TRANSACTION_STATUSES``: WAITING, OPENED, and CLOSING while its close works)?
+    Asked before an ENTER_MARKET analysis is submitted.
     
     Args:
         expert_instance_id (int): The expert instance ID
         symbol (str): The trading symbol
         
     Returns:
-        bool: True if transactions exist in OPENED or WAITING status, False otherwise
+        bool: True if such a transaction exists, False otherwise
     """
     try:
         from ba2_common.core.models import Transaction
-        from ba2_common.core.types import TransactionStatus
+        from ba2_common.core.types import CAPITAL_HOLDING_TRANSACTION_STATUSES
         
         with Session(get_db().bind) as session:
             statement = (
@@ -321,7 +323,7 @@ def has_existing_transactions_for_expert_and_symbol(expert_instance_id: int, sym
                 .where(
                     Transaction.expert_id == expert_instance_id,
                     Transaction.symbol == symbol,
-                    Transaction.status.in_([TransactionStatus.WAITING, TransactionStatus.OPENED])
+                    Transaction.status.in_(CAPITAL_HOLDING_TRANSACTION_STATUSES)
                 )
                 .limit(1)  # We only need to know if any exist
             )

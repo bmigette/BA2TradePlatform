@@ -1230,11 +1230,22 @@ class FMPSenateTraderWeight(AnalysisStatusRenderMixin, FMPCongressTradingMixin, 
         if self._setting_or_default(settings, "expected_profit_mode") != "model":
             return {}
         method = str(self._setting_or_default(settings, "model_target_method"))
-        from ba2_providers.fmp_common import FMPHistoryCacheMiss
+        from ba2_providers.fmp_common import FMPHistoryCacheMiss, FMPNoAnswer, NoAnswerTally
+        from ba2_providers.StockScreener import SCREENER_DATA_FAILURE_MAX_FRACTION
         out: Dict[str, Any] = {}
+        tally = NoAnswerTally("Senate price-target model inputs", len(symbols),
+                              SCREENER_DATA_FAILURE_MAX_FRACTION)
         for sym in symbols:
             try:
                 out[sym] = fetch_estimator_inputs(providers, sym, as_of, method=method)
+                tally.answered()
+            except FMPNoAnswer as e:
+                # One name without an answer leaves this basket analysis, like one without an estimate;
+                # an outage fails the whole analysis (the tally raises).
+                self.logger.warning(f"{sym}: dropped from the Senate basket analysis, FMP did not answer "
+                                    f"for the price-target model ({method}): {e}")
+                out[sym] = _ESTIMATES_UNAVAILABLE
+                tally.no_answer(sym, e)
             except (EstimatesUnavailable, EstimatesNotPrewarmed) as e:
                 # An estimate-based method with no estimate for this symbol: its analysis FAILS (owner,
                 # 2026-11-07), i.e. the symbol leaves this basket analysis; the rest of the basket goes on.

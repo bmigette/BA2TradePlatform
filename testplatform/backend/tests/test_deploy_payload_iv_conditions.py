@@ -125,7 +125,7 @@ def test_the_importer_drops_an_unread_iv_profile_and_keeps_a_read_one():
 def test_the_import_tool_drops_it_before_the_served_and_live_checks():
     tools = os.path.normpath(os.path.join(_ROOT, "..", "..", "tools"))
     body = open(os.path.join(tools, "import_deploy_payload.py"), encoding="utf-8").read()
-    body = body[body.index("def main("):]
+    body = body[body.index("def check_row("):]
     drop = body.index("drop_unread_chain_profiles(mc_profiles, entry_rules, exit_rules)")
     assert drop < body.index("assert_market_fields_live_servable(entry_rules")
     assert drop < body.index("assert_market_fields_served(entry_rules")

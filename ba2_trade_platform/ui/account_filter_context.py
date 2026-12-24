@@ -20,23 +20,22 @@ ACCOUNT_FILTER_KEY = 'selected_account_id'
 def account_filter_storage_key() -> str:
     """The ``app.storage.user`` key for THIS instance's account filter.
 
-    WHY THE PORT IS IN THE KEY. Two instances of this app on different ports share one
-    account filter, and changing it in either moved both. That is not a NiceGUI bug and
-    it is not fixable by choosing a different storage backend:
+    WHY THE PORT IS IN THE KEY. Two instances of this app on different ports used to share
+    one account filter, and changing it in either moved both:
 
       * HTTP cookies are NOT scoped by port (RFC 6265 §8.5 -- "cookies do not provide
         isolation by port"). A cookie set by ``localhost:8080`` is sent to
         ``localhost:9090`` and vice versa.
-      * ``app.storage.user`` is keyed off that cookie, and both instances sign it with
-        the same hardcoded ``STORAGE_SECRET``, so each accepts the other's cookie and
-        resolves it to the SAME user identity.
+      * ``app.storage.user`` is keyed off that cookie, and both instances signed it with
+        the same hardcoded secret, so each accepted the other's cookie and resolved it to
+        the SAME user identity.
       * Run from one working directory they then read and write one
         ``.nicegui/storage-user-<id>.json``.
 
-    Namespacing the KEY is what actually separates them, because it is the only part of
-    that chain this app controls. (Per-instance storage secrets would also work, but
-    would log the operator out of both instances on every change and would still leave
-    one shared storage file.)
+    Namespacing the KEY separated them. Since the UI login (``ui/main.py``) each instance
+    also has its own random secret and its own cookie name (``ba2_session_<port>``), so
+    the identities differ too. The key keeps the port: it costs nothing, and two instances
+    on ONE database (hence one secret) still depend on it.
 
     THE PORT, specifically, because it is the one property two concurrently running
     instances cannot share -- the OS guarantees it. This matters more than tidiness:

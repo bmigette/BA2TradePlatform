@@ -131,6 +131,16 @@ def _register_live_chain_readers() -> None:
     register_live_chain_reader("tastytrade", make_tastytrade_chain_reader)
 
 
+def _claim_staged_order(order_id: int) -> bool:
+    from .TradeManager import claim_staged_for_withdrawal      # at call time: startup must not import it this early
+    return claim_staged_for_withdrawal(order_id)
+
+
+def _release_staged_order(order_id: int) -> None:
+    from .TradeManager import _release_dependent_submit
+    _release_dependent_submit(order_id)
+
+
 def wire_all_seams() -> None:
     """Inject every live implementation into the package seams. Idempotent.
 
@@ -194,6 +204,19 @@ def wire_all_seams() -> None:
         set_live_estimates_source_resolver(live_estimates_source_from_settings)
         _rm_module.set_indicator_provider_resolver(account_history.indicator_provider_for_expert)
 
+        # 4d) The option circuit breaker (peak equity + stand-down) is stored per expert, so a restart after a
+        #     trip does not resume trading.
+        from ba2_common.core.OptionRiskManagement import set_breaker_store
+
+        from .option_breaker_store import DbBreakerStore
+
+        set_breaker_store(DbBreakerStore())
+
+        # 4e) A close withdraws a staged stop only once the submitter that may be sending it is done.
+        from ba2_common.core.interfaces.AccountInterface import set_staged_order_claim
+
+        set_staged_order_claim(_claim_staged_order, _release_staged_order)
+
         # 5) Instrument auto-adder hook (Penny screening queues symbols via ba2_experts).
         import ba2_experts
 
@@ -248,6 +271,13 @@ def wire_all_seams() -> None:
         from ..modules.dataproviders.ohlcv_provisional import install as install_provisional_repair
 
         install_provisional_repair()
+
+        # 9) Undecided stock splits: no automatic order on the old share count (the hook of ``submit_order``).
+        from ba2_common.core.stock_splits import set_live_split_state
+
+        from . import split_day
+
+        set_live_split_state(question=split_day.open_question, refusal=split_day.order_refusal)
 
         _wired = True
         logger.info(

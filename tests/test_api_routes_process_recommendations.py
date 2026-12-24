@@ -136,3 +136,13 @@ def test_a_pass_that_raises_surfaces_its_own_message(monkeypatch):
 
     assert r.status_code == 500
     assert "broker unreachable" in r.json()["detail"]
+
+
+@pytest.mark.parametrize("flag", ["true", "1", "yes", "on"])
+def test_a_dry_run_is_refused_and_runs_nothing(monkeypatch, flag):
+    """It used to be ignored: the "preview" ran the pass and created orders."""
+    _expert_exists(monkeypatch, EXPERT)
+    calls = _fake_trade_manager(monkeypatch, orders=(482,))
+    r = _client().post(f"/api/process-recommendations?dry_run={flag}", json={"expert_instance_id": EXPERT})
+    assert r.status_code == 400 and "no dry run" in r.text
+    assert calls == []

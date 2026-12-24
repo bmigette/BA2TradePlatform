@@ -34,6 +34,8 @@ THE MARKER. ``meta_data["protection_suspended"] = {"reason": "pledged_to_short_c
   (a refresh in this window must not put the stop back); stale after ``RELEASING_STALE_SECONDS``
   (a crash mid-write), when the refresh resolves it like any other marker.
 * ``pledged``     -- the call is accepted. BLOCKING.
+* ``exit_working`` -- the call is gone and a full exit of the lot is already working: nothing to
+  protect unless that exit dies, and then the refresh re-arms.
 * ``rearming`` / ``rearm_failed`` -- the legs are being put back / the broker refused them. NOT
   blocking: a lot whose protection could not be restored must be guarded by the safety net, not
   exempted by a marker that no longer describes anything true. The refresh retries.
@@ -53,6 +55,7 @@ from alpaca.common.exceptions import APIError
 from sqlmodel import Session, select
 
 from ...logger import logger
+from ...core.alpaca_symbols import alpaca_lookup_symbol
 from ...core.db import get_db, get_instance, update_instance
 from ...core.models import TradingOrder, Transaction
 from ...core.types import (
@@ -67,6 +70,9 @@ STAGE_RELEASING = "releasing"
 STAGE_PLEDGED = "pledged"
 STAGE_REARMING = "rearming"
 STAGE_REARM_FAILED = "rearm_failed"
+#: The call is gone and a FULL EXIT of the lot is already working: a stop would reserve the very shares it sells.
+#: Not a failure; the refresh re-arms if that exit dies before it fills.
+STAGE_EXIT_WORKING = "exit_working"
 #: The stages in which nothing may sell the lot's shares.
 BLOCKING_STAGES = frozenset({STAGE_RELEASING, STAGE_PLEDGED})
 
@@ -153,7 +159,7 @@ class CoverProtectionMixin:
         none of the symbol: a measured 0.
         """
         try:
-            position = self.client.get_open_position(symbol)
+            position = self.client.get_open_position(alpaca_lookup_symbol(symbol))
         except APIError as e:
             if e.status_code == 404:
                 return 0.0
@@ -369,6 +375,28 @@ class CoverProtectionMixin:
         dead = {OrderStatus.PENDING_CANCEL}
         return any(o.status not in dead for o in self._working_protective_legs(txn_id))
 
+    def _full_exit_in_flight(self, txn: Transaction) -> List[int]:
+        """Ids of the working closing orders that will leave NOTHING of the lot, else ``[]``.
+
+        The size rule is the one the exit builder uses (``post_fill_position_quantity``). An
+        unmeasurable size answers ``[]``: the normal re-arm path then judges it, loudly."""
+        from ba2_common.core.TransactionHelper import TransactionHelper
+        from ba2_common.core.trade_store import orders_where
+        orders = orders_where(transaction_id=txn.id)
+        working = (OrderStatus.get_unfilled_statuses() | OrderStatus.get_unsent_statuses()
+                   | {OrderStatus.PARTIALLY_FILLED})
+        closing = [o.id for o in orders
+                   if o.side != txn.side and o.status in working
+                   and o.asset_class != AssetClass.OPTION
+                   and not TransactionHelper.is_resting_protection(o)]
+        if not closing:
+            return []
+        try:
+            left = TransactionHelper.post_fill_position_quantity(txn, txn.side, orders)
+        except ValueError:
+            return []
+        return closing if left <= 0 else []
+
     def _rearm_transaction(self, txn_id: int, why: str) -> bool:
         """Put the stored stop / take-profit back under a lot. True when the lot is protected
         again (marker cleared); False when it is not (marker ``rearm_failed``, error logged and
@@ -378,6 +406,15 @@ class CoverProtectionMixin:
         if txn.status != TransactionStatus.OPENED:
             self._write_suspension_marker(txn_id, None)
             return True                      # nothing left to protect
+        exits = self._full_exit_in_flight(txn)
+        if exits:
+            if marker.get("stage") != STAGE_EXIT_WORKING:
+                logger.warning(
+                    f"[Account {self.id}] {txn.symbol} transaction {txn_id}: protection not re-armed "
+                    f"({why}) because a full exit of the lot is already working (order(s) {exits}); "
+                    f"it is re-armed if that exit does not fill")
+                self._set_suspension_stage(txn_id, STAGE_EXIT_WORKING)
+            return False
         self._set_suspension_stage(txn_id, STAGE_REARMING)
         self._resync_cancelled_legs(marker.get("cancelled_order_ids", []))
         txn = get_instance(Transaction, txn_id)

@@ -749,6 +749,10 @@ class FactorRanker(ExpertDataExportInterface, MarketExpertInterface):
         # momentum_12_1 and the as_of close, so the momentum + value factors need NO OHLCV history.
         precomputed_momentum, price_as_of = self._store_factor_inputs(universe, as_of)
 
+        # Before the factors: a held name FMP does not answer for must fail the analysis, not leave the ranking
+        # (whatever is not ranked is sold). Only a live fetch can raise that.
+        holdings = self._gather_holdings() if universe else []
+
         factors: Dict[str, Dict[str, float]] = {}
         for name, (fetch_name, calc) in _FACTOR_PIPELINE.items():
             if float(weights.get(name, 0.0)) == 0.0:
@@ -762,9 +766,8 @@ class FactorRanker(ExpertDataExportInterface, MarketExpertInterface):
                 name, fetch_name, calc, universe, as_of=as_of,
                 pead_drift_window_days=pead_window, ohlcv_provider=ohlcv_provider,
                 price_as_of=(price_as_of if name == "value" else None),
-                providers=providers)
+                providers=providers, held=holdings)
 
-        holdings = self._gather_holdings() if universe else []
         return {
             "universe": universe,
             "factors": factors,
@@ -865,7 +868,7 @@ class FactorRanker(ExpertDataExportInterface, MarketExpertInterface):
 
     def _compute_factor(self, name, fetch_name, calc, universe, as_of=None,
                         pead_drift_window_days=None, ohlcv_provider=None,
-                        price_as_of=None, providers=None) -> Dict[str, float]:
+                        price_as_of=None, providers=None, held=()) -> Dict[str, float]:
         """Fetch a factor's inputs in bulk and run its calculator.
 
         The fetcher is looked up on the ``data`` module at call time so it stays
@@ -897,6 +900,8 @@ class FactorRanker(ExpertDataExportInterface, MarketExpertInterface):
         # Resolved only for a fetcher that takes it (a patched/mock fetcher without the kwarg is unchanged).
         if providers is not None and _accepts_kwarg(fetcher, "details"):
             fetch_kwargs["details"] = providers.fundamentals_details()
+        if held and _accepts_kwarg(fetcher, "held"):
+            fetch_kwargs["held"] = set(held)
         inputs = fetcher(universe, **fetch_kwargs)
         if name == "pead":
             if pead_drift_window_days is None:

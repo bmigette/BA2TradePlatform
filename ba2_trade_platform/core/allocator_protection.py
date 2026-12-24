@@ -67,6 +67,10 @@ CODE_GTC_EXPIRING = "GTC_EXPIRING"
 CODE_FILL = "FILL"
 CODE_REPLACE_STALE = "REPLACE_STALE"
 CODE_AUTO_STOPPED = "AUTO_STOPPED"
+#: A stock split may have changed the share basis of the stored prices: nothing is re-placed until it is confirmed.
+CODE_SPLIT_UNCONFIRMED = "SPLIT_UNCONFIRMED"
+#: A confirmed split: the stored prices were rescaled, the orders at the old prices are being re-placed.
+CODE_SPLIT_RESCALED = "SPLIT_RESCALED"
 #: A platform sale is filled but the broker position read has not caught up yet: the re-placement waits.
 CODE_SALE_SETTLING = "SALE_SETTLING"
 #: Alert codes that are WARNINGS: a failure-class alert is never overwritten by one of these.

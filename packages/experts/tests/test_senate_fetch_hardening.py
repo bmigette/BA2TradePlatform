@@ -40,7 +40,7 @@ class _Resp:
 def _live_and_fast(monkeypatch):
     set_ttl_frozen(False)
     monkeypatch.setattr("time.sleep", lambda _s: None)
-    monkeypatch.setattr(fmp_common, "_gate_wait", lambda _s: None)
+    monkeypatch.setattr(fmp_common, "_gate_wait", lambda _s, max_wait=0: 0.0)
     monkeypatch.setattr(fmp_common, "_gate_arm", lambda _d: None)
     yield
 

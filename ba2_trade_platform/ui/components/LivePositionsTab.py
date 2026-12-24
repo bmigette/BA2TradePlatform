@@ -178,6 +178,7 @@ class LivePositionsTab:
         ui.on(PHONE_EVENT, lambda e: self._set_phone(bool(e.args['phone'])))
         self._client.on_disconnect(self._on_disconnect)
         self._client.on_connect(self._on_connect)
+        self._client.on_delete(self._on_delete)
         self._phone_task = asyncio.create_task(self._probe_phone())
         if self._is_active():
             self._task = asyncio.create_task(self._refresh())
@@ -359,6 +360,14 @@ class LivePositionsTab:
 
     def _on_disconnect(self):
         self._timer.deactivate()
+
+    def _on_delete(self):
+        # The tab is gone for good: cancel what still awaits it (the phone probe waits on a browser answer that
+        # never comes), else asyncio logs "Task was destroyed but it is pending!" when the tab is collected.
+        self._timer.deactivate()
+        for task in (self._phone_task, self._task):
+            if task is not None and not task.done():
+                task.cancel()
 
     def _on_connect(self):
         if lp.interval_seconds(self._interval.value) is not None:

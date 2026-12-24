@@ -27,6 +27,13 @@ def parse_arguments():
     )
     
     parser.add_argument(
+        '--alpaca-history-folder',
+        type=str,
+        default=config.ALPACA_HISTORY_FOLDER,
+        help='The Alpaca history store (one per machine, shared by every instance whatever its --cache-folder)'
+    )
+
+    parser.add_argument(
         '--log-folder',
         type=str,
         default=config.LOG_FOLDER,
@@ -38,6 +45,13 @@ def parse_arguments():
         type=int,
         default=config.HTTP_PORT,
         help='HTTP port for the web interface'
+    )
+
+    parser.add_argument(
+        '--reset-ui-password',
+        action='store_true',
+        help='Clear the web UI password stored in --db-file and exit without starting the platform; '
+             'the next visit shows the setup page'
     )
     
     return parser.parse_args()
@@ -144,6 +158,7 @@ def initialize_system():
     
     logger.info(f"Using database file: {config.DB_FILE}")
     logger.info(f"Using cache folder: {config.CACHE_FOLDER}")
+    logger.info(f"Using Alpaca history store: {config.ALPACA_HISTORY_FOLDER}")
     logger.info(f"Using log folder: {config.LOG_FOLDER}")
     logger.info(f"Web interface will start on port: {config.HTTP_PORT}")
     
@@ -153,6 +168,8 @@ def initialize_system():
     import ba2_trade_platform.core.allocator_protection_models  # noqa: F401
     # Same for the stored page snapshots (Account Growth / allocator dividends / FMP dividend histories).
     import ba2_trade_platform.core.growth_snapshot_models  # noqa: F401
+    # And the state of a stock split of an open position.
+    import ba2_trade_platform.core.position_split_models  # noqa: F401
     init_db()
 
     # Housekeeping, FIRST and alone. The activity-log purge is cheap; the conditional
@@ -244,9 +261,17 @@ def initialize_system():
     except Exception as e:
         logger.warning(f"Failed to log application startup activity: {e}")
 
-if __name__ in {"__main__", "__mp_main__"}:
+# "__main__" only: a child process spawned by multiprocessing re-imports this file as "__mp_main__" and must never start a second
+# platform (scheduler, worker queue) on the live DB. NiceGUI needs "__mp_main__" for reload=True, which this app never uses.
+if __name__ == "__main__":
     # Parse command-line arguments FIRST, before any imports that trigger initialization
     args = parse_arguments()
+
+    # A forgotten UI password: edit that one row and stop, before anything is configured or started.
+    if args.reset_ui_password:
+        import sys
+        from ba2_trade_platform.core.ui_login import reset_ui_password
+        sys.exit(reset_ui_password(args.db_file))
     
     # Import config module and update with command-line arguments
     import ba2_trade_platform.config as config
@@ -263,6 +288,11 @@ if __name__ in {"__main__", "__mp_main__"}:
     import ba2_common.config as _cc
     _cc.DB_FILE = args.db_file
     _cc.CACHE_FOLDER = args.cache_folder
+    # The Alpaca history build is ONE machine-wide store, not per instance: prod/options run with their own
+    # --cache-folder, and their accounts' history reads and top-ups must reach the same build as dev's.
+    config.ALPACA_HISTORY_FOLDER = args.alpaca_history_folder
+    from ba2_common.core import native_cache as _native_cache
+    _native_cache.PROVIDER_FOLDERS["AlpacaHistoryOHLCVProvider"] = args.alpaca_history_folder
     
     # Suppress NiceGUI RuntimeWarning for unawaited coroutines in input.py
     # This is expected behavior in NiceGUI when synchronously updating input values

@@ -32,6 +32,7 @@ from ..logger import logger
 from .db import get_all_instances, get_db, get_instance, get_setting
 from .interfaces import MarketExpertInterface
 from .models import ExpertInstance, ExpertSetting, Instrument
+from .stuck_close import warn_if_close_is_stuck
 from .WorkerQueue import get_worker_queue, AnalysisTask
 from .types import WorkerTaskStatus
 
@@ -71,6 +72,7 @@ IV_WARM_HOUR, IV_WARM_MINUTE = 8, 30
 # actions, before the 09:30 entry window and never ON 09:30 (FMP collision). Armed only while an account
 # has ohlcv_history_source = alpaca; a failed run is retried every 15 minutes, 3 times.
 HISTORY_CA_JOB_ID = "history_corporate_actions_job"
+SPLIT_DAY_JOB_ID = "split_day_job"
 HISTORY_CA_HOUR, HISTORY_CA_MINUTE = 8, 30
 HISTORY_CA_RETRY_DELAY_MIN = 15
 HISTORY_CA_MAX_RETRIES = 3
@@ -533,9 +535,10 @@ class JobManager:
         if analysis_use_case == AnalysisUseCase.ENTER_MARKET:
             from .utils import has_existing_transactions_for_expert_and_symbol
             
-            # Check for transactions in OPENED or WAITING status
+            # Occupied: WAITING, OPENED, or CLOSING (its close is still working)
             if has_existing_transactions_for_expert_and_symbol(expert_instance_id, symbol):
-                logger.info(f"Skipping ENTER_MARKET analysis for expert {expert_instance_id}, symbol {symbol}: existing transactions found (OPENED or WAITING)")
+                logger.info(f"Skipping ENTER_MARKET analysis for expert {expert_instance_id}, symbol {symbol}: existing transactions found (WAITING, OPENED or CLOSING)")
+                warn_if_close_is_stuck(expert_instance_id, symbol)
                 return None
             
         # Submit to worker queue with subtype
@@ -715,6 +718,7 @@ class JobManager:
         self._schedule_iv_warm_job()
         self._schedule_iv_chain_prefetch_job()
         self._schedule_history_corporate_actions_job()
+        self._schedule_split_day_job()
         self._schedule_warm_jobs()
 
     def _schedule_warm_jobs(self):
@@ -843,6 +847,30 @@ class JobManager:
         except Exception as e:
             logger.error(f"Error scheduling the pre-open FRED refresh job: {e}", exc_info=True)
 
+    def _schedule_split_day_job(self):
+        """``TradeManager.run_split_day`` (core/split_day.py) at 09:00, 09:10, 09:20 and 09:25 New York, then every minute of the
+        session from 09:30:30 on, where it is one small query unless a split of that day is not settled."""
+        try:
+            job = self._scheduler.add_job(
+                func=self._execute_split_day,
+                trigger=OrTrigger([CronTrigger(day_of_week='mon-fri', timezone=_MARKET_TZ, **at) for at in (
+                    {"hour": 9, "minute": "0,10,20,25"}, {"hour": 9, "minute": "30-59", "second": 30},
+                    {"hour": "10-15", "minute": "*", "second": 30})]),
+                id=SPLIT_DAY_JOB_ID, name="Stock split check around the open", replace_existing=True, max_instances=1, coalesce=True)
+            self._scheduled_jobs[SPLIT_DAY_JOB_ID] = job
+        except Exception as e:
+            logger.error(f"Error scheduling the stock split check: {e}", exc_info=True)
+
+    def _execute_split_day(self):
+        try:
+            from .TradeManager import get_trade_manager
+            if not get_trade_manager().run_split_day():
+                self._scheduler.add_job(func=self._execute_split_day, id=f"{SPLIT_DAY_JOB_ID}_retry", replace_existing=True,
+                                        trigger=DateTrigger(run_date=datetime.now(timezone.utc) + timedelta(seconds=30)),
+                                        name="Stock split check, again", max_instances=1)
+        except Exception as e:
+            logger.error(f"Error in the stock split check: {e}", exc_info=True)
+
     def _schedule_history_corporate_actions_job(self):
         """Arm the 08:30 ET corporate-actions refresh of the Alpaca history cache, if an account uses that source.
 
@@ -880,7 +908,9 @@ class JobManager:
 
     def _execute_history_corporate_actions_refresh(self, attempt: int = 0):
         """Run the refresh; any error entry or exception is an ERROR and is retried (15 min, up to 3 times); after
-        that the ERROR stands and the staleness gate refuses the live Alpaca history reads."""
+        that the ERROR stands: a run that never finished leaves the staleness gate refusing every live Alpaca history
+        read, one that finished with per-symbol errors leaves only those symbols refused."""
+        report = None
         try:
             from . import account_history
             report = account_history.run_corporate_actions_refresh()
@@ -898,8 +928,12 @@ class JobManager:
         if not failed:
             return
         if attempt >= HISTORY_CA_MAX_RETRIES:
-            logger.error(f"History corporate-actions refresh: giving up after {attempt + 1} attempts; live Alpaca "
-                         f"history reads are refused until a run succeeds")
+            if report is not None:       # the run finished: only the symbols it could not check stay refused
+                scope = (f"live Alpaca history top-ups of {sorted({e['symbol'] for e in report['errors']})} are "
+                         f"refused until they are checked (the other symbols are up to date)")
+            else:
+                scope = "live Alpaca history reads are refused until a run succeeds"
+            logger.error(f"History corporate-actions refresh: giving up after {attempt + 1} attempts; {scope}")
             return
         run_at = datetime.now(timezone.utc) + timedelta(minutes=HISTORY_CA_RETRY_DELAY_MIN)
         self._scheduler.add_job(
@@ -1938,7 +1972,8 @@ class JobManager:
             if subtype == AnalysisUseCase.ENTER_MARKET:
                 from .utils import has_existing_transactions_for_expert_and_symbol
                 if has_existing_transactions_for_expert_and_symbol(expert_instance_id, symbol):
-                    logger.info(f"Skipping ENTER_MARKET analysis for expert {expert_instance_id}, symbol {symbol}: existing transactions found (OPENED or WAITING)")
+                    logger.info(f"Skipping ENTER_MARKET analysis for expert {expert_instance_id}, symbol {symbol}: existing transactions found (WAITING, OPENED or CLOSING)")
+                    warn_if_close_is_stuck(expert_instance_id, symbol)
                     return
             
             # For OPEN_POSITIONS analysis, only proceed if there are actual open transactions for this symbol
@@ -2220,13 +2255,13 @@ class JobManager:
             from sqlmodel import select, Session
             from .db import get_db
             from .models import Transaction
-            from .types import TransactionStatus
+            from .types import MANAGEABLE_TRANSACTION_STATUSES
             
             # Get all symbols with open transactions for this expert
             with Session(get_db().bind) as session:
                 statement = select(Transaction.symbol).distinct().where(
                     Transaction.expert_id == expert_instance_id,
-                    Transaction.status.in_([TransactionStatus.WAITING, TransactionStatus.OPENED])
+                    Transaction.status.in_(MANAGEABLE_TRANSACTION_STATUSES)
                 )
                 open_symbols = session.exec(statement).all()
             
@@ -2334,19 +2369,18 @@ class JobManager:
             logger.error(f"Error in screener analysis for expert {expert_instance_id}: {e}", exc_info=True)
 
     def _has_open_transactions_for_symbol(self, expert_instance_id: int, symbol: str) -> bool:
-        """Check if there are open transactions for a specific expert and symbol."""
+        """Does this expert hold a position in ``symbol`` an OPEN_POSITIONS pass may work on (not CLOSING)?"""
         try:
             from sqlmodel import select, Session
             from .db import get_db
             from .models import Transaction
-            from .types import TransactionStatus
+            from .types import MANAGEABLE_TRANSACTION_STATUSES
             logger.debug(f"Checking for open transactions for expert {expert_instance_id}, symbol {symbol}")
             with Session(get_db().bind) as session:
-                # Check for transactions in WAITING or OPENED state for this expert and symbol
                 statement = select(Transaction).where(
                     Transaction.symbol == symbol,
                     Transaction.expert_id == expert_instance_id,
-                    Transaction.status.in_([TransactionStatus.WAITING, TransactionStatus.OPENED])
+                    Transaction.status.in_(MANAGEABLE_TRANSACTION_STATUSES)
                 )
                 transactions = session.exec(statement).all()
                 

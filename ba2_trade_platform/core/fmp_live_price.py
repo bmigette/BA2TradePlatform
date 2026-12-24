@@ -31,8 +31,8 @@ from typing import Callable, Dict, Iterable, List, Optional
 
 from ba2_common.config import get_app_setting
 from ba2_common.core.market_calendar import NY_TZ, nyse_regular_sessions
-from ba2_providers.fmp_common import (FMPError, FMPHermeticViolation, _fmp_error_message,
-                                      fmp_http_get, redact)
+from ba2_providers.fmp_common import (FAIL_FAST_PRICE, FMPError, FMPHermeticViolation, FMPNoAnswer, _fmp_error_message,
+                                      fmp_fail_fast, fmp_http_get, redact)
 
 from ..logger import logger
 
@@ -85,6 +85,7 @@ def _fmp_http_quote(api_key: str, symbols: List[str], *, getter: Optional[Callab
                     sleep: Callable[[float], None] = time.sleep):
     """``/quote`` rows for ``symbols`` (one request, retried with backoff on 429/5xx)."""
     resp = fmp_http_get(f"{FMP_QUOTE_URL}/{','.join(symbols)}", params={"apikey": api_key},
+                        symbol=symbols[0] if len(symbols) == 1 else f"{symbols[0]}+{len(symbols) - 1}",
                         endpoint="quote", timeout=15, getter=getter, sleep=sleep)
     return resp.json()
 
@@ -168,9 +169,15 @@ def fetch_fmp_last_prices(symbols: Iterable[str], *, api_key: Optional[str] = No
     for i in range(0, len(fmp_syms), FMP_QUOTE_BATCH):
         chunk = fmp_syms[i:i + FMP_QUOTE_BATCH]
         try:
-            rows = _quote_rows(call(key, chunk))
+            # A DEAD FMP costs seconds, not minutes: the callers watch stops, size orders or render a page, and
+            # ask again. A rate limit keeps its full backoff (the daily throttling at the open).
+            with fmp_fail_fast(FAIL_FAST_PRICE):
+                rows = _quote_rows(call(key, chunk))
         except FMPHermeticViolation:
             raise
+        except FMPNoAnswer as e:            # already ONE error per pass (fmp_common); the symbols are listed below
+            logger.debug(f"FMP price feed: no answer for {', '.join(chunk)}: {redact(e)}")
+            continue
         except Exception as e:  # noqa: BLE001 -- the chunk symbols are reported unpriced
             kind = "FMPError" if isinstance(e, FMPError) else type(e).__name__
             # no exc_info: the traceback would carry the request URL

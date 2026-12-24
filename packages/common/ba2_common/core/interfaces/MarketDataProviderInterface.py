@@ -150,8 +150,11 @@ class MarketDataProviderInterface(DataProviderInterface):
         - CACHE_FOLDER from config module
         - Provider class name for organizing cache files
         """
-        # Use CACHE_FOLDER from config + class name for provider-specific subfolder
-        self.cache_folder = os.path.join(config.CACHE_FOLDER, self.__class__.__name__)
+        # Use CACHE_FOLDER from config + class name for provider-specific subfolder, unless the provider's store
+        # is mapped elsewhere (native_cache.PROVIDER_FOLDERS: the live app's machine-wide Alpaca history store)
+        from ba2_common.core import native_cache
+        override = native_cache.PROVIDER_FOLDERS.get(self.__class__.__name__)
+        self.cache_folder = override if override else os.path.join(config.CACHE_FOLDER, self.__class__.__name__)
         os.makedirs(self.cache_folder, exist_ok=True)
         logger.debug(f"{self.__class__.__name__} initialized with cache folder: {self.cache_folder}")
     
@@ -1212,9 +1215,14 @@ class MarketDataProviderInterface(DataProviderInterface):
                                      calendar_failed=calendar_failed, symbol=symbol)
 
         if verdict.appendable:
+            if verdict.revised_days and additive_only:
+                # Appending after it would bury the old bar among the older ones, where no later
+                # top-up replaces it: leave the symbol alone, the next ordinary top-up heals it.
+                refuse(f"{verdict.reason}; replacing them is DEFERRED ({FULL_REFETCH_ENV}=0, "
+                       f"additive-only run: no cached bar is replaced)")
             last_day = days.max()
             fresh = probe[np.asarray(probe_days > last_day)].copy()
-            prov = {pd.Timestamp(d) for d in verdict.provisional_days}
+            prov = {pd.Timestamp(d) for d in verdict.provisional_days + verdict.revised_days}
             if additive_only:
                 prov = set()   # additive-only run: no cached bar is ever replaced, only appended after
             replace = probe[np.asarray(probe_days.isin(prov))].copy()
@@ -1225,10 +1233,16 @@ class MarketDataProviderInterface(DataProviderInterface):
                 df['effective_date'] = df['Date']
             if not replace.empty:
                 df = df[~np.asarray(days.isin(prov))]
-                logger.info(f"{provider_name} {symbol} ({interval}): replaced {len(replace)} cached "
-                            f"provisional bar(s) {sorted(d.date().isoformat() for d in prov)} "
-                            f"(snapshots taken before the session closed) with the vendor's final "
-                            f"bars")
+                if verdict.provisional_days:
+                    logger.info(f"{provider_name} {symbol} ({interval}): replaced "
+                                f"{len(verdict.provisional_days)} cached provisional bar(s) "
+                                f"{sorted(d.isoformat() for d in verdict.provisional_days)} "
+                                f"(snapshots taken before the session closed) with the vendor's "
+                                f"final bars")
+                if verdict.revised_days:
+                    logger.warning(f"{provider_name} {symbol} ({interval}): replaced "
+                                   f"{len(verdict.revised_days)} cached bar(s) the vendor has REVISED "
+                                   f"since -- {verdict.reason}")
             new_df = pd.concat([replace, fresh], ignore_index=True)
             new_df['effective_date'] = new_df['Date']
             df = pd.concat([df, new_df], ignore_index=True)

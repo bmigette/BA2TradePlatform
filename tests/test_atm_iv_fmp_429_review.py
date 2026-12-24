@@ -78,7 +78,7 @@ def fmp_world(tmp_path, monkeypatch):
     monkeypatch.setattr(nc, "CACHE_FOLDER", str(tmp_path))
     monkeypatch.setattr(config, "CACHE_FOLDER", str(tmp_path))
     monkeypatch.setattr(fp, "get_app_setting", lambda k: "key")
-    monkeypatch.setattr(fc, "_gate_wait", lambda sleep: None)
+    monkeypatch.setattr(fc, "_gate_wait", lambda sleep, max_wait=0: 0.0)
     monkeypatch.setattr(fc, "_gate_arm", lambda d: None)
     state = types.SimpleNamespace(urls=[], mode="ok", bars={})
     for d in pd.bdate_range("2026-01-05", "2026-02-12"):

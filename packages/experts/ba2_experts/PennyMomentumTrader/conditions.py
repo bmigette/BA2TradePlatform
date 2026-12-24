@@ -48,6 +48,7 @@ import numpy as np
 import pandas as pd
 import pytz
 
+from ba2_common.core.failure_modes import VendorUnavailable
 from ba2_common.logger import logger
 
 
@@ -438,10 +439,21 @@ class ConditionEvaluator:
         self.ohlcv_provider = ohlcv_provider
         self.market_timezone = market_timezone
         self._indicator_cache: Dict[str, Any] = {}
+        #: this tick's quote per symbol, as the monitor already read it
+        self._live_prices: Dict[str, float] = {}
+        #: a read of this cycle failed because the vendor is down or throttling us (not "no data")
+        self._vendor_failed = False
 
     def clear_cache(self) -> None:
         """Clear the indicator cache between evaluation cycles."""
         self._indicator_cache.clear()
+        self._live_prices.clear()
+        self._vendor_failed = False
+
+    def set_live_price(self, symbol: str, price: Optional[float]) -> None:
+        """The quote the monitor read for this tick: what a price condition uses when the bars fail."""
+        if price is not None:
+            self._live_prices[symbol] = float(price)
 
     # -------------------------------------------------------------------
     # Public evaluation methods
@@ -503,6 +515,11 @@ class ConditionEvaluator:
           measure. Any measurable tick -- including a plain "not hit" -- resets the
           streak to 0. Firing on a healthy position would exit good trades, which is
           the expensive inverse of the defect.
+
+        A tick that is blind because the data VENDOR is down or rate limiting us is neither: the
+        streak is carried over unchanged. FMP throttles us every day at the open; counted, those
+        ticks would market-close every position on a busy morning. Only "FMP has no data for this
+        symbol" counts.
         """
         window = max(1, int(max_unknown_ticks))
         verdict = self.evaluate_tristate(conditions, symbol, entry_price)
@@ -510,6 +527,12 @@ class ConditionEvaluator:
             return ExitEvaluation(
                 verdict, bool(verdict), False, 0,
                 "exit condition met" if verdict else "exit condition not met")
+
+        if self._vendor_failed:
+            return ExitEvaluation(
+                None, False, False, int(unknown_streak or 0),
+                "the data vendor is not answering or is rate limiting us; the tick is not counted "
+                f"({int(unknown_streak or 0)}/{window} consecutive blind ticks)")
 
         streak = int(unknown_streak or 0) + 1
         blind = ", ".join(self._unmeasurable_conditions(conditions, symbol, entry_price)) \
@@ -744,6 +767,8 @@ class ConditionEvaluator:
 
         # Try 1m data first, fallback to 1d
         for tf in ("1m", "1d"):
+            if self._vendor_failed and symbol in self._live_prices:
+                return self._live_prices[symbol]          # the bars failed: this tick's quote, not an old close
             try:
                 df = self._get_ohlcv(symbol, tf, _TIMEFRAME_LOOKBACK.get(tf, 5))
                 if df is not None and not df.empty:
@@ -769,6 +794,9 @@ class ConditionEvaluator:
             return df
         except Exception as e:
             logger.warning(f"Failed to get OHLCV for {symbol} ({timeframe}): {e}")
+            if isinstance(e, (VendorUnavailable, OSError)):
+                self._vendor_failed = True
+            self._indicator_cache[cache_key] = None       # not asked again within this cycle
             return None
 
     def _get_ema(self, symbol: str, period: int, timeframe: str) -> Optional[float]:

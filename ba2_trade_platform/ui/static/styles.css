@@ -7,6 +7,25 @@ body {
     color: #ffffff !important;
 }
 
+/* Phones: no double-tap zoom. Two quick taps on a control (a dropdown, a button) used to zoom
+   the page; "manipulation" keeps taps, scrolling and pinch-zoom and drops only double-tap zoom.
+   On every element, not just body: touch-action is not inherited and stops at scroll containers
+   (Quasar tables, dialogs). Components that need "none" (charts, sliders) set it more specifically. */
+* {
+    touch-action: manipulation;
+}
+
+/* Phones: no zoom when a text box gets focus. iOS Safari zooms the page onto any focused input
+   whose text is under 16px (a dropdown's search box, the table filter) and leaves it zoomed.
+   16px on touch screens stops that and keeps pinch-zoom; desktop sizes are unchanged. */
+@media (pointer: coarse) {
+    input,
+    textarea,
+    select {
+        font-size: 16px !important;
+    }
+}
+
 /* Global default text color */
 *, *::before, *::after {
     color: inherit;

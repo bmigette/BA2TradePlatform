@@ -213,3 +213,110 @@ def test_a_relaxed_open_never_hides_a_split():
     cached = TRUTH.iloc[:LAST].copy()
     v = g.verify_topup(cached, _vendor(_scaled(TRUTH.iloc[:LAST + 5], 0.5, before=SPLIT)), CAL)
     assert v.verdict != g.VERDICT_AGREE
+
+
+# --------------------------------------------------------------------------- a REVISED newest bar (MARS)
+#: 8081, MARS, 2026-12-11: cached (written 12-12 08:40, after the session was final) and what FMP
+#: answers since. The open is 3.015% off (limit 3%), the close 2 cents: refused at every top-up, for ever.
+MARS_CACHED = (21.355, 21.45, 21.24, 21.37, 8258)
+MARS_VENDOR = (20.73, 21.51, 20.73, 21.39, 8300)
+_COLS = ["Open", "High", "Low", "Close"]
+
+
+def _mars():
+    """(cached, vendor): the real tail of 8081's MARS_1d.parquet; the four older sessions agree."""
+    rows = [("2026-12-07", 21.08, 21.28, 20.03, 20.8, 39300), ("2026-12-08", 20.62, 21.39, 20.62, 21.37, 14180),
+            ("2026-12-09", 21.53, 21.9, 21.35, 21.6, 7246), ("2026-12-10", 21.75, 21.99, 21.3, 21.3, 16907)]
+    new = [("2026-12-14", 21.4, 21.6, 21.1, 21.2, 9000), ("2026-12-15", 21.2, 21.5, 21.0, 21.4, 9500)]
+    names = ["Date", *_COLS, "Volume"]
+    def frame(r):
+        f = pd.DataFrame(r, columns=names)
+        f["Date"] = pd.to_datetime(f["Date"])
+        return f
+    return (frame(rows + [("2026-12-11", *MARS_CACHED)]), frame(rows + [("2026-12-11", *MARS_VENDOR)] + new))
+
+
+def test_mars_a_revised_newest_bar_is_replaced_not_refused_for_ever():
+    cached, vendor = _mars()
+    v = g.verify_topup(cached, vendor, [], symbol="MARS")
+    assert v.verdict == g.VERDICT_AGREE and v.appendable
+    assert v.revised_days == (date(2026, 12, 11),) and v.provisional_days == ()
+    assert "revised" in v.reason and "21.355" in v.reason and "20.73" in v.reason
+
+
+def _widened(frame, n=1, k=0.95, **cols):
+    """``frame`` as the vendor has it after revising the ``n`` newest CACHED days: a late print at ``k``
+    x the old low is now the open and the low (the MARS shape); ``cols`` rescales columns instead."""
+    out = frame.copy()
+    for i in out.index[LAST - n:LAST]:
+        for col, f in (cols or {"Low": k}).items():
+            out.loc[i, col] = out.loc[i, col] * f
+        if not cols:
+            out.loc[i, "Open"] = out.loc[i, "Low"]
+    return out
+
+
+CACHED = TRUTH.iloc[:LAST]
+
+
+def test_two_revised_newest_bars_heal_three_do_not():
+    for n, verdict in ((1, g.VERDICT_AGREE), (2, g.VERDICT_AGREE), (3, g.VERDICT_UNEXPLAINED)):
+        v = g.verify_topup(CACHED, _vendor(_widened(TRUTH, n).iloc[:LAST + 5]), [])
+        assert v.verdict == verdict, n
+        assert len(v.revised_days) == (n if n < 3 else 0)
+
+
+@pytest.mark.parametrize("vendor,why", [
+    (_widened(TRUTH, Open=0.95, Low=0.95, Close=0.98), "the close moved: nothing proves the bar's basis"),
+    (_widened(TRUTH, k=0.85), "moved by more than REVISED_BAR_TOL"),
+    (_widened(TRUTH, Open=0.95, High=0.97, Low=0.95), "the cached high is above the vendor's day range"),
+    (_widened(TRUTH, Open=0.95, High=0.95, Low=0.95, Close=0.95), "a whole bar on another basis"),
+])
+def test_a_newest_bar_that_is_no_late_print_revision_is_still_refused(vendor, why):
+    v = g.verify_topup(CACHED, _vendor(vendor.iloc[:LAST + 5]), [])
+    assert v.verdict == g.VERDICT_UNEXPLAINED and v.revised_days == (), why
+
+
+def test_a_corrupted_cached_bar_is_still_refused():
+    for col, k in (("Low", 0.5), ("High", 2.0), ("Open", 0.5)):
+        c = CACHED.copy()
+        c.loc[c.index[-1], col] = c.loc[c.index[-1], col] * k
+        assert g.verify_topup(c, _vendor(TRUTH.iloc[:LAST + 5]), []).verdict == g.VERDICT_UNEXPLAINED, col
+
+
+def test_an_older_bar_that_does_not_agree_exactly_blocks_the_revision():
+    c = CACHED.copy()
+    c.loc[c.index[-3], "Close"] = c.loc[c.index[-3], "Close"] * 1.05
+    assert g.verify_topup(c, _vendor(_widened(TRUTH).iloc[:LAST + 5]), []).verdict == g.VERDICT_UNEXPLAINED
+
+
+def test_a_revision_needs_enough_agreeing_older_bars():
+    """Two agreeing sessions only (a new listing) prove too little."""
+    v = g.verify_topup(CACHED.tail(3), _vendor(_widened(TRUTH).iloc[:LAST + 5]), [])
+    assert v.verdict == g.VERDICT_UNEXPLAINED
+
+
+def test_a_penny_stock_close_is_compared_in_percent_not_cents():
+    """One cent is "the same price" for the overlap check and half the price of a 2-cent stock."""
+    k = 0.02 / float(TRUTH["Close"].iloc[LAST - 1])
+    truth = _scaled(TRUTH, k)
+    vendor = truth.copy()
+    i = vendor.index[LAST - 1]
+    vendor.loc[i, ["Open", "High", "Low", "Close"]] = [0.032, 0.033, 0.02, 0.03]
+    assert g.verify_topup(truth.iloc[:LAST], _vendor(vendor.iloc[:LAST + 5]), []).revised_days == ()
+
+
+def test_a_revised_bar_never_hides_a_split():
+    """The revised newest bar changes nothing about the split checks on the new bars."""
+    # crossed by the new bars, vendor on one basis -> full re-fetch
+    v = g.verify_topup(CACHED, _vendor(_widened(TRUTH)), CAL)
+    assert v.verdict == g.VERDICT_CALENDAR_SPLIT and v.revised_days
+    # ... vendor not adjusted yet -> refused; calendar unreadable and a split-sized step -> refused
+    cached = _scaled(TRUTH, 2.0, before=SPLIT).iloc[:LAST]
+    lagging = _vendor(_widened(_scaled(TRUTH, 2.0, before=SPLIT)))
+    assert g.verify_topup(cached, lagging, CAL).verdict == g.VERDICT_VENDOR_UNADJUSTED
+    assert g.verify_topup(cached, lagging, None, calendar_failed=True).verdict == g.VERDICT_UNVERIFIABLE_STEP
+    # the vendor re-based its history (every bar, closes included) -> never an append
+    for k in (2.0, 1.05, 1.03, 0.5):
+        assert not g.verify_topup(_scaled(CACHED, k), _vendor(_widened(TRUTH)), CAL).appendable, k
+        assert not g.verify_topup(_scaled(CACHED, k), _vendor(_widened(TRUTH).iloc[:LAST + 5]), []).appendable, k

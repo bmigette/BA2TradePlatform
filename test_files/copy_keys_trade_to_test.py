@@ -28,7 +28,8 @@ else:
 
 cur.execute(f"ATTACH '{TRADE}' AS src")
 before = cur.execute("SELECT count(*) FROM appsetting").fetchone()[0]
-cur.execute("INSERT OR REPLACE INTO appsetting SELECT * FROM src.appsetting")
+# not the trade app's web UI password hash and cookie key (ba2_trade_platform/core/ui_login.py)
+cur.execute("INSERT OR REPLACE INTO appsetting SELECT * FROM src.appsetting WHERE key NOT LIKE 'ui_login_%'")
 dl.commit()
 after = cur.execute("SELECT count(*) FROM appsetting").fetchone()[0]
 print(f"appsetting rows: before={before} after={after}")

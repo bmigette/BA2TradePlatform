@@ -89,6 +89,68 @@ def trade_performance(account_id: Optional[int], now: Optional[datetime] = None,
     }
 
 
+def _as_naive_datetime(value) -> Optional[datetime]:
+    """A dividend row's ``date`` as a naive datetime (a ``date`` is its midnight; an ISO string is parsed); None
+    when it is none of those."""
+    from datetime import date as _date
+    if isinstance(value, datetime):
+        return value.replace(tzinfo=None)
+    if isinstance(value, _date):
+        return datetime(value.year, value.month, value.day)
+    if isinstance(value, str) and value:
+        try:
+            return datetime.fromisoformat(value).replace(tzinfo=None)
+        except ValueError:
+            return None
+    return None
+
+
+def dividends_by_window(account_id: Optional[int], now: Optional[datetime] = None) -> Dict[str, Any]:
+    """The Trade Performance widget's "w/ div": CASH dividends (net of tax) received in the last 7 / 30 days.
+
+    Read from the STORED dividend copy the Portfolio Allocation page keeps (``growth_snapshot.load_dividends``), never
+    from the broker: the Overview load makes no broker call for it. Summed by ``cash_dividends_by_symbol`` (the
+    allocator's own rule: a reinvested dividend is already in the shares). Windows as ``trade_performance``:
+    server-local naive time.
+
+    Returns ``dividends_7d`` / ``dividends_30d`` (None when an account in scope has no stored copy: unknown, never
+    0), ``as_of`` (the OLDEST copy used, UTC) and ``refresh_account_ids`` (accounts whose copy is missing or older
+    than ``STORED_DIVIDENDS_FRESH_S``; the PAGE starts the background top-up, this function never does)."""
+    from ba2_common.core.portfolio_allocation import cash_dividends_by_symbol
+    from . import growth_snapshot
+    from .portfolio import STORED_DIVIDENDS_FRESH_S
+
+    now = datetime.now() if now is None else now
+    windows = {"dividends_7d": now - timedelta(days=7), "dividends_30d": now - timedelta(days=30)}
+    if account_id is None:
+        with get_db() as session:
+            account_ids = list(session.exec(select(AccountDefinition.id)).all())
+    else:
+        account_ids = [account_id]
+
+    totals: Dict[str, Optional[float]] = {k: 0.0 for k in windows}
+    as_of = None
+    refresh: List[int] = []
+    for aid in account_ids:
+        stored = growth_snapshot.load_dividends(aid)
+        if stored is None:
+            refresh.append(aid)
+            totals = {k: None for k in windows}
+            continue
+        if stored.age_seconds() > STORED_DIVIDENDS_FRESH_S:
+            refresh.append(aid)
+        as_of = stored.fetched_at if as_of is None else min(as_of, stored.fetched_at)
+        dated = [(row, _as_naive_datetime(row.get("date"))) for row in stored.rows]
+        for key, start in windows.items():
+            if totals[key] is None:
+                continue
+            in_window = [row for row, when in dated if when is not None and start <= when <= now]
+            totals[key] += sum(cash_dividends_by_symbol(in_window).values())
+    if any(v is None for v in totals.values()):
+        as_of = None
+    return {**totals, "as_of": as_of, "refresh_account_ids": refresh}
+
+
 def order_counts(account_id: Optional[int]) -> List[Dict[str, Any]]:
     """The Orders-by-Account widget: MARKET order counts per account (open = FILLED/NEW/OPEN/ACCEPTED, pending =
     PENDING/WAITING_TRIGGER, error)."""

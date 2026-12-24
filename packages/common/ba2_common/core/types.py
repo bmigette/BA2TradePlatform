@@ -388,6 +388,11 @@ class TransactionStatus(str, Enum):
 CAPITAL_HOLDING_TRANSACTION_STATUSES = (
     TransactionStatus.WAITING, TransactionStatus.OPENED, TransactionStatus.CLOSING)
 
+#: The transaction statuses an exit / adjust pass may still work on. CLOSING is left out: its close is
+#: already working. NOT the answer to "is the symbol free for a new entry": a CLOSING position is still
+#: held, so an ENTRY check reads ``CAPITAL_HOLDING_TRANSACTION_STATUSES``.
+MANAGEABLE_TRANSACTION_STATUSES = (TransactionStatus.WAITING, TransactionStatus.OPENED)
+
 class RiskLevel(str, Enum):
     LOW = "LOW"
     MEDIUM = "MEDIUM"

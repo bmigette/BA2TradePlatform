@@ -19,8 +19,9 @@ from ba2_common.core.replay.observe import observe_provider
 from ba2_common.config import get_app_setting
 from ba2_common.logger import logger
 from ba2_common.core.estimates_pit import refuse_if_not_point_in_time
+from ba2_providers.fundamentals.details.fmp_live_earnings_cache import LIVE_EARNINGS_HISTORY
 from ba2_providers.fmp_common import (
-    fmp_list_call, fmp_http_get, fmp_history_disk_cached, FMPError, _is_hermetic_fmp_history)
+    fmp_list_call, fmp_http_get, fmp_history_disk_cached, FMPError, _is_hermetic_fmp_history, _is_ttl_frozen)
 
 # Depth of the CACHED statement history, deliberately independent of any caller's
 # ``lookback_periods``.
@@ -259,6 +260,9 @@ def _parse_past_earnings_rows(symbol: str, frequency: str, earnings_data: list) 
             # Passed through raw (never defaulted) so a consumer can tell an unknown
             # slot apart from a real one. Every other consumer just sees one more key.
             "time": earning.get("time"),
+            # ADDITIVE (2026-12-22): False while FMP has no actual EPS for the row (a report due today, or one it never
+            # filled in). ``reported_eps`` spells both that and a real 0.00 as 0.
+            "reported": earning.get("eps") is not None,
         }
 
         # Calculate surprise
@@ -778,15 +782,7 @@ class FMPCompanyDetailsProvider(CompanyFundamentalsDetailsInterface):
             # it. Cached per (symbol, frequency), so the full history is fetched once.
             earnings_data = fmp_history_disk_cached(
                 f"past_earnings_{frequency}", symbol,
-                lambda: fmp_list_call(
-                    lambda: fmpsdk.historical_earning_calendar(
-                        apikey=self.api_key,
-                        symbol=symbol,
-                        limit=_PAST_EARNINGS_FETCH_LIMIT,
-                    ),
-                    symbol=symbol,
-                    endpoint="historical_earning_calendar",
-                ),
+                self._earnings_history_fetch(symbol, fresh_today=False),
             )
             
             if not earnings_data:
@@ -1064,6 +1060,31 @@ class FMPCompanyDetailsProvider(CompanyFundamentalsDetailsInterface):
                 return {"error": str(e), "symbol": symbol}
             return f"Error retrieving earnings estimates for {symbol}: {str(e)}"
     
+    def _earnings_history_fetch(self, symbol: str, *, fresh_today: bool):
+        """The fetch behind both earnings-history reads (``get_past_earnings`` and the consensus).
+
+        One FMP request (``historical_earning_calendar``, full history) serves both. A backtest
+        (TTL-frozen) read goes straight to it -- ``fmp_history_disk_cached`` around it is unchanged.
+        A LIVE read goes through ``LIVE_EARNINGS_HISTORY``: reused until the symbol reports (per FMP's
+        bulk earnings calendar) or ages out; ``fresh_today`` (the consensus) only reuses today's fetch.
+        """
+        def fetch():
+            return fmp_list_call(
+                lambda: fmpsdk.historical_earning_calendar(
+                    apikey=self.api_key, symbol=symbol, limit=_PAST_EARNINGS_FETCH_LIMIT),
+                symbol=symbol, endpoint="historical_earning_calendar")
+        if _is_ttl_frozen():
+            return fetch
+        return lambda: LIVE_EARNINGS_HISTORY.get(symbol, fetch, self._earnings_calendar_rows,
+                                                 fresh_today=fresh_today)
+
+    def _earnings_calendar_rows(self, start, end) -> list:
+        """FMP's market-wide earnings calendar for [start, end]: one call, every symbol."""
+        return fmp_list_call(
+            lambda: fmpsdk.earning_calendar(apikey=self.api_key, from_date=start.isoformat(),
+                                            to_date=end.isoformat()),
+            endpoint="earning_calendar")
+
     def get_quarterly_eps_consensus(self, symbol: str, as_of: Optional[datetime] = None) -> Dict[str, Any]:
         """Next UNREPORTED quarters' consensus from FMP's earnings calendar (``epsEstimated``). LIVE ONLY.
 
@@ -1077,11 +1098,7 @@ class FMPCompanyDetailsProvider(CompanyFundamentalsDetailsInterface):
                                     what=f"FMP get_quarterly_eps_consensus({symbol})")
         today = (as_of or datetime.now()).date()
         raw = fmp_history_disk_cached(
-            "past_earnings_quarterly", symbol,
-            lambda: fmp_list_call(
-                lambda: fmpsdk.historical_earning_calendar(
-                    apikey=self.api_key, symbol=symbol, limit=_PAST_EARNINGS_FETCH_LIMIT),
-                symbol=symbol, endpoint="historical_earning_calendar"))
+            "past_earnings_quarterly", symbol, self._earnings_history_fetch(symbol, fresh_today=True))
         quarters = []
         for row in raw or []:
             day = str(row.get("date") or "")[:10]

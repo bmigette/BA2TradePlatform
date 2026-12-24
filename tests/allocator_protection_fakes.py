@@ -412,6 +412,13 @@ class FakeTastyBroker:
                                   orders=list(record["members"]), id=cid)
 
 
+def no_splits(monkeypatch):
+    """The stored split calendar was read today and lists nothing: an ordinary day, no vendor request."""
+    from ba2_trade_platform.services import split_calendar_store as store
+    monkeypatch.setattr(store, "split_inputs", lambda symbols, reload=True: store.SplitInputs(
+        {s: [] for s in symbols}, {}, {s: datetime.now(timezone.utc) for s in symbols}, ()))
+
+
 def make_account(broker: FakeTastyBroker, *, account_id: int = 1) -> TastyTradeAccount:
     """A REAL ``TastyTradeAccount`` (no ``__init__``: no network, no settings lookup) whose SDK
     account object is the fake. Quotes come from ``broker.prices``; the cancel poll never sleeps."""

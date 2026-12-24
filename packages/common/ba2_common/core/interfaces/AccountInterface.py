@@ -34,6 +34,20 @@ from ba2_common.core.washtrade import stamp_complex_submit
 PLEDGED_COVER_REFUSAL = "PLEDGED COVER"
 
 
+#: LIVE seam: ``(claim, release)`` of the one submitter that sends staged (WAITING_TRIGGER) orders. ``claim(order_id)``
+#: waits for a submission of that order already under way and answers whether the caller now holds it. Set by the app
+#: (``core.seam_wiring``: ``TradeManager.claim_staged_for_withdrawal``); (None, None) everywhere else, a backtest
+#: included, where nothing sends staged orders from another thread.
+_STAGED_ORDER_CLAIM: tuple = (None, None)
+
+
+def set_staged_order_claim(claim, release) -> tuple:
+    """Install the live claim functions (None, None to remove them); returns the previous pair."""
+    global _STAGED_ORDER_CLAIM
+    previous, _STAGED_ORDER_CLAIM = _STAGED_ORDER_CLAIM, (claim, release)
+    return previous
+
+
 class AccountInterface(ReadOnlyAccountInterface):
     """
     Abstract base class for trading account interfaces.
@@ -224,7 +238,14 @@ class AccountInterface(ReadOnlyAccountInterface):
 
         error_msg = f"[{reason.value}] {str(exc)[:180]}"
 
-        if reason == BrokerOrderErrorReason.STOP_THROUGH_MARKET and fresh_order.order_type in self._STOP_ORDER_TYPES:
+        to_market = reason == BrokerOrderErrorReason.STOP_THROUGH_MARKET and fresh_order.order_type in self._STOP_ORDER_TYPES
+        if to_market and fresh_order.transaction_id:
+            from ba2_common.core.stock_splits import market_exit_barred
+            if market_exit_barred(get_instance(Transaction, fresh_order.transaction_id), datetime.now(timezone.utc)):
+                logger.error(f"Order {fresh_order.id} ({fresh_order.symbol}): the broker calls its stop through the market before the "
+                             f"first session after a stock split. NOT sent as a market order; the stop is tried again")
+                to_market = False
+        if to_market:
             logger.warning(
                 f"Order {fresh_order.id} ({fresh_order.symbol}) stop already through market; "
                 f"resubmitting as MARKET order"
@@ -309,6 +330,20 @@ class AccountInterface(ReadOnlyAccountInterface):
                 f"Refusing to submit the entry: opening an unprotected position and "
                 f"reporting it as success is not an acceptable outcome."
             )
+
+        # A STOCK SPLIT NOBODY HAS SETTLED: an order sized on the old share count is not sent (live only: the hook is None in a
+        # backtest). Here because every equity order of every expert, rule and sweep passes this line, before any write.
+        from ba2_common.core.stock_splits import order_refusal
+        refused = order_refusal(self.id, trading_order)
+        if refused:
+            logger.error(f"Order NOT sent: {trading_order.side.value} {trading_order.quantity:g} {trading_order.symbol} "
+                         f"(order {trading_order.id}, transaction {trading_order.transaction_id}): {refused}")
+            if trading_order.id is not None:
+                row = get_instance(TradingOrder, trading_order.id)
+                row.status = OrderStatus.ERROR
+                row.comment = f"{row.comment or ''} | not sent: {refused}"[:500]
+                update_instance(row)
+            return None
 
         # ONE ORDER AT A TIME PER ACCOUNT, from the risk checks through the broker call.
         #
@@ -839,6 +874,10 @@ class AccountInterface(ReadOnlyAccountInterface):
                 transaction_id=transaction_id, account_id=self.id, depends_on_order=None,
             )
             market_entry_orders = [o for o in candidate_orders if o.side == target_side]
+            # A reverse split takes shares away through a row on the exit side: not a sale, it belongs to the entries.
+            from ba2_common.core.stock_splits import is_split_row
+            removed_by_split = sum(float(o.quantity) for o in candidate_orders
+                                   if o.side != target_side and is_split_row(o))
 
             if not market_entry_orders:
                 logger.debug(f"No market entry orders found for transaction {transaction_id}")
@@ -854,6 +893,7 @@ class AccountInterface(ReadOnlyAccountInterface):
                 qty = float(order.quantity) if order.quantity else 0.0
                 total_quantity += qty
                 valid_count += 1
+            total_quantity -= removed_by_split
 
             # Quantity is always positive - direction field indicates LONG/SHORT
             # No need to negate for SELL transactions
@@ -906,7 +946,9 @@ class AccountInterface(ReadOnlyAccountInterface):
             parent_order: The parent order to calculate percent from
         """
         try:
+            from ba2_common.core.stock_splits import fill_price
             from ba2_common.core.types import OrderType
+            parent_price = fill_price(parent_order)
 
             # Skip if no data field or already has tp_percent/sl_percent
             if not tp_or_sl_order.data:
@@ -920,40 +962,40 @@ class AccountInterface(ReadOnlyAccountInterface):
             if tp_or_sl_order.order_type in [OrderType.BUY_LIMIT, OrderType.SELL_LIMIT]:
                 if "tp_percent" not in tp_or_sl_order.data["TP_SL"] or tp_or_sl_order.data["TP_SL"].get("tp_percent") is None:
                     # Calculate TP percent from current limit_price and parent's open_price
-                    if parent_order.open_price and parent_order.open_price > 0 and tp_or_sl_order.limit_price:
-                        tp_percent = ((tp_or_sl_order.limit_price - parent_order.open_price) / parent_order.open_price) * 100
+                    if parent_price and parent_price > 0 and tp_or_sl_order.limit_price:
+                        tp_percent = ((tp_or_sl_order.limit_price - parent_price) / parent_price) * 100
                         tp_or_sl_order.data["TP_SL"]["tp_percent"] = round(tp_percent, 2)
-                        tp_or_sl_order.data["TP_SL"]["parent_filled_price"] = parent_order.open_price
+                        tp_or_sl_order.data["TP_SL"]["parent_filled_price"] = parent_price
                         tp_or_sl_order.data["TP_SL"]["type"] = "tp"
                         update_instance(tp_or_sl_order)
                         logger.info(
                             f"Calculated and stored TP percent for order {tp_or_sl_order.id}: "
-                            f"{tp_percent:.2f}% (parent filled ${parent_order.open_price:.2f} → TP target ${tp_or_sl_order.limit_price:.2f}) - FALLBACK calculation"
+                            f"{tp_percent:.2f}% (parent filled ${parent_price:.2f} → TP target ${tp_or_sl_order.limit_price:.2f}) - FALLBACK calculation"
                         )
                     else:
                         logger.warning(
                             f"Cannot calculate TP percent for order {tp_or_sl_order.id}: "
-                            f"parent open_price=${parent_order.open_price}, tp limit_price=${tp_or_sl_order.limit_price}"
+                            f"parent open_price=${parent_price}, tp limit_price=${tp_or_sl_order.limit_price}"
                         )
             
             # Check if this is an SL order (BUY_STOP or SELL_STOP)
             elif tp_or_sl_order.order_type in [OrderType.BUY_STOP, OrderType.SELL_STOP]:
                 if "sl_percent" not in tp_or_sl_order.data["TP_SL"] or tp_or_sl_order.data["TP_SL"].get("sl_percent") is None:
                     # Calculate SL percent from current stop_price and parent's open_price
-                    if parent_order.open_price and parent_order.open_price > 0 and tp_or_sl_order.stop_price:
-                        sl_percent = ((tp_or_sl_order.stop_price - parent_order.open_price) / parent_order.open_price) * 100
+                    if parent_price and parent_price > 0 and tp_or_sl_order.stop_price:
+                        sl_percent = ((tp_or_sl_order.stop_price - parent_price) / parent_price) * 100
                         tp_or_sl_order.data["TP_SL"]["sl_percent"] = round(sl_percent, 2)
-                        tp_or_sl_order.data["TP_SL"]["parent_filled_price"] = parent_order.open_price
+                        tp_or_sl_order.data["TP_SL"]["parent_filled_price"] = parent_price
                         tp_or_sl_order.data["TP_SL"]["type"] = "sl"
                         update_instance(tp_or_sl_order)
                         logger.info(
                             f"Calculated and stored SL percent for order {tp_or_sl_order.id}: "
-                            f"{sl_percent:.2f}% (parent filled ${parent_order.open_price:.2f} → SL target ${tp_or_sl_order.stop_price:.2f}) - FALLBACK calculation"
+                            f"{sl_percent:.2f}% (parent filled ${parent_price:.2f} → SL target ${tp_or_sl_order.stop_price:.2f}) - FALLBACK calculation"
                         )
                     else:
                         logger.warning(
                             f"Cannot calculate SL percent for order {tp_or_sl_order.id}: "
-                            f"parent open_price=${parent_order.open_price}, sl stop_price=${tp_or_sl_order.stop_price}"
+                            f"parent open_price=${parent_price}, sl stop_price=${tp_or_sl_order.stop_price}"
                         )
         
         except Exception as e:
@@ -2389,6 +2431,33 @@ class AccountInterface(ReadOnlyAccountInterface):
         if order.status == OrderStatus.ERROR:
             order.status = OrderStatus.CANCELED
 
+    @staticmethod
+    def _is_closing_order(order) -> bool:
+        """The transaction's own market close: ``close_transaction`` keeps or retries it, never withdraws it."""
+        return bool(order.order_type == OrderType.MARKET and order.comment
+                    and 'closing' in order.comment.lower())
+
+    @staticmethod
+    def _claim_staged_orders(claim, orders, session, claimed: list) -> None:
+        """Take the submitter's claim on every staged order about to be withdrawn (appended to ``claimed``) and
+        re-read its row: it may have gone live while we waited, and is then cancelled at the broker like any
+        other. A staged CLOSE is left alone by the caller, so it is not claimed. A claim that cannot be had is
+        logged and skipped: it never stops a close."""
+        for order in orders:
+            if (order.status != OrderStatus.WAITING_TRIGGER or order.broker_order_id
+                    or AccountInterface._is_closing_order(order)):
+                continue
+            order_id = order.id
+            try:
+                if not claim(order_id):
+                    logger.error(f"close: staged order {order_id} is still being submitted; closing anyway. If it "
+                                 f"goes live it holds the shares until the stuck-close retry cancels it")
+                    continue
+                claimed.append(order_id)
+                session.refresh(order)
+            except Exception as e:  # noqa: BLE001 -- the close must go on whatever the claim does
+                logger.error(f"close: claiming staged order {order_id} failed: {e}; closing anyway", exc_info=True)
+
     def close_transaction(self, transaction_id: int) -> dict:
         """
         Close a transaction by:
@@ -2476,6 +2545,8 @@ class AccountInterface(ReadOnlyAccountInterface):
         # BT sql-less store (flag-on): read/persist orders+txn through the in-memory store, no SQLite
         # session for them. LIVE (flag-off) keeps the exact session + query + batched-commit path.
         inmem = _ts.inmem_trades_active()
+        claim_staged, release_staged = (None, None) if inmem else _STAGED_ORDER_CLAIM
+        claimed: list = []
 
         result = {
             'success': False,
@@ -2557,6 +2628,11 @@ class AccountInterface(ReadOnlyAccountInterface):
                 if not all_orders:
                     result['message'] = 'No orders found for this transaction'
                     return result
+
+                # Before ANY row of this session is touched: waiting with a pending write would hold SQLite's
+                # write lock against the very submitter we wait for.
+                if claim_staged is not None:
+                    self._claim_staged_orders(claim_staged, all_orders, session, claimed)
                 
                 # Process orders
                 unfilled_statuses = OrderStatus.get_unfilled_statuses()
@@ -2574,11 +2650,7 @@ class AccountInterface(ReadOnlyAccountInterface):
                     # Check if this is a closing order (market order to close position)
                     # Closing orders are typically MARKET orders with opposite side to position
                     # and have a comment indicating they're closing orders
-                    is_closing_order = (
-                        order.order_type == OrderType.MARKET and
-                        order.comment and
-                        'closing' in order.comment.lower()
-                    )
+                    is_closing_order = self._is_closing_order(order)
 
                     if is_closing_order:
                         closing_orders.append(order)
@@ -2599,8 +2671,12 @@ class AccountInterface(ReadOnlyAccountInterface):
                             logger.error(f"Error marking unsent order {order.id} as CLOSED: {e}")
                         continue
 
-                    # Cancel unfilled orders at broker (only if they were sent to broker)
-                    if order.status in unfilled_statuses and not is_closing_order:
+                    # Cancel unfilled orders at broker (only if they were sent to broker). A PARTLY FILLED exit counts
+                    # as executed, yet its rest still holds the shares: a close sent beside it is refused (Alpaca 40310000,
+                    # eight times on dev, 2026-11-24..12-14), or sells shares the exit is about to sell itself.
+                    partly_filled_exit = (order.status == OrderStatus.PARTIALLY_FILLED
+                                          and order.side != transaction.side)
+                    if order.status in unfilled_statuses or partly_filled_exit:
                         try:
                             if hasattr(self, 'cancel_order') and order.broker_order_id:
                                 self.cancel_order(order.broker_order_id)
@@ -2762,6 +2838,7 @@ class AccountInterface(ReadOnlyAccountInterface):
                 all_orders_terminal = all(order.status in terminal_statuses for order in all_orders)
                 
                 if all_orders_terminal and transaction.status != TransactionStatus.CLOSED:
+                    self._book_closed_fills(transaction, all_orders)
                     from ba2_common.core.utils import close_transaction_with_logging
                     close_transaction_with_logging(
                         transaction=transaction,
@@ -2813,3 +2890,6 @@ class AccountInterface(ReadOnlyAccountInterface):
                 logger.warning(f"Failed to log transaction close failure activity: {log_error}")
             
             return result
+        finally:
+            for order_id in claimed:
+                release_staged(order_id)

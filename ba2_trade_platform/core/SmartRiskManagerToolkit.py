@@ -1356,6 +1356,18 @@ class SmartRiskManagerToolkit:
                         "transaction_id": transaction_id
                     }
                 
+                from .split_day import open_question
+                split_question = open_question(self.account.id, transaction.symbol,
+                                               opened=transaction.open_date or transaction.created_at)
+                if split_question:
+                    return {
+                        "success": False,
+                        "message": f"Position #{transaction_id} is not closed: {split_question}. Its entry price and profit are not "
+                                   f"valid until then",
+                        "order_id": None,
+                        "transaction_id": transaction_id
+                    }
+
                 # Close via account interface
                 result = self.account.close_transaction(transaction_id)
                 
@@ -2209,15 +2221,28 @@ class SmartRiskManagerToolkit:
             
             logger.info(f"Opening new {direction} position for {symbol}, quantity={quantity}. Reason: {reason}")
             
-            # Check for existing open transaction on this symbol
+            # Check for existing open transaction on this symbol. CLOSING counts: until its close
+            # fills the shares are still held, and a new order would open a second position.
             with get_db() as session:
                 existing_transaction = session.exec(
                     select(Transaction)
                     .where(Transaction.expert_id == self.expert_instance_id)
                     .where(Transaction.symbol == symbol)
-                    .where(Transaction.status == TransactionStatus.OPENED)
+                    .where(Transaction.status.in_([TransactionStatus.OPENED, TransactionStatus.CLOSING]))
+                    .order_by(Transaction.status == TransactionStatus.CLOSING)  # an OPENED one first
                 ).first()
                 
+                if existing_transaction and existing_transaction.status == TransactionStatus.CLOSING:
+                    return {
+                        "success": False,
+                        "message": f"Cannot open {direction} position: transaction {existing_transaction.id} on {symbol} is still being closed (its close order has not filled). A new position in {symbol} can be opened once it is closed.",
+                        "transaction_id": existing_transaction.id,
+                        "order_id": None,
+                        "symbol": symbol,
+                        "quantity": quantity,
+                        "direction": direction
+                    }
+
                 if existing_transaction:
                     # Check if it's the same direction
                     existing_direction = existing_transaction.side

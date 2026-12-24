@@ -640,6 +640,42 @@ class TastyTradeAccount(AccountInterface):
                 f"{self._describe_broker_error(e, 'the account-info fetch')}", exc_info=True)
             return {}
 
+    #: Wall-clock budget for the Overview widget's balances read: a person is waiting.
+    _BROKER_BALANCES_TIMEOUT_SECONDS = 30
+
+    def get_broker_balances(self):
+        """TastyTrade's own balance fields, raw names and values, for the Overview widget.
+
+        Reads the RAW ``GET /accounts/{n}/balances/USD`` payload, not the SDK's typed
+        ``AccountBalance``: that model (tastytrade 12.4.1) declares no
+        ``cash-settle-balance``, ``total-settle-balance`` or
+        ``intraday-equities-cash-amount``, and pydantic drops undeclared keys -- yet those
+        are exactly the figures that separate settled cash from the margin debit. The
+        request goes through ``Session._get`` (the SDK's own call inside ``get_balances``);
+        ``tests/test_broker_balances.py`` pins that it still exists. Effect-signed fields
+        are signed as the SDK signs them (``broker_balances.TASTYTRADE_EFFECT_SIGNED``).
+
+        Read-only. Raises ``BrokerBalancesError`` (redacted: no account number, no token).
+        """
+        from .broker_balances import (
+            BrokerBalancesError, raise_redacted, redact_error_text, sensitive_values, tastytrade_rows,
+        )
+        account_number = getattr(self._account, 'account_number', None)
+        values = sensitive_values(self.settings, extra=(account_number,))
+        if not self._check_authentication():
+            raise BrokerBalancesError(redact_error_text(
+                f'not authenticated with TastyTrade: {self._authentication_error}', values))
+        try:
+            payload = self._run_async(
+                self._session._get(f'/accounts/{account_number}/balances/USD'),
+                timeout=self._BROKER_BALANCES_TIMEOUT_SECONDS)
+        except Exception as e:
+            raise_redacted(self.id, e, self._describe_broker_error(e, 'the broker-balances fetch'), values)
+        if not isinstance(payload, dict):
+            raise BrokerBalancesError(
+                f'TastyTrade balances reply is a {type(payload).__name__}, not an object')
+        return tastytrade_rows(payload)
+
     def _is_margin_account(self) -> bool:
         """Whether this is a Reg-T margin account (``Account.margin_or_cash``)."""
         return str(getattr(self._account, "margin_or_cash", "") or "").strip().lower() == "margin"
@@ -2985,7 +3021,16 @@ class TastyTradeAccount(AccountInterface):
             List[CashTransfer]: ``[]`` on failure as well as on genuine emptiness (this
             seam does not distinguish the two); the failure is logged.
         """
+        return self._cash_transfers_impl(start_date, end_date, strict=False)
+
+    def get_cash_transfers_strict(self, start_date=None, end_date=None) -> List[CashTransfer]:
+        """``get_cash_transfers`` that RAISES when the broker cannot be read: [] means there were none."""
+        return self._cash_transfers_impl(start_date, end_date, strict=True)
+
+    def _cash_transfers_impl(self, start_date, end_date, strict: bool) -> List[CashTransfer]:
         if not self._check_authentication():
+            if strict:
+                raise ConnectionError(f"TastyTradeAccount {self.id}: not authenticated with the broker")
             return []
 
         params = {"types": ["Money Movement"], "sort": "Asc", "page_offset": None}
@@ -2997,6 +3042,8 @@ class TastyTradeAccount(AccountInterface):
         try:
             transactions = self._run_async(self._account.get_history(self._session, **params))
         except Exception as e:
+            if strict:
+                raise
             logger.error(f"[Account {self.id}] Error fetching cash transfers: "
                 f"{self._describe_broker_error(e, 'the cash-transfer fetch')}", exc_info=True)
             return []

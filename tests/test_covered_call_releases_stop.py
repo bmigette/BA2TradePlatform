@@ -590,6 +590,56 @@ class TestWhenTheCallIsGone:
         assert _marker(txn.id) is None
         assert len(restaged) == 1
 
+    def _suspended_lot_with_a_working_full_exit(self, acct, broker):
+        txn, _leg = _equity_with_stop(acct, broker)
+        call = _write_call(acct)
+        _expire_the_call(call)
+        broker.resting.pop("call-1", None)
+        exit_row = create_trading_order(
+            account_id=acct.id, symbol="AAPL", quantity=100.0, side=OrderDirection.SELL,
+            order_type=OrderType.MARKET, status=OrderStatus.NEW, transaction_id=txn.id,
+            broker_order_id="exit-1")
+        return txn, exit_row
+
+    def test_a_full_exit_already_working_is_not_a_failed_re_arm(self, world, _activity_log, monkeypatch):
+        """8082, B transaction 28, 2026-12-19..21: the market SELL of the whole lot waited for Monday's
+        open and every refresh logged "Re-arming ... FAILED" (724 ERROR lines)."""
+        acct, broker, restaged = world
+        txn, _ = self._suspended_lot_with_a_working_full_exit(acct, broker)
+        errors, warnings = [], []
+        monkeypatch.setattr(cp.logger, "error", lambda m, *a, **k: errors.append(m))
+        monkeypatch.setattr(cp.logger, "warning", lambda m, *a, **k: warnings.append(m))
+        logged_before = len(_activity_log)
+
+        for _ in range(3):
+            assert acct.reconcile_suspended_protection() == 0
+
+        assert restaged == [] and errors == []
+        assert _marker(txn.id)["stage"] == cp.STAGE_EXIT_WORKING
+        assert len([m for m in warnings if "full exit" in m]) == 1      # said once, not on every refresh
+        assert len(_activity_log) == logged_before
+
+    def test_the_stop_comes_back_when_that_exit_dies(self, world):
+        acct, broker, restaged = world
+        txn, exit_row = self._suspended_lot_with_a_working_full_exit(acct, broker)
+        assert acct.reconcile_suspended_protection() == 0
+        row = get_instance(TradingOrder, exit_row.id)
+        row.status = OrderStatus.CANCELED
+        update_instance(row)
+
+        assert acct.reconcile_suspended_protection() == 1
+        assert [(o.order_type, o.stop_price) for o in restaged] == [(OrderType.SELL_STOP, 140.0)]
+        assert _marker(txn.id) is None
+
+    def test_a_partial_exit_still_re_arms_the_rest(self, world):
+        acct, broker, restaged = world
+        txn, exit_row = self._suspended_lot_with_a_working_full_exit(acct, broker)
+        row = get_instance(TradingOrder, exit_row.id)
+        row.quantity = 40.0
+        update_instance(row)
+        assert acct.reconcile_suspended_protection() == 1
+        assert [o.quantity for o in restaged] == [60.0]
+
     def test_shares_called_away_close_the_transaction_and_restage_nothing(self, world):
         """Assignment: the equity transaction closes (``_settle_called_away``) and its marker is
         moot. The refresh must not put a stop under shares that are gone."""

@@ -170,3 +170,24 @@ def test_reload_with_no_scope_discovers_expert_instance_created_after_startup(mo
 
     _drain_control_queue(jm)
     assert new_inst.id in seen_ids, "new expert instance was never scheduled after a full reload"
+
+
+@pytest.mark.parametrize("scoped", [False, True])
+def test_reload_dry_run_drops_nothing_and_says_what_it_would_drop(monkeypatch, scoped):
+    acct = create_account_definition()
+    inst = create_expert_instance(account_id=acct.id, expert="MockExpert")
+    ExpertInstanceCache._cache[inst.id] = object()
+    AccountInstanceCache._cache[acct.id] = object()
+    monkeypatch.setattr("ba2_trade_platform.core.JobManager.get_job_manager",
+                        lambda: pytest.fail("a dry run must not queue a schedule refresh"))
+    try:
+        r = _client().post("/api/reload?dry_run=true",
+                           json={"expert_instance_id": inst.id, "account_id": acct.id} if scoped else {})
+        assert r.status_code == 200, r.text
+        body = r.json()
+        assert body["status"] == "dry_run" and inst.id in body["expertsToReload"]
+        assert body["accountsToReload"] == ([acct.id] if scoped else "all")
+        assert inst.id in ExpertInstanceCache._cache and acct.id in AccountInstanceCache._cache
+    finally:
+        del ExpertInstanceCache._cache[inst.id]
+        del AccountInstanceCache._cache[acct.id]

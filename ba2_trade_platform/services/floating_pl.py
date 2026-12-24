@@ -10,9 +10,11 @@ from sqlmodel import Session, select
 
 from ..core.db import get_db
 from ..core.models import AccountDefinition, ExpertInstance, TradingOrder, Transaction
-from ..core.types import OrderDirection, OrderStatus, OrderType, TransactionStatus
+from ..core.types import (CAPITAL_HOLDING_TRANSACTION_STATUSES, OrderDirection, OrderStatus, OrderType,
+                          TransactionStatus)
 from ..core.utils import get_account_instance_from_id
 from ..logger import logger
+from ba2_common.core.stock_splits import fills_today
 from ._positions_cache import read_positions
 from .position_prices import broker_position_prices_from
 from .account_scope import scope_transactions_to_account
@@ -185,10 +187,11 @@ class FloatingPLCalculator:
         """
         session = get_db()
         try:
-            # Build query for open transactions
+            # Every transaction that still holds something, CLOSING included: until its close fills the
+            # position is held and moves, and ``balance_usage`` counts it as used capital.
             query = (
                 select(Transaction)
-                .where(Transaction.status.in_([TransactionStatus.OPENED, TransactionStatus.WAITING]))
+                .where(Transaction.status.in_(CAPITAL_HOLDING_TRANSACTION_STATUSES))
             )
 
             # Subclass-specific filters (e.g. expert_id IS NOT NULL)
@@ -440,16 +443,16 @@ class FloatingPLCalculator:
         total_sell_cost = 0.0
         total_sell_qty = 0.0
 
-        for order in filled_orders:
-            if not order.open_price or not order.filled_qty:
+        for order, side, quantity, price in fills_today(filled_orders, lambda o: o.filled_qty):   # splits: today's shares
+            if not price:
                 continue
 
-            if order.side == OrderDirection.BUY:
-                total_buy_cost += order.filled_qty * order.open_price
-                total_buy_qty += order.filled_qty
-            elif order.side == OrderDirection.SELL:
-                total_sell_cost += order.filled_qty * order.open_price
-                total_sell_qty += order.filled_qty
+            if side == OrderDirection.BUY:
+                total_buy_cost += quantity * price
+                total_buy_qty += quantity
+            elif side == OrderDirection.SELL:
+                total_sell_cost += quantity * price
+                total_sell_qty += quantity
 
         # Net filled quantity = buys - sells
         net_filled_qty = total_buy_qty - total_sell_qty
@@ -487,7 +490,9 @@ class FloatingPLCalculator:
 
         # Use transaction.quantity as source of truth for current position
         # Calculate P/L: (current_price - avg_price) * position_quantity
-        pl = (current_price - avg_price) * trans.quantity
+        # A CLOSING position holds what its close has not filled yet; ``quantity`` stays the whole.
+        quantity = abs(net_filled_qty) if trans.status == TransactionStatus.CLOSING else trans.quantity
+        pl = (current_price - avg_price) * quantity
         if position_direction == OrderDirection.SELL:
             pl = -pl  # Invert for short positions
         return pl

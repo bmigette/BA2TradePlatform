@@ -87,9 +87,17 @@ def entry_route(action_types: Iterable[Any]) -> str:
     return ENTRY_ROUTE_EQUITY
 
 
-def open_or_waiting_position(expert_id: Any, symbol: str, *, session=None) -> Optional[Transaction]:
+def open_or_waiting_position(expert_id: Any, symbol: str, *, session=None,
+                             include_closing: bool = False) -> Optional[Transaction]:
     """THE DUPLICATE-POSITION GATE: the expert's OPENED or WAITING transaction on ``symbol``
     (the lowest id when there are several), or None when the entry may proceed.
+
+    ``include_closing`` also counts a CLOSING transaction: its close is still working, so the
+    shares are still held and a new entry would buy a second position. Live ``TradeManager`` (and
+    the replay of a live pass) passes True: a resting close can stay CLOSING for hours (sent after
+    the close, a limit that does not fill), and until 2026-12-22 a new buy went to the broker over
+    it. The backtest engine keeps the default, so its results do not move; aligning it is a change
+    of GA results and belongs to a grid boundary.
 
     Applied after the enter ruleset fired and before anything executes, by live ``TradeManager``
     and the backtest ``daily_engine`` alike (plan 2026-09-25 option-stage2-build, Task 8 review
@@ -103,10 +111,11 @@ def open_or_waiting_position(expert_id: Any, symbol: str, *, session=None) -> Op
     active, else SQLite (through ``session`` when given, preserving the live session's view).
     """
     from ba2_common.core.trade_store import transactions_where
-    from ba2_common.core.types import TransactionStatus
+    from ba2_common.core.types import CAPITAL_HOLDING_TRANSACTION_STATUSES, TransactionStatus
 
     rows = transactions_where(expert_id=expert_id, symbol=symbol,
-                              statuses=[TransactionStatus.OPENED, TransactionStatus.WAITING],
+                              statuses=(CAPITAL_HOLDING_TRANSACTION_STATUSES if include_closing
+                                        else [TransactionStatus.OPENED, TransactionStatus.WAITING]),
                               session=session)
     if not rows:
         return None

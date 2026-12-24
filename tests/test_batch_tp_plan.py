@@ -66,6 +66,7 @@ def test_invalid_open_price_refused():
                                  "ba2_trade_platform/ui/pages/overview.py"])
 def test_both_pages_use_the_helper(rel):
     src = (ROOT / rel).read_text(encoding="utf-8")
-    assert "plan_batch_tp" in src
+    # the Live Trades page goes through services.trades.batch_adjust_tp, which plans with it
+    assert "plan_batch_tp" in src or "batch_adjust_tp" in src
     assert "txn.open_price * (1 + tp_percent / 100)" not in src
     assert hasattr(trades, "plan_batch_tp")

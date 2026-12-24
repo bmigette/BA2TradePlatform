@@ -617,6 +617,19 @@ class IBKRAccount(ProtectiveLegsMixin, IBKROptionsMixin, AccountInterface, Optio
         snapshot = self.get_account_snapshot()
         return snapshot.net_liquidation
 
+    def get_broker_balances(self):
+        """IBKR's own account-value tags, raw names and USD values, for the Overview widget
+        (``broker_balances.IBKR_FIELDS``). Same source as the snapshot: the account-updates
+        stream, ``reqAccountSummary`` as fallback. Read-only. Raises ``BrokerBalancesError``
+        (redacted: the account id is replaced)."""
+        from .broker_balances import ibkr_rows, raise_redacted, sensitive_values
+        values = sensitive_values(self.settings)
+        try:
+            numbers, _texts = self._call(self._account_numbers, op="broker balances")
+        except Exception as e:  # noqa: BLE001
+            raise_redacted(self.id, e, str(e).strip() or 'the broker gave no reason', values)
+        return ibkr_rows(numbers)
+
     def get_account_info(self) -> Dict[str, Any]:
         try:
             numbers, texts = self._call(self._account_numbers, op="account info")
@@ -2558,6 +2571,10 @@ class IBKRAccount(ProtectiveLegsMixin, IBKROptionsMixin, AccountInterface, Optio
 
     def get_cash_transfers(self, start_date=None, end_date=None):
         return self._flex_cash_transfers(start_date, end_date)
+
+    def get_cash_transfers_strict(self, start_date=None, end_date=None):
+        """``get_cash_transfers`` that RAISES when Flex is not configured or cannot be read: [] means none."""
+        return flex.cash_transfers_from(self._flex_statements_strict("cash-transfer history"), start_date, end_date)
 
     # ------------------------------------------------------------------ Flex Web Service seams
     #: HTTP seam (tests inject a fake); the real one is urllib against IBKR's fixed Flex host.

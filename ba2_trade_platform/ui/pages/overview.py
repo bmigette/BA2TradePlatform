@@ -15,6 +15,7 @@ from ...core.ModelBillingUsage import ModelBillingUsage
 from ...modules.accounts import providers
 from ...logger import logger
 from ..utils.position_prices import held_position_prices
+from ..utils.close_dialog import render_close_summary
 from types import SimpleNamespace
 from datetime import date
 
@@ -54,10 +55,12 @@ from ..utils.overview_label_scope import (
 from ..components import ProfitPerExpertChart, InstrumentDistributionChart, BalanceUsagePerExpertChart
 from ..components.FloatingPLPerExpertWidget import FloatingPLPerExpertWidget
 from ..components.FloatingPLPerAccountWidget import FloatingPLPerAccountWidget
+from ..components.BrokerBalancesWidget import BrokerBalancesWidget
 from ..components.PositionHeatmapTab import PositionHeatmapTab
 from ..components.MarketAnalysisDetailDialog import MarketAnalysisDetailDialog
 from ..components.account_scope import scope_transactions_to_account
 from ...services import stats as stats_service
+from ...services import portfolio as portfolio_service
 from ...services import growth as growth_service
 from ...services import price_history
 from ...services import growth_snapshot
@@ -72,6 +75,15 @@ from ..components.refresh_button import refresh_button
 # present a manual account's real, non-empty book.
 NO_TRADES_FOR_ACCOUNT = 'No trades recorded for this account'
 NO_TRADES_AT_ALL = 'No trades recorded'
+
+
+def with_dividends_text(pnl: float, dividends: Optional[float]) -> Optional[str]:
+    """The Trade Performance P&L line's dividend clause, the allocator's "w/ div" idiom: closed-trade P&L plus the
+    cash dividends received in the same window. None when the dividends are unknown (no stored copy): say nothing
+    rather than draw a P&L that silently left them out."""
+    if dividends is None:
+        return None
+    return f'(w/ div: ${pnl + dividends:,.2f})'
 
 class OverviewTab:
     def __init__(self, tabs_ref=None):
@@ -497,6 +509,10 @@ class OverviewTab:
                 self._render_order_statistics_widget()
                 self._render_trade_performance_widget()
 
+            # Broker balances: the broker's own money fields, one card per account, read live.
+            # Full width so its cards can sit side by side on a desktop and stack on a phone.
+            BrokerBalancesWidget()
+
             # Row 2: Profit Per Expert and Balance Usage Per Expert (double width each)
             with ui.grid(columns=2).classes('w-full gap-4'):
                 ProfitPerExpertChart()
@@ -816,6 +832,13 @@ class OverviewTab:
             pnl_30d, pnl_prev_30d = perf['pnl_30d'], perf['pnl_prev_30d']
             total_wins, total_losses = perf['wins_30d'], perf['losses_30d']
             closed_count = perf['closed_count']
+            # "w/ div" from the STORED dividend copy (no broker call here); a missing or >15 min old copy is topped
+            # up in the background, as the allocator page does, and shows on the next load.
+            divs = stats_service.dividends_by_window(selected_account_id, now=datetime.now())
+            for refresh_id in divs['refresh_account_ids']:
+                portfolio_service.start_dividends_refresh(refresh_id)
+            div_tip = (f"Closed-trade P&L plus cash dividends received (net of tax). Dividends as of "
+                       f"{divs['as_of'].astimezone():%Y-%m-%d %H:%M}" if divs['as_of'] is not None else None)
 
             try:
                 loading_label.delete()
@@ -834,14 +857,18 @@ class OverviewTab:
                     pass
                 return
 
-            def render_pnl_comparison(label, current_pnl, prev_pnl):
-                """Render a P&L row with period-over-period comparison."""
+            def render_pnl_comparison(label, current_pnl, prev_pnl, dividends=None):
+                """Render a P&L row with period-over-period comparison and, when known, the "w/ div" total."""
                 change = current_pnl - prev_pnl
                 with ui.row().classes('w-full justify-between items-center'):
                     ui.label(label).classes('text-xs')
                     with ui.row().classes('items-center gap-2'):
                         pnl_color = 'text-green-600' if current_pnl >= 0 else 'text-red-600'
                         ui.label(f'${current_pnl:,.2f}').classes(f'text-sm font-bold {pnl_color}')
+                        div_text = with_dividends_text(current_pnl, dividends)
+                        if div_text is not None:
+                            div_color = 'text-green-600' if current_pnl + dividends >= 0 else 'text-red-600'
+                            ui.label(div_text).classes(f'text-xs {div_color}').tooltip(div_tip)
                         if change > 0:
                             ui.label(f'▲ +${change:,.2f}').classes('text-xs text-green-600')
                         elif change < 0:
@@ -873,8 +900,8 @@ class OverviewTab:
                     ui.separator().classes('my-1')
 
                     # P&L with comparison
-                    render_pnl_comparison('P&L (7d)', pnl_7d, pnl_prev_7d)
-                    render_pnl_comparison('P&L (30d)', pnl_30d, pnl_prev_30d)
+                    render_pnl_comparison('P&L (7d)', pnl_7d, pnl_prev_7d, divs['dividends_7d'])
+                    render_pnl_comparison('P&L (30d)', pnl_30d, pnl_prev_30d, divs['dividends_30d'])
             except RuntimeError:
                 pass
 
@@ -1684,57 +1711,59 @@ class AccountOverviewTab:
             ui.notify(f'Error: {str(e)}', type='negative')
     
     def _update_quantity_and_submit(self, order: TradingOrder, new_quantity: float, dialog):
-        """Update order quantity, update linked transaction, and submit."""
+        """Update order quantity, update linked transaction, and submit.
+
+        ``order`` is what the dialog was opened on and is NEVER written back: the row is re-read under its
+        transaction's lock, and refused when it was sent, cancelled or changed since."""
+        from contextlib import nullcontext
+        from ...core.db import update_instance
+        from ...services._locks import transaction_write_lock
+        from ...services.errors import ServiceError
         try:
-            from ...core.db import update_instance
-            
             if not new_quantity or new_quantity <= 0:
                 ui.notify('Please enter a valid quantity (must be greater than 0)', type='warning')
                 return
-            
+
             # Convert to integer for whole shares
             new_quantity = int(new_quantity)
-            
-            logger.info(f"Updating order {order.id} quantity from {order.quantity} to {new_quantity}")
-            
-            # Update the order quantity
-            order.quantity = new_quantity
-            update_instance(order)
-            
-            # Update linked transaction if exists (order has transaction_id pointing to transaction)
-            if order.transaction_id:
-                session = get_db()
-                try:
-                    transaction = session.get(Transaction, order.transaction_id)
-                    
-                    if transaction:
-                        logger.info(f"Updating linked transaction {transaction.id} quantity from {transaction.quantity} to {new_quantity}")
-                        # Add abs() safety when updating from order quantity change
-                        if new_quantity < 0:
-                            logger.error(
-                                f"NEGATIVE QUANTITY DETECTED when updating transaction from order change: {new_quantity}",
-                                
-                            )
-                        transaction.quantity = abs(float(new_quantity))
-                        update_instance(transaction)
-                    else:
-                        logger.warning(f"Transaction {order.transaction_id} not found for order {order.id}")
-                        
-                finally:
-                    session.close()
-            else:
-                logger.debug(f"Order {order.id} has no linked transaction")
-            
-            # Close dialog
-            dialog.close()
-            
-            # Submit the order to broker
-            self._submit_order_to_broker(order)
-            
+
+            with (transaction_write_lock(order.transaction_id, with_expert=False) if order.transaction_id
+                  else nullcontext()):
+                fresh = get_instance(TradingOrder, order.id)
+                if fresh.broker_order_id or fresh.status != OrderStatus.PENDING:
+                    ui.notify(f'Order {order.id} was already sent or is no longer pending '
+                              f'({fresh.status.value}): nothing was changed or sent', type='negative')
+                    dialog.close()
+                    return
+                changed = [name for name in ('symbol', 'side', 'quantity', 'order_type', 'limit_price', 'stop_price',
+                                             'account_id', 'transaction_id')
+                           if getattr(fresh, name) != getattr(order, name)]
+                if changed:
+                    ui.notify(f'Order {order.id} changed since this dialog was opened ({", ".join(changed)}): '
+                              f'nothing was sent. Open it again', type='negative')
+                    dialog.close()
+                    return
+
+                logger.info(f"Updating order {fresh.id} quantity from {fresh.quantity} to {new_quantity}")
+                fresh.quantity = new_quantity
+                update_instance(fresh)
+
+                if fresh.transaction_id:
+                    transaction = get_instance(Transaction, fresh.transaction_id)
+                    logger.info(f"Updating linked transaction {transaction.id} quantity from "
+                                f"{transaction.quantity} to {new_quantity}")
+                    transaction.quantity = float(new_quantity)
+                    update_instance(transaction)
+
+                dialog.close()
+                self._submit_order_to_broker(fresh)
+
+        except ServiceError as e:
+            ui.notify(e.message, type='negative')
         except Exception as e:
             logger.error(f"Error updating quantity and submitting order: {e}", exc_info=True)
             ui.notify(f'Error: {str(e)}', type='negative')
-    
+
     def _submit_order_to_broker(self, order: TradingOrder):
         """Submit order to broker via account provider, WITH its protective stop.
 
@@ -1782,6 +1811,8 @@ class AccountOverviewTab:
                 if not provider_obj:
                     ui.notify(f'Failed to get account instance for {account.name}', type='negative')
                     return
+                from ..utils.split_warning import warn_undecided_split
+                warn_undecided_split(account.id, order.symbol)
                 submitted_order = provider_obj.submit_order(
                     order, tp_price=decision.tp_price, sl_price=decision.sl_price)
 
@@ -3576,114 +3607,13 @@ class TransactionsTab:
 
     def _recreate_tpsl_orders(self, event_data):
         """Recreate TP/SL orders for a transaction that has TP/SL defined but no valid orders."""
-        from ...core.models import Transaction, TradingOrder
-        from ...core.types import OrderStatus
-        
-        # Extract transaction_id from event_data
+        from ...services.trades import recreate_tp_sl
         transaction_id = event_data.args if hasattr(event_data, 'args') else event_data
-        
-        try:
-            txn = get_instance(Transaction, transaction_id)
-            if not txn:
-                ui.notify('Transaction not found', type='negative')
-                return
-            
-            # Verify transaction is open
-            from ...core.types import TransactionStatus
-            if txn.status != TransactionStatus.OPENED:
-                ui.notify('Transaction is not open', type='negative')
-                return
-            
-            # Verify TP or SL is defined
-            if not ((txn.take_profit and txn.take_profit > 0) or (txn.stop_loss and txn.stop_loss > 0)):
-                ui.notify('No TP/SL defined for this transaction', type='negative')
-                return
-            
-            # Get the entry order to find account_id using TransactionHelper
-            entry_order = TransactionHelper.get_entry_order(txn)
-            if not entry_order:
-                ui.notify('Could not find entry order', type='negative')
-                return
+        done, message = recreate_tp_sl(transaction_id)
+        ui.notify(f'✓ {message}' if done else message, type='positive' if done else 'negative',
+                  timeout=5000 if done else 15000)
+        self._refresh_transactions()
 
-            account_id = entry_order.account_id
-
-            # Get account instance
-            account_inst = get_account_instance_from_id(account_id)
-            if not account_inst:
-                ui.notify('Could not load account instance', type='negative')
-                return
-
-            # Cancel any existing TP/SL orders that are still active using TransactionHelper
-            existing_tpsl_orders = TransactionHelper.get_active_tpsl_orders(txn)
-
-            for order in existing_tpsl_orders:
-                try:
-                    account_inst.cancel_order(order.id)
-                    logger.info(f"Canceled existing TP/SL order {order.id} for transaction {transaction_id}")
-                except Exception as e:
-                    logger.warning(f"Failed to cancel order {order.id}: {e}")
-            
-            # Recreate TP/SL orders using the new adjust methods (creates OCO/OTO orders)
-            orders_created = []
-            
-            # Check if both TP and SL are defined - if so, use adjust_tp_sl for OCO order
-            has_tp = txn.take_profit and txn.take_profit > 0
-            has_sl = txn.stop_loss and txn.stop_loss > 0
-            
-            if has_tp and has_sl:
-                # Both TP and SL defined - create as OCO order
-                try:
-                    success = account_inst.adjust_tp_sl(txn, txn.take_profit, txn.stop_loss, source="manual")
-                    if success:
-                        orders_created.extend(['TP', 'SL'])
-                        logger.info(
-                            f"Created OCO order with TP at ${txn.take_profit:.2f} "
-                            f"and SL at ${txn.stop_loss:.2f} "
-                            f"for transaction {transaction_id}"
-                        )
-                    else:
-                        logger.warning(f"Failed to create OCO order for transaction {transaction_id}")
-                except Exception as e:
-                    logger.error(f"Failed to create TP/SL OCO order: {e}", exc_info=True)
-            else:
-                # Only one of TP or SL defined - create separately
-                if has_tp:
-                    try:
-                        success = account_inst.adjust_tp(txn, txn.take_profit, source="manual")
-                        if success:
-                            orders_created.append('TP')
-                            logger.info(f"Created TP order at ${txn.take_profit:.2f} for transaction {transaction_id}")
-                        else:
-                            logger.warning(f"Failed to create TP order for transaction {transaction_id}")
-                    except Exception as e:
-                        logger.error(f"Failed to create TP order: {e}", exc_info=True)
-                
-                if has_sl:
-                    try:
-                        success = account_inst.adjust_sl(txn, txn.stop_loss, source="manual")
-                        if success:
-                            orders_created.append('SL')
-                            logger.info(f"Created SL order at ${txn.stop_loss:.2f} for transaction {transaction_id}")
-                        else:
-                            logger.warning(f"Failed to create SL order for transaction {transaction_id}")
-                    except Exception as e:
-                        logger.error(f"Failed to create SL order: {e}", exc_info=True)
-            
-            if orders_created:
-                orders_str = ' and '.join(orders_created)
-                ui.notify(f'✓ {orders_str} order(s) recreated for {txn.symbol}', type='positive')
-                logger.info(f"Successfully recreated {orders_str} orders for transaction {transaction_id}")
-            else:
-                ui.notify('No TP/SL orders were created', type='warning')
-                logger.warning(f"No TP/SL orders were created for transaction {transaction_id}")
-            
-            # Refresh the table
-            self._refresh_transactions()
-            
-        except Exception as e:
-            logger.error(f"Error recreating TP/SL orders for transaction {transaction_id}: {e}", exc_info=True)
-            ui.notify(f'Error: {str(e)}', type='negative')
-    
     def _show_edit_dialog(self, event_data):
         """Show dialog to edit TP/SL for a transaction."""
         from ...core.models import Transaction
@@ -3800,13 +3730,17 @@ class TransactionsTab:
                 qty_change = new_quantity - old_quantity
                 
                 # Use TransactionHelper to adjust quantity with TP/SL handling
-                result = TransactionHelper.adjust_quantity_with_tpsl(
-                    account=account,
-                    transaction=txn,
-                    qty_change=qty_change,
-                    tp_price=tp_price if tp_price else None,
-                    sl_price=sl_price if sl_price else None
-                )
+                from ba2_common.core.stock_splits import owner_action
+                from ..utils.split_warning import warn_undecided_split
+                warn_undecided_split(account.id, txn.symbol)
+                with owner_action():
+                    result = TransactionHelper.adjust_quantity_with_tpsl(
+                        account=account,
+                        transaction=txn,
+                        qty_change=qty_change,
+                        tp_price=tp_price if tp_price else None,
+                        sl_price=sl_price if sl_price else None
+                    )
                 
                 if result["success"]:
                     msg = f'Position adjusted from {old_quantity:.2f} to {new_quantity:.2f}'
@@ -3829,12 +3763,14 @@ class TransactionsTab:
             sl_changed = sl_value != txn.stop_loss
             
             # Update transaction values first (source of truth)
+            from ba2_common.core.protective_legs import date_stated_levels
+            date_stated_levels(txn, tp_value, sl_value)
             if tp_changed:
                 txn.take_profit = tp_value
             if sl_changed:
                 txn.stop_loss = sl_value
             
-            if tp_changed or sl_changed:
+            if tp_changed or sl_changed or tp_value or sl_value:
                 from ...core.db import update_instance
                 update_instance(txn)
             
@@ -4135,7 +4071,7 @@ class TransactionsTab:
             ui.label(f'Close Position').classes('text-h6 mb-4')
             
             ui.label(f'Are you sure you want to close this position?').classes('mb-2')
-            ui.label(f'{txn.symbol}: {txn.quantity:+.2f} @ ${txn.open_price:.2f}').classes('text-sm font-bold mb-4')
+            render_close_summary(txn)
             
             with ui.row().classes('w-full justify-end gap-2'):
                 ui.button('Cancel', on_click=dialog.close).props('flat')

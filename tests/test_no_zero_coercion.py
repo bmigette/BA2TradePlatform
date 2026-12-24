@@ -364,14 +364,14 @@ def stale_entries(allowlist: dict, live_sites) -> list:
 # who read the site.
 # --------------------------------------------------------------------------- #
 ALLOWLIST: dict = {
-    "ba2_trade_platform/ui/pages/settings.py:4599":
+    "ba2_trade_platform/ui/pages/settings.py:4627":
         "settings import: 100.0 is the documented virtual_equity_pct column default, not a "
         "measurement of anything (:4457 until the 2026-11-24 recount; was :3852 pre-merge on this branch, :3851 pre-merge on dev "
         "before fetch_info/fetch_missing_info were collapsed onto core.instrument_enrichment; "
         "2026-09-02 dev merge landed dev's collapse, re-numbering this line to :3747; the "
         "market-condition profile widget + guard of plan Task 12 moved it to :3850, then "
         ":3889; the batch export/import toolbar + handlers added 127 lines above it, :4016, then :4056; the trigger picker replaced two module-level helpers with TriggerTypePicker, :4215; the review fixes added the trigger-row markers and the kind-driven operator control above it, :4238; the ruleset rule picker added one import line at the top of the file, :4239); the UI consistency pass added the shared refresh_button import, :4240; the pullback/market-exits merge with origin/dev added 5 lines above, :4245; the equity-short netting rule removed a permission checkbox and its load/save, :4240; the settings-display fix (declared defaults, no literals; 2026-09-22) and its load-failure guards, :4298; its review fixes (no-edit no-op, unset method, account save order), :4389; the declared app settings + dropdown errors, :4352; the re-review (no rewrite of stored values, forced-method errors), :4374; the fractional checkbox + _strike_param_text (2026-09-27), :4403",
-    "ba2_trade_platform/ui/pages/settings.py:4649":
+    "ba2_trade_platform/ui/pages/settings.py:4677":
         "same settings-import default; the comment above the line records why the fallback was "
         "deliberately restored (:4507 until the 2026-11-24 recount; was :3900 pre-merge on this branch, :3899 on dev; the merge's "
         "AST node for the nested 'general.get(\\'virtual_equity\\', 100.0)' call lands on the "
@@ -432,7 +432,7 @@ BASELINE: dict = {
     # ``_build_structure`` into ba2_common.core.OptionRiskManagement (the shared sleeve
     # reader, listed below at the same count), and the service now delegates.
     "ba2_trade_platform/core/portfolio_allocation_service.py": 6,       # recount: 3 -> 6
-    "ba2_trade_platform/modules/accounts/AlpacaAccount.py": 9,
+    "ba2_trade_platform/modules/accounts/AlpacaAccount.py": 5,
     # moved verbatim out of ui/pages/overview.py (the Account Growth series); same debt, new home. The page kept
     # its display behaviour (a golden number would shift). The API path never reaches these sites with a missing
     # field: services/account_growth.py validates every broker row first and SKIPS + COUNTS a bad one
@@ -463,7 +463,7 @@ BASELINE: dict = {
     "packages/common/ba2_common/core/TradeConditions.py": 5,
     "packages/common/ba2_common/core/TransactionHelper.py": 4,
     "packages/common/ba2_common/core/interfaces/OptionsAccountInterface.py": 1,
-    "packages/common/ba2_common/core/interfaces/ReadOnlyAccountInterface.py": 4,   # recount: 1 -> 4
+    "packages/common/ba2_common/core/interfaces/ReadOnlyAccountInterface.py": 3,   # recount: 1 -> 4 -> 3
     "packages/common/ba2_common/core/models.py": 2,
     "packages/common/ba2_common/core/portfolio_allocation.py": 50,     # recount: 39 -> 50
     # 2 MOVED here, not added, and the total below is unchanged: the per-contract
@@ -502,7 +502,7 @@ BASELINE: dict = {
     "testplatform/backend/app/services/strategy_optimization_handler.py": 1,
 }
 # 166 -> 198 at the 2026-11-24 recount: +33 counted, -1 (overview.py).
-BASELINE_TOTAL = 198
+BASELINE_TOTAL = 193
 
 
 # =========================================================================== #

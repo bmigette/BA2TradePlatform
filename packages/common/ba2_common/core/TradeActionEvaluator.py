@@ -22,7 +22,7 @@ from ba2_common.logger import logger
 from sqlmodel import select
 import enum
 import datetime
-from ba2_common.core.failure_modes import absorb_if_benign
+from ba2_common.core.failure_modes import VendorUnavailable, absorb_if_benign
 from ba2_common.core.entry_tag import order_entry_tag
 
 
@@ -502,10 +502,21 @@ class TradeActionEvaluator:
                 logger.debug(f"Processing event action: {event_action.name}")
                 
                 # Evaluate conditions (triggers) for this event action
+                self._rule_unreadable = False
                 conditions_met = self._evaluate_conditions(
                     event_action, instrument_name, expert_recommendation, existing_order
                 )
-                
+
+                # LIVE, exits only: the data vendor did not answer for a condition of this rule (an entry
+                # never gets here: the failure left the evaluator, so the entry stays blocked).
+                if self._rule_unreadable:
+                    if self._holds_when_unreadable(event_action):
+                        logger.warning(f"{instrument_name}: guard rule '{event_action.name}' could not be read "
+                                       f"(the data vendor did not answer); it HOLDS, the rules after it do not run")
+                        break
+                    logger.warning(f"{instrument_name}: rule '{event_action.name}' could not be read (the data "
+                                   f"vendor did not answer); not met, the rules after it run")
+
                 # In debug mode, we can force action generation even if conditions not met
                 should_generate_actions = conditions_met or self.force_generate_actions
                 
@@ -1061,6 +1072,23 @@ class TradeActionEvaluator:
 
         return action_results
     
+    #: Rules made of these only are PLAIN EXITS: unreadable, they count as "not met".
+    _PLAIN_EXIT_ACTIONS = frozenset(a.value for a in (
+        ExpertActionType.CLOSE, ExpertActionType.CLOSE_OPTION, ExpertActionType.SELL,
+        ExpertActionType.DECREASE_INSTRUMENT_SHARE))
+
+    def _holds_when_unreadable(self, event_action: EventAction) -> bool:
+        """Whether a rule the vendor did not answer for keeps the rules AFTER it from running.
+
+        A guard does: STOP_PROCESSING, or a rule that ends the evaluation when it is met
+        (``continue_processing=False``) without being an exit. A plain exit rule does not, although it carries
+        ``continue_processing=False`` like nearly every rule: it stands in front of the position's other
+        exits, and an unreadable "close before earnings" must not switch off its stop."""
+        types = {ac.get("action_type") or ac.get("type") for ac in (event_action.actions or {}).values()}
+        if ExpertActionType.STOP_PROCESSING.value in types:
+            return True
+        return not event_action.continue_processing and not (types and types <= self._PLAIN_EXIT_ACTIONS)
+
     def _evaluate_conditions(self, event_action: EventAction, instrument_name: str,
                            expert_recommendation: ExpertRecommendation,
                            existing_order: Optional[TradingOrder]) -> bool:
@@ -1093,6 +1121,9 @@ class TradeActionEvaluator:
                 self.rule_evaluations.append(rule_evaluation)
                 return True  # No conditions means always true
             
+            # Conditions the data vendor did not answer for (exits only, see below).
+            unreadable: List[str] = []
+
             # Process each trigger condition
             for trigger_key, trigger_config in triggers.items():
                 logger.debug(f"Evaluating trigger: {trigger_key}")
@@ -1160,7 +1191,21 @@ class TradeActionEvaluator:
                 condition_evaluation["condition_description"] = condition.get_description()
                 
                 # Evaluate condition
-                condition_result = condition.evaluate()
+                try:
+                    condition_result = condition.evaluate()
+                except VendorUnavailable as vendor_error:
+                    # A hermetic backtest never raises this class. An ENTRY stays blocked: the failure leaves
+                    # the evaluator. For an open position the rule is UNREADABLE unless another of its
+                    # conditions is measurably false, so the others are still evaluated.
+                    if not self.existing_transactions:
+                        raise
+                    logger.warning(f"{instrument_name}: condition {event_type_str} of rule '{event_action.name}' "
+                                   f"could not be read, the data vendor did not answer: {vendor_error}")
+                    condition_evaluation["error"] = f"the data vendor did not answer: {vendor_error}"
+                    rule_evaluation["conditions"].append(condition_evaluation)
+                    self.condition_evaluations.append(condition_evaluation.copy())
+                    unreadable.append(trigger_key)
+                    continue
                 condition_evaluation["condition_result"] = condition_result
                 
                 # Capture calculated value for numeric conditions
@@ -1217,6 +1262,12 @@ class TradeActionEvaluator:
                         logger.debug(f"Continuing to next condition (evaluate_all_conditions=True)")
             
             # Check final result
+            if unreadable:
+                # Measurably false decides; else nobody knows whether the rule is met.
+                self._rule_unreadable = rule_evaluation["all_conditions_met"]
+                if self._rule_unreadable:
+                    rule_evaluation["unreadable"] = unreadable
+                rule_evaluation["all_conditions_met"] = False
             all_met = rule_evaluation["all_conditions_met"]
             if all_met:
                 logger.debug(f"All conditions met for event action {event_action.name}")

@@ -26,6 +26,7 @@ Three rules the callers depend on:
 """
 from __future__ import annotations
 
+from contextlib import nullcontext
 from datetime import date as Date, datetime as DateTime, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -1137,7 +1138,7 @@ def get_recent_runs(account_id: int, limit: int = 20) -> List[PortfolioAllocatio
 # Account deletion
 # ---------------------------------------------------------------------------
 
-def delete_account_allocation_data(account_id: int) -> Dict[str, int]:
+def delete_account_allocation_data(account_id: int, session=None) -> Dict[str, int]:
     """Delete every allocation row of an account. Returns per-table delete counts.
 
     The live DB runs with ``PRAGMA foreign_keys = 0``, so the ``ondelete="CASCADE"``
@@ -1150,9 +1151,12 @@ def delete_account_allocation_data(account_id: int) -> Dict[str, int]:
     The returned counts are the ONLY surviving record that this account ever
     tracked income: deleting the events discards their ``consumed_amount``
     history, which is right for a deletion but unrecoverable. Hence the log line.
+
+    With ``session`` the rows are deleted in the CALLER's transaction and not committed here.
     """
     counts: Dict[str, int] = {}
-    with get_db() as session:
+    own = session is None
+    with (get_db() if own else nullcontext(session)) as session:
         for key, model in (("config", PortfolioAllocationConfig),
                            ("labels", PortfolioAllocationLabel),
                            ("symbols", PortfolioAllocationSymbol),
@@ -1162,7 +1166,8 @@ def delete_account_allocation_data(account_id: int) -> Dict[str, int]:
             for row in rows:
                 session.delete(row)
             counts[key] = len(rows)
-        session.commit()
+        if own:
+            session.commit()
     logger.info(f"Deleted portfolio allocation data for account {account_id}: {counts}")
     return counts
 

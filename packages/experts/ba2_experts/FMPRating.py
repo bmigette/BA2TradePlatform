@@ -22,7 +22,7 @@ from ba2_experts.price_target_basis import log_skipped_unadjusted, split_adjuste
 from ba2_experts.analyst_grades import GRADES_FIELD_ALIASES
 from ba2_common.config import get_app_setting
 from ba2_experts.expert_mixins import AnalysisStatusRenderMixin, FMPApiKeyMixin
-from ba2_providers.fmp_common import fmp_http_get, FMPError, TTLCache, fmp_history_disk_cached
+from ba2_providers.fmp_common import fmp_http_get, fmp_json_call, FMPError, TTLCache, fmp_history_disk_cached
 
 
 def symbol_identity(args):
@@ -52,10 +52,6 @@ _ANALYST_GRADES_CACHE = TTLCache(_FMP_CACHE_TTL_SECONDS)
 # ~30 days/month — the coarse calendar used to convert max_analyst_age_months to a
 # trailing day-window for the rating-recency filter (the gene steps in 3-month units).
 _DAYS_PER_MONTH = 30
-
-# FMP's price-target CONSENSUS endpoint windows to ~the last quarter, so the count
-# of price targets behind a live consensus is measured over this trailing window.
-_QUARTER_DAYS = 90
 
 # Module logger for the standalone cached fetchers (used when there is no expert
 # instance, e.g. the optimization pre-warm). The instance methods keep using their
@@ -107,12 +103,12 @@ def fetch_grades_historical_cached(api_key: str, symbol: str) -> list:
         params = {"symbol": symbol, "apikey": api_key}
         _logger.debug(f"Fetching FMP grades-historical for {symbol}")
         try:
-            response = fmp_http_get(url, params, symbol=symbol,
-                                    endpoint="grades-historical", timeout=60)
+            # An HTTP-200 error body raises: read as [] it was "no analyst coverage", for ever once prewarmed.
+            return fmp_json_call(lambda: fmp_http_get(url, params, symbol=symbol,
+                                                      endpoint="grades-historical", timeout=60),
+                                 expect=list, symbol=symbol, endpoint="grades-historical")
         except FMPError as e:
             raise ValueError(str(e)) from e
-        data = response.json()
-        return data if isinstance(data, list) else []
 
     # In-process TTLCache -> backtest-only disk cache -> FMP network. The disk layer lets
     # spawned GA workers read this per-symbol history from disk instead of re-fetching.
@@ -140,12 +136,12 @@ def fetch_price_target_history_cached(api_key: str, symbol: str) -> list:
         params = {"symbol": symbol, "apikey": api_key}
         _logger.debug(f"Fetching FMP price-target history for {symbol}")
         try:
-            response = fmp_http_get(url, params, symbol=symbol,
-                                    endpoint="price-target", timeout=60)
+            # An HTTP-200 error body raises: read as [] it was "no analyst coverage", for ever once prewarmed.
+            return fmp_json_call(lambda: fmp_http_get(url, params, symbol=symbol,
+                                                      endpoint="price-target", timeout=60),
+                                 expect=list, symbol=symbol, endpoint="price-target")
         except FMPError as e:
             raise ValueError(str(e)) from e
-        data = response.json()
-        return data if isinstance(data, list) else []
 
     # In-process TTLCache -> backtest-only disk cache -> FMP network (see grades-historical).
     return _PRICE_TARGET_HISTORY_CACHE.get_or_call(
@@ -168,12 +164,12 @@ def fetch_analyst_grades_cached(api_key: str, symbol: str) -> list:
         params = {"symbol": symbol, "apikey": api_key}
         _logger.debug(f"Fetching FMP analyst grades for {symbol}")
         try:
-            response = fmp_http_get(url, params, symbol=symbol,
-                                    endpoint="grades", timeout=60)
+            # An HTTP-200 error body raises: read as [] it was "no analyst coverage", for ever once prewarmed.
+            return fmp_json_call(lambda: fmp_http_get(url, params, symbol=symbol,
+                                                      endpoint="grades", timeout=60),
+                                 expect=list, symbol=symbol, endpoint="grades")
         except FMPError as e:
             raise ValueError(str(e)) from e
-        data = response.json()
-        return data if isinstance(data, list) else []
 
     # In-process TTLCache -> backtest-only disk cache -> FMP network (see grades-historical).
     return _ANALYST_GRADES_CACHE.get_or_call(
@@ -252,15 +248,15 @@ class FMPRating(ExpertDataExportInterface, AnalysisStatusRenderMixin, FMPApiKeyM
                 "type": "int",
                 "required": True,
                 "default": 90,
-                "description": "Backtest-only: trailing window (days) for the reconstructed consensus price target",
-                "tooltip": "Used ONLY on the backtest (as_of) path. FMP exposes only the CURRENT consensus, so for a past as_of date the consensus price target is reconstructed as the rolling average of individual analyst price-target rows whose publishedDate is within this many days on/before the as_of date. Has no effect on the live (as_of=None) path, which keeps using FMP's current consensus endpoint. Default 90 days."
+                "description": "Trailing window (days) of the analyst price targets behind the consensus (live and backtest)",
+                "tooltip": "The consensus price target is the average of the individual analyst price targets published within this many days on or before the analysis date, live and in a backtest alike. Default 90 days."
             },
             "min_price_targets_per_quarter": {
                 "type": "int",
                 "required": True,
                 "default": 3,
                 "description": "Minimum analyst price targets behind the consensus (0 = no check)",
-                "tooltip": "FMP's price-target CONSENSUS is windowed to ~the last quarter, so a thinly-targeted name (e.g. a single recent analyst) yields a DEGENERATE consensus where high==low==median==consensus. This requires at least N price targets behind the consensus before acting; below it the analysis is skipped. This is DISTINCT from min_analysts, which counts RATINGS (Strong Buy..Strong Sell — a much larger pool that can be plentiful even when only 1 analyst set a price target). Live: counts targets in the trailing ~quarter (matching FMP's consensus window); backtest: counts the targets behind the reconstructed consensus (the price_target_window_days window). Default 3. Set 0 to disable the check."
+                "tooltip": "FMP's price-target CONSENSUS is windowed to ~the last quarter, so a thinly-targeted name (e.g. a single recent analyst) yields a DEGENERATE consensus where high==low==median==consensus. This requires at least N price targets behind the consensus before acting; below it the analysis is skipped. This is DISTINCT from min_analysts, which counts RATINGS (Strong Buy..Strong Sell — a much larger pool that can be plentiful even when only 1 analyst set a price target). Counts the targets inside the price_target_window_days window, live and in a backtest. Default 3. Set 0 to disable the check."
             },
             "max_analyst_age_months": {
                 "type": "int",
@@ -423,9 +419,9 @@ class FMPRating(ExpertDataExportInterface, AnalysisStatusRenderMixin, FMPApiKeyM
                 # SPLIT BASIS (live): FMP's consensus endpoint is a vendor snapshot that can mix
                 # pre- and post-split targets after a recent split, so the targets are rebuilt
                 # from the dated rows by the SAME function the backtest uses (split-adjusted
-                # per row, trailing quarter). The endpoint remains the coverage gate.
+                # per row, the configured price_target_window_days). The endpoint remains the coverage gate.
                 consensus_data = self._consensus_target_as_of(
-                    pt_history, replay_now(as_of), _QUARTER_DAYS)
+                    pt_history, replay_now(as_of), int(getattr(self, "_gather_window_days", 90)))
             current_price = self._get_current_price(symbol)
         else:
             # BACKTEST path — no-lookahead reconstruction from dated history.
@@ -555,13 +551,13 @@ class FMPRating(ExpertDataExportInterface, AnalysisStatusRenderMixin, FMPApiKeyM
             self.logger.debug(f"Fetching FMP price target consensus for {symbol}")
             try:
                 # Shared backoff-retry helper handles HTTP 429 / 5xx / transient errors.
-                response = fmp_http_get(url, params, symbol=symbol,
-                                        endpoint="price-target-consensus", timeout=60)
+                data = fmp_json_call(lambda: fmp_http_get(url, params, symbol=symbol,
+                                                          endpoint="price-target-consensus", timeout=60),
+                                     expect=(list, dict), symbol=symbol, endpoint="price-target-consensus")
             except FMPError as e:
                 # Surface as ValueError to preserve the existing caller contract.
                 raise ValueError(str(e)) from e
 
-            data = response.json()
             self.logger.debug(f"Received price target consensus data for {symbol}")
 
             # FMP returns a list with one item; extract the first element.
@@ -599,15 +595,15 @@ class FMPRating(ExpertDataExportInterface, AnalysisStatusRenderMixin, FMPApiKeyM
             params = {"symbol": symbol, "apikey": self._api_key}
             self.logger.debug(f"Fetching FMP upgrade/downgrade consensus for {symbol}")
             try:
-                response = fmp_http_get(url, params, symbol=symbol,
-                                        endpoint="upgrades-downgrades-consensus", timeout=60)
+                data = fmp_json_call(lambda: fmp_http_get(url, params, symbol=symbol,
+                                                          endpoint="upgrades-downgrades-consensus", timeout=60),
+                                     expect=list, symbol=symbol, endpoint="upgrades-downgrades-consensus")
             except FMPError as e:
                 raise ValueError(str(e)) from e
 
-            data = response.json()
-            self.logger.debug(f"Received {len(data) if isinstance(data, list) else 0} upgrade/downgrade records")
+            self.logger.debug(f"Received {len(data)} upgrade/downgrade records")
             # Return the list as-is (used to count analysts).
-            return data if isinstance(data, list) else None
+            return data
 
         return _UPGRADE_CACHE.get_or_call(symbol, _do_fetch)
 
@@ -1352,8 +1348,8 @@ Final Confidence = Base Confidence + Directional Boost ({signal.value}) = {base_
             # Gather (consensus + upgrade snapshots + as_of close) then process
             # (pure decision logic). Runs the EXACT same _gather/_process the
             # backtest engine drives via analyze_as_of. The live (as_of=None) path
-            # uses the current consensus snapshots; the window setting only affects
-            # the backtest reconstruction path, but is threaded for consistency.
+            # uses the current consensus snapshot as the coverage gate and rebuilds the
+            # figure over the same price_target_window_days window as the backtest.
             self._gather_symbol = symbol
             self._gather_window_days = int(settings.get("price_target_window_days", 90))
             self._gather_max_analyst_age = int(settings.get("max_analyst_age_months", 0) or 0)

@@ -213,6 +213,7 @@ def test_rate_limited_quote_is_retried_with_backoff(fmp_gate):
 
 
 def test_quote_still_failing_after_retries_is_unpriced(fmp_gate):
+    """A throttled price keeps its full backoff: FMP rate limits every day at the open, and the retries succeed."""
     sleep, slept = fmp_gate
     call = lambda k, s: flp._fmp_http_quote(k, s, getter=lambda *a, **kw: _Resp(429), sleep=sleep)
     assert fetch(["AAPL"], call) == {}

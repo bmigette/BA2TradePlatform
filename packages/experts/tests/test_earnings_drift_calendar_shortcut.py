@@ -233,3 +233,59 @@ def test_non_fmp_provider_falls_back_to_detail_fetch(monkeypatch):
 
     assert calls["n"] == 0
     assert bundle["latest_earnings"]["reported_eps"] == 1.2
+
+
+def test_a_swallowed_calendar_failure_is_not_an_empty_calendar(monkeypatch):
+    """fmpsdk returns None for a timeout. Read as "nobody reported" it turned every symbol of the scan
+    into a HOLD for 4 hours. Now: the per-symbol path, loudly, and the calendar is not waited for again
+    by every symbol, but asked again after _CALENDAR_RETRY_SECONDS."""
+    monkeypatch.setattr("ba2_providers.fmp_common.time.sleep", lambda s: None)
+    calls, answer = {"n": 0}, {"rows": None}
+
+    def fake_calendar(apikey, from_date, to_date):
+        calls["n"] += 1
+        return answer["rows"]
+
+    monkeypatch.setattr(mod.fmpsdk, "earning_calendar", fake_calendar)
+    row = {"report_date": "2026-06-10", "reported_eps": 1.2, "estimated_eps": 1.0}
+    e = _expert()
+    warnings = []
+    monkeypatch.setattr(e.logger, "warning", lambda m, *a, **k: warnings.append(m))
+    for _ in range(2):
+        details = FakeFMPDetails(per_symbol_row=row)
+        assert e._gather(_provider_bundle(details), as_of=None)["latest_earnings"] == row
+        assert details.detail_fetch_called
+    assert calls["n"] == 2 and len(warnings) == 1          # one round of retries and one WARNING for the two symbols
+
+    now = mod.time.monotonic()
+    monkeypatch.setattr(mod.time, "monotonic", lambda: now + mod._CALENDAR_RETRY_SECONDS + 1)
+    answer["rows"] = [{"symbol": "AAPL", "date": "2026-06-11", "eps": 3.0, "epsEstimated": 2.0}]
+    details = FakeFMPDetails(per_symbol_row=row)
+    assert e._gather(_provider_bundle(details), as_of=None)["latest_earnings"]["reported_eps"] == 3.0
+    assert not details.detail_fetch_called
+
+
+def test_concurrent_analyses_wait_for_one_calendar_read(monkeypatch):
+    import threading
+    import time as t
+    calls, warnings = [], []
+
+    def slow_dead(apikey, from_date, to_date):
+        calls.append(1)
+        t.sleep(0.2)
+        return None
+    monkeypatch.setattr(mod.fmpsdk, "earning_calendar", slow_dead)
+    monkeypatch.setattr("ba2_providers.fmp_common._NO_ANSWER_PAUSE_S", 0.01)
+    row = {"report_date": "2026-06-10", "reported_eps": 1.2, "estimated_eps": 1.0}
+    out, gate = [], threading.Barrier(6)
+
+    def one():
+        e = _expert()
+        e.logger = type("L", (), {"warning": lambda s, m, *a: warnings.append(m), "debug": lambda *a: None,
+                                  "info": lambda *a: None})()
+        gate.wait()
+        out.append(e._gather(_provider_bundle(FakeFMPDetails(per_symbol_row=row)), as_of=None)["latest_earnings"])
+    threads = [threading.Thread(target=one) for _ in range(6)]
+    t0 = t.monotonic()
+    [x.start() for x in threads], [x.join(20) for x in threads]
+    assert out == [row] * 6 and len(calls) == 2 and len(warnings) == 1 and t.monotonic() - t0 < 2

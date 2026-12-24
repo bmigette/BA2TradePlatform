@@ -94,7 +94,7 @@ import fmpsdk
 
 from ba2_common.logger import logger
 from ba2_providers import symbol_snapshot
-from ba2_providers.fmp_common import fmp_http_get, fmp_list_call, fmp_live_cached
+from ba2_providers.fmp_common import fmp_http_get, fmp_json_call, fmp_list_call, fmp_live_cached
 # Re-exported deliberately: the fetchers below raise it, so a caller that wants to
 # handle an FMP outage itself can `from ba2_providers.symbol_info import FMPError`
 # rather than reaching into fmp_common.
@@ -489,7 +489,7 @@ def _historical_rows(payload: Any) -> List[dict]:
     All three of price / ``stock_dividend`` / ``stock_split`` wrap their rows in
     ``{"symbol": ..., "historical": [...]}``. A missing key yields ``[]`` — for
     dividends and splits that is the normal shape for a symbol that has none. A
-    *fetch failure* never reaches here: the fetchers raise, and the assembler
+    *fetch failure* (an error body included) never reaches here: the fetchers raise, and the assembler
     turns the exception into an explicit unknown.
     """
     if isinstance(payload, dict):
@@ -790,11 +790,16 @@ def _get_json(path: str, api_key: str, symbol: str, endpoint: str,
     Reused rather than a bare ``requests.get`` so these calls inherit the 429/5xx
     backoff, the GLOBAL rate-limit gate (a bare get would storm the limit
     alongside the screener), and the hermetic-backtest guard.
+
+    Raises ``FMPError`` on an HTTP-200 error body: ``{"Error Message": "Limit Reach"}`` carries no
+    ``historical`` key either, so returned as-is it read as "no splits / no dividends" and was
+    memoised for a day (the top-up guard then ran with an empty split calendar).
     """
     params = {"apikey": api_key}
     params.update(extra or {})
     url = f"{base}/{path}" if path else base
-    return fmp_http_get(url, params=params, symbol=symbol, endpoint=endpoint).json()
+    return fmp_json_call(lambda: fmp_http_get(url, params=params, symbol=symbol, endpoint=endpoint),
+                         expect=(dict, list), symbol=symbol, endpoint=endpoint)
 
 
 def fetch_etf_info(api_key: str, symbol: str) -> Optional[dict]:

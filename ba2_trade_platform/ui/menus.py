@@ -1,5 +1,6 @@
 from nicegui import ui
 from . import svg
+from .login import LOGOUT_JS
 
 
 # Module-level so the navigation contract is unit-testable without rendering
@@ -25,6 +26,14 @@ def sidemenu() -> None:
                 with ui.item_section():
                     ui.item_label(item['label']).classes('text-white font-medium')
                     ui.item_label(item['description']).props('caption').classes('text-secondary-custom text-xs')
+        # Not in MENU_ITEMS: it is an action, not a page (a POST; see ui/login.py). Deliberately not awaited, the
+        # page is about to go away.
+        with ui.item(on_click=lambda: ui.run_javascript(LOGOUT_JS)).classes('rounded-lg hover:bg-white/10'):
+            with ui.item_section().props('avatar'):
+                ui.icon('logout').classes('text-accent')
+            with ui.item_section():
+                ui.item_label('Log out').classes('text-white font-medium')
+                ui.item_label('This browser only').props('caption').classes('text-secondary-custom text-xs')
 
 
 def topmenu() -> None:

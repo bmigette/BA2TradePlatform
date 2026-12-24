@@ -43,7 +43,18 @@ the equity grids):
 2. **Live O_CC / O_WHEEL ExpertInstances deployed before 2026-09-03 must be re-exported and
    re-imported** (`tools/export_deploy_payload.py` / `tools/import_deploy_payload.py`, then
    `/api/reload`): the live lifecycle pass no longer closes the written call at the roll window;
-   the ruleset's `cc_dte` rule owns that exit in both runtimes.
+   the ruleset's `cc_dte` rule owns that exit in both runtimes. The import tool (since 2026-12-22):
+   - checks every row of the file before it writes any, then writes each row in one transaction;
+   - refuses an instance that still has settings of its previous strategy until you choose
+     `--reset-leftovers` (class default, what the new backtest ran with) or `--keep-leftovers`;
+   - gives each row the ATR stop / regime overlay its OWN backtest ran with. `--use-atr` and
+     `--use-regime-overlay` only confirm rows that need them; without the flag such a row is
+     refused, and so is a flag no row needs;
+   - refuses a row that changes who manages an option the instance holds, by a setting or by exit
+     rules that can no longer close it. No flag overrides that: close the position first;
+   - does not reload the app. Until `POST /api/reload` (with the app's API token) or a restart, an
+     existing instance trades the NEW rules with its OLD settings and schedule, and a new one is not
+     scheduled. The tool ends by printing the calls to make.
 3. **Option grids: retarget to 2020-01-01 on the ThetaData store** after provider-parity pins,
    and do the option-cache optimization first (~3.6 s / ~22 MB per symbol cold on the 2024+
    store, ~x3 at 2020 → one parquet per symbol, higher `_MAX_TASKS_PER_CHILD` for option jobs,

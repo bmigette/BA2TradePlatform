@@ -32,7 +32,8 @@ from ba2_providers.ohlcv.alpaca_history import live_state
 from ba2_providers.ohlcv.alpaca_history.live_fetch import AlpacaLiveBars, AlpacaLiveFetchError
 from ba2_providers.ohlcv.alpaca_history.live_topup import PendingCorporateAction, TopUpRefused
 from ba2_providers.ohlcv.alpaca_history.split_table import (
-    REVIEW_COLUMNS, ListedSplit, alpaca_events_from_actions, decide_splits, fmp_events_from_rows, load_overrides,
+    REVIEW_COLUMNS, ListedSplit, alpaca_events_from_actions, decide_splits, fmp_events_from_rows,
+    is_cvr_warrant_right, load_overrides,
     spinoff_events_from_actions)
 
 STATUS_NAME = "corporate_actions_live.json"
@@ -270,6 +271,16 @@ def decide_events(sym: str, cand: Dict[str, list], fmp_all: List[ListedSplit], o
     first-read backfill). ``raw_native``: the symbol's RAW daily frame (fetched around the first event when None).
     Returns ``{"accepted": [(date, factor, kind)], "review": [entry], "pending": [entry]}``; an event with no verdict is
     reported as pending, never dropped."""
+    # A distributed CVR / warrant / right recognised by its id needs no adjustment (the build's own rule), so there is
+    # nothing to judge or to wait for. Dropped BEFORE any read: Alpaca answers HTTP 400 for a CVR id (343CVR023).
+    rights = [so for so in cand["spinoffs"] if is_cvr_warrant_right(so.security or so.spinco, sym, True)]
+    for so in rights:
+        stats["spinoffs_not_adjusted_right"] += 1
+        logger.info(f"corporate-actions: {sym} {so.date} distributes {so.security or so.spinco}, a CVR / warrant / "
+                    f"right: no price adjustment")
+    cand = {"splits": cand["splits"], "spinoffs": [so for so in cand["spinoffs"] if so not in rights]}
+    if not cand["splits"] and not cand["spinoffs"]:
+        return {"accepted": [], "review": [], "pending": []}
     first = min(e.date for e in cand["splits"] + cand["spinoffs"])
     lookback = timedelta(days=LOOKBACK_DAYS)
     raw = raw_native if raw_native is not None else raw_fetcher(sym, first - lookback, today + timedelta(days=1))
@@ -310,6 +321,9 @@ def decide_events(sym: str, cand: Dict[str, list], fmp_all: List[ListedSplit], o
         out["review"].append({"symbol": sym, "row": {**r, "symbol": sym}})
     for e in provable_splits + provable_spins:
         if e.date.isoformat() not in decided:
+            if e in provable_spins and is_cvr_warrant_right(e.security or e.spinco, sym, spinco_frame(e.spinco) is not None):
+                stats["spinoffs_not_adjusted_right"] += 1       # a warrant ticker without bars (SAVAW): same rule
+                continue
             logger.warning(f"corporate-actions: {sym} {e.date} ratio {e.ratio} produced no verdict (see stats)")
             out["pending"].append({"symbol": sym, "date": e.date.isoformat(), "kind": "?",
                                    "reason": "decide_splits gave no verdict (event outside the bars or ratio 1)"})

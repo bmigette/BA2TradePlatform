@@ -380,11 +380,19 @@ class OptionsAccountInterface(ABC):
         """
         from ba2_common.core.db import add_instance, get_instance, update_instance
         from ba2_common.core.models import TradingOrder
+        from ba2_common.core.stock_splits import is_owner_action, split_questions
         from ba2_common.core.types import AssetClass, OrderDirection, OrderType as CoreOrderType, OrderStatus
         from ba2_common.logger import logger
 
         if not legs:
             raise ValueError("submit_option_order requires at least one leg")
+        # Live only: contracts opened on shares (or strikes) from before a stock split nobody has settled. Closing one is allowed.
+        if any("open" in str(leg.position_intent or "") for leg in legs) and not is_owner_action():
+            underlying = legs[0].underlying
+            undecided = split_questions(self.id, [underlying]) if underlying else {}
+            if undecided:
+                logger.error(f"Option order on {underlying} NOT sent: {undecided[underlying]}")
+                return None
         if len(legs) > 4:
             raise ValueError("Alpaca supports a maximum of 4 option legs")
 

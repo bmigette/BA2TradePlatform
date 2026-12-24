@@ -50,6 +50,7 @@ from ba2_common.core.earnings_stamp import ORDER_EVENT_DATE_KEY, stamped_event_d
 from ba2_common.core.entry_tag import ORDER_ENTRY_TAG_KEY, coerce_entry_tag, coerce_share_cap_pct
 from ba2_common.core.option_request import ResolvedStructure
 from ba2_common.core.option_types import OptionContract, OptionLeg, OptionPosition
+from ba2_common.core.stock_splits import fill_price, price_today
 from ba2_common.core.option_selection_policy import SelectionPolicy, validate_wired_weights
 from ba2_common.core.option_selector import (
     select_single, select_vertical_spread, select_wing, passes_liquidity,
@@ -1395,10 +1396,10 @@ class _AdjustPriceLevelAction(TradeAction):
                 reference_price = None
 
                 if self.reference_value == ReferenceValue.ORDER_OPEN_PRICE.value:
-                    reference_price = self.existing_order.limit_price
+                    reference_price = price_today(self.existing_order, self.existing_order.limit_price)
 
                     if reference_price is None:
-                        reference_price = self.existing_order.open_price
+                        reference_price = fill_price(self.existing_order)
                         if reference_price:
                             logger.info(f"{self._label} Reference: ORDER_OPEN_PRICE = ${reference_price:.2f} (from order.open_price - filled order)")
                         else:
@@ -1572,7 +1573,7 @@ class _AdjustPriceLevelAction(TradeAction):
 
                         self.existing_order.data[f'{self._price_key_prefix}_percent_target'] = round(self.percent, 2)
                         self.existing_order.data[f'{self._price_key_prefix}_reference_type'] = self.reference_value
-                        self.existing_order.data[f'{self._price_key_prefix}_reference_price'] = round(self.existing_order.open_price, 2) if self.existing_order.open_price else None
+                        self.existing_order.data[f'{self._price_key_prefix}_reference_price'] = round(fill_price(self.existing_order), 2) if self.existing_order.open_price else None
 
                         update_instance(self.existing_order)
                         logger.info(f"Stored {self._label} percent target: {self.percent:.2f}% (reference: {self.reference_value}) in order {self.existing_order.id}")
@@ -1622,7 +1623,7 @@ class _AdjustPriceLevelAction(TradeAction):
         reference_price = None
 
         if self.reference_value == ReferenceValue.ORDER_OPEN_PRICE.value:
-            reference_price = order.limit_price or order.open_price
+            reference_price = price_today(order, order.limit_price or order.open_price)
             if reference_price is None:
                 reference_price = self.get_current_price()
         elif self.reference_value == ReferenceValue.CURRENT_PRICE.value:
@@ -1686,7 +1687,7 @@ class _AdjustPriceLevelAction(TradeAction):
             try:
                 if self.reference_value == ReferenceValue.ORDER_OPEN_PRICE.value:
                     if self.existing_order:
-                        preview["reference_price"] = self.existing_order.limit_price
+                        preview["reference_price"] = price_today(self.existing_order, self.existing_order.limit_price)
                 elif self.reference_value == ReferenceValue.CURRENT_PRICE.value:
                     preview["reference_price"] = self.get_current_price()
                 elif self.reference_value == ReferenceValue.EXPERT_TARGET_PRICE.value:
@@ -1808,9 +1809,9 @@ class AdjustTakeProfitAction(_AdjustPriceLevelAction):
         in _check_all_waiting_trigger_orders."""
         if not self.existing_order or self.target_price is None:
             return
-        entry_price = self.existing_order.limit_price
+        entry_price = price_today(self.existing_order, self.existing_order.limit_price)
         if entry_price is None:
-            entry_price = self.existing_order.open_price
+            entry_price = fill_price(self.existing_order)
         if entry_price is None:
             entry_price = self.get_current_price()
         if not entry_price:
@@ -1840,9 +1841,9 @@ class AdjustTakeProfitAction(_AdjustPriceLevelAction):
         if price is None:
             return None
 
-        entry_price = order.limit_price
+        entry_price = price_today(order, order.limit_price)
         if entry_price is None:
-            entry_price = order.open_price
+            entry_price = fill_price(order)
         if entry_price is None:
             entry_price = self.get_current_price()
         if not entry_price:

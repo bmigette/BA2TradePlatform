@@ -62,6 +62,7 @@ from ..core.models import ExpertInstance, TradingOrder, Transaction
 from ..core.types import AssetClass, OrderDirection, OrderStatus, OrderType
 from ..core.utils import get_account_instance_from_id, get_labels_by_symbol
 from ..logger import logger
+from ba2_common.core.stock_splits import fill_price, is_split_row, split_factor
 from ..ui.utils.position_heatmap import (NO_EXPERT, ORDER_LOOKBACK_S, TIMEFRAMES, BrokerHistory, Fill, Lot,
                                         MarketInputs, PlatformOrder, reference_session,
                                         regular_session_close_utc, warm_calendar)
@@ -160,14 +161,14 @@ def lots_from_rows(transactions: Sequence[Transaction], orders_of: Dict[int, Lis
             if tx.asset_class != AssetClass.OPTION and o.asset_class == AssetClass.OPTION:
                 continue                      # an option leg on a share transaction is not a share fill
             qty = _counted_fill_qty(o)
-            if qty is None or o.created_at is None:
+            if qty is None or o.created_at is None or is_split_row(o):
                 continue
             seen_by = None
             if not entry_seen and o.side == opening_side:
                 entry_seen = True
                 seen_by = _aware(tx.open_date)
-            fills.append(Fill(side="BUY" if o.side == OrderDirection.BUY else "SELL", qty=float(qty),
-                              price=_positive(o.open_price), placed=_aware(o.created_at),
+            fills.append(Fill(side="BUY" if o.side == OrderDirection.BUY else "SELL", qty=float(qty) * split_factor(o),
+                              price=_positive(fill_price(o)), placed=_aware(o.created_at),
                               is_market=o.order_type == OrderType.MARKET, seen_by=seen_by))
         if tx.expert_id is None:
             expert = NO_EXPERT
@@ -472,7 +473,7 @@ def _platform_orders(accounts: Sequence[int], since: datetime) -> Dict[int, List
         rows = session.exec(select(TradingOrder).where(TradingOrder.account_id.in_(list(accounts)))
                             .where(TradingOrder.created_at >= since.replace(tzinfo=None))).all()
         for o in rows:
-            if o.asset_class == AssetClass.OPTION or not o.filled_qty or not o.filled_qty > 0:
+            if o.asset_class == AssetClass.OPTION or not o.filled_qty or not o.filled_qty > 0 or is_split_row(o):
                 continue
             if o.status not in executed and o.status not in terminal:
                 continue

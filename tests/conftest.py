@@ -54,6 +54,7 @@ from ba2_trade_platform.core.models import (
 # (tests/test_portfolio_allocation_submit.py run alone), and passed whenever an earlier file had imported it.
 import ba2_trade_platform.core.allocator_protection_models  # noqa: E402,F401
 import ba2_trade_platform.core.growth_snapshot_models  # noqa: E402,F401
+import ba2_trade_platform.core.position_split_models  # noqa: E402,F401
 from ba2_trade_platform.core.types import (
     OrderStatus, OrderDirection, OrderType, OrderOpenType,
     OrderRecommendation, RiskLevel, TimeHorizon, TransactionStatus,
@@ -303,6 +304,13 @@ def patch_db_engine(test_engine):
         yield
     finally:
         _pkg_db._engine = _saved
+
+
+@pytest.fixture(autouse=True)
+def no_prompt_replacement_threads(monkeypatch):
+    """A replaced stop starts a watcher thread that talks to the DB; tests drive ``prompt_replacement.run`` directly."""
+    from ba2_trade_platform.core import prompt_replacement
+    monkeypatch.setattr(prompt_replacement, "ENABLED", False)
 
 
 @pytest.fixture(autouse=True)
@@ -702,3 +710,12 @@ def api_threadsafe_db(request, patch_db_engine, monkeypatch):
         yield
     finally:
         _pkg_db._engine = saved      # no dispose(): a straggler thread may still hold the connection
+
+@pytest.fixture(autouse=True)
+def _fresh_fmp_state():
+    """The shared FMP pauses and the dead-endpoint ledger are process-wide (that is their point): one test's
+    must not make the next one wait. By attribute, on the live module: a test reloads it."""
+    import ba2_providers.fmp_common as fc
+    fc._GATE_UNTIL = fc._ERROR_GATE_UNTIL = 0.0
+    fc._FAIL_FAST_LEDGER.clear()
+    yield

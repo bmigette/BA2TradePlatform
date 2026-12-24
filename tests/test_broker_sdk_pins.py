@@ -78,7 +78,7 @@ def test_tastytrade_cannot_be_downgraded_or_cross_a_major():
 
 def test_alpaca_py_cannot_be_downgraded_or_cross_a_breaking_minor():
     # alpaca-py is 0.x, where the MINOR is the breaking number.
-    _assert_bounded("alpaca-py", "0.45.0")
+    _assert_bounded("alpaca-py", "0.46.0")
 
 
 def test_ib_async_cannot_be_downgraded_or_cross_a_major():
@@ -134,3 +134,14 @@ def test_the_nyse_calendar_builds_offline():
     from pandas_market_calendars import get_calendar
 
     assert get_calendar("NYSE") is not None
+
+
+def test_a_position_on_the_texas_exchange_can_be_read():
+    """alpaca-py 0.44 refused exchange TXSE (ET, SUN, CFR... since 2026): ONE such holding made ``get_all_positions``
+    raise, so the whole account's positions were unreadable."""
+    import uuid
+
+    from alpaca.trading.models import Position
+    position = Position(asset_id=uuid.uuid4(), symbol="ET", exchange="TXSE", asset_class="us_equity", avg_entry_price="1",
+                        qty="1", side="long", cost_basis="1", asset_marginable=True)
+    assert position.exchange.value == "TXSE"

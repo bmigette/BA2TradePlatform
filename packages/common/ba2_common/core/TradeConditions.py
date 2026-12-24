@@ -20,7 +20,7 @@ from ba2_common.core.db import get_db
 from ba2_common.core.rsi import wilder_rsi
 from ba2_common.logger import logger
 from sqlmodel import select
-from ba2_common.core.failure_modes import absorb_if_benign
+from ba2_common.core.failure_modes import absorb_if_benign, VendorUnavailable
 from ba2_common.core.replay import replay_now
 from ba2_common.core.replay.context import current_capture
 from ba2_common.core import benchmark_regime as _br
@@ -39,6 +39,7 @@ from ba2_common.core.earnings_stamp import (
 # The style-group member tag (plan 2026-09-25 option-stage2-build): stamped on the entry order
 # row by TradeActions, read back by EntryTagCondition below.
 from ba2_common.core.entry_tag import order_entry_tag, validate_entry_tag_comparison
+from ba2_common.core.rule_builders import IS_FALSE, negated_flag_event
 # Market-condition entry gates (design 2026-09-15 option-market-condition-genes): the profile
 # registry the condition classes are GENERATED from, and the evaluation-scoped context type.
 from ba2_common.core.market_conditions import (
@@ -3423,6 +3424,10 @@ class DaysToEarningsCondition(CompareCondition):
             # "no scheduled report". The annual analyst-estimate period is a fiscal-year end,
             # not a report date, and is not readable at a historical as_of.
             return self._next_scheduled_report(provider, symbol, as_of)
+        except VendorUnavailable:
+            # "No date" and "the vendor did not say" are different facts: the evaluator decides, per rule,
+            # what an unreadable condition means (TradeActionEvaluator._evaluate). Never None here.
+            raise
         except Exception as e:
             absorb_if_benign(e)
             logger.error(f"Error fetching next earnings date for {symbol}: {e}", exc_info=True)
@@ -3455,6 +3460,9 @@ class DaysToEarningsCondition(CompareCondition):
 
             return self.operator_func(days, self.value)
 
+        except VendorUnavailable:
+            self.calculated_value = None
+            raise
         except Exception as e:
             absorb_if_benign(e)
             logger.error(f"Error evaluating days to earnings condition: {e}", exc_info=True)
@@ -5054,13 +5062,23 @@ UnderlyingAdxCondition = market_condition_condition_class(ExpertEventType.N_UNDE
 UnderlyingRealizedVolRatioCondition = market_condition_condition_class(ExpertEventType.N_UNDERLYING_RV_RATIO.value)
 
 
+_COMPARE_SYMBOLS = frozenset(('>', '<', '>=', '<=', '==', '!='))
+
+
 def create_condition(event_type: ExpertEventType, account: AccountInterface,
                     instrument_name: str, expert_recommendation: ExpertRecommendation,
                     existing_order: Optional[TradingOrder] = None,
                     operator_str: Optional[str] = None, value: Optional[float] = None) -> TradeCondition:
     """
     Factory function to create appropriate condition based on event type.
+
+    A stored flag trigger may say ``operator: "is_false"``: it is built as the flag's exact opposite,
+    or refused (ValueError -> the rule does not fire) when there is none. Any other operator on a
+    flag is ignored, as always.
     """
+    if (operator_str is not None and operator_str not in _COMPARE_SYMBOLS   # one lookup per bar
+            and str(operator_str).strip().lower() == IS_FALSE):
+        event_type = negated_flag_event(event_type, "live trigger")
     if event_type in RATING_CHANGE_CONDITIONS:
         from_rating, to_rating = RATING_CHANGE_CONDITIONS[event_type]
         return RatingChangeCondition(account, instrument_name, expert_recommendation,

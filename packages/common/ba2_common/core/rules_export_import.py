@@ -12,7 +12,11 @@ from sqlmodel import select, Session
 
 from ba2_common.core.market_condition_rules import assert_market_rule_actions_live
 from ba2_common.core.models import Ruleset, EventAction, RulesetEventActionLink
+from ba2_common.core.rule_builders import (
+    FLAG_FIELD_EVENT, flag_is_negated, negated_flag_event,
+)
 from ba2_common.core.rule_order import resolve_order_indices
+from ba2_common.core.types import ExpertEventType
 from ba2_common.core.db import get_db, get_all_instances, add_instance, get_instance
 from ba2_common.logger import logger
 
@@ -318,6 +322,7 @@ class RulesExporter:
 
 
 _OPEN_POSITIONS = "open_positions"
+_FLAG_EVENT_VALUES = {event.value for event in FLAG_FIELD_EVENT.values()}
 
 
 def _assert_market_gates_on_exit_ruleset_allowed(ruleset_info: Dict[str, Any]) -> None:
@@ -363,6 +368,26 @@ def _assert_market_gates_on_exit_rule_allowed(rule_data: Dict[str, Any]) -> None
     assert_market_rule_actions_live(
         [(rule_data.get("name"), rule_data.get("triggers"), rule_data.get("actions"))],
         f"imported rule {rule_data.get('name')!r}")
+
+
+def _without_negated_flags(rule_data: Dict[str, Any]) -> Dict[str, Any]:
+    """``rule_data`` with every flag trigger that says ``is_false`` stored as its exact opposite flag
+    (the same object when there is none, i.e. for every file written so far).
+
+    Stored as the opposite and not verbatim, because the rule editor rebuilds a flag trigger from its
+    type alone: re-saving a stored ``has_position`` + ``is_false`` would drop the ``is_false``. A flag
+    with no opposite is REFUSED (``NegatedFlagError``), before the import's session commits: the
+    evaluator refuses it too, so the rule would look configured and never fire."""
+    out = {}
+    for key, trig in (rule_data.get("triggers") or {}).items():
+        where = f"imported rule {rule_data.get('name')!r}, trigger {key!r}"
+        if (isinstance(trig, dict) and trig.get("event_type") in _FLAG_EVENT_VALUES
+                and flag_is_negated(trig, where)):
+            event = negated_flag_event(ExpertEventType(trig["event_type"]), where)
+            out[key] = {"event_type": event.value}
+    if not out:
+        return rule_data
+    return {**rule_data, "triggers": {**rule_data["triggers"], **out}}
 
 
 def _assert_market_gates_served_by_linked_experts(ruleset_info: Dict[str, Any], ruleset_id: int,
@@ -750,6 +775,7 @@ class RulesImporter:
         """Import a rule within an existing session. Returns (rule_id, warnings)."""
         warnings = []
         _assert_market_gates_on_exit_rule_allowed(rule_data)
+        rule_data = _without_negated_flags(rule_data)
 
         try:
             # Check if rule with same name already exists

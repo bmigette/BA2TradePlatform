@@ -40,6 +40,10 @@ from ba2_providers.fmp_common import FMPError, redact
 #: filter without re-fragmenting the cache, and the extra bars cost one payload rather
 #: than one request per pass.
 SCREENER_HISTORY_WINDOW_DAYS = 400
+#: How long an EMPTY history (symbol omitted by the answer, or sent without bars) is remembered.
+#: Minutes, not the bars' six hours: under load FMP answers 200 with symbols missing, so an empty
+#: answer may be a glitch. Long enough that the passes of one screen do not ask again.
+SCREENER_EMPTY_HISTORY_TTL_S = 600.0
 
 #: LIVE ONLY. When more than this fraction of the stage-2 candidates still have no price history
 #: after one re-fetch, and a volume bound / RVOL needs that history, the screen raises
@@ -735,7 +739,7 @@ class StockScreener:
             ``failed_chunks``, when given, receives the index of every chunk that failed.
         """
         from concurrent.futures import ThreadPoolExecutor, as_completed
-        from ba2_providers.fmp_common import fmp_http_get, FMPError
+        from ba2_providers.fmp_common import fmp_http_get, fmp_json_call, FMPError
 
         api_key = get_app_setting("FMP_API_KEY")
         if not api_key:
@@ -758,23 +762,22 @@ class StockScreener:
             try:
                 # Shared across screener instances: the quote payload depends only on the
                 # symbols, never on this instance's thresholds (those filter it afterwards).
-                resp = fmp_live_cached(
+                # fmp_json_call: an HTTP-200 error body raises (failed chunk), it is not memoised.
+                data = fmp_live_cached(
                     f"screener:quote:{joined}",
-                    lambda: fmp_http_get(
+                    lambda: fmp_json_call(lambda: fmp_http_get(
                         f"https://financialmodelingprep.com/api/v3/quote/{joined}",
                         params={"apikey": api_key},
                         endpoint="quote",
                         timeout=15,
-                    ),
+                    ), expect=list, symbol=joined, endpoint="quote"),
                     ttl_seconds=_FMP_LIVE_QUOTE_TTL_S,
                 )
-                data = resp.json()
-                if isinstance(data, list):
-                    return {
-                        (item.get("symbol") or "").upper(): item
-                        for item in data
-                        if (item.get("symbol") or "").upper()
-                    }
+                return {
+                    (item.get("symbol") or "").upper(): item
+                    for item in data
+                    if (item.get("symbol") or "").upper()
+                }
             except FMPError as e:
                 logger.warning(f"StockScreener: quote chunk {chunk_idx + 1}/{total_chunks} failed after retries: {redact(e)}")
                 if failed_chunks is not None:
@@ -832,7 +835,7 @@ class StockScreener:
         """
         from concurrent.futures import ThreadPoolExecutor, as_completed
         from ba2_providers.fmp_common import (
-            FMP_LIVE_CACHE_MISS, FMPError, fmp_http_get, fmp_live_cache_enabled,
+            FMP_LIVE_CACHE_MISS, FMPError, fmp_http_get, fmp_json_call, fmp_live_cache_enabled,
             fmp_live_cache_get, fmp_live_cache_put,
         )
 
@@ -869,6 +872,8 @@ class StockScreener:
         missing: List[str] = []
         for sym in symbols:
             hit = fmp_live_cache_get(_cache_key(sym))
+            if hit is FMP_LIVE_CACHE_MISS:
+                hit = fmp_live_cache_get(_cache_key(sym), SCREENER_EMPTY_HISTORY_TTL_S)
             if hit is FMP_LIVE_CACHE_MISS:
                 missing.append(sym)
             else:
@@ -915,9 +920,14 @@ class StockScreener:
                 # on its own below, so a differently-composed or differently-ordered
                 # chunk still reuses every symbol it shares with an earlier one.
                 extra = {"getter": counting_getter} if live else {}
-                resp = fmp_http_get(url, params=params_base,
-                                    endpoint="historical-price-full", timeout=15, **extra)
-                data = resp.json()
+                # An HTTP-200 error body raises here: a failed chunk (counted, retried by
+                # _require_history), never six hours of "these symbols have no history".
+                data = fmp_json_call(
+                    lambda: fmp_http_get(url, params=params_base,
+                                         endpoint="historical-price-full", timeout=15, **extra),
+                    expect=(dict, list), symbol=joined, endpoint="historical-price-full")
+                if isinstance(data, list):       # FMP's other "nothing for these symbols" shape: []
+                    data = {}
             except FMPError as e:
                 logger.warning(f"StockScreener: OHLCV chunk failed after retries: {redact(e)}")
                 outcome["failed"] = True
@@ -936,13 +946,15 @@ class StockScreener:
                 bars = entry.get("historical", [])
                 # FMP returns newest-first; reverse to oldest-first
                 chunk_result[sym] = list(reversed(bars))
-                fmp_live_cache_put(_cache_key(sym), chunk_result[sym])
-            # A symbol the response omitted entirely is cached as EMPTY: the provider
-            # has nothing for it, and re-asking on every pass of every screen is the
-            # most expensive way to learn that. It expires with everything else.
+                if chunk_result[sym]:
+                    fmp_live_cache_put(_cache_key(sym), chunk_result[sym])
+            # A symbol the response omitted (or sent without bars) is cached as EMPTY: re-asking on
+            # every pass of a screen is the most expensive way to learn that. SHORTLY: under load FMP
+            # answers 200 with symbols missing, so an empty answer may be a glitch, and one kept for
+            # the bars' own six hours silently took the symbol out of every screen until then.
             for sym in chunk:
-                if sym.upper() not in chunk_result:
-                    fmp_live_cache_put(_cache_key(sym), [])
+                if not chunk_result.get(sym.upper()):
+                    fmp_live_cache_put(_cache_key(sym), [], SCREENER_EMPTY_HISTORY_TTL_S)
             return chunk_result
 
         with ThreadPoolExecutor(max_workers=max_workers) as executor:
@@ -1519,7 +1531,13 @@ class StockScreener:
         symbols = [(c.get("symbol") or "").upper() for c in candidates]
         fetch_failed: List[str] = []
 
+        def condemned() -> bool:
+            """The screen is already lost (raised below): do not ask a dead vendor for the rest."""
+            return len(fetch_failed) >= 3 and len(fetch_failed) / len(symbols) > SCREENER_DATA_FAILURE_MAX_FRACTION
+
         def one(sym: str):
+            if condemned():
+                return wf.QualityState("unavailable", wf.FETCH_FAILED)
             try:
                 return wf.quality_at(wf.load_statement_rows(sym), t)
             except FMPError as e:

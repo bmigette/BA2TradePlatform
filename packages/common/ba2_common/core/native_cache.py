@@ -33,6 +33,17 @@ from ba2_common.core.provider_cache_model import ProviderCache
 from ba2_common.logger import logger
 
 _CACHE_ROOT = os.path.join(CACHE_FOLDER, "datasets", "cache")
+
+# Provider name -> absolute folder, for a provider whose time-series store lives OUTSIDE ``CACHE_FOLDER``.
+# The live app maps ``AlpacaHistoryOHLCVProvider`` to the machine-wide store so every instance (each with its
+# own ``--cache-folder``) reads and tops up the ONE build. Empty in backtests / GA workers: ``<CACHE_FOLDER>/<provider>``.
+PROVIDER_FOLDERS: Dict[str, str] = {}
+
+
+def provider_dir(provider: str) -> str:
+    """The folder holding ``provider``'s time-series files (``PROVIDER_FOLDERS`` first, else under ``CACHE_FOLDER``)."""
+    override = PROVIDER_FOLDERS.get(provider)
+    return override if override else os.path.join(CACHE_FOLDER, provider)
 _locks: Dict[str, threading.Lock] = {}
 _locks_guard = threading.Lock()
 
@@ -192,7 +203,7 @@ def timeseries_path(provider: str, symbol: str, interval: str) -> str:
     migration are unchanged — no duplicate ``_5m``/``_5min`` files). Reads that must tolerate
     alias spellings use ``find_timeseries_path`` instead (it resolves ``5m`` to an on-disk
     ``_5min`` file)."""
-    d = os.path.join(CACHE_FOLDER, provider)
+    d = provider_dir(provider)
     os.makedirs(d, exist_ok=True)
     return os.path.join(d, f"{symbol.upper()}_{interval}.parquet")
 
@@ -205,7 +216,7 @@ def find_timeseries_path(provider: str, symbol: str, interval: str) -> Optional[
     still resolve. None if no spelling exists on disk. Use this (not
     ``timeseries_path``) for any existence check / read — ``timeseries_path`` only
     builds the canonical write path and will MISS a legacy-spelled file on disk."""
-    d = os.path.join(CACHE_FOLDER, provider)
+    d = provider_dir(provider)
     canon = normalize_interval(interval)
     for spelling in _INTERVAL_ALIASES.get(canon, [canon]):
         p = os.path.join(d, f"{symbol.upper()}_{spelling}.parquet")

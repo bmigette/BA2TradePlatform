@@ -313,6 +313,7 @@ OPERATOR_REFUSED_NOTE = '⚠ The engine refuses {operator} on this trigger; allo
 from ...core.rules_documentation import get_event_type_documentation, get_action_type_documentation
 from ..utils.perf_logger import PerfLogger
 from ...core.app_settings import APP_SETTINGS_DEFINITIONS
+from ...core.ui_login import UI_LOGIN_KEYS
 from ..utils.setting_display import (
     NumericSettingNotSavable, SettingHasNoDisplayValue, ShownValues, display_text,
     has_stored_value, numeric_setting_for_save, resolve_setting_for_display,
@@ -918,9 +919,11 @@ class AppSettingsTab:
         # Every value comes from the stored row, else the DECLARED default
         # (core.app_settings.APP_SETTINGS_DEFINITIONS -- the default the runtime readers use
         # too), else empty. No literals here: they were second copies of the runtime's own.
+        # The UI login's own rows are not settings and are never loaded here.
         with get_db() as session:
             self._stored = {row.key: row.value_str
-                            for row in session.exec(select(AppSetting)).all()}
+                            for row in session.exec(select(AppSetting).where(
+                                AppSetting.key.not_in(UI_LOGIN_KEYS))).all()}
         
         # LLM Provider API Keys
         
@@ -1038,6 +1041,8 @@ class AppSettingsTab:
                      'A read-only token is enough; may stay empty.').classes('text-xs text-gray-500')
         
         from .api_token_card import render_api_token_card
+        from .ui_login_card import render_ui_login_card
+        render_ui_login_card()
         render_api_token_card()
 
         # =================================================================
@@ -1165,6 +1170,43 @@ class AppSettingsTab:
         except Exception as e:
             logger.error(f"Error saving settings: {str(e)}", exc_info=True)
             ui.notify('Error saving settings', type='negative')
+async def _delete_off_the_loop(delete, row_id: int, what: str) -> bool:
+    """Run a ``services.deletion`` call in a worker thread (it waits for locks) and say how it went. True when the
+    row is gone."""
+    from nicegui import run
+    from ...services.errors import Conflict
+    try:
+        problems = await run.io_bound(delete, row_id)
+    except Conflict as e:              # still trading, being processed, or something opened since the dialog
+        logger.warning(e.message)
+        ui.notify(e.message, type='negative', multi_line=True, timeout=0, close_button=True)
+        return False
+    except Exception as e:
+        logger.error(f'Error deleting {what}: {e}', exc_info=True)
+        ui.notify(f'Error deleting {what}: {e}', type='negative')
+        return False
+    if problems:
+        ui.notify(f'{what} deleted, but {"; ".join(problems)}. Restart the app to be sure.', type='warning',
+                  multi_line=True, timeout=0, close_button=True)
+    else:
+        ui.notify(f'{what} deleted', type='positive')
+    return True
+
+
+def _show_deletion_blocked(title: str, blockers: List[str]) -> None:
+    """Why an expert / account cannot be deleted now, and what to do about it. No Delete button."""
+    with ui.dialog() as dialog, ui.card().classes('w-full max-w-md'):
+        with ui.row().classes('items-center mb-2'):
+            ui.icon('block', size='md').classes('text-negative mr-2')
+            ui.label(title).classes('text-h6')
+        ui.label('Close or cancel these first, or disable it instead:').classes('text-body2')
+        for reason in blockers:
+            ui.label(f'• {reason}').classes('text-body2')
+        with ui.row().classes('w-full justify-end'):
+            ui.button('Close', on_click=dialog.close).props('flat')
+    dialog.open()
+
+
 class AccountDefinitionsTab:
     def __init__(self):
         logger.debug('Initializing AccountDefinitionsTab')
@@ -1358,32 +1400,11 @@ class AccountDefinitionsTab:
         if created is not None:
             delete_instance(created)
 
-    def delete_account(self, account: AccountDefinition) -> None:
-        try:
-            # First delete related account settings
-            with get_db() as session:
-                settings = session.exec(
-                    select(AccountSetting).where(AccountSetting.account_id == account.id)
-                ).all()
-                for setting in settings:
-                    delete_instance(setting, session)
-                logger.info(f"Deleted {len(settings)} settings for account: {account.name}")
-
-            # Then the portfolio-allocation rows. The live DB runs with
-            # PRAGMA foreign_keys = 0, so the ondelete="CASCADE" declared on those
-            # five tables NEVER fires -- an id reused by a future account would
-            # otherwise inherit this account's labels, weights, ledger and runs.
-            from ...core.portfolio_allocation_store import delete_account_allocation_data
-            counts = delete_account_allocation_data(account.id)
-            logger.info(f"Deleted allocation data for account {account.name}: {counts}")
-
-            # Then delete the account
-            delete_instance(account)
-            logger.info(f"Deleted account: {account.name}")
+    async def delete_account(self, account: AccountDefinition) -> None:
+        """Delete the account; refused (and said why) while it still trades. See ``services.deletion``."""
+        from ...services import deletion
+        if await _delete_off_the_loop(deletion.delete_account, account.id, f'Account "{account.name}"'):
             self._update_table_rows()
-        except Exception as e:
-            logger.error(f"Error deleting account: {str(e)}", exc_info=True)
-            ui.notify("Error deleting account", type="negative")
 
     def show_dialog(self, account: Optional[AccountDefinition] = None) -> None:
         logger.debug(f'Showing account dialog for account: {account.name if account else "new account"}')
@@ -1622,15 +1643,21 @@ class AccountDefinitionsTab:
         """Show confirmation dialog before deleting an account."""
         logger.debug(f'Showing delete confirmation dialog for account: {account.name}')
         
-        def confirm_delete():
+        async def confirm_delete():
             logger.info(f'User confirmed deletion of account: {account.name}')
-            self.delete_account(account)
-            confirmation_dialog.close()
+            confirmation_dialog.close()          # first: a second click must not delete twice
+            await self.delete_account(account)
         
         def cancel_delete():
             logger.debug(f'User cancelled deletion of account: {account.name}')
             confirmation_dialog.close()
         
+        from ...services.deletion import account_blockers
+        blockers = account_blockers(account.id)
+        if blockers:
+            _show_deletion_blocked(f'Account "{account.name}" cannot be deleted now', blockers)
+            return
+
         # Create the confirmation dialog
         confirmation_dialog = ui.dialog()
         with confirmation_dialog:
@@ -1643,9 +1670,10 @@ class AccountDefinitionsTab:
                 ui.label('This action cannot be undone and will permanently remove:').classes('text-body2 text-gray-600 mb-2')
                 
                 with ui.column().classes('ml-4 mb-4'):
-                    ui.label('• All account settings and credentials').classes('text-body2 text-gray-600')
-                    ui.label('• Associated trading configurations').classes('text-body2 text-gray-600')
-                    ui.label('• Connection to trading platform').classes('text-body2 text-gray-600')
+                    ui.label('• The account settings and credentials').classes('text-body2 text-gray-600')
+                    ui.label('• Its allocation labels, weights, income ledger, run history and TP/SL settings').classes('text-body2 text-gray-600')
+                    ui.label('Its past orders, transactions and activity log stay in the database. '
+                             'Nothing is changed at the broker.').classes('text-body2 text-gray-600')
                 
                 with ui.row().classes('w-full justify-end gap-2 mt-4'):
                     ui.button('Cancel', on_click=cancel_delete).props('flat').classes('text-gray-600')
@@ -5616,6 +5644,13 @@ class ExpertSettingsTab:
         expert_alias = expert_instance.alias or "No alias"
         expert_id = expert_instance.id
         
+        from ...services.deletion import expert_blockers
+        blockers = expert_blockers(expert_id)
+        if blockers:
+            _show_deletion_blocked(f'Expert {expert_id} ({expert_instance.alias or expert_name}) cannot be deleted now',
+                                   blockers)
+            return
+
         with ui.dialog() as delete_dialog, ui.card().classes('w-96'):
             with ui.row().classes('items-center mb-4'):
                 ui.icon('warning', size='2rem', color='orange')
@@ -5633,7 +5668,8 @@ class ExpertSettingsTab:
                 else:
                     ui.label('Status: Disabled').classes('text-grey-7')
             
-            ui.label('⚠️ This action cannot be undone. All expert settings, analysis history, and recommendations will be permanently deleted.').classes('text-negative text-body2 mb-4')
+            ui.label('⚠️ This action cannot be undone. The expert, its settings and its schedules are deleted. Its past '
+                     'analyses, recommendations and trades stay in the database, without an owner.').classes('text-negative text-body2 mb-4')
             
             with ui.row().classes('w-full justify-end gap-2'):
                 ui.button('Cancel', on_click=delete_dialog.close).props('flat')
@@ -5643,22 +5679,13 @@ class ExpertSettingsTab:
         
         delete_dialog.open()
     
-    def _confirm_delete_expert(self, expert_instance, dialog):
+    async def _confirm_delete_expert(self, expert_instance, dialog):
         """Actually delete the expert after confirmation."""
-        expert_id = expert_instance.id
-        expert_name = expert_instance.expert
-        expert_alias = expert_instance.alias or "No alias"
-        
-        try:
-            logger.debug(f'Deleting expert instance {expert_id} ({expert_name} - {expert_alias})')
-            delete_instance(expert_instance)
-            logger.info(f'Expert instance {expert_id} ({expert_name} - {expert_alias}) deleted')
-            ui.notify(f'Expert "{expert_name}" deleted successfully', type='positive')
+        from ...services import deletion
+        dialog.close()                           # first: a second click must not delete twice
+        name = f'Expert {expert_instance.id} ({expert_instance.alias or expert_instance.expert})'
+        if await _delete_off_the_loop(deletion.delete_expert, expert_instance.id, name):
             self._update_table_rows()
-            dialog.close()
-        except Exception as e:
-            logger.error(f'Error deleting expert instance {expert_id}: {e}', exc_info=True)
-            ui.notify(f'Error deleting expert: {e}', type='negative')
 
 
 #: Action-config keys the rule editor has NO widget for, carried forward from the loaded rule

@@ -207,6 +207,51 @@ FLAG_FIELD_EVENT: Dict[str, ExpertEventType] = {
     "has_no_position_account": ExpertEventType.F_HAS_NO_POSITION_ACCOUNT,
 }
 
+#: The comparison that negates a flag leaf ("is false"). Anything else on a flag means "is true".
+IS_FALSE = "is_false"
+
+#: Flags with an EXACT opposite: the two are never both true, and never both false on a KNOWN input.
+#: The only flags ``is_false`` can be said on. A live trigger cannot be negated in general: a flag
+#: condition is also False when its input is unknown (a failed read, no recommendation), so "not X"
+#: would act on missing data, while each of these handles unknown itself. ``bullish`` / ``bearish``
+#: is NOT such a pair (HOLD is neither), nor are the buy/sell position flags (flat is neither).
+FLAG_OPPOSITE: Dict[ExpertEventType, ExpertEventType] = {
+    a: b for x, y in (
+        (ExpertEventType.F_HAS_POSITION, ExpertEventType.F_HAS_NO_POSITION),
+        (ExpertEventType.F_HAS_POSITION_ACCOUNT, ExpertEventType.F_HAS_NO_POSITION_ACCOUNT),
+    ) for a, b in ((x, y), (y, x))
+}
+
+
+class NegatedFlagError(ValueError):
+    """A flag said to be ``is_false`` that has no exact opposite, so no live trigger means it."""
+
+
+def flag_is_negated(node: dict, where: str) -> bool:
+    """Does this flag leaf (or live trigger) say ``is_false``, in any of the three spellings? Two
+    spellings that disagree are refused: one of them would silently win."""
+    said = {str(node[k]).strip().lower() == IS_FALSE for k in ("comparison", "op", "operator")
+            if node.get(k) not in (None, "")}
+    if len(said) > 1:
+        raise NegatedFlagError(
+            f"{where}: comparison={node.get('comparison')!r}, op={node.get('op')!r} and "
+            f"operator={node.get('operator')!r} disagree on whether the flag is negated")
+    return True in said
+
+
+def negated_flag_event(event_type: ExpertEventType, where: str) -> ExpertEventType:
+    """The flag that means "``event_type`` is false", or :class:`NegatedFlagError`. The one place
+    ``is_false`` gets its meaning: the backtest seeder, the live export, the live importers and the
+    live evaluator all come here, so they cannot disagree."""
+    if event_type not in FLAG_OPPOSITE:
+        raise NegatedFlagError(
+            f"{where}: {event_type.value!r} {IS_FALSE} cannot be written as a live trigger: a flag "
+            f"is also false when its input is unknown, so its negation would act on missing data. "
+            f"Only {sorted(e.value for e in FLAG_OPPOSITE)} can be negated. Use the flag that states "
+            f"what you want (e.g. bearish), or a stop_processing guard rule before this one.")
+    return FLAG_OPPOSITE[event_type]
+
+
 # action_type string -> (ExpertActionType, needs_reference_value). The adjust actions read
 # reference_value (order_open_price/current_price/expert_target_price) + value (the % offset);
 # close/sell take no params. Mirrors TradeActionEvaluator's action_config parsing. The base
@@ -432,6 +477,9 @@ def _triggers_and_leaf_ids(tree: Any, warn: bool = True):
         field = str(leaf.get("field"))
         flag_et = FLAG_FIELD_EVENT.get(field)
         if flag_et is not None:
+            where = f"condition leaf {leaf.get('id') or i!r}"
+            if flag_is_negated(leaf, where):
+                flag_et = negated_flag_event(flag_et, where)
             triggers[f"cond_{i}"] = {"event_type": flag_et.value}
             leaf_ids[f"cond_{i}"] = _leaf_label(leaf, i)
             continue
@@ -485,6 +533,9 @@ def triggers_from_condition_tree(tree: Any) -> Dict[str, dict]:
     or value the engine would refuse) raises ``ValueError`` here instead -- on EVERY conversion
     path, since they all come through this function. A tree without a tag leaf (every rule that
     existed before the tag) converts exactly as before.
+
+    A flag leaf saying ``is_false`` becomes its exact opposite flag (``has_position`` ->
+    ``has_no_position``) or, where there is none, raises :class:`NegatedFlagError`.
 
     A tree with a REAL OR (an OR group with two or more non-empty children) has no single-AND
     form, so it is REFUSED here (:class:`ConditionTreeExportError`) instead of being flattened

@@ -33,6 +33,17 @@ a snapshot's open is the first price seen, not the official open) and whose high
 INSIDE the vendor's final bar is such a snapshot: it is not a disagreement, and the ``agree`` top-up replaces it with the vendor's
 bar (``TopUpVerdict.provisional_days``).
 
+REVISED BARS. The vendor may still correct a settled bar after the cache stored it (MARS 2026-12-11:
+open 21.355 cached on 12-12, 20.73 since; close 21.37 vs 21.39). Refused, that symbol stays refused for
+ever: nothing newer can be appended, so the same bar is compared again at every top-up. The newest
+cached bar(s), at most ``REVISED_MAX_BARS``, are taken as revised when every older overlap bar (at
+least ``REVISED_MIN_AGREEING``) EQUALS the vendor's, their own close equals the vendor's within
+``PRICE_REL_TOL``, they lie inside the vendor's day range (a late print only WIDENS a day; a cached
+high above the vendor's is a mid-session tick, still refused), and open/high/low moved by at most
+``REVISED_BAR_TOL``. A split or any other re-basing scales the whole bar, close included, so an
+unchanged close proves the bar is on the vendor's basis. The ``agree`` top-up replaces them with the vendor's (``TopUpVerdict.revised_days``);
+the split checks on the new bars run exactly as for an overlap that agrees.
+
 Pure (pandas/numpy only). The provider side lives in ``MarketDataProviderInterface``.
 """
 from __future__ import annotations
@@ -53,6 +64,9 @@ __all__ = [
     "PRICE_ABS_TOL",
     "CALENDAR_MATCH_TOL",
     "SPLIT_RATIO_TOL",
+    "REVISED_MAX_BARS",
+    "REVISED_MIN_AGREEING",
+    "REVISED_BAR_TOL",
     "VERDICT_AGREE",
     "VERDICT_BASIS_CHANGE",
     "VERDICT_CALENDAR_SPLIT",
@@ -84,6 +98,12 @@ CALENDAR_MATCH_TOL = 0.02
 #: With no calendar event to match, a rescale factor is split-like when it lies within this (log)
 #: of p/q with 1 <= q <= 10 (2:1, 3:2, 5:4, 1:10, 1:20, ...).
 SPLIT_RATIO_TOL = 0.01
+#: A vendor REVISION of settled bars (module docstring): how many of the newest cached bars it may
+#: cover, how many older overlap bars must equal the vendor's, and how far open/high/low may move
+#: (the same ~10% as the smallest split; a bigger change is a corrupted bar, for an operator).
+REVISED_MAX_BARS = 2
+REVISED_MIN_AGREEING = 3
+REVISED_BAR_TOL = 0.10
 #: With the calendar unavailable, a one-day move among the NEW bars beyond this, whose size is
 #: within ``_STEP_RATIO_TOL`` (log) of such a p/q, may be a split the vendor has not adjusted yet.
 _STEP_JUMP = 1.4
@@ -116,6 +136,8 @@ class TopUpVerdict:
     factor: float = 1.0
     #: Overlap days whose cached bar is an intraday snapshot of the vendor's bar.
     provisional_days: Tuple[date, ...] = ()
+    #: Newest overlap days the vendor revised after they were cached (same close, same basis).
+    revised_days: Tuple[date, ...] = ()
     #: Calendar splits dated after the last cached bar, up to the vendor's last bar.
     spanned_splits: Tuple[Any, ...] = ()
     #: Number of overlap days compared.
@@ -172,6 +194,27 @@ def _classify(c, v, k: float) -> str:
         if not (math.isfinite(cv) and math.isfinite(vv) and vv > 0) or cv / k <= vv * 1.02:
             return _PROVISIONAL
     return _MISMATCH
+
+
+def _revised_tail(c: pd.DataFrame, v: pd.DataFrame, usable: List[pd.Timestamp], cls1: dict) -> list:
+    """The newest cached bar(s) the vendor revised since, ``[]`` when the disagreement is anything
+    else (module docstring, REVISED BARS)."""
+    bad = [d for d in usable if cls1[d] == _MISMATCH]
+    n = len(bad)
+    older = usable[:-n] if n else []
+    if (not 0 < n <= REVISED_MAX_BARS or list(c.index[-n:]) != bad
+            or len(older) < REVISED_MIN_AGREEING or any(cls1[d] != _EQUAL for d in older)):
+        return []
+    for d in bad:
+        x, y = c.loc[d], v.loc[d]
+        if abs(x.Close - y.Close) > PRICE_REL_TOL * y.Close:      # relative only: 1 cent is 20% of a 5-cent stock
+            return []
+        if any(abs(x[col] - y[col]) > REVISED_BAR_TOL * y[col] for col in ("Open", "High", "Low")):
+            return []
+        if (max(x.Open, x.High) > y.High + PRICE_REL_TOL * y.High
+                or min(x.Open, x.Low) < y.Low - PRICE_REL_TOL * y.Low):
+            return []
+    return bad
 
 
 def _row_text(day, c, v) -> str:
@@ -240,9 +283,11 @@ def verify_topup(cached: pd.DataFrame, vendor: pd.DataFrame, splits: Optional[Se
             f"bars are on the cache's basis"))
 
     cls1 = {d: _classify(c.loc[d], v.loc[d], 1.0) for d in usable}
-    if all(x != _MISMATCH for x in cls1.values()):
+    revised = _revised_tail(c, v, usable, cls1)
+    if revised or all(x != _MISMATCH for x in cls1.values()):
         prov = tuple(d.date() for d in usable if cls1[d] == _PROVISIONAL)
-        base = dict(provisional_days=prov, spanned_splits=spanned, shared=len(usable))
+        base = dict(provisional_days=prov, revised_days=tuple(d.date() for d in revised),
+                    spanned_splits=spanned, shared=len(usable))
         if spanned:
             return _spanned_verdict(c, new, spanned, base, tag, last_cached)
         if calendar_failed:
@@ -254,7 +299,9 @@ def verify_topup(cached: pd.DataFrame, vendor: pd.DataFrame, splits: Optional[Se
                     f"calendar nothing tells a split the vendor has not adjusted yet from a real "
                     f"move"))
         return TopUpVerdict(VERDICT_AGREE, **base, reason=(
-            f"{tag}{len(usable)} overlap session(s) agree"
+            f"{tag}{len(usable) - len(revised)} overlap session(s) agree"
+            + ("; the vendor revised the newest cached bar(s), same close: "
+               + "; ".join(_row_text(d, c.loc[d], v.loc[d]) for d in revised) if revised else "")
             + (f"; {len(prov)} cached provisional bar(s) {[d.isoformat() for d in prov]}"
                if prov else "")))
 

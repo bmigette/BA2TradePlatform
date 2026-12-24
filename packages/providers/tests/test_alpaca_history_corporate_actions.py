@@ -183,6 +183,39 @@ def test_fetch_failure_is_an_error_entry_not_a_silent_skip(cache):
     assert rep["errors"] and "HTTP 500" in rep["errors"][0]["error"] and rep["applied"] == []
 
 
+def test_a_cvr_distribution_is_never_fetched_as_a_symbol(cache):
+    """2026-12-21: Alpaca lists a contingent value right as a spin-off under a CUSIP-like id (343CVR023) and
+    answers HTTP 400 "invalid symbol" for its bars, so LAB / NXTC / PASG / RLYB / SNTI errored every day."""
+    rows = {"spin_offs": [{"source_symbol": "AAA", "new_symbol": "343CVR023", "ex_date": "2026-10-20",
+                           "new_rate": 1.0, "source_rate": 1.0}]}
+    asked = []
+
+    def fetch(symbol, start, end):
+        asked.append(symbol)
+        if symbol != "AAA":
+            raise ca.AlpacaLiveFetchError('HTTP 400: {"message":"invalid symbol: 343CVR023"}')
+        return raw_series()
+    rep = ca.refresh(["AAA"], today=TODAY, now=NOW, ca_client=FakeCA(rows), raw_fetcher=fetch, overrides=[])
+    assert asked == []
+    assert rep["errors"] == [] and rep["applied"] == [] and rep["review"] == [] and rep["pending"] == []
+    status = json.loads((cache / "_meta" / ca.STATUS_NAME).read_text())
+    assert status["checked_on"]["AAA"] == TODAY.isoformat()
+
+
+def test_a_warrant_ticker_without_bars_does_not_leave_its_parent_pending(cache):
+    rows = {"spin_offs": [{"source_symbol": "AAA", "new_symbol": "ZQVW", "ex_date": "2026-10-20",
+                           "new_rate": 1.0, "source_rate": 7.0}]}
+    rep = run(["AAA"], rows, {"AAA": raw_series(), "ZQVW": None})
+    assert rep["errors"] == [] and rep["pending"] == [] and rep["review"] == []
+
+
+def test_a_cvr_next_to_a_real_split_still_applies_the_split(cache):
+    rows = {**fwd("AAA", "2026-10-20"), "spin_offs": [{"source_symbol": "AAA", "new_symbol": "343CVR023",
+            "ex_date": "2026-10-20", "new_rate": 1.0, "source_rate": 1.0}]}
+    rep = run(["AAA"], rows, {"AAA": raw_series("2026-10-20")})
+    assert [(a["symbol"], a["factor"]) for a in rep["applied"]] == [("AAA", 2.0)] and rep["errors"] == []
+
+
 def test_corporate_actions_client_pages_and_request_shape():
     from ba2_providers.ohlcv.alpaca_history.live_fetch import AlpacaLiveBars
 

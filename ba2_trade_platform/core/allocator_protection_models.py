@@ -15,7 +15,8 @@ FIVE tables (the fifth, ``allocator_frozen``, is the operator's per-symbol freez
 ``allocator_exclusion`` (the ONE way a symbol is kept out of allocation: the operator's manual
 "disable") and ``allocator_weight_change`` (the audit trail of the automatic weight reductions a
 protective fill makes). A sixth, ``allocator_rebalance_reminder``, holds the per-account interval of
-the page's "rebalance due" reminder.
+the page's "rebalance due" reminder. A seventh, ``allocator_protection_basis``, records the share basis (stock
+splits) of a protection's prices.
 """
 from datetime import datetime as DateTime, timezone
 from typing import Any, Dict, List, Optional
@@ -119,6 +120,25 @@ class AllocatorProtection(SQLModel, table=True):
     protected_quantity: float = Field(default=0.0, description="Whole shares covered by LIVE slices at the last reconcile (display cache)")
     created_at: DateTime = Field(default_factory=_utcnow)
     updated_at: DateTime = Field(default_factory=_utcnow)
+
+
+class AllocatorProtectionBasis(SQLModel, table=True):
+    """Which share basis the prices of one ``AllocatorProtection`` are on (stock splits).
+
+    ``basis_at``: the moment (naive UTC) they were last entered by the operator or rescaled for a split; a split
+    dated later has NOT been applied to them. No row (a protection saved before this table): the placement of the
+    newest order stands in. ``split_at``: the last automatic rescale; an order placed before it still rests at the
+    old prices. Written in the same commit as the rescaled prices, which is what makes the rescale happen once.
+    """
+    __tablename__ = "allocator_protection_basis"
+
+    protection_id: int = Field(primary_key=True, foreign_key="allocator_protection.id", ondelete="CASCADE")
+    basis_at: DateTime
+    split_at: DateTime | None = Field(default=None)
+    note: str | None = Field(default=None, description="'x0.1 on 2026-12-21: SL 8 -> SL 80'")
+    watch_day: str | None = Field(default=None, description="Date of the listed split being waited for")
+    watch_price: float | None = Field(default=None, description="The broker's price just before that split could show")
+    ignored_day: str | None = Field(default=None, description="Splits listed up to this date were found NOT applied")
 
 
 class AllocatorProtectionOrder(SQLModel, table=True):
